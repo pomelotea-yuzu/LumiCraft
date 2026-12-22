@@ -17,6 +17,9 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     confirmNote: document.getElementById("bundle-confirm-note"),
     confirmCancel: document.getElementById("bundle-confirm-cancel"),
     confirmApply: document.getElementById("bundle-confirm-apply"),
+    migrationCheck: document.getElementById("bundle-migration-check"),
+    migrationList: document.getElementById("bundle-migration-list"),
+    migrationNote: document.getElementById("bundle-migration-note"),
   };
   if (!els.create || !els.restore) return;
 
@@ -58,7 +61,20 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
       return Array.isArray(chosen) ? chosen[0] : chosen;
     },
     precheck: (path) => invoke("prod_bundle_precheck", { path }),
-    confirm: (ticket, digest) => invoke("prod_bundle_confirm", { ticket, digest }),
+    pickOriginalsDir: async () => {
+      const hint = await invoke("prod_boot_hint").catch(() => ({}));
+      if (hint?.v326OriginalsDir) return hint.v326OriginalsDir;
+      const chosen = await invoke("plugin:dialog|open", {
+        options: { title: "选择恢复原片的目标目录", directory: true, multiple: false },
+      }).catch(() => null);
+      if (!chosen) return null;
+      return Array.isArray(chosen) ? chosen[0] : chosen;
+    },
+    confirm: (ticket, digest, originalsDir) =>
+      invoke("prod_bundle_confirm", { ticket, digest, originalsDir: originalsDir || null }),
+    migrationStatus: () => invoke("prod_bundle_migration_status"),
+    confirmMigration: (queueKind, batchId, targetDir) =>
+      invoke("prod_bundle_migration_confirm", { queueKind, batchId, targetDir }),
     cancel: () => void invoke("prod_bundle_cancel").catch(() => {}),
     onRestartRequired: () => void restartAfterRestore(),
   });
@@ -129,12 +145,93 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     try {
       const r = await controller.confirmRestore();
       if (!r.ok) {
-        els.confirmNote.textContent = `无法恢复：${r.reason}`;
+        els.confirmNote.textContent =
+          r.reason === "cancelled_originals" ? "已取消：未选择恢复原片目录" : `无法恢复：${r.reason}`;
         els.confirmApply.disabled = false;
       }
     } catch (error) {
       els.confirmNote.textContent = error?.message || String(error);
       els.confirmApply.disabled = false;
     }
+  });
+
+  // V3-27：恢复后的冻结队列迁移：显示持久暂停与逐行核对结果，确认新目标后续跑。
+  const classText = {
+    sourceCompleted: "已完成（源档）",
+    verifiedPublished: "已核实发布（补结算为已完成）",
+    needsReconcile: "待核对",
+    resumable: "可续跑",
+    missingDependency: "缺件",
+  };
+  async function pickMigrationDir() {
+    const hint = await invoke("prod_boot_hint").catch(() => ({}));
+    if (hint?.v326MigrationDir) return hint.v326MigrationDir;
+    const chosen = await invoke("plugin:dialog|open", {
+      options: { title: "选择续跑的新输出目录", directory: true, multiple: false },
+    }).catch(() => null);
+    if (!chosen) return null;
+    return Array.isArray(chosen) ? chosen[0] : chosen;
+  }
+  async function renderMigration(status) {
+    if (!els.migrationList) return;
+    els.migrationList.replaceChildren();
+    const state = status?.ok ? status.state : null;
+    if (!state || !Array.isArray(state.batches) || state.batches.length === 0) {
+      const empty = document.createElement("div");
+      empty.textContent = "（没有待核对的恢复队列）";
+      els.migrationList.appendChild(empty);
+      return;
+    }
+    for (const batch of state.batches) {
+      const box = document.createElement("div");
+      box.setAttribute("role", "listitem");
+      const head = document.createElement("div");
+      head.textContent = `${batch.queueKind === "photo" ? "照片队列" : "排版出片"} ${batch.batchId} · ${batch.paused ? "已暂停" : "已确认"}${batch.targetDir ? ` → ${batch.targetDir}` : ""}`;
+      box.appendChild(head);
+      for (const row of batch.rows || []) {
+        const line = document.createElement("div");
+        line.textContent = `  ${row.ordinal}. ${row.rowId} · ${classText[row.class] || row.class}${row.reason ? `（${row.reason}）` : ""}`;
+        box.appendChild(line);
+      }
+      if (batch.paused) {
+        const ops = document.createElement("div");
+        const confirm = document.createElement("button");
+        confirm.type = "button";
+        confirm.textContent = "确认新目标并继续…";
+        confirm.title = "补结算已核实发布的行，按新尝试身份续跑可续行；待核对行保持不动";
+        confirm.addEventListener("click", async () => {
+          const dir = await pickMigrationDir();
+          if (!dir) {
+            if (els.migrationNote) els.migrationNote.textContent = "已取消：未选择输出目录";
+            return;
+          }
+          const result = await controller.confirmMigration(batch.queueKind, batch.batchId, dir);
+          if (!result.ok) {
+            if (els.migrationNote) els.migrationNote.textContent = `确认失败：${result.reason}`;
+            return;
+          }
+          const r = result.result;
+          if (els.migrationNote) {
+            els.migrationNote.textContent = `目标 ${r.targetDir}：补结算 ${r.settled?.length ?? 0} 行，续跑 ${r.continued?.length ?? 0} 行，待核对 ${r.attention?.length ?? 0} 行${r.failed?.length ? `，失败 ${r.failed.length} 行（${r.failed[0][1]}）` : ""}`;
+          }
+          await loadMigration();
+        });
+        ops.appendChild(confirm);
+        box.appendChild(ops);
+      }
+      els.migrationList.appendChild(box);
+    }
+  }
+  async function loadMigration() {
+    const status = await controller.migrationStatus();
+    if (!status.ok) {
+      if (els.migrationNote) els.migrationNote.textContent = `读取迁移队列失败：${status.reason}`;
+      return;
+    }
+    await renderMigration(status);
+  }
+  els.migrationCheck?.addEventListener("click", async () => {
+    if (els.migrationNote) els.migrationNote.textContent = "";
+    await loadMigration();
   });
 }

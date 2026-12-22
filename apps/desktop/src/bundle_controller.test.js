@@ -128,3 +128,82 @@ test("取消清理候选与票", async () => {
   assert.equal(h.ctrl.state().candidate, null);
   assert.equal(h.stats().cancels, 1);
 });
+
+test("携带原片时确认前选定恢复目录并传入确认", async () => {
+  const confirmCalls = [];
+  const h = harness({
+    confirm: async (ticket, digest, originalsDir) => {
+      confirmCalls.push([ticket, digest, originalsDir]);
+      return { ok: true };
+    },
+    precheck: async () => ({
+      ticket: "brst-o",
+      snapshotDigest: "digest-o",
+      createdAt: 1700000000,
+      dbVersion: 15,
+      variantCount: 1,
+      projectCount: 0,
+      sourceCount: 2,
+      checks: [
+        { identity: "orig-a", kind: "verified", detail: { path: "payload/original-abc-0000", bytes: 10 } },
+        { identity: "ext", kind: "external" },
+      ],
+      hasPreferences: false,
+      impactNotice: BUNDLE_IMPACT_NOTICE,
+    }),
+    pickOriginalsDir: async () => "/Volumes/target/originals",
+  });
+  const pre = await h.ctrl.beginRestore();
+  assert.equal(pre.ok, true);
+  assert.equal(pre.summary.hasOriginals, true);
+  const r = await h.ctrl.confirmRestore();
+  assert.equal(r.ok, true);
+  assert.deepEqual(confirmCalls, [["brst-o", "digest-o", "/Volumes/target/originals"]]);
+  assert.equal(h.stats().restarts, 1);
+});
+
+test("未选恢复原片目录时取消确认且不消费票", async () => {
+  let confirmCalls = 0;
+  const h = harness({
+    confirm: async () => {
+      confirmCalls += 1;
+      return { ok: true };
+    },
+    precheck: async () => ({
+      ticket: "brst-c",
+      snapshotDigest: "digest-c",
+      createdAt: 1700000000,
+      dbVersion: 15,
+      variantCount: 1,
+      projectCount: 0,
+      sourceCount: 1,
+      checks: [{ identity: "orig-a", kind: "verified", detail: { path: "payload/original-abc-0000" } }],
+      hasPreferences: false,
+      impactNotice: BUNDLE_IMPACT_NOTICE,
+    }),
+    pickOriginalsDir: async () => null,
+  });
+  await h.ctrl.beginRestore();
+  const r = await h.ctrl.confirmRestore();
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, "cancelled_originals");
+  assert.equal(confirmCalls, 0);
+  assert.equal(h.stats().restarts, 0);
+  assert.equal(h.ctrl.state().phase, "restore-summary");
+});
+
+test("迁移队列状态与目标确认委托到服务命令", async () => {
+  const h = harness({
+    migrationStatus: async () => ({ schema: 1, opId: "op", batches: [{ queueKind: "layout", batchId: "mix", paused: true, rows: [] }] }),
+    confirmMigration: async (queueKind, batchId, targetDir) => {
+      h.calls.push(["confirmMigration", queueKind, batchId, targetDir]);
+      return { queueKind, batchId, targetDir, settled: ["r1"], continued: ["r4"], attention: [], failed: [] };
+    },
+  });
+  const status = await h.ctrl.migrationStatus();
+  assert.equal(status.ok, true);
+  assert.equal(status.state.batches[0].batchId, "mix");
+  const confirmed = await h.ctrl.confirmMigration("layout", "mix", "/out/new");
+  assert.equal(confirmed.ok, true);
+  assert.deepEqual(h.calls[0], ["confirmMigration", "layout", "mix", "/out/new"]);
+});

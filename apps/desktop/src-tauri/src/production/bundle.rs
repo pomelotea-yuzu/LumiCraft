@@ -68,18 +68,59 @@ pub fn prod_bundle_precheck(
     serde_json::from_str(&text).map_err(|e| e.to_string())
 }
 
-/// 确认完整备份恢复：消费已验票 → 可回退整库切换。成功需重启应用。
+/// 确认完整备份恢复：消费已验票 → 原片/素材无覆盖发布 → 重绑定 → 可回退整库切换。
+/// 携带原片时 `originalsDir` 为用户选定的 Finder 目录；成功需重启应用。
 #[tauri::command]
 pub fn prod_bundle_confirm(
     state: State<'_, ProdState>,
     ticket: String,
     digest: String,
+    originals_dir: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    state
+    let outcome = state
         .service
-        .bundle_confirm(&ticket, &digest)
+        .bundle_confirm_at(&ticket, &digest, originals_dir.as_deref().map(Path::new))
         .map_err(|e| state.fail(e))?;
-    Ok(json!({ "restartRequired": true }))
+    Ok(json!({
+        "restartRequired": true,
+        "opId": outcome.op_id,
+        "publishedFiles": outcome.published_files,
+        "reusedFiles": outcome.reused_files,
+        "reboundRows": outcome.rebound_rows,
+        "migrationBatches": outcome.migration_batches,
+    }))
+}
+
+/// 恢复后的冻结队列迁移暂停状态（逐批逐行核对结果）。
+#[tauri::command]
+pub fn prod_bundle_migration_status(
+    state: State<'_, ProdState>,
+) -> Result<serde_json::Value, String> {
+    let status = state
+        .service
+        .bundle_migration_status()
+        .map_err(|e| state.fail(e))?;
+    match status {
+        Some(state_value) => {
+            serde_json::to_value(state_value).map_err(|_| "migration.serialize".to_string())
+        }
+        None => Ok(serde_json::Value::Null),
+    }
+}
+
+/// 确认迁移队列的新输出目标：补结算已核实发布的行，按新尝试身份续跑可续行。
+#[tauri::command]
+pub fn prod_bundle_migration_confirm(
+    state: State<'_, ProdState>,
+    queue_kind: String,
+    batch_id: String,
+    target_dir: String,
+) -> Result<serde_json::Value, String> {
+    let outcome = state
+        .service
+        .bundle_migration_confirm(&queue_kind, &batch_id, Path::new(&target_dir))
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(outcome).map_err(|_| "migration.serialize".to_string())
 }
 
 /// 取消候选：使票失效并清理私有暂存。

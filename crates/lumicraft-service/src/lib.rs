@@ -594,6 +594,41 @@ pub enum ArchiveNote {
     Detached,
 }
 
+struct BundlePlannedFile {
+    target: PathBuf,
+    staged: PathBuf,
+    expected: String,
+}
+
+/// V3-27：完整备份恢复的结果摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleRestoreOutcome {
+    pub op_id: String,
+    pub published_files: usize,
+    pub reused_files: usize,
+    pub rebound_rows: u64,
+    pub migration_batches: usize,
+}
+
+/// V3-27：迁移目标确认的结果摘要。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationConfirmOutcome {
+    pub queue_kind: String,
+    pub batch_id: String,
+    pub target_dir: String,
+    /// 已完成或核实发布后补结算的行。
+    pub settled: Vec<String>,
+    /// 仍待核对或缺件的行（不自动调度）。
+    pub attention: Vec<String>,
+    /// 确认目标后实际续跑并发布成功的行。
+    pub continued: Vec<String>,
+    /// 照片队列续跑安装的批次号（排版续跑为票号本身，不填）。
+    pub continued_batch: Option<String>,
+    /// 续跑失败的行与原因。
+    pub failed: Vec<(String, String)>,
+}
+
 #[derive(Debug)]
 pub struct EditorService {
     budget: Arc<ResourceBudget>,
@@ -732,6 +767,8 @@ pub struct EditorService {
     culling: Mutex<culling::CullingRuntime>,
     /// V3-13/R4：模型生效代次与未确认候选身份。
     model_runtime: Mutex<local_models_flow::ModelRuntime>,
+    /// V3-27：应用数据根（系统分配）；完整备份恢复在未接库时也据此定位工作区。
+    data_root: Mutex<Option<PathBuf>>,
     /// V3-27：Core Text 辅助程序显式注入（测试／诊断）；空时按随包资源解析。
     coretext_bin: Mutex<Option<std::path::PathBuf>>,
     /// V3-27：排版整幅出片的逐票串行执行锁。
@@ -859,6 +896,7 @@ impl EditorService {
             reference_seq: AtomicU64::new(1),
             culling: Mutex::new(culling::CullingRuntime::default()),
             model_runtime: Mutex::new(local_models_flow::ModelRuntime::default()),
+            data_root: Mutex::new(None),
             coretext_bin: Mutex::new(None),
             layout_export_lock: Mutex::new(()),
             #[cfg(test)]
@@ -3375,6 +3413,13 @@ impl EditorService {
         self.archive.lock().is_ok_and(|a| a.is_some())
     }
 
+    /// V3-27：注入应用数据根（`workspace` 的父目录）；完整备份恢复在未接库时也据此定位。
+    pub fn set_data_root(&self, root: PathBuf) {
+        if let Ok(mut slot) = self.data_root.lock() {
+            *slot = Some(root);
+        }
+    }
+
     /// 已接入的存档句柄（诊断与故障注入用）。
     #[must_use]
     pub fn archive(&self) -> Option<Arc<Archive>> {
@@ -3816,6 +3861,9 @@ impl EditorService {
 
     /// 数据根：接档时用的 workspace 目录（档库父目录）。诊断路径无档时返回 `None`。
     fn backup_workspace_dir(&self) -> Result<PathBuf, ServiceError> {
+        if let Some(root) = self.data_root.lock().ok().and_then(|r| r.clone()) {
+            return Ok(root.join("workspace"));
+        }
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("backup.no_archive"))?;
@@ -3977,17 +4025,26 @@ impl EditorService {
         Ok(summary)
     }
 
-    /// V3-26/2.2：确认完整备份目录包恢复。
+    /// V3-27：确认完整备份目录包恢复：消费已验票 → 原片与受管素材无覆盖发布 → 候选库
+    /// 重绑定 → 可回退整库切换。携带原片时需传入用户选定的 Finder 目录。
     ///
-    /// 消费已验票 → 复用整库可回退切换（封门排空、停 writer、checkpoint、准备记录、原子安装）。
-    /// 候选库在原片重绑定完成后才由调用方提交；这里只认票指向的已验暂存，不重读来源包。
-    /// 成功后必须重启应用。
+    /// 恢复后的冻结队列以持久暂停状态等待核对与目标确认；成功后应用需重启。
     ///
     /// # Errors
-    ///
-    /// 票失效、门位未落定、切换不可裁决或归属未明。
-    pub fn bundle_confirm(&self, ticket_id: &str, digest: &str) -> Result<(), ServiceError> {
-        use backup::bundle::restore;
+    /// 票失效、原片目录缺失、目标冲突、载荷或重绑定失败、门位未落定或切换不可裁决。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "恢复确认按归属登记、发布核验、重绑定、整库切换与清理顺序集中在一处"
+    )]
+    pub fn bundle_confirm_at(
+        &self,
+        ticket_id: &str,
+        digest: &str,
+        originals_dir: Option<&Path>,
+    ) -> Result<BundleRestoreOutcome, ServiceError> {
+        use backup::bundle::apply;
+        use backup::bundle::manifest::DependencyKind;
+        use backup::bundle::{migration, provenance, rebind, restore};
         let ticket = {
             let slot = self
                 .bundle_ticket
@@ -3996,31 +4053,248 @@ impl EditorService {
             restore::consume(slot.as_ref(), ticket_id, digest).map_err(ServiceError::from)?
         };
         let workspace = self.backup_workspace_dir()?;
-        // 在对外可见前先登记恢复归属；卷状态由调用方预检确认，这里按在线处理。
-        let provenance = backup::bundle::provenance::RestoreProvenance {
-            schema: backup::bundle::provenance::PROVENANCE_SCHEMA,
-            op_id: backup::flow::new_id("bundle-res-"),
-            candidate_sha: ticket.snapshot_digest.clone(),
-            committed: false,
-            files: ticket
-                .staged_payload
+        let data_root = workspace
+            .parent()
+            .map_or_else(|| workspace.clone(), Path::to_path_buf);
+        let op_id = backup::flow::new_id("bundle-res-");
+
+        // 1) 依赖与载荷计划：原片落到用户选定目录，LUT 与合成素材回到受管布局。
+        let manifest = backup::bundle::manifest::collect(&ticket.staged_snapshot)
+            .map_err(ServiceError::from)?;
+        let mut original_paths: std::collections::BTreeMap<String, Vec<Vec<u8>>> =
+            std::collections::BTreeMap::new();
+        for dep in &manifest.dependencies {
+            if dep.kind == DependencyKind::Original
+                && let Some(hint) = &dep.location_hint
+            {
+                original_paths
+                    .entry(dep.identity.clone())
+                    .or_default()
+                    .push(hint.clone());
+            }
+        }
+        let mut plans: Vec<BundlePlannedFile> = Vec::new();
+        let mut mappings: Vec<rebind::OriginalMapping> = Vec::new();
+        let mut seen_targets: std::collections::BTreeSet<PathBuf> =
+            std::collections::BTreeSet::new();
+        for (rel, staged) in &ticket.staged_payload {
+            let Some(kind) = apply::payload_kind(rel) else {
+                continue;
+            };
+            let entry = ticket
+                .manifest
+                .payload
                 .iter()
-                .map(|(path, _)| backup::bundle::provenance::PublishedFile {
-                    path: path.clone(),
-                    sha256: String::new(),
-                    published_by_us: true,
-                })
-                .collect(),
+                .find(|e| &e.path == rel)
+                .ok_or(ServiceError::Fault("bundle.payload_entry"))?;
+            let identity = entry.sha256.clone();
+            match kind {
+                "original" => {
+                    let Some(dir) = originals_dir else {
+                        return Err(ServiceError::Fault("bundle.originals_dir_required"));
+                    };
+                    if dir.exists() && !dir.is_dir() {
+                        return Err(ServiceError::Fault("bundle.originals_dir_invalid"));
+                    }
+                    std::fs::create_dir_all(dir)
+                        .map_err(|_| ServiceError::Fault("bundle.originals_dir_invalid"))?;
+                    // 档库记录规范路径：恢复落点同样取规范路径，重开后按同一身份接回。
+                    let dir = std::fs::canonicalize(dir)
+                        .map_err(|_| ServiceError::Fault("bundle.originals_dir_invalid"))?;
+                    let old_paths = original_paths.get(&identity).cloned().unwrap_or_default();
+                    let first_old = old_paths.first().cloned().unwrap_or_default();
+                    let dest = (0..10_000_usize)
+                        .find_map(|step| {
+                            let candidate = rebind::plan_original_destination(
+                                &dir, &identity, &first_old, step,
+                            );
+                            if !candidate.exists()
+                                || apply::file_sha256(&candidate)
+                                    .is_some_and(|h| h.eq_ignore_ascii_case(&identity))
+                            {
+                                Some(candidate)
+                            } else {
+                                None
+                            }
+                        })
+                        .ok_or(ServiceError::Fault("bundle.originals_target"))?;
+                    let dest_bytes = apply::native_path_bytes(&dest);
+                    for old in old_paths {
+                        mappings.push(rebind::OriginalMapping {
+                            old_path: old,
+                            sha256: identity.clone(),
+                            new_path: dest_bytes.clone(),
+                            verified: true,
+                        });
+                    }
+                    if seen_targets.insert(dest.clone()) {
+                        plans.push(BundlePlannedFile {
+                            target: dest,
+                            staged: staged.clone(),
+                            expected: identity,
+                        });
+                    }
+                }
+                "lut" => {
+                    let hints: Vec<Vec<u8>> = manifest
+                        .dependencies
+                        .iter()
+                        .filter(|d| d.kind == DependencyKind::Lut && d.identity == identity)
+                        .filter_map(|d| d.location_hint.clone())
+                        .collect();
+                    if hints.is_empty() {
+                        return Err(ServiceError::Fault("bundle.lut_location"));
+                    }
+                    for hint in hints {
+                        // LUT 索引位置相对工作区（LutLibrary 根），恢复到同一布局。
+                        let Some(target) = apply::safe_relative_target(&workspace, &hint) else {
+                            return Err(ServiceError::Fault("bundle.lut_location"));
+                        };
+                        if seen_targets.insert(target.clone()) {
+                            plans.push(BundlePlannedFile {
+                                target,
+                                staged: staged.clone(),
+                                expected: identity.clone(),
+                            });
+                        }
+                    }
+                }
+                "composition_asset" => {
+                    let name = format!("{}.png", identity.chars().take(24).collect::<String>());
+                    let target = data_root.join("composition-assets").join(name);
+                    let expected = apply::file_sha256(staged)
+                        .ok_or(ServiceError::Fault("bundle.payload_staged"))?;
+                    if seen_targets.insert(target.clone()) {
+                        plans.push(BundlePlannedFile {
+                            target,
+                            staged: staged.clone(),
+                            expected,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2) 候选库重绑定：在私有副本上按 (旧路径, 摘要) 精确迁移，保留来源身份与修订。
+        let (rebound_rows, candidate_path) = if mappings.is_empty() {
+            (0_u64, ticket.staged_snapshot.clone())
+        } else {
+            let staging = workspace.join("backup-staging");
+            std::fs::create_dir_all(&staging).map_err(|_| ServiceError::Fault("bundle.staging"))?;
+            let rebound = staging.join(format!("rebound-{op_id}.sqlite3"));
+            std::fs::copy(&ticket.staged_snapshot, &rebound)
+                .map_err(|_| ServiceError::Fault("bundle.rebind_copy"))?;
+            match rebind::rebind_originals(&rebound, &mappings) {
+                Ok(report) => (report.total_rows(), rebound),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&rebound);
+                    return Err(ServiceError::from(error));
+                }
+            }
+        };
+        let candidate_sha = backup::file_sha256(&candidate_path).map_err(ServiceError::Backup)?;
+
+        // 3) 目标占用预检：同摘要复用，异内容拒绝（发布前发现，不产生任何可见文件）。
+        let mut published_flags = Vec::with_capacity(plans.len());
+        let mut provenance_files = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            let publish_now = if plan.target.exists() {
+                let existing = apply::file_sha256(&plan.target)
+                    .ok_or(ServiceError::Fault("bundle.target_conflict"))?;
+                if !existing.eq_ignore_ascii_case(&plan.expected) {
+                    if candidate_path != ticket.staged_snapshot {
+                        let _ = std::fs::remove_file(&candidate_path);
+                    }
+                    return Err(ServiceError::Fault("bundle.target_conflict"));
+                }
+                false
+            } else {
+                true
+            };
+            published_flags.push(publish_now);
+            provenance_files.push(provenance::PublishedFile {
+                path: plan.target.to_string_lossy().to_string(),
+                sha256: plan.expected.clone(),
+                published_by_us: publish_now,
+            });
+        }
+
+        // 4) 任何外部文件可见前先登记恢复归属（绑定本次操作、候选身份与实际目标）。
+        let record = provenance::RestoreProvenance {
+            schema: provenance::PROVENANCE_SCHEMA,
+            op_id: op_id.clone(),
+            candidate_sha: candidate_sha.clone(),
+            committed: false,
+            files: provenance_files,
             volumes_online: true,
         };
-        backup::bundle::provenance::write(&workspace, &provenance).map_err(ServiceError::from)?;
+        provenance::write(&workspace, &record).map_err(ServiceError::from)?;
 
-        // 复用 C29 的整库切换内核：BundleTicket 与 RestoreTicket 的切换输入一致。
+        // 5) 无覆盖发布并回读核验；失败只回收本次已发布且未改动的文件并保留旧库。
+        let mut newly_published: Vec<(PathBuf, String)> = Vec::new();
+        let mut published_count = 0_usize;
+        let mut reused_count = 0_usize;
+        for (index, plan) in plans.iter().enumerate() {
+            if !published_flags[index] {
+                reused_count += 1;
+                continue;
+            }
+            match apply::publish_file_no_overwrite(&plan.staged, &plan.target, &plan.expected) {
+                Ok(true) => {
+                    published_count += 1;
+                    newly_published.push((plan.target.clone(), plan.expected.clone()));
+                }
+                Ok(false) => reused_count += 1,
+                Err(code) => {
+                    for (path, sha) in &newly_published {
+                        if apply::file_sha256(path).as_deref() == Some(sha.as_str()) {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
+                    provenance::clear(&workspace);
+                    if candidate_path != ticket.staged_snapshot {
+                        let _ = std::fs::remove_file(&candidate_path);
+                    }
+                    return Err(ServiceError::Fault(code));
+                }
+            }
+        }
+
+        // 6) 迁移暂停状态：随本次切换落盘，逐批逐行分类；无队列时不产生记录。
+        let migration_state = match migration::collect_migration_state(
+            &candidate_path,
+            &workspace,
+            &op_id,
+            "pub-mig",
+        ) {
+            Ok(state) => state,
+            Err(error) => {
+                for (path, sha) in &newly_published {
+                    if apply::file_sha256(path).as_deref() == Some(sha.as_str()) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+                provenance::clear(&workspace);
+                if candidate_path != ticket.staged_snapshot {
+                    let _ = std::fs::remove_file(&candidate_path);
+                }
+                return Err(ServiceError::from(error));
+            }
+        };
+        let migration_batches = migration_state.batches.len();
+        if migration_batches > 0 {
+            migration::write_state(&workspace, &migration_state).map_err(ServiceError::from)?;
+        } else {
+            migration::clear_state(&workspace);
+        }
+
+        // 7) 可回退整库切换：切库记录与恢复归属共用同一操作 ID。
         let restore_ticket = backup::flow::RestoreTicket {
             id: ticket.id.clone(),
             created_at: ticket.created_at,
-            digest: ticket.snapshot_digest.clone(),
-            staged_snapshot: ticket.staged_snapshot.clone(),
+            digest: candidate_sha,
+            staged_snapshot: candidate_path.clone(),
             inspection: backup::inspect::Inspection {
                 project_count: 0,
                 variant_count: 0,
@@ -4030,22 +4304,323 @@ impl EditorService {
         };
         let result = (|| -> Result<(), ServiceError> {
             self.maintenance_quiesce()?;
-            let switched = self.backup_restore_locked(&workspace, &restore_ticket);
+            let switched =
+                self.backup_restore_locked_with_op(&workspace, &restore_ticket, Some(&op_id));
             if switched.is_ok() {
-                backup::bundle::provenance::mark_committed(&workspace)
-                    .map_err(ServiceError::from)?;
+                provenance::mark_committed(&workspace).map_err(ServiceError::from)?;
             }
             switched
         })();
-        match &result {
-            Ok(()) => {
-                if let Ok(mut slot) = self.bundle_ticket.lock() {
-                    *slot = None;
+        if result.is_ok() {
+            if let Ok(mut slot) = self.bundle_ticket.lock() {
+                *slot = None;
+            }
+        } else {
+            self.backup_gate.unseal();
+            // 切库留下提交记录时交由启动裁决；否则回收本次发布且未改动的文件。
+            let pending_commit = workspace.join(".c29-restore/commit.json").exists();
+            if !pending_commit {
+                let record = provenance::read(&workspace).ok().flatten();
+                if let Some(record) = record {
+                    for file in record.reclaimable(|path| apply::file_sha256(Path::new(path))) {
+                        let _ = std::fs::remove_file(&file.path);
+                    }
+                }
+                provenance::clear(&workspace);
+                migration::clear_state(&workspace);
+                if candidate_path != ticket.staged_snapshot {
+                    let _ = std::fs::remove_file(&candidate_path);
                 }
             }
-            Err(_) => self.backup_gate.unseal(),
         }
-        result
+        result?;
+        Ok(BundleRestoreOutcome {
+            op_id,
+            published_files: published_count,
+            reused_files: reused_count,
+            rebound_rows,
+            migration_batches,
+        })
+    }
+
+    /// V3-26/2.2 兼容入口：无携带原片的整库确认（行为与 `bundle_confirm_at(..., None)` 一致）。
+    ///
+    /// # Errors
+    /// 见 [`Self::bundle_confirm_at`]。
+    pub fn bundle_confirm(&self, ticket_id: &str, digest: &str) -> Result<(), ServiceError> {
+        self.bundle_confirm_at(ticket_id, digest, None).map(|_| ())
+    }
+
+    /// V3-27：读取完整备份恢复后的迁移暂停状态（重开时重新核对已核实发布的文件）。
+    ///
+    /// # Errors
+    /// 无工作区或暂停记录损坏。
+    pub fn bundle_migration_status(
+        &self,
+    ) -> Result<Option<backup::bundle::migration::MigrationState>, ServiceError> {
+        use backup::bundle::migration;
+        let workspace = self.backup_workspace_dir()?;
+        let Some(mut state) = migration::read_state(&workspace).map_err(ServiceError::from)? else {
+            return Ok(None);
+        };
+        migration::refresh_migration_state(&mut state, &workspace);
+        migration::write_state(&workspace, &state).map_err(ServiceError::from)?;
+        Ok(Some(state))
+    }
+
+    /// V3-27：用户确认新的输出目标目录：补结算已核实发布的行，按新尝试身份续跑可续行，
+    /// 待核对与缺件行保持不调度。
+    ///
+    /// # Errors
+    /// 目标目录不可用、无暂停记录、批次未知或已确认、二次运行失败。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "照片与排版两类冻结队列的目标确认与续跑在同一入口按稳定行身份逐行处理"
+    )]
+    pub fn bundle_migration_confirm(
+        &self,
+        queue_kind: &str,
+        batch_id: &str,
+        target_dir: &Path,
+    ) -> Result<MigrationConfirmOutcome, ServiceError> {
+        use crate::archive::QueueItemState;
+        use crate::layout_ticket::RowState;
+        use backup::bundle::apply;
+        use backup::bundle::migration;
+        use backup::bundle::queue_migration::MigrationClass;
+        if !target_dir.is_dir() {
+            return Err(ServiceError::Fault("migration.target_dir"));
+        }
+        let workspace = self.backup_workspace_dir()?;
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let mut state = migration::read_state(&workspace)
+            .map_err(ServiceError::from)?
+            .ok_or(ServiceError::Fault("migration.none"))?;
+        migration::refresh_migration_state(&mut state, &workspace);
+        let batch = state
+            .batch_mut(queue_kind, batch_id)
+            .ok_or(ServiceError::Fault("migration.unknown_batch"))?;
+        if !batch.paused {
+            return Err(ServiceError::Fault("migration.already_confirmed"));
+        }
+        let old_target = batch.old_target.clone();
+        let mut outcome = MigrationConfirmOutcome {
+            queue_kind: queue_kind.to_string(),
+            batch_id: batch_id.to_string(),
+            target_dir: target_dir.to_string_lossy().to_string(),
+            settled: Vec::new(),
+            attention: Vec::new(),
+            continued: Vec::new(),
+            continued_batch: None,
+            failed: Vec::new(),
+        };
+        match queue_kind {
+            "layout" => {
+                let mut ticket = archive
+                    .load_layout_ticket(batch_id)
+                    .map_err(|_| ServiceError::Fault("migration.ticket_load"))?
+                    .ok_or(ServiceError::Fault("migration.ticket_missing"))?;
+                for mrow in &mut batch.rows {
+                    let Some(row) = ticket.rows.iter_mut().find(|r| r.row_id == mrow.row_id) else {
+                        mrow.class = MigrationClass::MissingDependency;
+                        mrow.reason = "migration.row_missing".to_string();
+                        mrow.new_attempt = false;
+                        mrow.attempt_id.clear();
+                        outcome.attention.push(mrow.row_id.clone());
+                        continue;
+                    };
+                    match mrow.class {
+                        MigrationClass::SourceCompleted => {
+                            outcome.settled.push(mrow.row_id.clone());
+                        }
+                        MigrationClass::VerifiedPublished => {
+                            let old_path = PathBuf::from(&old_target).join(&mrow.file_name);
+                            let verified = mrow.sha256.as_deref().is_some_and(|want| {
+                                apply::file_sha256(&old_path)
+                                    .is_some_and(|got| got == want.to_ascii_lowercase())
+                            });
+                            if verified {
+                                row.state = RowState::Published;
+                                row.bytes = std::fs::metadata(&old_path).map(|m| m.len()).ok();
+                                row.reason = None;
+                                // 成片留在旧目标目录；切到新目标后不再按新目录重核该行。
+                                row.sha256 = None;
+                                outcome.settled.push(mrow.row_id.clone());
+                            } else {
+                                mrow.class = MigrationClass::NeedsReconcile;
+                                mrow.reason = "migration.needs_reconcile".to_string();
+                                row.state = RowState::NeedsReconcile;
+                                row.reason = Some("migration.needs_reconcile".to_string());
+                                outcome.attention.push(mrow.row_id.clone());
+                            }
+                        }
+                        MigrationClass::NeedsReconcile | MigrationClass::MissingDependency => {
+                            row.state = RowState::NeedsReconcile;
+                            row.reason = Some(mrow.reason.clone());
+                            outcome.attention.push(mrow.row_id.clone());
+                        }
+                        MigrationClass::Resumable => {
+                            let name = apply::conflict_free_name(target_dir, &mrow.file_name);
+                            mrow.file_name.clone_from(&name);
+                            row.file_name = name;
+                            row.state = RowState::Pending;
+                            row.bytes = None;
+                            row.reason = None;
+                            row.sha256 = None;
+                            outcome.continued.push(mrow.row_id.clone());
+                        }
+                    }
+                }
+                ticket.target_dir = target_dir.to_string_lossy().to_string();
+                ticket.stopped = false;
+                let ticket_state = if ticket.is_settled() {
+                    "finished"
+                } else {
+                    "running"
+                };
+                archive
+                    .put_layout_ticket(&ticket, ticket_state)
+                    .map_err(|_| ServiceError::Fault("migration.ticket_persist"))?;
+                if !outcome.continued.is_empty() {
+                    outcome.continued.clear();
+                    match self.layout_export_run(batch_id) {
+                        Ok(ran) => {
+                            for mrow in &batch.rows {
+                                if !mrow.new_attempt {
+                                    continue;
+                                }
+                                let Some(row) = ran.rows.iter().find(|r| r.row_id == mrow.row_id)
+                                else {
+                                    continue;
+                                };
+                                match row.state {
+                                    RowState::Published => {
+                                        outcome.continued.push(mrow.row_id.clone());
+                                    }
+                                    RowState::Failed | RowState::NeedsReconcile => {
+                                        outcome.failed.push((
+                                            mrow.row_id.clone(),
+                                            row.reason.clone().unwrap_or_else(|| {
+                                                "layout_export.failed".to_string()
+                                            }),
+                                        ));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            for row_id in outcome.continued.clone() {
+                                outcome.failed.push((row_id, error.stable_code()));
+                            }
+                            outcome.continued.clear();
+                        }
+                    }
+                }
+            }
+            "photo" => {
+                let mut record = archive
+                    .export_queue(batch_id)
+                    .map_err(|_| ServiceError::Fault("migration.queue_load"))?
+                    .ok_or(ServiceError::Fault("migration.queue_missing"))?;
+                let journal = lumicraft_io::PublishJournal::new(&workspace);
+                let mut any_resumable = false;
+                for mrow in &mut batch.rows {
+                    let Some(item) = record
+                        .items
+                        .iter_mut()
+                        .find(|i| i.identity() == mrow.row_id)
+                    else {
+                        mrow.class = MigrationClass::MissingDependency;
+                        mrow.reason = "migration.row_missing".to_string();
+                        mrow.new_attempt = false;
+                        mrow.attempt_id.clear();
+                        outcome.attention.push(mrow.row_id.clone());
+                        continue;
+                    };
+                    match mrow.class {
+                        MigrationClass::SourceCompleted => {
+                            outcome.settled.push(mrow.row_id.clone());
+                        }
+                        MigrationClass::VerifiedPublished => {
+                            let verified = mrow.old_attempt_key.as_deref().is_some_and(|key| {
+                                match journal.intent(key) {
+                                    Ok(Some(intent))
+                                        if !matches!(
+                                            journal.terminal(key),
+                                            Some(lumicraft_io::PublishSettlement::NotPublished(_))
+                                        ) && journal.verify_target(&intent) =>
+                                    {
+                                        let _ = journal.settle(
+                                            key,
+                                            &lumicraft_io::PublishSettlement::Published,
+                                        );
+                                        item.bytes = Some(intent.bytes);
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            });
+                            if verified {
+                                item.state = QueueItemState::Published;
+                                item.reason = None;
+                                outcome.settled.push(mrow.row_id.clone());
+                            } else {
+                                mrow.class = MigrationClass::NeedsReconcile;
+                                mrow.reason = "migration.needs_reconcile".to_string();
+                                item.state = QueueItemState::NeedsReconcile;
+                                item.reason = Some("migration.needs_reconcile".to_string());
+                                outcome.attention.push(mrow.row_id.clone());
+                            }
+                        }
+                        MigrationClass::NeedsReconcile | MigrationClass::MissingDependency => {
+                            item.state = QueueItemState::NeedsReconcile;
+                            item.reason = Some(mrow.reason.clone());
+                            outcome.attention.push(mrow.row_id.clone());
+                        }
+                        MigrationClass::Resumable => {
+                            let name = apply::conflict_free_name(target_dir, &item.file_name);
+                            mrow.file_name.clone_from(&name);
+                            item.file_name = name;
+                            item.state = QueueItemState::Pending;
+                            item.bytes = None;
+                            item.reason = None;
+                            item.journal_key = Some(mrow.attempt_id.clone());
+                            item.destination = Some(target_dir.join(&item.file_name));
+                            any_resumable = true;
+                            outcome.continued.push(mrow.row_id.clone());
+                        }
+                    }
+                }
+                record.target_dir = target_dir.to_path_buf();
+                record.stopped = false;
+                archive
+                    .put_export_queue(&record, crate::archive::QueueState::Stopped)
+                    .map_err(|_| ServiceError::Fault("migration.queue_persist"))?;
+                if any_resumable {
+                    outcome.continued.clear();
+                    match self.export_continue(batch_id) {
+                        Ok(id) => outcome.continued_batch = Some(id.to_string()),
+                        Err(error) => {
+                            for mrow in &batch.rows {
+                                if mrow.new_attempt {
+                                    outcome
+                                        .failed
+                                        .push((mrow.row_id.clone(), error.stable_code()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => return Err(ServiceError::Fault("migration.queue_kind")),
+        }
+        batch.paused = false;
+        batch.target_dir = Some(target_dir.to_string_lossy().to_string());
+        migration::write_state(&workspace, &state).map_err(ServiceError::from)?;
+        Ok(outcome)
     }
 
     /// 取消完整备份候选：使票失效并清理其暂存。
@@ -4384,6 +4959,16 @@ impl EditorService {
         workspace: &Path,
         ticket: &backup::flow::RestoreTicket,
     ) -> Result<(), ServiceError> {
+        self.backup_restore_locked_with_op(workspace, ticket, None)
+    }
+
+    /// V3-27：与 `backup_restore_locked` 相同，可让完整备份恢复把切库记录绑定到同一次操作 ID。
+    fn backup_restore_locked_with_op(
+        &self,
+        workspace: &Path,
+        ticket: &backup::flow::RestoreTicket,
+        op_id: Option<&str>,
+    ) -> Result<(), ServiceError> {
         // 停写入线程；worker.join 把已排队且能写的最后一版写完。
         self.queue.request_stop();
         let worker = lock(&self.writer)?.take();
@@ -4394,7 +4979,7 @@ impl EditorService {
         *lock(&self.lut)? = None;
         let archive = lock(&self.archive)?.take();
 
-        let op_id = backup::flow::new_id("res-");
+        let op_id = op_id.map_or_else(|| backup::flow::new_id("res-"), str::to_string);
         // R1：回退副本必须在 checkpoint／关库**之后**再取摘要并复制，否则最后一笔仍在
         // WAL 的保存不会进回退件。`switch_locked` 的闭包正好在 checkpoint 完成后运行，
         // 因此把准备（取旧库摘要＋复制回退件＋写准备记录）与安装都放进同一持锁闭包。
@@ -4525,7 +5110,11 @@ impl EditorService {
                 let _ = backup::switch::archive_settled(workspace, &op_id);
             }
         };
-        match phase {
+        let switch_committed = matches!(
+            phase,
+            backup::switch::BootPhase::Done | backup::switch::BootPhase::CommitVisible
+        );
+        let resolved = match phase {
             backup::switch::BootPhase::None => Ok(false),
             backup::switch::BootPhase::Done | backup::switch::BootPhase::RolledBack => {
                 settle(workspace_dir);
@@ -4545,6 +5134,64 @@ impl EditorService {
             }
             backup::switch::BootPhase::Undecidable => Err(ServiceError::Backup(
                 backup::BackupError::Undecidable("boot"),
+            )),
+        };
+        let resolved = resolved?;
+        // V3-27：整库切换之后按归属记录裁决：已提交确认后清除记录；未提交回收本次文件；
+        // 归属未明保留双方并阻写。
+        Self::reconcile_restore_provenance_on_boot(workspace_dir, switch_committed)?;
+        Ok(resolved)
+    }
+
+    /// V3-27：启动时按恢复归属记录裁决（`switch_committed` 表示切换记录已证提交）。
+    fn reconcile_restore_provenance_on_boot(
+        workspace_dir: &Path,
+        switch_committed: bool,
+    ) -> Result<(), ServiceError> {
+        use backup::bundle::provenance::{self, ProvenancePhase};
+        let Some(record) = provenance::read(workspace_dir).map_err(ServiceError::from)? else {
+            return Ok(());
+        };
+        let db = workspace_dir.join(crate::archive::DB_FILE_NAME);
+        let db_sha = if db.exists() {
+            backup::file_sha256(&db)
+                .ok()
+                .map(|s| s.to_ascii_lowercase())
+        } else {
+            None
+        };
+        let candidate_matches = db_sha
+            .as_deref()
+            .is_some_and(|sha| sha.eq_ignore_ascii_case(&record.candidate_sha));
+        let phase = if record.committed || switch_committed {
+            if candidate_matches {
+                ProvenancePhase::Committed
+            } else {
+                ProvenancePhase::Undecidable
+            }
+        } else if !record.volumes_online || candidate_matches {
+            ProvenancePhase::Undecidable
+        } else {
+            ProvenancePhase::PendingUncommitted
+        };
+        match phase {
+            ProvenancePhase::None | ProvenancePhase::Committed => {
+                provenance::clear(workspace_dir);
+                Ok(())
+            }
+            ProvenancePhase::PendingUncommitted => {
+                for file in record.reclaimable(|path| {
+                    backup::file_sha256(Path::new(path))
+                        .ok()
+                        .map(|s| s.to_ascii_lowercase())
+                }) {
+                    let _ = std::fs::remove_file(&file.path);
+                }
+                provenance::clear(workspace_dir);
+                Ok(())
+            }
+            ProvenancePhase::Undecidable => Err(ServiceError::Backup(
+                backup::BackupError::Undecidable("provenance"),
             )),
         }
     }

@@ -224,6 +224,7 @@ impl ProdState {
     /// `setup` 阶段注入应用数据目录。
     pub fn set_data_dir(&self, dir: PathBuf) {
         self.service.set_model_root(dir.clone());
+        self.service.set_data_root(dir.clone());
         if let Ok(mut slot) = self.data_dir.lock() {
             *slot = Some(dir);
         }
@@ -616,6 +617,9 @@ pub fn prod_boot_hint() -> serde_json::Value {
         // V3-27 真 GUI：预置排版整幅出片目录，绕过自动化不可达的原生目录面板；
         // 只注入目录字符串，冻结／求值／无覆盖发布仍走 prod_layout_export_start。
         "layoutExportDir": std::env::var("LUMICRAFT_LAYOUT_EXPORT_DIR").unwrap_or_default(),
+        // V3-27 真 GUI：完整备份恢复的承载原片目录与迁移续跑目录（绕过原生面板，仍走同一命令）。
+        "v326OriginalsDir": std::env::var("LUMICRAFT_V326_ORIGINALS_DIR").unwrap_or_default(),
+        "v326MigrationDir": std::env::var("LUMICRAFT_V326_MIGRATION_DIR").unwrap_or_default(),
         // FIX08/D2：真 GUI 主串预置本机素材路径与意图，绕过自动化不可达的原生文件面板；
         // 只注入路径字符串，验真／受管发布／重连条件写仍走同一 prod_composition_import／relink。
         "fix08Asset": std::env::var("LUMICRAFT_FIX08_ASSET").unwrap_or_default(),

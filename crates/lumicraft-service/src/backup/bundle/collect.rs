@@ -67,7 +67,17 @@ fn managed_asset_path(data_root: &Path, dep: &Dependency) -> Option<PathBuf> {
             if rel.is_absolute() || rel.components().any(|c| c.as_os_str() == "..") {
                 return None;
             }
-            Some(data_root.join(rel))
+            // 本机 LUT 对象存放在工作区（`<应用数据>/workspace/local-luts/...`）；
+            // 兼容直接以工作区为根的调用（测试与旧布局）。
+            let primary = data_root.join(rel);
+            if primary.exists() {
+                return Some(primary);
+            }
+            let under_workspace = data_root.join("workspace").join(rel);
+            if under_workspace.exists() {
+                return Some(under_workspace);
+            }
+            Some(primary)
         }
         DependencyKind::CompositionAsset => {
             // 合成素材以 content_id 前缀命名，位置提示可能为空；按已知目录解析。
@@ -139,8 +149,33 @@ pub fn plan(
 }
 
 fn resolve_status(dep: &Dependency, data_root: &Path, options: CollectOptions) -> PayloadStatus {
-    if dep.kind == DependencyKind::Original && !options.include_originals {
-        return PayloadStatus::ExternalReference;
+    if dep.kind == DependencyKind::Original {
+        if !options.include_originals {
+            return PayloadStatus::ExternalReference;
+        }
+        // 携带原片：按记录的位置提示定位文件，并按内容身份核对实际字节。
+        let Some(hint) = dep.location_hint.as_ref() else {
+            return PayloadStatus::Missing;
+        };
+        let hinted = PathBuf::from(std::ffi::OsStr::from_bytes(hint));
+        let source = if hinted.is_absolute() {
+            hinted
+        } else {
+            data_root.join(hinted)
+        };
+        let Ok(bytes) = std::fs::metadata(&source).map(|m| m.len()) else {
+            return PayloadStatus::Missing;
+        };
+        if bytes == 0 {
+            return PayloadStatus::Missing;
+        }
+        return match super::super::file_sha256(&source) {
+            Ok(digest) if digest.eq_ignore_ascii_case(&dep.identity) => {
+                PayloadStatus::Verified { source, bytes }
+            }
+            Ok(_) => PayloadStatus::Changed,
+            Err(_) => PayloadStatus::Missing,
+        };
     }
     if dep.kind == DependencyKind::Font
         || dep.kind == DependencyKind::Model

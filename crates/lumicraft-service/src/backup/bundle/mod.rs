@@ -4,8 +4,10 @@
 //! 与可迁移偏好，供跨目录／外接盘／换机恢复。[`manifest`] 只做只读归集与声明，写出／预检／
 //! 切换在后续任务接入；这里先定义稳定的错误分类，便于上层映射为 [`crate::error::ServiceError`]。
 
+pub mod apply;
 pub mod collect;
 pub mod manifest;
+pub mod migration;
 pub mod package;
 pub mod preferences;
 pub mod provenance;

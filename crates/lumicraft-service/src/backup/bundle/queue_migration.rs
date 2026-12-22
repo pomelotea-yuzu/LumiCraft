@@ -13,10 +13,13 @@ use std::fmt::Write as _;
 use super::BundleError;
 
 /// 恢复后一行的分类。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum MigrationClass {
     /// 源档已完成：档库已有完成记录，保留结果，不自动调度。
     SourceCompleted,
+    /// 已核实发布但未结算：旧尝试的成片文件与凭据吻合，归入已完成（补结算），不重做。
+    VerifiedPublished,
     /// 有旧尝试身份但发布结果未决：待核对，不自动调度。
     NeedsReconcile,
     /// 尚未开始或有确切未发布结果：可核对新计划后继续。
@@ -66,8 +69,8 @@ pub struct MigrationOptions {
 
 /// 对一批冻结行分类并分配新尝试身份。
 ///
-/// 分类优先级：缺件 → 完成 → 待核对 → 可续。已完成与待核对行都不分配新尝试，移出待调度；
-/// 只有可续行获得新尝试身份，沿用冻结修订与行身份。
+/// 分类优先级：缺件 → 完成 → 已核实发布 → 待核对 → 可续。已完成、已核实发布与待核对行
+/// 都不分配新尝试，移出待调度；只有可续行获得新尝试身份，沿用冻结修订与行身份。
 #[must_use]
 pub fn classify(rows: &[FrozenRow], options: &MigrationOptions) -> Vec<RowDecision> {
     let mut seq = options.seq_start;
@@ -86,7 +89,14 @@ pub fn classify(rows: &[FrozenRow], options: &MigrationOptions) -> Vec<RowDecisi
                     "migration.source_completed",
                     false,
                 )
-            } else if row.old_attempt.is_some() && !row.has_matching_artifact {
+            } else if row.old_attempt.is_some() && row.has_matching_artifact {
+                // 有旧尝试且找到可归属的发布凭据与匹配成片：归入已完成，不重做。
+                (
+                    MigrationClass::VerifiedPublished,
+                    "migration.verified_published",
+                    false,
+                )
+            } else if row.old_attempt.is_some() {
                 // 有旧尝试但找不到可归属的发布凭据/匹配文件 → 待核对，绝不自动重做。
                 (
                     MigrationClass::NeedsReconcile,
@@ -193,6 +203,7 @@ impl MigrationPause {
                     .ok_or(BundleError::Scan("migration_class"))?
                 {
                     "sourceCompleted" => MigrationClass::SourceCompleted,
+                    "verifiedPublished" => MigrationClass::VerifiedPublished,
                     "needsReconcile" => MigrationClass::NeedsReconcile,
                     "resumable" => MigrationClass::Resumable,
                     "missingDependency" => MigrationClass::MissingDependency,
@@ -227,6 +238,7 @@ impl MigrationPause {
                     {
                         "migration.input_missing" => "migration.input_missing",
                         "migration.source_completed" => "migration.source_completed",
+                        "migration.verified_published" => "migration.verified_published",
                         "migration.needs_reconcile" => "migration.needs_reconcile",
                         "migration.resumable" => "migration.resumable",
                         _ => return Err(BundleError::Scan("migration_reason")),
@@ -271,6 +283,7 @@ impl MigrationPause {
 const fn class_str(class: MigrationClass) -> &'static str {
     match class {
         MigrationClass::SourceCompleted => "sourceCompleted",
+        MigrationClass::VerifiedPublished => "verifiedPublished",
         MigrationClass::NeedsReconcile => "needsReconcile",
         MigrationClass::Resumable => "resumable",
         MigrationClass::MissingDependency => "missingDependency",
@@ -340,7 +353,7 @@ mod tests {
         let mut row = row("has-artifact", "pending");
         row.old_attempt = Some("pub-x".to_string());
         row.has_matching_artifact = true;
-        // 有旧尝试且找到匹配成片：可按发布校验确认完成，不自动重做。
+        // 有旧尝试且找到匹配成片：核实发布后归入已完成，不分配新尝试、不重做。
         let d = &classify(
             &[row],
             &MigrationOptions {
@@ -348,7 +361,10 @@ mod tests {
                 seq_start: 0,
             },
         )[0];
-        assert_eq!(d.class, MigrationClass::Resumable);
+        assert_eq!(d.class, MigrationClass::VerifiedPublished);
+        assert!(!d.new_attempt);
+        assert_eq!(d.attempt_id, "");
+        assert_eq!(d.reason, "migration.verified_published");
     }
 
     #[test]

@@ -670,6 +670,8 @@ pub fn run() {
             production::bundle::prod_bundle_confirm,
             production::bundle::prod_bundle_cancel,
             production::bundle::prod_bundle_default_name,
+            production::bundle::prod_bundle_migration_status,
+            production::bundle::prod_bundle_migration_confirm,
             production::share::prod_share_derive,
             production::share::prod_share_publish,
             production::share::prod_share_precheck,

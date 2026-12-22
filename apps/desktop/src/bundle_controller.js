@@ -69,6 +69,7 @@ export function createBundleController(deps) {
     const summary = await deps.precheck(path);
     if (!summary || !summary.ticket) return { ok: false, reason: "no_ticket" };
     if (!summary.impactNotice) return { ok: false, reason: "no_notice" };
+    const checks = Array.isArray(summary.checks) ? summary.checks : [];
     candidate = {
       ticket: summary.ticket,
       digest: summary.snapshotDigest,
@@ -77,7 +78,11 @@ export function createBundleController(deps) {
       variantCount: summary.variantCount,
       projectCount: summary.projectCount,
       sourceCount: summary.sourceCount,
-      checks: Array.isArray(summary.checks) ? summary.checks : [],
+      checks,
+      // 携带原片时确认前需选定恢复原片的 Finder 目录。
+      hasOriginals: checks.some(
+        (c) => c.kind === "verified" && typeof c.detail?.path === "string" && c.detail.path.startsWith("payload/original-"),
+      ),
       hasPreferences: Boolean(summary.hasPreferences),
       notice: summary.impactNotice,
     };
@@ -85,15 +90,40 @@ export function createBundleController(deps) {
     return { ok: true, summary: candidate };
   }
 
-  /** 确认只消费一次票：成功后立刻清票。 */
+  /** 确认只消费一次票：成功后立刻清票。携带原片时先选定恢复原片的目标目录。 */
   async function confirmRestore() {
     if (phase !== "restore-summary" || !candidate) return { ok: false, reason: "phase" };
-    const { ticket, digest } = candidate;
-    const result = await deps.confirm(ticket, digest);
+    const { ticket, digest, hasOriginals } = candidate;
+    let originalsDir = null;
+    if (hasOriginals) {
+      originalsDir = await deps.pickOriginalsDir?.();
+      if (!originalsDir) return { ok: false, reason: "cancelled_originals" };
+    }
+    const result = await deps.confirm(ticket, digest, originalsDir);
     candidate = null;
     phase = "done";
     deps.onRestartRequired();
     return { ok: true, result };
+  }
+
+  /** V3-27：读取恢复后的迁移暂停状态（逐批逐行核对结果）。 */
+  async function migrationStatus() {
+    if (!deps.migrationStatus) return { ok: false, reason: "unsupported" };
+    try {
+      return { ok: true, state: await deps.migrationStatus() };
+    } catch (error) {
+      return { ok: false, reason: error?.stableCode || error?.message || "migration_failed" };
+    }
+  }
+
+  /** V3-27：确认迁移队列的新输出目标并续跑可续行。 */
+  async function confirmMigration(queueKind, batchId, targetDir) {
+    if (!deps.confirmMigration) return { ok: false, reason: "unsupported" };
+    try {
+      return { ok: true, result: await deps.confirmMigration(queueKind, batchId, targetDir) };
+    } catch (error) {
+      return { ok: false, reason: error?.stableCode || error?.message || "migration_confirm_failed" };
+    }
   }
 
   /** 偏好恢复失败可单独重试，不影响整库恢复结果。 */
@@ -120,6 +150,8 @@ export function createBundleController(deps) {
     beginRestore,
     confirmRestore,
     restorePreferences,
+    migrationStatus,
+    confirmMigration,
     cancel,
   };
 }
