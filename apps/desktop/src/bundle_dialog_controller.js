@@ -105,9 +105,8 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
 
   els.create?.addEventListener("click", async () => {
     els.note.textContent = "";
-    const carry = document.defaultView?.confirm
-      ? document.defaultView.confirm("是否把已关联的原片一并复制到备份？取消则只保留引用。")
-      : false;
+    // V3-27：用显式勾选代替原生 confirm，界面明确可选且可自动化核对。
+    const carry = Boolean(document.getElementById("bundle-carry-originals")?.checked);
     const r = await controller.publish(carry, {});
     if (!r.ok) {
       els.note.textContent = r.reason === "cancelled" ? "已取消" : `创建失败：${r.reason}`;

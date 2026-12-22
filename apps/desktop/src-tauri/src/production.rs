@@ -620,6 +620,8 @@ pub fn prod_boot_hint() -> serde_json::Value {
         // V3-27 真 GUI：完整备份恢复的承载原片目录与迁移续跑目录（绕过原生面板，仍走同一命令）。
         "v326OriginalsDir": std::env::var("LUMICRAFT_V326_ORIGINALS_DIR").unwrap_or_default(),
         "v326MigrationDir": std::env::var("LUMICRAFT_V326_MIGRATION_DIR").unwrap_or_default(),
+        "v326BundlePublish": std::env::var("LUMICRAFT_V326_BUNDLE_PUBLISH").unwrap_or_default(),
+        "v326BundleOpen": std::env::var("LUMICRAFT_V326_BUNDLE_OPEN").unwrap_or_default(),
         // FIX08/D2：真 GUI 主串预置本机素材路径与意图，绕过自动化不可达的原生文件面板；
         // 只注入路径字符串，验真／受管发布／重连条件写仍走同一 prod_composition_import／relink。
         "fix08Asset": std::env::var("LUMICRAFT_FIX08_ASSET").unwrap_or_default(),
