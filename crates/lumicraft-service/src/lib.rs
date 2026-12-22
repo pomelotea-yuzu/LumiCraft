@@ -3819,6 +3819,56 @@ impl EditorService {
         )))
     }
 
+    /// V3-26/1.1：从已提交档库取得一致快照，扫描类型化依赖清单。
+    ///
+    /// 与轮换备份共用写入门位：封门排空后取快照，取得后立即解门；快照落在私有暂存目录，
+    /// 供创建页显示"将带走哪些编辑与素材"，也是后续复制与核验的输入。
+    ///
+    /// # Errors
+    ///
+    /// 门位未落定、无档库、快照或依赖扫描失败。
+    pub fn bundle_inventory(
+        &self,
+    ) -> Result<backup::bundle::manifest::BundleInventory, ServiceError> {
+        self.maintenance_quiesce()?;
+        let result = self.bundle_inventory_locked();
+        self.backup_gate.unseal();
+        result
+    }
+
+    fn bundle_inventory_locked(
+        &self,
+    ) -> Result<backup::bundle::manifest::BundleInventory, ServiceError> {
+        use backup::bundle::manifest as bm;
+        let workspace = self.backup_workspace_dir()?;
+        let stage_dir = workspace.join("backup-staging");
+        std::fs::create_dir_all(&stage_dir)
+            .map_err(|_| ServiceError::Backup(backup::BackupError::Io("bundle_stage")))?;
+        let op_id = backup::flow::new_id("bundle-");
+        let snapshot = stage_dir.join(format!("{op_id}.sqlite3"));
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("backup.no_archive"))?;
+        archive
+            .consistent_snapshot_into(&snapshot)
+            .map_err(ServiceError::Archive)?;
+        let cleanup = snapshot.clone();
+        let result = (|| -> Result<bm::BundleInventory, ServiceError> {
+            let digest = backup::file_sha256(&snapshot).map_err(ServiceError::Backup)?;
+            let manifest = bm::collect(&snapshot)?;
+            Ok(bm::BundleInventory {
+                snapshot,
+                snapshot_digest: digest,
+                db_version: crate::archive::ARCHIVE_USER_VERSION as u32,
+                manifest,
+            })
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&cleanup);
+        }
+        result
+    }
+
     /// 手动创建备份：一致快照 → 封装 v1 → 无覆盖发布。成功仅在文件已发布时回报。
     ///
     /// `dest` 是用户选择的保存位置；应用数据目录内的路径被拒，不覆盖既有文件。

@@ -5,6 +5,8 @@
 //! `workspace.lock` guard 下把旧库换成候选、持久化可回退记录并支持启动判定（[`switch`]）。
 //! 不备份原片与私有素材本体、缓存、草稿、成片或发布账本。
 
+/// V3-26 · 完整备份目录包与资源迁移。
+pub mod bundle;
 /// V3-02 · `.lcedit` 单版本编辑副本。
 pub mod edit_copy;
 pub mod flow;
