@@ -2075,6 +2075,7 @@ const layoutPanelEl = document.getElementById("layout-panel");
 const layoutStatusEl = document.getElementById("layout-status");
 const layoutCurrentEl = document.getElementById("layout-current");
 let layoutSelectedFrame = null;
+let layoutSelectionAsset = null;
 let layoutCanvasDisposer = null;
 function layoutStatus(text) {
   layoutStatusEl.textContent = text;
@@ -2082,6 +2083,11 @@ function layoutStatus(text) {
 }
 function layoutRenderCurrent() {
   const s = layoutPanel.state;
+  if (layoutSelectionAsset !== s.assetId
+      || !s.document?.root?.children?.some((node) => node.node_id === layoutSelectedFrame && node.kind?.Frame)) {
+    layoutSelectedFrame = null;
+  }
+  layoutSelectionAsset = s.assetId;
   layoutRenderTickets();
   layoutCurrentEl.textContent = s.assetId
     ? `${s.displayName || "未命名"} · 修订 ${s.revision}${s.dirty ? " · 有未提交改动" : ""}`
@@ -2299,7 +2305,12 @@ function wireLayoutPanel() {
   });
   document.getElementById("layout-add-frame").addEventListener("click", () => {
     void layoutPanel.addFrame().then((ok) => {
-      if (ok) layoutRenderCurrent();
+      if (ok) {
+        const nodes = layoutPanel.state.document?.root?.children ?? [];
+        layoutSelectionAsset = layoutPanel.state.assetId;
+        layoutSelectedFrame = nodes.at(-1)?.node_id ?? null;
+        layoutRenderCurrent();
+      }
       else layoutStatus("先新建或打开一件作品");
     });
   });
@@ -2525,7 +2536,7 @@ function wireLayoutPanel() {
     const cx = Math.max(0, Math.min(1000, Number(document.getElementById("layout-center-x").value) || 500));
     const cy = Math.max(0, Math.min(1000, Number(document.getElementById("layout-center-y").value) || 500));
     const note = document.getElementById("layout-frame-note");
-    void layoutPanel.editFrame(null, {
+    void layoutPanel.editFrame(layoutSelectedFrame, {
       framing: { fit, center_x_permille: cx, center_y_permille: cy },
     }).then((ok) => {
       note.textContent = ok ? "取景已应用" : "先新建或打开作品并加入画框";
@@ -2534,13 +2545,16 @@ function wireLayoutPanel() {
   });
   document.getElementById("layout-bind-current").addEventListener("click", () => {
     const note = document.getElementById("layout-frame-note");
+    const { assetId, revision } = layoutPanel.state;
+    const frame = layoutSelectedFrame;
     // 从当前修图确认修法冻结确切来源；无会话时给出可处理提示。
     void invoke("prod_layout_freeze_current").then((binding) => {
       if (!binding) {
         note.textContent = "当前没有已确认的照片可换片";
         return;
       }
-      return layoutPanel.replaceBinding(null, binding).then((ok) => {
+      if (assetId !== layoutPanel.state.assetId || revision !== layoutPanel.state.revision) return;
+      return layoutPanel.replaceBinding(frame, binding).then((ok) => {
         note.textContent = ok ? "已换片" : "换片未成功";
         if (ok) layoutRenderCurrent();
       });
@@ -2551,7 +2565,7 @@ function wireLayoutPanel() {
   });
   document.getElementById("layout-clear-binding").addEventListener("click", () => {
     const note = document.getElementById("layout-frame-note");
-    void layoutPanel.replaceBinding(null, null).then((ok) => {
+    void layoutPanel.replaceBinding(layoutSelectedFrame, null).then((ok) => {
       note.textContent = ok ? "已清空绑定（可撤销）" : "清空未成功";
       if (ok) layoutRenderCurrent();
     });
