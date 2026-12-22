@@ -7609,6 +7609,35 @@ const curation = createCurationWorkspace({
   adoptVariantReceipt,
 });
 
+// V3-27：启动门槛。启动裁决或档库升级受阻时，启动页显示稳定原因与重试入口；
+// 旧档库和队列保持原样，用户也可从「备份与恢复」选择已验证副本。
+const bootGateEl = document.getElementById("boot-gate");
+const bootGateText = document.getElementById("boot-gate-text");
+function bootGateStageText(stage) {
+  if (stage === "restore") return "恢复裁决";
+  if (stage === "upgrade") return "档库升级";
+  return "数据目录";
+}
+async function refreshBootGate() {
+  const st = await invoke("prod_boot_status").catch(() => ({}));
+  if (!bootGateEl || !bootGateText) return st;
+  if (st?.blocked) {
+    bootGateEl.hidden = false;
+    bootGateText.textContent = `启动检查未通过（${bootGateStageText(st.stage)}：${st.code}）。旧档库与队列保持原样，本次未接库；可重试启动检查，或在「备份与恢复」中从已验证副本恢复。`;
+  } else {
+    bootGateEl.hidden = true;
+    bootGateText.textContent = "";
+  }
+  return st;
+}
+document.getElementById("boot-gate-retry")?.addEventListener("click", async () => {
+  const st = await invoke("prod_boot_retry").catch((error) => ({ blocked: true, stage: "data", code: String(error) }));
+  const shown = await refreshBootGate();
+  if (st?.blocked) status(`启动检查仍未通过：${st.code}`);
+  else if (shown && !shown.blocked) status("启动检查已通过，可以重新打开照片或继续操作");
+});
+await refreshBootGate();
+
 // 流程（不绕过任何校验）。系统文件面板对 CGEvent 键盘不可达，自动化不能靠它选图。
 const boot = await invoke("prod_boot_hint").catch(() => ({}));
 if (boot?.dev) document.body.dataset.dev = "1";

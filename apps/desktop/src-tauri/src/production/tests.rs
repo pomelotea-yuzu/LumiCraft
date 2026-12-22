@@ -785,3 +785,136 @@ fn local_patches_reject_bad_keys_and_missing_fields() {
         "未知几何必须被拒: {unknown_geometry}"
     );
 }
+
+#[test]
+fn boot_gate_blocks_attach_after_failed_upgrade_and_preserves_old_library() {
+    let base = std::env::temp_dir().join(format!(
+        "lumicraft-v327-boot-gate-upgrade-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let data = base.join("data");
+    let workspace = data.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let logs = base.join("logs");
+    let exports = base.join("exports");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::create_dir_all(&exports).unwrap();
+    // 不可解释的旧档库：启动升级被拒，必须保留原字节且不新建空库。
+    let db = workspace.join(lumicraft_service::archive::DB_FILE_NAME);
+    std::fs::write(&db, b"not-a-valid-old-library").unwrap();
+    let state = ProdState::new(logs, exports);
+    state.set_data_dir(data.clone());
+    let gate = state.run_boot_checks(&data).expect("升级失败应设启动门槛");
+    assert_eq!(gate.stage, "upgrade");
+    assert!(gate.code.contains("backup.rejected"), "{}", gate.code);
+    // 从正式入口继续尝试接库：不得迁移、替换或新建库。
+    state.ensure_archive();
+    assert!(!state.service.archive_attached());
+    assert_eq!(
+        state.archive_attach_error().as_deref(),
+        Some(gate.code.as_str())
+    );
+    assert_eq!(std::fs::read(&db).unwrap(), b"not-a-valid-old-library");
+    assert!(!workspace.join(".c29-restore").exists());
+    let out = open_json(&state, Path::new("/not-a-real-source"));
+    assert_eq!(out["archive"]["attached"], json!(false));
+    assert_eq!(out["archive"]["attachError"], json!(gate.code));
+    // 重试仍受阻：原因不变，库文件不动。
+    let again = state.run_boot_checks(&data).expect("仍未恢复时保持受阻");
+    assert_eq!(again.code, gate.code);
+    state.ensure_archive();
+    assert_eq!(std::fs::read(&db).unwrap(), b"not-a-valid-old-library");
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn boot_gate_blocks_undecidable_restore_and_retry_after_repair() {
+    let base = std::env::temp_dir().join(format!(
+        "lumicraft-v327-boot-gate-restore-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let data = base.join("data");
+    let workspace = data.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let logs = base.join("logs");
+    let exports = base.join("exports");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::create_dir_all(&exports).unwrap();
+    // 先造一份有效的当前结构库，再留下损坏的切换记录（归属未决）。
+    drop(lumicraft_service::archive::Archive::open(&workspace).unwrap());
+    let db = workspace.join(lumicraft_service::archive::DB_FILE_NAME);
+    let before = std::fs::read(&db).unwrap();
+    let restore_dir = workspace.join(".c29-restore");
+    std::fs::create_dir_all(&restore_dir).unwrap();
+    std::fs::write(restore_dir.join("prepare.json"), b"{broken").unwrap();
+    let state = ProdState::new(logs, exports);
+    state.set_data_dir(data.clone());
+    let gate = state.run_boot_checks(&data).expect("不可裁决应设启动门槛");
+    assert_eq!(gate.stage, "restore");
+    assert!(gate.code.contains("undecidable"), "{}", gate.code);
+    state.ensure_archive();
+    assert!(!state.service.archive_attached());
+    assert_eq!(
+        state.archive_attach_error().as_deref(),
+        Some(gate.code.as_str())
+    );
+    assert_eq!(
+        std::fs::read(&db).unwrap(),
+        before,
+        "原库不得被替换或初始化"
+    );
+    // 修复记录后从正式入口重试：门槛解除并可正常接库。
+    std::fs::remove_dir_all(&restore_dir).unwrap();
+    assert!(state.run_boot_checks(&data).is_none());
+    assert!(state.archive_attach_error().is_none());
+    state.ensure_archive();
+    assert!(state.service.archive_attached());
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn boot_resolves_prepared_switch_before_attach() {
+    use lumicraft_service::backup::switch::{SwitchHooks, SwitchPlan, install, prepare};
+    let base = std::env::temp_dir().join(format!(
+        "lumicraft-v327-boot-prepared-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let data = base.join("data");
+    let workspace = data.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let logs = base.join("logs");
+    let exports = base.join("exports");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::create_dir_all(&exports).unwrap();
+    drop(lumicraft_service::archive::Archive::open(&workspace).unwrap());
+    let db = workspace.join(lumicraft_service::archive::DB_FILE_NAME);
+    let old_bytes = std::fs::read(&db).unwrap();
+    // 模拟“已安装候选、提交记录发布前中断”：安装后删掉提交记录。
+    let candidate = data.join("candidate.sqlite3");
+    std::fs::write(&candidate, b"candidate-before-commit").unwrap();
+    let plan = SwitchPlan {
+        op_id: "upg-prepared".to_string(),
+        workspace_dir: workspace.clone(),
+        staged_snapshot: candidate,
+        candidate_sha: lumicraft_service::backup::file_sha256(&data.join("candidate.sqlite3"))
+            .unwrap(),
+        had_original: true,
+        original_sha: Some(lumicraft_service::backup::file_sha256(&db).unwrap()),
+        checkpoint_verified: true,
+    };
+    prepare(&plan).unwrap();
+    install(&plan, &SwitchHooks::default()).unwrap();
+    std::fs::remove_file(workspace.join(".c29-restore/commit.json")).unwrap();
+    assert_eq!(std::fs::read(&db).unwrap(), b"candidate-before-commit");
+    let state = ProdState::new(logs, exports);
+    state.set_data_dir(data.clone());
+    // 启动裁决自动回退到旧库并解出门槛，之后可正常接库。
+    assert!(state.run_boot_checks(&data).is_none());
+    assert_eq!(std::fs::read(&db).unwrap(), old_bytes);
+    state.ensure_archive();
+    assert!(state.service.archive_attached());
+    std::fs::remove_dir_all(&base).ok();
+}

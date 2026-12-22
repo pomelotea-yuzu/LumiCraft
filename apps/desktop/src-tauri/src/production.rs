@@ -92,6 +92,13 @@ fn elapsed_us(origin: &Instant) -> u64 {
     origin.elapsed().as_micros() as u64
 }
 
+/// 启动门槛：启动裁决或升级受阻时记录阶段与稳定码，所有接库入口共享这一状态。
+#[derive(Debug, Clone)]
+pub struct BootGate {
+    pub stage: &'static str,
+    pub code: String,
+}
+
 #[derive(Debug)]
 pub struct ProdState {
     pub service: Arc<EditorService>,
@@ -102,6 +109,8 @@ pub struct ProdState {
     /// 接库失败的稳定码。未接库时编辑仍可做，但必须显式呈现"未持久化"，
     /// 不静默另起一份库冒充接回。
     archive_error: Mutex<Option<String>>,
+    /// V3-27：启动裁决／升级结果门槛。受阻时 `ensure_archive` 不接库，旧库与队列保持原样。
+    boot_gate: Mutex<Option<BootGate>>,
     last_error: Mutex<Option<String>>,
     /// C12 同钟探针的零点：Rust 侧所有时间都从这里起算，不跨钟相减。
     clock_origin: Arc<Instant>,
@@ -126,6 +135,7 @@ impl ProdState {
             export_dir,
             data_dir: Mutex::new(None),
             archive_error: Mutex::new(None),
+            boot_gate: Mutex::new(None),
             last_error: Mutex::new(None),
             clock_origin,
             edr_view: Mutex::new(None),
@@ -139,7 +149,76 @@ impl ProdState {
 
     /// 接库结果：未接库时给 UI 一个可显示的稳定码，不用"detached"掩盖失败。
     pub fn archive_attach_error(&self) -> Option<String> {
+        if let Some(gate) = self.boot_gate() {
+            return Some(gate.code);
+        }
         self.archive_error.lock().ok().and_then(|e| e.clone())
+    }
+
+    /// V3-27：启动裁决／升级受阻时的门槛状态（未受阻为 `None`）。
+    pub fn boot_gate(&self) -> Option<BootGate> {
+        self.boot_gate.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// V3-27：启动时与重试入口共用的裁决：先裁决未结束的切换，再判定是否需要升级。
+    /// 任一阶段受阻即设置门槛并返回原因；成功则清门槛，后续正式入口才允许接库。
+    pub fn run_boot_checks(&self, data_dir: &Path) -> Option<BootGate> {
+        let workspace = data_dir.join("workspace");
+        let gate = match self.service.resolve_restore_on_boot(&workspace) {
+            Ok(_) => match self.service.upgrade_on_boot(data_dir, &workspace) {
+                Ok(upgraded) => {
+                    let _ = append_line(
+                        &self.log_dir,
+                        "session.jsonl",
+                        &json!({
+                            "event": "archive-upgrade-boot", "upgraded": upgraded,
+                        })
+                        .to_string(),
+                    );
+                    None
+                }
+                Err(error) => {
+                    let code = error.stable_code();
+                    let _ = append_line(
+                        &self.log_dir,
+                        "session.jsonl",
+                        &json!({
+                            "event": "archive-upgrade-blocked", "code": code,
+                        })
+                        .to_string(),
+                    );
+                    Some(BootGate {
+                        stage: "upgrade",
+                        code,
+                    })
+                }
+            },
+            Err(error) => {
+                let code = error.stable_code();
+                let _ = append_line(
+                    &self.log_dir,
+                    "session.jsonl",
+                    &json!({
+                        "event": "restore-boot-blocked", "code": code,
+                    })
+                    .to_string(),
+                );
+                Some(BootGate {
+                    stage: "restore",
+                    code,
+                })
+            }
+        };
+        if let Ok(mut slot) = self.boot_gate.lock() {
+            *slot = gate.clone();
+        }
+        if gate.is_none()
+            && !self.service.archive_attached()
+            && let Ok(mut slot) = self.archive_error.lock()
+        {
+            *slot = None;
+        }
+        gate
     }
 
     /// `setup` 阶段注入应用数据目录。
@@ -167,6 +246,13 @@ impl ProdState {
     /// 拒了也不影响这一张图的编辑与导出（只是不持久化）。
     fn ensure_archive(&self) {
         if self.service.archive_attached() {
+            return;
+        }
+        // V3-27：启动裁决或升级受阻时，正式入口共享同一门槛：不接库、不迁移、不覆盖旧库。
+        if let Some(gate) = self.boot_gate() {
+            if let Ok(mut slot) = self.archive_error.lock() {
+                *slot = Some(gate.code);
+            }
             return;
         }
         let Some(dir) = self.data_dir.lock().ok().and_then(|d| d.clone()) else {
@@ -532,6 +618,46 @@ pub fn prod_boot_hint() -> serde_json::Value {
         "fix08Asset": std::env::var("LUMICRAFT_FIX08_ASSET").unwrap_or_default(),
         "fix08AssetIntent": std::env::var("LUMICRAFT_FIX08_ASSET_INTENT").unwrap_or_default(),
     })
+}
+
+/// V3-27：启动门槛状态。受阻时启动页与备份恢复入口据此显示原因和可重试操作。
+#[tauri::command]
+pub fn prod_boot_status(state: State<'_, ProdState>) -> serde_json::Value {
+    match state.boot_gate() {
+        Some(gate) => json!({
+            "blocked": true,
+            "stage": gate.stage,
+            "code": gate.code,
+            "archiveAttached": state.service.archive_attached(),
+        }),
+        None => json!({
+            "blocked": false,
+            "archiveAttached": state.service.archive_attached(),
+        }),
+    }
+}
+
+/// V3-27：从正式入口重试启动裁决与升级。成功后后续入口可正常接库。
+#[tauri::command]
+pub fn prod_boot_retry(state: State<'_, ProdState>) -> serde_json::Value {
+    let Some(dir) = state.app_data_dir() else {
+        return json!({
+            "blocked": true,
+            "stage": "data",
+            "code": "archive.data_dir_unavailable",
+        });
+    };
+    match state.run_boot_checks(&dir) {
+        Some(gate) => json!({
+            "blocked": true,
+            "stage": gate.stage,
+            "code": gate.code,
+        }),
+        None => json!({
+            "blocked": false,
+            "archiveAttached": state.service.archive_attached(),
+        }),
+    }
 }
 
 /// 当前文档（重开回显与调试用）。

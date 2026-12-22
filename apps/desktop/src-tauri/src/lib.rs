@@ -549,50 +549,11 @@ pub fn run() {
             // C04：存档在首次开图时接入；第二个进程会在锁上被拒并显式呈现。
             app.state::<production::ProdState>()
                 .set_data_dir(data_dir.clone());
-            // C29 D4：任何生产接库之前先在持锁入口裁决上一次恢复记录（提交落实／回退／阻写）。
-            // 只有可裁决才继续；不可裁决时本进程不接库、不自动新建空库。
-            if let Err(error) = app
+            // V3-27：先裁决未结束的恢复切换，再判定是否需要升级；受阻时写入启动门槛，
+            // 所有正式入口共享这一结果，不再直接接库／迁移或新建空库。
+            let _ = app
                 .state::<production::ProdState>()
-                .service
-                .resolve_restore_on_boot(&data_dir.join("workspace"))
-            {
-                let _ = append_line(
-                    &log_dir,
-                    "session.jsonl",
-                    &serde_json::json!({
-                        "event": "restore-boot-blocked", "code": error.stable_code(),
-                    })
-                    .to_string(),
-                );
-            }
-            // V3-02/R3：旧结构档库在接库前先保留升级前副本、副本迁移并校验后经切库安装。
-            match app
-                .state::<production::ProdState>()
-                .service
-                .upgrade_on_boot(&data_dir, &data_dir.join("workspace"))
-            {
-                Ok(upgraded) => {
-                    let _ = append_line(
-                        &log_dir,
-                        "session.jsonl",
-                        &serde_json::json!({
-                            "event": "archive-upgrade-boot", "upgraded": upgraded,
-                        })
-                        .to_string(),
-                    );
-                }
-                Err(error) => {
-                    // 升级受阻：保留原库并记日志；不在这里自动新建空库覆盖旧档。
-                    let _ = append_line(
-                        &log_dir,
-                        "session.jsonl",
-                        &serde_json::json!({
-                            "event": "archive-upgrade-blocked", "code": error.stable_code(),
-                        })
-                        .to_string(),
-                    );
-                }
-            }
+                .run_boot_checks(&data_dir);
             let photo_ids: Vec<String> = photos.keys().cloned().collect();
             app.manage(AppState {
                 photos: Mutex::new(photos),
@@ -985,7 +946,9 @@ pub fn run() {
             production::prod_close_window,
             production::prod_compare_enter,
             production::prod_compare_exit,
-            production::prod_boot_hint
+            production::prod_boot_hint,
+            production::prod_boot_status,
+            production::prod_boot_retry
         ])
         // C04 2.3：退出确认由 Rust 拦截，未落定的编辑把窗口留在当前页。
         // macOS 默认 Quit 菜单项直接调用 AppKit terminate:；换成同样的原生

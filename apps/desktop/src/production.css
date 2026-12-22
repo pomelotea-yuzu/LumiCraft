@@ -333,6 +333,8 @@
     #blank[hidden] { display: none; }
     .blank-title { margin: 0 0 3px; font-size: clamp(20px, 3vw, 30px); font-weight: 650; }
     .blank-hint { margin: 0; font-size: 11px; color: var(--muted); text-align: center; }
+    /* V3-27：启动裁决／升级受阻提示与重试 */
+    .blank-gate { display: flex; gap: 8px; align-items: center; justify-content: center; flex-wrap: wrap; max-width: min(560px, 92%); padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--raised); font-size: 12px; }
     .blank-group, .blank-primary { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
     .blank-group button { height: 30px; background: transparent; }
     .blank-primary button { height: 36px; padding: 0 18px; font-weight: 600; }

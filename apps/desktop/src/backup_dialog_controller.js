@@ -68,6 +68,12 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
     backupEls.note.textContent = "";
     backupEls.menu.hidden = false;
     openTopLayer(backupEls.menu, backupEls.create, backupMenuClose);
+    // V3-27：启动门槛受阻时，在备份恢复入口同样显示原因（可从已验证副本恢复）。
+    void invoke("prod_boot_status").then((st) => {
+      if (st?.blocked) {
+        backupEls.note.textContent = `启动检查未通过（${st.code}）：旧档库保持原样。可先从已验证备份恢复。`;
+      }
+    }).catch(() => {});
   }
   function backupMenuClose() {
     backupEls.menu.hidden = true;
