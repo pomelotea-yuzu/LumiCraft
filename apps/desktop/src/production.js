@@ -7644,6 +7644,7 @@ const curation = createCurationWorkspace({
   openModels: modelDialogController.open,
   openNamedSetExport: (named, returnToSet) => exportController.openExportDialog(named, returnToSet),
   openNamedSetSync,
+  mayLeave: (resume) => leaveController.mayLeave("switch", resume),
   adoptOpened: async (info, path) => {
     state.sourcePath = path;
     await adoptOpenInfo(info, path);

@@ -62,7 +62,7 @@ import { stepPhotoId } from "./workspace_ui.js";
 export function createCurationWorkspace({
   document, window, invoke, openTopLayer, closeTopLayer, readWorkspace,
   readPairs, readGridOpen, readBrowseMode, readActivation, view, tasks,
-  setGridOpen, openModels, adoptOpened, adoptVariantReceipt, openNamedSetSync, openNamedSetExport, status, fail,
+  setGridOpen, openModels, adoptOpened, adoptVariantReceipt, openNamedSetSync, openNamedSetExport, mayLeave, status, fail,
 }) {
   const state = {
     // C28：辅助选片只读状态（建议、意图、视图版本），与编辑/出片状态分离。
@@ -81,6 +81,7 @@ export function createCurationWorkspace({
     curationMeta: { devices: {}, times: {}, edited: {}, pending: 0 },
     multiCompare: createCompareState([]),
     photoSet: createSetState(null),
+    returnToSet: null,
   };
 
   // C28 · 辅助选片：纯状态 + 薄 DOM 投影。所有 invoke 都带工作区身份与意图，
@@ -358,8 +359,12 @@ export function createCurationWorkspace({
     updateMarkBar();
   }
 
+  function selectedPhotoIds() {
+    return new Set([...(readWorkspace()?.selected ?? []), ...state.selectedPairCards]);
+  }
+
   function updateMarkBar() {
-    const checked = [...new Set([...(readWorkspace()?.selected ?? []), ...state.selectedPairCards])];
+    const checked = [...selectedPhotoIds()];
     const { targets, hidden } = collectBatchTargets(
       checked,
       curationEntriesProjection(),
@@ -428,7 +433,6 @@ export function createCurationWorkspace({
       photoSetDialog.closeList();
       openNamedSetExport({ setId, revision, displayName, members }, () => photoSetDialog.openEdit());
     },
-    onEditMember: (memberId) => { void editSetMember(memberId); },
     onNotice: (text) => status(text),
   });
 
@@ -508,13 +512,13 @@ export function createCurationWorkspace({
 
   /** 从勾选照片进入多图比较（纯浏览，不建编辑会话）。 */
   async function enterMultiCompare() {
-    const selected = [...new Set([...(readWorkspace()?.selected ?? []), ...state.selectedPairCards])];
-    if (selected.length < 2) {
+    const selected = selectedPhotoIds();
+    if (selected.size < 2) {
       status("请勾选至少两张照片再进入比较");
       return;
     }
     const ordered = curationEntriesProjection()
-      .filter((e) => selected.includes(e.photoId))
+      .filter((e) => selected.has(e.photoId))
       .map((e) => e.photoId);
     clearCompareFrames();
     state.cullingReviewAnchor = null;
@@ -695,12 +699,12 @@ export function createCurationWorkspace({
 
   async function createPhotoSet(name) {
     const workspace = readWorkspace();
-    const selected = workspace?.selected ?? [];
-    if (!selected.length) {
+    const selected = selectedPhotoIds();
+    if (!workspace || !selected.size) {
       photoSetDialog.setListNote("请先勾选照片再新建组图");
       return;
     }
-    const photoIds = workspace.entries.filter((entry) => selected.includes(entry.photoId)).map((entry) => entry.photoId);
+    const photoIds = workspace.entries.filter((entry) => selected.has(entry.photoId)).map((entry) => entry.photoId);
     try {
       await invoke("prod_photo_set_create", {
         req: { workspaceId: workspace.workspaceId, displayName: name,
@@ -748,21 +752,31 @@ export function createCurationWorkspace({
         renderPhotoSetEdit();
       },
       onAdd: () => {},
-      onEditMember: (memberId) => { void editSetMember(memberId); },
+      onEditMember: (memberId) => { void beginSetMemberEdit(memberId); },
     });
   }
 
-  /** 从组图成员进入精修：先由服务核对绑定与版本，失败保留当前视图。 */
-  async function editSetMember(memberId) {
+  async function beginSetMemberEdit(memberId) {
+    const setId = state.photoSet.setId;
+    const open = () => editSetMember(setId, memberId);
     try {
+      if (await mayLeave(open)) await open();
+    } catch (error) {
+      photoSetDialog.setEditNote(String(error));
+    }
+  }
+
+  /** 从组图成员进入精修：先核对绑定，打开成功后才离开组图。 */
+  async function editSetMember(setId, memberId) {
+    try {
+      if (state.photoSet.setId !== setId) return;
       const info = await invoke("prod_photo_set_member_edit", {
-        req: { setId: state.photoSet.setId, memberId },
+        req: { setId, memberId },
       });
+      const opened = await invoke("prod_open", { path: info.path });
       state.photoSet = focusMember(state.photoSet, memberId);
       photoSetDialog.closeEdit();
-      // 返回位置记在组图状态；按成员的确切文件激活（复用单文件打开入口）。
-
-      const opened = await invoke("prod_open", { path: info.path });
+      photoSetDialog.closeList();
       await adoptOpened(opened, info.path);
       if (info.variantId) {
         await invoke("prod_variant_switch", {
@@ -775,6 +789,8 @@ export function createCurationWorkspace({
           },
         }).then(adoptVariantReceipt).catch(() => { status("引用的版本暂不可用，已按原片起点打开"); });
       }
+      state.returnToSet = { setId, memberId };
+      document.getElementById("photo-set-return").hidden = false;
       status(`已进入组图成员精修${info.verified ? "" : "（原片未核验，按路径打开）"}`);
     } catch (error) {
       photoSetDialog.setEditNote(`${error?.message || error}：无法进入该成员，当前位置未变`);
@@ -1061,6 +1077,8 @@ export function createCurationWorkspace({
 
 
   function reset() {
+    state.returnToSet = null;
+    document.getElementById("photo-set-return").hidden = true;
     state.selectedPairCards.clear();
     state.expandedPairs.clear();
     state.curationQuery = createCurationQuery();
@@ -1077,6 +1095,14 @@ export function createCurationWorkspace({
   }
 
   document.getElementById("photo-set-open").addEventListener("click", () => void refreshPhotoSetList());
+  document.getElementById("photo-set-return").addEventListener("click", () => {
+    const anchor = state.returnToSet;
+    if (!anchor || state.photoSet.setId !== anchor.setId) return;
+    renderPhotoSetEdit();
+    photoSetDialog.openEdit();
+    const members = Array.from(photoSetDialog.el.members.children);
+    members.find((row) => row.dataset.memberId === anchor.memberId)?.querySelector("button")?.focus();
+  });
 
   return {
     reset,
