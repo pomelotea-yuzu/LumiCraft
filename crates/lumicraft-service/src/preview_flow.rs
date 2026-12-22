@@ -11,7 +11,7 @@ use super::{
     ServiceError, TaskClass, TaskPriority, ViewportSignature, lock, observed_document, preview,
     to_display_p3_8, to_srgb8,
 };
-use crate::{lens::LensTrace, trace::TraceContext};
+use crate::{RenderedWork, lens::LensTrace, trace::TraceContext};
 use std::time::Duration;
 
 impl EditorService {
@@ -138,18 +138,17 @@ impl EditorService {
         )
     }
 
+    /// 渲染一份确认文档到线性工作图，同时返回是否含 HDR 输入与任务许可（供调用方择路编码）。
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn render_document_preview(
+    fn render_document_work(
         &self,
         session: &crate::Session,
         document: &lumicraft_core::EditDocument,
         revision: u64,
         target: RenderTarget,
         staged: &[crate::archive::StoredRangeObject],
-        encode_spec: Option<&lumicraft_io::EncodeSpec>,
-        finish: Option<crate::export_preflight::PreviewFinish<'_>>,
-    ) -> Result<lumicraft_io::Srgb8, ServiceError> {
-        let _permit = self.admit_task(
+    ) -> Result<(RenderedWork, bool, crate::TaskPermit), ServiceError> {
+        let permit = self.admit_task(
             TaskClass::Interactive,
             "export-preview",
             Vec::new(),
@@ -200,7 +199,7 @@ impl EditorService {
             &session.source.identity.as_hex(),
             session.source.effective_size,
         )?;
-        let mut rendered = self.render(
+        let rendered = self.render(
             &session.source,
             &session.verified()?,
             &snapshot,
@@ -219,6 +218,22 @@ impl EditorService {
             lens.as_ref(),
             &ranges,
         )?;
+        Ok((rendered, snapshot.hdr.is_some(), permit))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_document_preview(
+        &self,
+        session: &crate::Session,
+        document: &lumicraft_core::EditDocument,
+        revision: u64,
+        target: RenderTarget,
+        staged: &[crate::archive::StoredRangeObject],
+        encode_spec: Option<&lumicraft_io::EncodeSpec>,
+        finish: Option<crate::export_preflight::PreviewFinish<'_>>,
+    ) -> Result<lumicraft_io::Srgb8, ServiceError> {
+        let (mut rendered, hdr, _permit) =
+            self.render_document_work(session, document, revision, target, staged)?;
         if let (Some(mut finish), Some(spec)) = (finish, encode_spec) {
             let _work = self.budget.try_acquire(
                 BudgetKind::Work,
@@ -235,7 +250,7 @@ impl EditorService {
                 rendered.image,
                 &mut finish,
                 *spec,
-                snapshot.hdr.is_some(),
+                hdr,
             );
         }
         let frame_bytes =
@@ -246,7 +261,7 @@ impl EditorService {
         // V3-18：成片预览按目标色与背景量化，与出片共用成像配方；未指定时沿用
         // 旧的 sRGB + 保留透明（浏览器预览的既有行为逐字节不变）。
         let alpha = encode_spec.map_or(lumicraft_io::AlphaHandling::Keep, |s| s.background.alpha());
-        if snapshot.hdr.is_some() {
+        if hdr {
             let target = encode_spec.map_or(lumicraft_io::OutputColor::Srgb, |spec| spec.color);
             lumicraft_io::map_hdr_output(&mut rendered.image, lumicraft_io::HdrOutput::Sdr(target));
         }
@@ -254,6 +269,26 @@ impl EditorService {
             Some(lumicraft_io::OutputColor::DisplayP3) => to_display_p3_8(&rendered.image, alpha),
             _ => to_srgb8(&rendered.image, alpha),
         })
+    }
+
+    /// V3-27：按冻结绑定渲染一张照片的线性裁后画面，供排版整幅出片装配素材。
+    /// 与成片预览共用同一成像链；HDR 输入在这里做一次 SDR 亮度映射。
+    pub(crate) fn render_document_linear(
+        &self,
+        session: &crate::Session,
+        document: &lumicraft_core::EditDocument,
+        revision: u64,
+        target: RenderTarget,
+    ) -> Result<lumicraft_core::WorkingImage, ServiceError> {
+        let (mut rendered, hdr, _permit) =
+            self.render_document_work(session, document, revision, target, &[])?;
+        if hdr {
+            lumicraft_io::map_hdr_output(
+                &mut rendered.image,
+                lumicraft_io::HdrOutput::Sdr(lumicraft_io::OutputColor::Srgb),
+            );
+        }
+        Ok(rendered.image)
     }
 
     /// 按已发布视图登记一次预览请求：预览本身**不写视图**。

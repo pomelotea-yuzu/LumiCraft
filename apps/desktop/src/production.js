@@ -2185,10 +2185,20 @@ function layoutRenderTickets() {
       const ops = document.createElement("div");
       const resume = document.createElement("button");
       resume.type = "button";
-      resume.textContent = "续跑";
-      resume.title = "只重试未完成项，已发布不动";
+      resume.textContent = "核对并续跑";
+      resume.title = "核对已写出文件（已发布行只补结算），其余按冻结行继续";
       resume.addEventListener("click", () => {
-        void layoutPanel.advanceTicket(t.batchId, "resume").then(() => layoutRenderTickets());
+        // V3-27：正式续跑入口——先按冻结摘要核对文件再执行未完成行。
+        void layoutPanel.exportContinue(t.batchId).then((latest) => {
+          layoutRenderTickets();
+          const note = document.getElementById("layout-export-note");
+          const row = latest?.rows?.[0];
+          if (note && row) {
+            note.textContent = row.state === "published"
+              ? `整幅成片已写出：${latest.targetDir}/${row.fileName}（${row.bytes ?? 0} 字节）`
+              : `续跑未完成：${row.state}${row.reason ? `（${row.reason}）` : ""}`;
+          }
+        });
       });
       const cancel = document.createElement("button");
       cancel.type = "button";
@@ -2445,6 +2455,38 @@ function wireLayoutPanel() {
       note.textContent = `整幅 ${plan.targetWidth}×${plan.targetHeight}，${plan.lines?.length ?? 0} 片；首片 ${first?.width}×${first?.height} → ${first?.fileName}`;
       showSlicePlan(plan);
     });
+  });
+  // V3-27：整幅出片：先选输出目录，再冻结当前作品并逐行发布（无覆盖、可核对续跑）。
+  async function pickLayoutExportDir() {
+    const hint = await invoke("prod_boot_hint").catch(() => ({}));
+    if (hint?.layoutExportDir) return hint.layoutExportDir;
+    const chosen = await invoke("plugin:dialog|open", {
+      options: { title: "选择整幅成片输出目录", directory: true, multiple: false },
+    }).catch(() => null);
+    if (!chosen) return null;
+    return Array.isArray(chosen) ? chosen[0] : chosen;
+  }
+  document.getElementById("layout-export-whole")?.addEventListener("click", async () => {
+    const note = document.getElementById("layout-export-note") || document.getElementById("layout-slice-note");
+    const dir = await pickLayoutExportDir();
+    if (!dir) {
+      note.textContent = "已取消：未选择输出目录";
+      return;
+    }
+    const edge = Math.max(1, Number(document.getElementById("layout-slice-edge").value) || 1600);
+    const format = document.getElementById("layout-export-format")?.value || "png";
+    const baseName = layoutPanel.state.displayName || "作品";
+    note.textContent = "正在冻结作品、素材与字形并出片…";
+    const ticket = await layoutPanel.exportWhole(dir, edge, format, baseName);
+    const row = ticket?.rows?.[0];
+    if (!ticket || !row) {
+      note.textContent = "整幅出片失败：先打开作品并确认素材与字形可用";
+    } else if (row.state === "published") {
+      note.textContent = `整幅成片已写出：${ticket.targetDir}/${row.fileName}（${row.width}×${row.height}，${row.bytes ?? 0} 字节）`;
+    } else {
+      note.textContent = `整幅出片未完成：${row.state}${row.reason ? `（${row.reason}）` : ""}；可在“排版出片任务”中核对并续跑`;
+    }
+    layoutRenderTickets();
   });
   document.getElementById("layout-undo").addEventListener("click", () => {
     void layoutPanel.navigate("undo").then((ok) => {

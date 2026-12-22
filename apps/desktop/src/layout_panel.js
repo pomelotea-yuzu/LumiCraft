@@ -519,6 +519,60 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     }
   }
 
+  // V3-27：整幅出片预检（只读）：返回目标尺寸、实际文件名与冻结引用摘要。
+  async function exportPrecheck(targetDir, longEdge, format, baseName) {
+    if (!state.assetId) {
+      fail("先新建或打开作品");
+      return null;
+    }
+    try {
+      return await invoke("prod_layout_export_precheck", {
+        req: {
+          assetId: state.assetId,
+          targetDir,
+          longEdge: longEdge || 1600,
+          format: format || "png",
+          baseName: baseName || state.displayName || "作品",
+        },
+      });
+    } catch (error) {
+      fail(error);
+      return null;
+    }
+  }
+
+  // V3-27：整幅出片：冻结当前作品、素材与字形后逐行发布，返回最新票。
+  async function exportWhole(targetDir, longEdge, format, baseName) {
+    if (!state.assetId) {
+      fail("先新建或打开作品");
+      return null;
+    }
+    try {
+      return await invoke("prod_layout_export_start", {
+        req: {
+          assetId: state.assetId,
+          targetDir,
+          longEdge: longEdge || 1600,
+          format: format || "png",
+          baseName: baseName || state.displayName || "作品",
+        },
+      });
+    } catch (error) {
+      fail(error);
+      return null;
+    }
+  }
+
+  // V3-27：重开后核对并续跑未结算的排版出片票（已发布行只补结算）。
+  async function exportContinue(batchId) {
+    try {
+      return await invoke("prod_layout_export_continue", { batchId });
+    } catch (error) {
+      fail(error);
+      return null;
+    }
+  }
+
   // 列出来源框可用的命名蒙版候选。
   async function foregroundCandidates(frameId) {
     try {
@@ -717,6 +771,9 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     setSliceOrder,
     setSlices,
     slicePlan,
+    exportPrecheck,
+    exportWhole,
+    exportContinue,
     foregroundCandidates,
     adoptForeground,
     editForeground,

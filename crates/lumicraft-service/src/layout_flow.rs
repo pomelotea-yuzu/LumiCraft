@@ -322,7 +322,7 @@ impl EditorService {
                     .validate(extent, kind)
                     .map_err(|_| ServiceError::Fault("layout.confirmed_invalid"))?;
                 let (crop_width, crop_height) = effective_crop_size(&document, extent);
-                let imaging_deps = document.canonical_parts().join("|");
+                let imaging_deps = lumicraft_core::plan::digest(&document.canonical_parts());
                 let revision = archive
                     .stored_revision(&binding)
                     .map_err(|_| ServiceError::Fault("layout.revision"))?
@@ -865,7 +865,7 @@ impl EditorService {
             .map_err(|_| ServiceError::Fault("layout.source_document"))?;
         let (crop_width, crop_height) =
             effective_crop_size(document, session.source.effective_size);
-        let imaging_deps = document.canonical_parts().join("|");
+        let imaging_deps = lumicraft_core::plan::digest(&document.canonical_parts());
         Ok(PhotoBinding {
             content_id: binding.sha256.clone(),
             variant_id: state
@@ -1082,7 +1082,7 @@ impl EditorService {
             .validate(extent, kind)
             .map_err(|_| ServiceError::Fault("layout.confirmed_invalid"))?;
         let (crop_width, crop_height) = effective_crop_size(&document, extent);
-        let imaging_deps = document.canonical_parts().join("|");
+        let imaging_deps = lumicraft_core::plan::digest(&document.canonical_parts());
         let revision = archive
             .stored_revision(&binding)
             .map_err(|_| ServiceError::Fault("layout.revision"))?
@@ -1381,7 +1381,10 @@ impl EditorService {
 }
 
 /// 裁后尺寸：有裁剪矩形时取矩形范围，否则用输入有效尺寸。
-fn effective_crop_size(document: &lumicraft_core::EditDocument, input: (u32, u32)) -> (u32, u32) {
+pub(crate) fn effective_crop_size(
+    document: &lumicraft_core::EditDocument,
+    input: (u32, u32),
+) -> (u32, u32) {
     match document.crop {
         Some(crop) => (crop.width.max(1), crop.height.max(1)),
         None => input,

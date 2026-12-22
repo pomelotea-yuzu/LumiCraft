@@ -837,31 +837,9 @@ pub struct LayoutGlyphsReq {
     pub max_width: u32,
 }
 
-/// 解析 Core Text 辅助程序路径：显式注入优先，其次是随包资源；开发目录搜索只在显式开发模式开放。
+/// 解析 Core Text 辅助程序路径：显式注入 → 随包资源 → 开发目录（仅显式开发模式）。
 fn resolve_glyphs_binary() -> Option<PathBuf> {
-    if let Some(injected) = std::env::var_os("LUMICRAFT_CORETEXT_BIN") {
-        let path = PathBuf::from(injected);
-        if path.exists() {
-            return Some(path);
-        }
-    }
-    let exe = std::env::current_exe().ok()?;
-    let exe_dir = exe.parent()?;
-    let mut candidates = Vec::new();
-    if let Some(contents) = exe_dir.parent() {
-        candidates.push(contents.join("Resources/resources/glyphs"));
-        candidates.push(contents.join("Resources/glyphs"));
-    }
-    candidates.push(exe_dir.join("glyphs"));
-    if crate::dev_mode() {
-        let mut dir = exe_dir;
-        for _ in 0..6 {
-            let Some(parent) = dir.parent() else { break };
-            dir = parent;
-            candidates.push(dir.join("apps/desktop/bin/glyphs"));
-        }
-    }
-    candidates.into_iter().find(|candidate| candidate.is_file())
+    lumicraft_service::resolve_coretext_binary()
 }
 
 #[tauri::command]
@@ -936,4 +914,83 @@ pub fn prod_layout_delete(
         .layout_delete(&asset_id)
         .map(|_| serde_json::json!({ "ok": true }))
         .map_err(|e| state.fail(e))
+}
+
+// ---- V3-27 · 排版整幅出片 ----
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutExportReq {
+    pub asset_id: String,
+    pub target_dir: String,
+    pub long_edge: u32,
+    pub format: String,
+    pub base_name: String,
+}
+
+/// 整幅出片预检（只读）：返回目标尺寸、实际文件名与冻结引用摘要。
+#[tauri::command]
+pub fn prod_layout_export_precheck(
+    state: State<'_, ProdState>,
+    req: LayoutExportReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let open = state
+        .service
+        .layout_open(&req.asset_id)
+        .map_err(|e| state.fail(e))?;
+    let plan = lumicraft_service::plan_layout_export(
+        &open.document,
+        Path::new(&req.target_dir),
+        req.long_edge,
+        &req.format,
+        &req.base_name,
+    )
+    .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({
+        "width": plan.width,
+        "height": plan.height,
+        "format": plan.format,
+        "fileName": plan.file_name,
+        "sourceRefs": plan.source_refs,
+        "glyphRefs": plan.glyph_refs,
+    }))
+}
+
+/// 整幅出片：冻结当前已确认作品、素材与字形，逐行求值编码并无覆盖发布。
+#[tauri::command]
+pub fn prod_layout_export_start(
+    state: State<'_, ProdState>,
+    req: LayoutExportReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let ticket = state
+        .service
+        .layout_export_freeze(
+            &req.asset_id,
+            Path::new(&req.target_dir),
+            req.long_edge,
+            &req.format,
+            &req.base_name,
+        )
+        .map_err(|e| state.fail(e))?;
+    let ticket = state
+        .service
+        .layout_export_run(&ticket.batch_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(&ticket).map_err(|_| "layout_export.serialize".to_string())
+}
+
+/// 重开后核对并续跑未结算的排版出片票：已发布行只补结算，其余按冻结行继续。
+#[tauri::command]
+pub fn prod_layout_export_continue(
+    state: State<'_, ProdState>,
+    batch_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let ticket = state
+        .service
+        .layout_export_run(&batch_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(&ticket).map_err(|_| "layout_export.serialize".to_string())
 }

@@ -85,6 +85,7 @@ pub mod layer_tree;
 pub mod layout_assets;
 pub mod layout_caption;
 pub mod layout_export;
+pub mod layout_export_flow;
 mod layout_flow;
 pub mod layout_glyphs;
 pub mod layout_render;
@@ -246,10 +247,12 @@ pub use layout_export::{
     LayoutExportFormat, LayoutExportSpec, compose_scene_linear, export_layout_bytes,
     export_slice_bytes, matches_canvas_aspect,
 };
+pub use layout_export_flow::{LayoutExportPlan, plan_layout_export};
 pub use layout_flow::{LayoutOpen, new_layout_asset_id, pending_from_binding};
 pub use layout_glyphs::{
-    CoreTextAssembler, GlyphAssembleRequest, GlyphLayout, GlyphLine, GlyphPlacement,
-    GlyphRasterizer, layout_identity,
+    CoreTextAssembler, GlyphAssembleRequest, GlyphLayout, GlyphLine, GlyphPlacement, GlyphRaster,
+    GlyphRasterRequest, GlyphRasterizer, layout_identity, parse_glyph_raster, rasterize_glyphs,
+    resolve_coretext_binary,
 };
 pub use layout_render::{FrozenLayoutAsset, FrozenLayoutRow, partition_rows, render_frozen_row};
 pub use layout_slice_plan::{SlicePlan, SlicePlanError, SlicePlanRow, build_slice_plan};
@@ -729,6 +732,10 @@ pub struct EditorService {
     culling: Mutex<culling::CullingRuntime>,
     /// V3-13/R4：模型生效代次与未确认候选身份。
     model_runtime: Mutex<local_models_flow::ModelRuntime>,
+    /// V3-27：Core Text 辅助程序显式注入（测试／诊断）；空时按随包资源解析。
+    coretext_bin: Mutex<Option<std::path::PathBuf>>,
+    /// V3-27：排版整幅出片的逐票串行执行锁。
+    layout_export_lock: Mutex<()>,
     /// C32 D4：发布尝试键的进程内单调源，与时间组合成跨重启不复用键。
     publish_seq: AtomicU64,
     /// FIX03 隔离测试接线：出片相位握手。产品构建没有安装者。
@@ -852,6 +859,8 @@ impl EditorService {
             reference_seq: AtomicU64::new(1),
             culling: Mutex::new(culling::CullingRuntime::default()),
             model_runtime: Mutex::new(local_models_flow::ModelRuntime::default()),
+            coretext_bin: Mutex::new(None),
+            layout_export_lock: Mutex::new(()),
             #[cfg(test)]
             analysis_provider: Mutex::new(None),
             person_slot: Mutex::new(person::PersonSlot::default()),

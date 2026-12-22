@@ -194,6 +194,7 @@ pub fn ticket_rows(
             bytes: None,
             reason: None,
             attempt: 0,
+            sha256: None,
         })
         .collect()
 }
@@ -241,6 +242,7 @@ mod tests {
                     bytes: None,
                     reason: None,
                     attempt: 0,
+                    sha256: None,
                 })
                 .collect(),
             stopped: false,

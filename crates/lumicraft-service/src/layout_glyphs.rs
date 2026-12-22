@@ -113,6 +113,167 @@ pub trait GlyphRasterizer: std::fmt::Debug + Send + Sync {
     ) -> Result<LayoutNodeAsset, ServiceError>;
 }
 
+/// V3-27 · 光栅请求：在目标采样倍率下把一段文字画成覆盖率，供排版整幅出片装配文字素材。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlyphRasterRequest {
+    pub lines: Vec<String>,
+    pub font_family: String,
+    pub font_weight: u16,
+    pub font_size: u32,
+    pub letter_spacing_permille: i32,
+    pub line_height_permille: u16,
+    pub wrap: bool,
+    pub align: lumicraft_core::TextAlign,
+    /// 文字节点在设计像素下的框宽／框高。
+    pub design_width: u32,
+    pub design_height: u32,
+    /// 目标像素 / 设计像素。
+    pub scale: f64,
+}
+
+impl GlyphRasterRequest {
+    #[must_use]
+    pub fn from_text(
+        text: &TextContent,
+        design_width: u32,
+        design_height: u32,
+        scale: f64,
+    ) -> Self {
+        Self {
+            lines: text.lines.clone(),
+            font_family: text.font_family.clone(),
+            font_weight: text.font_weight,
+            font_size: text.font_size,
+            letter_spacing_permille: text.letter_spacing_permille,
+            line_height_permille: text.line_height_permille,
+            wrap: text.wrap,
+            align: text.align,
+            design_width: design_width.max(1),
+            design_height: design_height.max(1),
+            scale,
+        }
+    }
+}
+
+/// 光栅结果：目标像素尺寸与 8 位覆盖率（行优先，顶行在前）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlyphRaster {
+    pub width: u32,
+    pub height: u32,
+    pub coverage: Vec<u8>,
+}
+
+/// 解析 Core Text 装配器的光栅输出：首行 `LCGLYPH1 <宽> <高>\n` + 宽×高字节。
+///
+/// # Errors
+/// 头部非法、尺寸越界或像素长度不符时返回稳定错误。
+pub fn parse_glyph_raster(bytes: &[u8]) -> Result<GlyphRaster, ServiceError> {
+    let newline = bytes
+        .iter()
+        .position(|b| *b == b'\n')
+        .ok_or(ServiceError::Fault("layout_glyphs.raster_header"))?;
+    let header = std::str::from_utf8(&bytes[..newline])
+        .map_err(|_| ServiceError::Fault("layout_glyphs.raster_header"))?;
+    let parts: Vec<&str> = header.split(' ').collect();
+    if parts.len() != 3 || parts[0] != "LCGLYPH1" {
+        return Err(ServiceError::Fault("layout_glyphs.raster_header"));
+    }
+    let width: u32 = parts[1]
+        .parse()
+        .map_err(|_| ServiceError::Fault("layout_glyphs.raster_header"))?;
+    let height: u32 = parts[2]
+        .parse()
+        .map_err(|_| ServiceError::Fault("layout_glyphs.raster_header"))?;
+    let expected = usize::try_from(u64::from(width) * u64::from(height))
+        .map_err(|_| ServiceError::Fault("layout_glyphs.raster_shape"))?;
+    if width == 0 || height == 0 || bytes.len() != newline + 1 + expected {
+        return Err(ServiceError::Fault("layout_glyphs.raster_shape"));
+    }
+    Ok(GlyphRaster {
+        width,
+        height,
+        coverage: bytes[newline + 1..].to_vec(),
+    })
+}
+
+/// 调用 Core Text 辅助程序的光栅模式；`run` 是可注入执行器（测试用假装配器）。
+///
+/// # Errors
+/// 执行失败、输出缺失或格式非法时返回稳定错误。
+pub fn rasterize_glyphs<F>(
+    binary: &std::path::Path,
+    req: &GlyphRasterRequest,
+    raster_path: &std::path::Path,
+    run: F,
+) -> Result<GlyphRaster, ServiceError>
+where
+    F: FnOnce(&std::path::Path, &[String]) -> Result<(), ServiceError>,
+{
+    if let Some(parent) = raster_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|_| ServiceError::Fault("layout_glyphs.raster_dir"))?;
+    }
+    let _ = std::fs::remove_file(raster_path);
+    let args = vec![
+        "--raster".to_string(),
+        raster_path.to_string_lossy().to_string(),
+        "--text".to_string(),
+        req.lines.join("\n"),
+        "--size".to_string(),
+        req.font_size.to_string(),
+        "--width".to_string(),
+        req.design_width.to_string(),
+        "--height".to_string(),
+        req.design_height.to_string(),
+        "--scale".to_string(),
+        format!("{:.6}", req.scale),
+        "--family".to_string(),
+        req.font_family.clone(),
+        "--weight".to_string(),
+        req.font_weight.to_string(),
+        "--align".to_string(),
+        req.align.as_str().to_string(),
+        "--line-height".to_string(),
+        req.line_height_permille.to_string(),
+        "--letter-spacing".to_string(),
+        req.letter_spacing_permille.to_string(),
+        "--wrap".to_string(),
+        if req.wrap { "1" } else { "0" }.to_string(),
+    ];
+    run(binary, &args)?;
+    let bytes = std::fs::read(raster_path)
+        .map_err(|_| ServiceError::Fault("layout_glyphs.raster_missing"))?;
+    parse_glyph_raster(&bytes)
+}
+
+/// 解析随包 Core Text 辅助程序：显式注入优先，其次包内资源，开发目录搜索只在显式开发模式开放。
+#[must_use]
+pub fn resolve_coretext_binary() -> Option<std::path::PathBuf> {
+    if let Some(injected) = std::env::var_os("LUMICRAFT_CORETEXT_BIN") {
+        let path = std::path::PathBuf::from(injected);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    let mut candidates = Vec::new();
+    if let Some(contents) = exe_dir.parent() {
+        candidates.push(contents.join("Resources/resources/glyphs"));
+        candidates.push(contents.join("Resources/glyphs"));
+    }
+    candidates.push(exe_dir.join("glyphs"));
+    if std::env::var("LUMICRAFT_DEV").as_deref() == Ok("1") {
+        let mut dir = exe_dir;
+        for _ in 0..6 {
+            let Some(parent) = dir.parent() else { break };
+            dir = parent;
+            candidates.push(dir.join("apps/desktop/bin/glyphs"));
+        }
+    }
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
 /// 文字样式 → Core Text 装配请求（供桌面命令构造，不在此调用系统）。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -189,6 +350,27 @@ impl CoreTextAssembler {
         let json =
             String::from_utf8(stdout).map_err(|_| ServiceError::Fault("layout_glyphs.utf8"))?;
         GlyphLayout::from_json(json.trim())
+    }
+
+    /// V3-27：按目标采样倍率光栅化同一文字样式；复用包内或注入的辅助程序。
+    ///
+    /// # Errors
+    /// 装配器不可用、退出码非 0 或输出格式非法时返回稳定错误。
+    pub fn rasterize(
+        &self,
+        req: &GlyphRasterRequest,
+        raster_path: &std::path::Path,
+    ) -> Result<GlyphRaster, ServiceError> {
+        rasterize_glyphs(&self.binary, req, raster_path, |binary, args| {
+            let output = std::process::Command::new(binary)
+                .args(args)
+                .output()
+                .map_err(|_| ServiceError::Fault("layout_glyphs.spawn"))?;
+            if !output.status.success() {
+                return Err(ServiceError::Fault("layout_glyphs.assembler_failed"));
+            }
+            Ok(())
+        })
     }
 }
 
@@ -302,6 +484,62 @@ mod tests {
             .assemble(&req, |_b, _a| Err(ServiceError::Fault("spawn")))
             .unwrap_err();
         assert_eq!(err.stable_code(), "service.fault.spawn");
+    }
+
+    #[test]
+    fn parses_raster_and_rejects_bad_shape() {
+        let mut bytes = b"LCGLYPH1 2 1\n".to_vec();
+        bytes.extend_from_slice(&[0, 255]);
+        let raster = parse_glyph_raster(&bytes).unwrap();
+        assert_eq!((raster.width, raster.height), (2, 1));
+        assert_eq!(raster.coverage, vec![0, 255]);
+        assert_eq!(
+            parse_glyph_raster(b"LCGLYPH1 2 1\n\x01")
+                .unwrap_err()
+                .stable_code(),
+            "service.fault.layout_glyphs.raster_shape"
+        );
+        assert_eq!(
+            parse_glyph_raster(b"BAD\n").unwrap_err().stable_code(),
+            "service.fault.layout_glyphs.raster_header"
+        );
+    }
+
+    #[test]
+    fn rasterize_invokes_runner_with_style_args() {
+        let dir = std::env::temp_dir().join(format!("lc-v327-glyph-raster-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("text.raster");
+        let text = TextContent {
+            lines: vec!["标题 Title".to_string()],
+            font_family: "system".to_string(),
+            font_size: 24,
+            align: lumicraft_core::TextAlign::Center,
+            ..TextContent::default()
+        };
+        let req = GlyphRasterRequest::from_text(&text, 120, 48, 2.0);
+        let mut seen = Vec::new();
+        let raster = rasterize_glyphs(
+            std::path::Path::new("/tmp/lc-fake-glyphs"),
+            &req,
+            &path,
+            |_binary, args| {
+                seen = args.to_vec();
+                let mut bytes = b"LCGLYPH1 2 2\n".to_vec();
+                bytes.extend_from_slice(&[1, 2, 3, 4]);
+                std::fs::write(&path, bytes).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!((raster.width, raster.height), (2, 2));
+        assert!(seen.contains(&"--raster".to_string()));
+        assert!(seen.windows(2).any(|w| w == ["--scale", "2.000000"]));
+        assert!(seen.windows(2).any(|w| w == ["--align", "center"]));
+        assert!(seen.windows(2).any(|w| w == ["--text", "标题 Title"]));
+        assert!(seen.windows(2).any(|w| w == ["--height", "48"]));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

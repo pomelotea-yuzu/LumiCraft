@@ -77,6 +77,12 @@
       <button id="layout-slice-apply" type="button" title="写入切片设置（一步历史）">设置切片</button>
       <button id="layout-slice-plan" type="button" title="预检出片尺寸、顺序与命名">预检切片</button>
       <span id="layout-slice-note" role="status" aria-live="polite"></span>
+      <label>整幅格式 <select id="layout-export-format" aria-label="整幅成片格式" title="整幅出片格式">
+        <option value="png">PNG</option>
+        <option value="jpeg">JPEG</option>
+      </select></label>
+      <button id="layout-export-whole" type="button" title="按当前作品快照出整幅成片（无覆盖发布）">整幅出片…</button>
+      <span id="layout-export-note" role="status" aria-live="polite"></span>
     </div>
     <div class="layout-toolbar" id="layout-frame-tools">
       <label>取景 <select id="layout-fit" aria-label="框内取景方式">

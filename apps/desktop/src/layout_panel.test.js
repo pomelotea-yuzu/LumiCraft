@@ -535,3 +535,41 @@ test("tickets 与 advanceTicket 驱动续跑与取消", async () => {
   assert.equal(call.args.req.action, "resume");
   assert.equal(call.args.req.rowId, null);
 });
+
+test("exportPrecheck 与 exportWhole 传冻结输入并返回票", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_export_precheck") {
+      return { width: 320, height: 240, format: "png", fileName: "作品.png", sourceRefs: ["source:a"], glyphRefs: ["glyph:2:x"] };
+    }
+    if (name === "prod_layout_export_start") {
+      return { batchId: "lt1", targetDir: "/out", rows: [{ rowId: "lt1:r1", fileName: "作品.png", state: "published", bytes: 123, width: 320, height: 240 }] };
+    }
+    return [];
+  });
+  await h.panel.createBlank(1920, 1080, "作品");
+  const plan = await h.panel.exportPrecheck("/out", 320, "png", "作品");
+  assert.equal(plan.fileName, "作品.png");
+  const ticket = await h.panel.exportWhole("/out", 320, "png", "作品");
+  assert.equal(ticket.rows[0].state, "published");
+  const pre = h.calls.find((c) => c.name === "prod_layout_export_precheck");
+  assert.equal(pre.args.req.assetId, "w1");
+  assert.equal(pre.args.req.targetDir, "/out");
+  assert.equal(pre.args.req.longEdge, 320);
+  const start = h.calls.find((c) => c.name === "prod_layout_export_start");
+  assert.equal(start.args.req.format, "png");
+  assert.equal(start.args.req.baseName, "作品");
+});
+
+test("exportContinue 走正式续跑命令并回传最新票", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_export_continue") {
+      return { batchId: "lt1", targetDir: "/out", rows: [{ rowId: "lt1:r1", fileName: "作品.png", state: "published", bytes: 123 }] };
+    }
+    return [];
+  });
+  const t = await h.panel.exportContinue("lt1");
+  assert.equal(t.rows[0].bytes, 123);
+  assert.equal(h.calls[0].name, "prod_layout_export_continue");
+  assert.equal(h.calls[0].args.batchId, "lt1");
+});

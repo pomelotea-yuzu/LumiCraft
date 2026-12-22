@@ -613,6 +613,9 @@ pub fn prod_boot_hint() -> serde_json::Value {
         // 只注入目录字符串，清单／接纳／校验/出片仍走同一 pickDirectory → prod_export_begin；
         // 默认空（关闭），未设置时前端照常调用原生面板。
         "c23ExportDir": std::env::var("LUMICRAFT_C23_EXPORT_DIR").unwrap_or_default(),
+        // V3-27 真 GUI：预置排版整幅出片目录，绕过自动化不可达的原生目录面板；
+        // 只注入目录字符串，冻结／求值／无覆盖发布仍走 prod_layout_export_start。
+        "layoutExportDir": std::env::var("LUMICRAFT_LAYOUT_EXPORT_DIR").unwrap_or_default(),
         // FIX08/D2：真 GUI 主串预置本机素材路径与意图，绕过自动化不可达的原生文件面板；
         // 只注入路径字符串，验真／受管发布／重连条件写仍走同一 prod_composition_import／relink。
         "fix08Asset": std::env::var("LUMICRAFT_FIX08_ASSET").unwrap_or_default(),

@@ -53,6 +53,9 @@ pub struct LayoutTicketRow {
     pub reason: Option<String>,
     /// 尝试次数（重试递增）。
     pub attempt: u64,
+    /// V3-27：写盘前记录的预期摘要（发布证据）；旧票没有该字段时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// 行状态。
@@ -263,6 +266,7 @@ mod tests {
                     bytes: None,
                     reason: None,
                     attempt: 0,
+                    sha256: None,
                 })
                 .collect(),
             stopped: false,
