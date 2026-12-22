@@ -412,6 +412,8 @@ pub struct Composition {
     pub composition: Option<crate::CompositionBinding>,
     /// V3-22：随确切方案派生的图层树执行绑定；树本体进身份，场由服务注入。
     pub layer_tree: Option<crate::LayerTreeBinding>,
+    /// V3-25：随确切方案派生的生成段绑定；段本体进身份，补片像素由服务注入。
+    pub generative: Option<crate::GenerativeBinding>,
     /// C20：从胶片段派生的可执行算子；无有效分量时 `None`。
     pub film: Option<crate::FilmOps>,
     /// V3-20：构图后光效算子（点效果 + 有限邻域）；全关时 `None`。
@@ -455,12 +457,21 @@ impl Composition {
             auto_masks: config.auto_masks().to_vec(),
             composition: config.composition().cloned(),
             layer_tree: config.layer_tree().cloned(),
+            generative: config.generative().cloned(),
             film: config.film().copied(),
             effect_ops: config.effect_ops().cloned(),
             lens: config.lens().cloned(),
             photo_blur: config.photo_blur().cloned(),
             photo_blur_depth: config.photo_blur_depth().cloned(),
         }
+    }
+
+    /// V3-25：生成段是否有生效补片或扩图（需走完整 O 帧生产者）。
+    #[must_use]
+    pub fn generative_active(&self) -> bool {
+        self.generative
+            .as_ref()
+            .is_some_and(|binding| binding.segment.is_effective())
     }
 
     /// 没有构图角、没有裁剪也没有**生效**的局部调整时不需要重新读像素。
@@ -564,6 +575,8 @@ pub enum ExecError {
     Composition(&'static str),
     /// C20：胶片算子的非有限中间结果或形状错误。
     Film,
+    /// V3-25：生成段补片数据缺失、形状不符或几何越界。
+    Generative(crate::GenerativeError),
 }
 
 impl core::fmt::Display for ExecError {
@@ -592,6 +605,7 @@ impl core::fmt::Display for ExecError {
             Self::Warp(error) => write!(f, "warp.{error}"),
             Self::Composition(code) => write!(f, "composition.{code}"),
             Self::Film => f.write_str("film.invalid_frame"),
+            Self::Generative(error) => write!(f, "{error}"),
         }
     }
 }
@@ -725,6 +739,53 @@ pub fn execute_plan_with_cancel(
     cancel: Option<&dyn Fn() -> bool>,
 ) -> Result<WorkingImage, ExecError> {
     let composition = Composition::of(plan);
+    if composition.generative_active() {
+        return execute_generative_plan(plan, input, &composition, max_pixels, stages, cancel);
+    }
+    execute_plan_core(plan, input, &composition, max_pixels, stages, cancel)
+}
+
+/// V3-25：生成段生效时先用既有流水线得到完整 O 帧（含合成、胶片与光效），
+/// 再按采用顺序融合补片，最后由目标取样交付；预览、导出与分带都走这一份语义。
+fn execute_generative_plan(
+    plan: &RenderPlan,
+    input: &WorkingImage,
+    composition: &Composition,
+    max_pixels: u64,
+    stages: Option<&SourceStages<'_>>,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<WorkingImage, ExecError> {
+    let mut full_plan = plan.clone();
+    full_plan.target = RenderTarget::Full;
+    let mut o_frame =
+        execute_plan_core(&full_plan, input, composition, max_pixels, stages, cancel)?;
+    let (ow, oh) = (o_frame.width(), o_frame.height());
+    let binding = composition
+        .generative
+        .as_ref()
+        .ok_or(ExecError::Generative(
+            crate::GenerativeError::MissingBinding,
+        ))?;
+    crate::generative::apply_patches(o_frame.as_slice_mut(), ow, oh, binding)
+        .map_err(ExecError::Generative)?;
+    // V3-25：扩图在补片之后执行；此处在 2.4 接入最终画幅与新增区域合成。
+    if let Some(expansion) = binding.segment.expansion.as_ref()
+        && expansion.enabled
+    {
+        return Err(ExecError::Composition("generative_expansion_pending"));
+    }
+    sample_o_to_target(o_frame, &plan.target, None, None)
+}
+
+/// 既有完整执行分派（不含生成段后处理），由 [`execute_plan_with_cancel`] 与生成段生产者共用。
+fn execute_plan_core(
+    plan: &RenderPlan,
+    input: &WorkingImage,
+    composition: &Composition,
+    max_pixels: u64,
+    stages: Option<&SourceStages<'_>>,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<WorkingImage, ExecError> {
     let has_composition = composition.composition.as_ref().is_some_and(|binding| {
         !binding.is_empty()
             && binding.stack.enabled
@@ -749,7 +810,7 @@ pub fn execute_plan_with_cancel(
         return execute_lens_plan(
             plan,
             input,
-            &composition,
+            composition,
             max_pixels,
             stages,
             has_composition,
@@ -762,7 +823,7 @@ pub fn execute_plan_with_cancel(
         return execute_photo_blur_plan(
             plan,
             input,
-            &composition,
+            composition,
             max_pixels,
             stages,
             has_composition,
@@ -774,18 +835,18 @@ pub fn execute_plan_with_cancel(
         return execute_film_plan(
             plan,
             input,
-            &composition,
+            composition,
             max_pixels,
             stages,
             has_composition,
         );
     }
     if has_composition {
-        return execute_composed_plan(plan, input, &composition, max_pixels, stages);
+        return execute_composed_plan(plan, input, composition, max_pixels, stages);
     }
     execute_with(
         input,
-        &composition,
+        composition,
         &plan.target,
         max_pixels,
         SampleStage::of(plan.config()),
@@ -1553,6 +1614,7 @@ fn execute_tree_band(
     WorkingImage::from_samples(fw, rows, stride, band).map_err(|_| ExecError::Overflow)
 }
 
+#[allow(clippy::too_many_lines, reason = "分带分派集中列出各整图生产者回退")]
 fn execute_full_band_with(
     plan: &RenderPlan,
     stage: SampleStage<'_>,
@@ -1563,6 +1625,35 @@ fn execute_full_band_with(
 ) -> Result<WorkingImage, ExecError> {
     // C20：生效胶片段先于 C19 合成整图分派；分带消费同一 O 生产者。
     let composition = Composition::of(plan);
+    // V3-25：生成段跨带按完整 O 帧求值后按全局坐标裁带，保证与整幅同源无拼缝。
+    if composition.generative_active() {
+        let mut full_plan = plan.clone();
+        full_plan.target = RenderTarget::Full;
+        let full = execute_generative_plan(
+            &full_plan,
+            input,
+            &composition,
+            u64::MAX,
+            stages,
+            stages.and_then(|s| s.cancel),
+        )?;
+        let (fw, fh) = (full.width(), full.height());
+        if first_row >= fh || first_row.checked_add(rows).is_none_or(|end| end > fh) {
+            return Err(ExecError::RegionOutside {
+                region: PixelRegion {
+                    x: 0,
+                    y: first_row,
+                    width: fw,
+                    height: rows,
+                },
+                bounds: (fw, fh),
+            });
+        }
+        let stride = fw as usize * 4;
+        let start = first_row as usize * stride;
+        let band = full.as_slice()[start..start + rows as usize * stride].to_vec();
+        return WorkingImage::from_samples(fw, rows, stride, band).map_err(|_| ExecError::Overflow);
+    }
     // V3-22：图层树跨带需完整阶段，走整图求值再裁带（下方 helper）。
     if composition
         .layer_tree

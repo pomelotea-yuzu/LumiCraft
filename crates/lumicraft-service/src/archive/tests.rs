@@ -510,6 +510,7 @@ fn gradient_and_crop_survive_the_round_trip_bit_for_bit() {
         creative_style: None,
         photo_blur: None,
         layer_composition: None,
+        generative: None,
         schema: DOCUMENT_SCHEMA_VERSION,
         global: {
             let mut set = lumicraft_core::ParamSet::new();

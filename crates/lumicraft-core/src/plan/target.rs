@@ -558,6 +558,28 @@ impl RenderPlan {
         self
     }
 
+    /// V3-25：是否有生效生成段（生效补片或扩图）。正式分派据此走完整 O 格生产者。
+    #[must_use]
+    pub fn has_generative(&self) -> bool {
+        self.recipe
+            .generative
+            .as_ref()
+            .is_some_and(|binding| binding.segment.is_effective())
+    }
+
+    /// V3-25：把生成补片的逐像素数据装配进执行配方。
+    ///
+    /// 段本体与对象内容身份已在快照派生时进入 [`Self::plan_id`]；这里只补执行所需的
+    /// 已核对像素数据，不改身份、不改步骤、不改目标。段本体不一致或缺失时保持 fail closed。
+    #[must_use]
+    pub fn with_generative(mut self, binding: Option<crate::GenerativeBinding>) -> Self {
+        if let (Some(existing), Some(binding)) = (self.recipe.generative.as_mut(), binding) {
+            debug_assert_eq!(existing.segment, binding.segment);
+            existing.patches = binding.patches;
+        }
+        self
+    }
+
     /// Non-neutral visible photo-layer placement consumes an immutable O
     /// region. It cannot use a block computed for the unplaced photo.
     #[must_use]

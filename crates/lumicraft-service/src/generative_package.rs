@@ -44,7 +44,7 @@ pub struct LocalMaskData {
 }
 
 /// 冻结的发送包：编码字节、摘要与后续融合所需的本机映射依据。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[allow(dead_code, reason = "本机融合、放置与继续编辑依据在后续任务接入")]
 pub struct PreparedSendPackage {
     pub prompt: String,
@@ -81,6 +81,8 @@ pub struct DraftRuntime {
     pub confirmed: bool,
     pub subject_node_id: Option<u64>,
     pub mask_object_id: Option<String>,
+    /// 采用时记录的放置依据：原片身份、O 尺寸、映射与图层摘要。
+    pub basis: lumicraft_core::PlacementBasis,
     pub submission: SubmissionPhase,
     pub attempt_seq: u64,
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,

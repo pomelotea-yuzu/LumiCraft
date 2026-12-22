@@ -26,6 +26,7 @@ fn snapshot(framing: Framing) -> ImagingSnapshot {
         creative_style: None,
         photo_blur: None,
         layer_composition: None,
+        generative: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,

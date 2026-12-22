@@ -58,6 +58,9 @@ pub const PHOTO_BLUR_DOCUMENT_SCHEMA_VERSION: u32 =
 /// V3-22：图层与背景合成树（当前最高 schema v26）。
 pub const LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION: u32 =
     crate::layer_composition::LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION;
+/// V3-25：可选生成式处理段（补片与画幅扩展，schema v27，当前最高）。
+pub const GENERATIVE_DOCUMENT_SCHEMA_VERSION: u32 =
+    crate::generative::GENERATIVE_DOCUMENT_SCHEMA_VERSION;
 
 /// C07 的文档 schema：多选区局部调整，无修补点。读档时按当时的规则校验。
 pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 3;
@@ -265,6 +268,8 @@ pub enum DocumentError {
     LayerComposition(crate::LayerCompositionError),
     /// V3-22：图层合成树与旧平铺合成栈同时非空有效。
     CompositionConflict,
+    /// V3-25：可选生成式处理段不合法（版本、字段、几何、扩图越界）。
+    Generative(crate::GenerativeError),
     /// 参数校验失败：沿用 C03 的细分分类，不在这儿再抄一份规则。
     Parameter(crate::ParamError),
     /// JSON 结构本身不合法（缺字段、类型错、未知字段）。
@@ -328,6 +333,7 @@ impl fmt::Display for DocumentError {
             Self::PhotoBlur(error) => write!(f, "{error}"),
             Self::LayerComposition(error) => write!(f, "{error}"),
             Self::CompositionConflict => f.write_str("layer_composition.composition_conflict"),
+            Self::Generative(error) => write!(f, "{error}"),
             Self::Parameter(e) => write!(f, "{e}"),
             Self::Malformed => write!(f, "document.malformed"),
         }
@@ -1038,6 +1044,11 @@ pub struct EditDocument {
     /// 段内容进内容与成像身份，不进显影键；与旧 `composition` 平铺栈互斥，不能同时非空有效。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer_composition: Option<crate::LayerComposition>,
+    /// V3-25：可选生成式处理段（按采用顺序的补片与至多一项画幅扩展）。
+    /// 带有效段时写 schema v27（当前最高）。只存对象引用、放置依据与开关；
+    /// 像素与覆盖本体在档库不可变对象中，不内联在文档里。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generative: Option<crate::GenerativeSegment>,
 }
 
 impl Default for EditDocument {
@@ -1070,6 +1081,7 @@ impl Default for EditDocument {
             creative_style: None,
             photo_blur: None,
             layer_composition: None,
+            generative: None,
         }
     }
 }
@@ -1117,6 +1129,7 @@ impl EditDocument {
             && self.hdr.is_none()
             && self.creative_style.is_none()
             && self.photo_blur.is_none()
+            && self.generative.is_none()
     }
 
     /// 选中或清除本地 LUT 槽，并同步文档 schema 标签。
@@ -1166,6 +1179,15 @@ impl EditDocument {
     #[must_use]
     pub fn with_layer_composition(mut self, tree: Option<crate::LayerComposition>) -> Self {
         self.layer_composition = tree.filter(crate::LayerComposition::is_effective);
+        self.schema = self.effective_schema();
+        self
+    }
+
+    /// V3-25：整体替换生成段；`None` 或空段归一为缺段，schema 随之回落。
+    /// 停用的补片或扩图保留数据与引用，不在此丢弃。
+    #[must_use]
+    pub fn with_generative(mut self, segment: Option<crate::GenerativeSegment>) -> Self {
+        self.generative = segment.filter(|segment| !segment.is_empty());
         self.schema = self.effective_schema();
         self
     }
@@ -1318,8 +1340,15 @@ impl EditDocument {
     /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        // V3-22：含非空图层合成树派生到 v26，为当前最高版本。
+        // V3-25：含有效生成段派生到 v27，为当前最高版本。
         if self
+            .generative
+            .as_ref()
+            .is_some_and(crate::GenerativeSegment::is_effective)
+        {
+            GENERATIVE_DOCUMENT_SCHEMA_VERSION
+        // V3-22：含非空图层合成树派生到 v26。
+        } else if self
             .layer_composition
             .as_ref()
             .is_some_and(crate::LayerComposition::is_effective)
@@ -1465,6 +1494,10 @@ impl EditDocument {
             {
                 return Err(DocumentError::CompositionConflict);
             }
+        }
+        // V3-25：生成段严格校验（版本、ID、字段、几何与扩图上限）；对象内容由服务核对。
+        if let Some(segment) = self.generative.as_ref() {
+            segment.validate().map_err(DocumentError::Generative)?;
         }
         // C21：镜头虚化段先严格校验（版本/字段），再谈旁路；未知版本即使全关也拒绝。
         if let Some(slot) = self.lens_blur.as_ref() {
@@ -1727,6 +1760,15 @@ impl EditDocument {
             self.layer_composition = None;
             self.schema = self.effective_schema();
         }
+        // V3-25：空生成段归一为缺段并回落 schema；停用项保留数据与引用。
+        if self
+            .generative
+            .as_ref()
+            .is_some_and(crate::GenerativeSegment::is_empty)
+        {
+            self.generative = None;
+            self.schema = self.effective_schema();
+        }
         if self
             .global
             .iter()
@@ -1775,6 +1817,8 @@ impl EditDocument {
             && normalized.photo_blur.is_none()
             // V3-22：非空的图层合成树是一次实际编辑。
             && normalized.layer_composition.is_none()
+            // V3-25：非空的生成段是一次实际编辑。
+            && normalized.generative.is_none()
     }
 
     /// 新段与旧圆点数组是否同时含数据：两份列表不得同时非空（设计 §2）。
@@ -1893,6 +1937,10 @@ impl EditDocument {
         }
         // V3-21：景深与动态模糊段内容身份含停用保留值、焦点、修正、范围与保护。
         if let Some(segment) = self.photo_blur.as_ref() {
+            parts.extend(segment.canonical());
+        }
+        // V3-25：生成段内容身份含停用保留项、开关、采用顺序与放置依据。
+        if let Some(segment) = self.generative.as_ref() {
             parts.extend(segment.canonical());
         }
         parts
@@ -2093,6 +2141,7 @@ impl C06Document {
             creative_style: None,
             photo_blur: None,
             layer_composition: None,
+            generative: None,
         }
     }
 }
@@ -2184,6 +2233,7 @@ impl PreviousDocument {
             creative_style: None,
             photo_blur: None,
             layer_composition: None,
+            generative: None,
         }
     }
 }

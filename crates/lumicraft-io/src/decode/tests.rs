@@ -678,6 +678,7 @@ fn v304_raw_develop_segment_flows_from_snapshot_to_backend_spec() {
         creative_style: None,
         photo_blur: None,
         layer_composition: None,
+        generative: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,
@@ -748,6 +749,7 @@ fn v3_07_snapshot_with_document_carries_frame_extras() {
         creative_style: None,
         photo_blur: None,
         layer_composition: None,
+        generative: None,
         frame_extras: Some(extras.clone()),
         light_color: None,
         ..Default::default()
@@ -791,6 +793,7 @@ fn v3_08_snapshot_with_document_carries_light_color() {
         creative_style: None,
         photo_blur: None,
         layer_composition: None,
+        generative: None,
         light_color: Some(segment.clone()),
         ..Default::default()
     };

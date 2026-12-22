@@ -126,7 +126,10 @@ pub use layout::{
 
 mod generative;
 pub(crate) use generative::GENERATIVE_SCHEMA_SQL;
-pub use generative::GenerativeConfigRecord;
+pub use generative::{
+    GENERATIVE_CHUNK_SIZE, GENERATIVE_PIXEL_FORMAT, GenerativeConfigRecord, GenerativeObjectMeta,
+    StoredGenerativeObject,
+};
 pub(crate) use variants::new_id;
 
 /// 一次保存的绑定：打开时验证过的规范路径 + 内容摘要。
@@ -1650,6 +1653,7 @@ pub(crate) fn interpret_record_variant(
             | lumicraft_core::CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::PHOTO_BLUR_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION
+            | lumicraft_core::GENERATIVE_DOCUMENT_SCHEMA_VERSION
     ) {
         return reject(IncompatibleReason::DocumentSchema);
     }

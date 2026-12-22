@@ -241,6 +241,7 @@ fn confirmed_depth_resolves_to_lens_plan_step() {
         creative_style: None,
         photo_blur: None,
         layer_composition: None,
+        generative: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,

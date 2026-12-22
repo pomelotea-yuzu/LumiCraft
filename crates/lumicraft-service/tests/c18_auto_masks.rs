@@ -300,6 +300,7 @@ fn auto_region_signature_tracks_inversion_and_stroke_polarity() {
         creative_style: None,
         photo_blur: None,
         layer_composition: None,
+        generative: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,

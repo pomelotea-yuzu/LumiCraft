@@ -889,6 +889,7 @@ fn br03_01_rotated_fit_matches_independent_weighting_then_original_sampling() {
         auto_masks: Vec::new(),
         composition: None,
         layer_tree: None,
+        generative: None,
         film: None,
         effect_ops: None,
         lens: None,

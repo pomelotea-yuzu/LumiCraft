@@ -104,6 +104,9 @@ pub enum EditPatch {
     /// V3-22：一个方案的图层合成树整体替换；`None` 表示移除。合法性由
     /// `EditDocument::validate` 统一把关（节点 ID/关系/变换/引用），与旧栈互斥。
     LayerComposition(Option<lumicraft_core::LayerComposition>),
+    /// V3-25：一个方案的生成段整体替换；`None` 表示移除。合法性由
+    /// `EditDocument::validate` 统一把关（版本、ID、几何、扩图上限）。
+    Generative(Option<lumicraft_core::GenerativeSegment>),
     /// C20：按分量合并胶片段；未选分量保留目标原值。
     /// 选中分量的段版本与强度在归一前严格校验。
     Film(lumicraft_core::FilmPatchParts),
@@ -1470,6 +1473,9 @@ fn apply_patch(
         }
         EditPatch::LayerComposition(tree) => {
             next = next.with_layer_composition(tree.clone());
+        }
+        EditPatch::Generative(segment) => {
+            next = next.with_generative(segment.clone());
         }
         EditPatch::Film(parts) => {
             // 构造完整段后先严格校验再归一；坏项即使全关也不落地。

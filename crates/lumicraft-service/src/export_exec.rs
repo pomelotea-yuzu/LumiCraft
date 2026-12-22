@@ -533,6 +533,7 @@ impl EditorService {
         );
         // V3-22：用票内冻结的图层树绑定装配执行配方；续跑按行内树，不回查当前编辑。
         let plan = plan.with_layer_tree(task.layer_tree.clone());
+        let plan = self.with_generative_binding(plan, &task.spec.snapshot)?;
         if plan.plan_id != task.plan_id {
             return Err(ServiceError::Stale("plan"));
         }
@@ -803,6 +804,7 @@ impl EditorService {
         let plan = plan
             .with_photo_blur_depth(frozen.photo_blur_depth.as_ref().map(|a| a.ops.clone()))
             .with_layer_tree(frozen.layer_tree.clone());
+        let plan = self.with_generative_binding(plan, &frozen.snapshot)?;
         if plan.plan_id != frozen.plan_id {
             return Err(ServiceError::Stale("plan"));
         }

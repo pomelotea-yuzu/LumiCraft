@@ -19,7 +19,10 @@ use crate::generative::{
     validate_result_url,
 };
 use crate::generative_package::{DraftRuntime, LocalMaskData, PackageInput, prepare_send_package};
-use lumicraft_core::{Extent, RenderTarget};
+use lumicraft_core::{
+    Extent, GenerativeBinding, GenerativePatchData, GenerativeSegment, ImagingSnapshot, RenderPlan,
+    RenderTarget,
+};
 use lumicraft_io::Srgb8;
 
 const PRICING: GenerativePricing = GenerativePricing {
@@ -167,6 +170,16 @@ fn status_view(draft: &DraftRuntime) -> DraftStatusView {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerativeAdoptView {
+    pub patch_id: String,
+    pub object_id: String,
+    pub content_id: String,
+    pub revision: u64,
+    pub description: String,
+}
+
 struct StateToken {
     activation: u64,
     variant_id: String,
@@ -175,6 +188,88 @@ struct StateToken {
 }
 
 impl EditorService {
+    /// 解析快照中的生成段并读取已核对的补片对象；缺件、损坏或内容不符 fail closed。
+    ///
+    /// # Errors
+    ///
+    /// 存档未接入、对象缺失／损坏、内容摘要或形状不符或段非法。
+    pub(crate) fn resolve_generative_binding(
+        &self,
+        snapshot: &ImagingSnapshot,
+    ) -> Result<Option<GenerativeBinding>, ServiceError> {
+        let Some(segment) = snapshot.generative.as_ref() else {
+            return Ok(None);
+        };
+        segment.validate().map_err(|_| error("segment_invalid"))?;
+        if segment.is_empty() {
+            return Ok(None);
+        }
+        let archive = self.archive_handle().ok_or(ServiceError::NoSession)?;
+        let mut patches = Vec::with_capacity(segment.patches.len());
+        for patch in &segment.patches {
+            if !patch.enabled {
+                patches.push(None);
+                continue;
+            }
+            let stored = archive
+                .load_generative_object(&patch.object_id)
+                .map_err(|_| error("object_corrupt"))?
+                .ok_or_else(|| error("object_missing"))?;
+            if stored.meta.kind != "patch"
+                || stored.meta.width != patch.rect.width
+                || stored.meta.height != patch.rect.height
+                || stored.meta.content_id != patch.content_id
+            {
+                return Err(error("object_mismatch"));
+            }
+            patches.push(Some(GenerativePatchData {
+                width: stored.meta.width,
+                height: stored.meta.height,
+                samples: stored.samples.into(),
+            }));
+        }
+        Ok(Some(GenerativeBinding {
+            segment: segment.clone(),
+            patches,
+        }))
+    }
+
+    /// 把已核对的生成补片数据装配进编译计划；不改计划身份与目标。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`Self::resolve_generative_binding`]。
+    pub(crate) fn with_generative_binding(
+        &self,
+        plan: RenderPlan,
+        snapshot: &ImagingSnapshot,
+    ) -> Result<RenderPlan, ServiceError> {
+        let binding = self.resolve_generative_binding(snapshot)?;
+        Ok(plan.with_generative(binding))
+    }
+
+    /// 整体替换当前方案的生成段（草稿链内，确认提交时成长一步历史）。
+    /// 停用项与数据保留由段自身携带；采用路径在后续任务接入。
+    ///
+    /// # Errors
+    ///
+    /// 段不合法、无会话或账本拒绝。
+    pub fn set_generative_segment(
+        &self,
+        segment: Option<GenerativeSegment>,
+    ) -> Result<(), ServiceError> {
+        if let Some(segment) = segment.as_ref() {
+            segment
+                .validate()
+                .map_err(|_| ServiceError::Document(lumicraft_core::DocumentError::Malformed))?;
+        }
+        let mut state = crate::lock(&self.state)?;
+        let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+        let draft = ledger.apply_implicit(&[crate::gesture::EditPatch::Generative(segment)])?;
+        state.draft = draft.global.clone();
+        Ok(())
+    }
+
     /// 安装凭据存储（桌面层接系统钥匙串）。安装本身不读取或验证凭据。
     pub fn set_generative_credential_store(&self, store: Arc<dyn CredentialStore>) {
         if let Ok(mut runtime) = crate::lock(&self.generative) {
@@ -441,6 +536,7 @@ impl EditorService {
         };
         let expand = input.expand.unwrap_or_default();
         let inner_seam = input.inner_seam.unwrap_or(0);
+        let basis = placement_basis(&session, &document, work_size)?;
         let package = prepare_send_package(PackageInput {
             operation: input.operation,
             description: &input.description,
@@ -473,6 +569,7 @@ impl EditorService {
             confirmed: false,
             subject_node_id: input.subject_node_id,
             mask_object_id: input.mask_object_id,
+            basis,
             submission: SubmissionPhase::Prepared,
             attempt_seq: 0,
             cancel: None,
@@ -951,6 +1048,145 @@ impl EditorService {
         Ok(draft_view(draft))
     }
 
+    /// 把当前候选补片写入档库不可变对象并采用为版本内一个新的生成补片（一步历史）。
+    ///
+    /// # Errors
+    ///
+    /// 草稿过期、无候选、候选对齐失败、对象写入失败或保存被拒。
+    #[allow(clippy::too_many_lines)]
+    pub fn generative_adopt_patch(
+        &self,
+        draft_id: u64,
+    ) -> Result<GenerativeAdoptView, ServiceError> {
+        self.settle_generative_outcomes();
+        let token = self.generative_state_token()?;
+        let (package, candidate, basis, request_id, operation, description) = {
+            let runtime = crate::lock(&self.generative)?;
+            if !draft_matches(
+                runtime.draft.as_ref(),
+                draft_id,
+                &token,
+                runtime.confirm_epoch,
+            ) {
+                drop(runtime);
+                let mut runtime = crate::lock(&self.generative)?;
+                if runtime
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.id == draft_id)
+                {
+                    runtime.draft = None;
+                }
+                return Err(ServiceError::Stale("generative_draft"));
+            }
+            let Some(draft) = runtime.draft.as_ref() else {
+                return Err(ServiceError::Stale("generative_draft"));
+            };
+            if !matches!(
+                draft.operation,
+                GenerativeOperation::Erase | GenerativeOperation::Replace
+            ) {
+                return Err(error("adopt_patch_scope"));
+            }
+            if !matches!(draft.submission, SubmissionPhase::Candidate { .. }) {
+                return Err(error("no_candidate"));
+            }
+            let Some(candidate) = draft.candidate_bytes.clone() else {
+                return Err(error("no_candidate"));
+            };
+            (
+                draft.package.clone(),
+                candidate,
+                draft.basis.clone(),
+                draft.request_id.clone(),
+                draft.operation,
+                draft.description.clone(),
+            )
+        };
+        let aligned = crate::generative_candidate::align_patch_candidate(&package, &candidate)
+            .map_err(error)?;
+        let archive = self.archive_handle().ok_or(ServiceError::NoSession)?;
+        let meta = archive
+            .put_generative_object(
+                "patch",
+                aligned.width,
+                aligned.height,
+                &aligned.samples,
+                package.summary.provider,
+                package.summary.model,
+                &request_id,
+                "openai_c2pa_synthid",
+            )
+            .map_err(ServiceError::Archive)?;
+        let current = self.generative_state_token()?;
+        let mut runtime = crate::lock(&self.generative)?;
+        let epoch = runtime.confirm_epoch;
+        let valid = !current.has_draft
+            && runtime.draft.as_ref().is_some_and(|draft| {
+                draft.id == draft_id
+                    && draft.activation == current.activation
+                    && draft.variant_id == current.variant_id
+                    && draft.baseline_revision == current.revision
+                    && draft.epoch == epoch
+            });
+        if !valid {
+            if runtime
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.id == draft_id)
+            {
+                runtime.draft = None;
+            }
+            return Err(ServiceError::Stale("generative_draft"));
+        }
+        drop(runtime);
+        let mut segment = self
+            .document()
+            .and_then(|document| document.generative)
+            .unwrap_or_default();
+        let mut index = segment.patches.len() + 1;
+        while segment
+            .patches
+            .iter()
+            .any(|patch| patch.id == format!("g{index}"))
+        {
+            index += 1;
+        }
+        let patch_id = format!("g{index}");
+        let kind = match operation {
+            GenerativeOperation::Erase => lumicraft_core::GenerativePatchKind::Erase,
+            _ => lumicraft_core::GenerativePatchKind::Replace,
+        };
+        segment.patches.push(lumicraft_core::GenerativePatch {
+            id: patch_id.clone(),
+            kind,
+            enabled: true,
+            object_id: meta.object_id.clone(),
+            content_id: meta.content_id.clone(),
+            interpretation: lumicraft_core::GENERATIVE_OBJECT_INTERPRETATION,
+            rect: aligned.rect,
+            blend_radius: package.blend_radius,
+            edge_feather: 0,
+            basis,
+            origin: lumicraft_core::GenerativeOrigin {
+                provider: package.summary.provider.to_string(),
+                model: package.summary.model.to_string(),
+                request_id,
+            },
+        });
+        segment.validate().map_err(|_| error("segment_invalid"))?;
+        self.set_generative_segment(Some(segment))?;
+        let snapshot = self.commit()?;
+        crate::lock(&self.generative)?.draft = None;
+        Ok(GenerativeAdoptView {
+            patch_id,
+            object_id: meta.object_id,
+            content_id: meta.content_id,
+            revision: snapshot.revision,
+            description,
+        })
+    }
+
     /// 把后台完成回执按当前照片、版本、修订与阶段落定；不匹配者丢弃。
     fn settle_generative_outcomes(&self) {
         let Ok(token) = self.generative_state_token() else {
@@ -998,6 +1234,35 @@ impl EditorService {
             has_draft: ledger.has_draft(),
         })
     }
+}
+
+/// 冻结采用时的放置依据：原片身份、O 尺寸、源到 O 映射与影响位置的图层结构摘要。
+fn placement_basis(
+    session: &crate::Session,
+    document: &lumicraft_core::EditDocument,
+    o_size: (u32, u32),
+) -> Result<lumicraft_core::PlacementBasis, ServiceError> {
+    let source_hex = session.source.identity.as_hex();
+    let mapping_key = lumicraft_core::digest(&[
+        "framing".to_string(),
+        serde_json::to_string(&document.framing)
+            .map_err(|_| ServiceError::Fault("generative.basis"))?,
+        "crop".to_string(),
+        serde_json::to_string(&document.crop).unwrap_or_default(),
+        "frame_extras".to_string(),
+        serde_json::to_string(&document.frame_extras).unwrap_or_default(),
+    ]);
+    let layer_key = lumicraft_core::digest(&[
+        "layers".to_string(),
+        serde_json::to_string(&document.layer_composition).unwrap_or_default(),
+    ]);
+    Ok(lumicraft_core::PlacementBasis {
+        source_hex,
+        o_width: o_size.0,
+        o_height: o_size.1,
+        mapping_key,
+        layer_key,
+    })
 }
 
 fn draft_matches(

@@ -151,6 +151,7 @@ fn legacy_dots_are_folded_into_segment_in_order_on_first_new_edit() {
         creative_style: None,
         photo_blur: None,
         layer_composition: None,
+        generative: None,
         repair_spots: vec![spot_a, spot_b],
         ..EditDocument::baseline()
     };

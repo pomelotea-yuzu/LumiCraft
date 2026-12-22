@@ -328,6 +328,7 @@ mod tests {
             creative_style: None,
             photo_blur: None,
             layer_composition: Some(tree.clone()),
+            generative: None,
             source: SourceIdentity::new("a".repeat(64)),
             source_kind: SourceKind::Ordinary,
             params: lumicraft_core::ParamSet::new(),

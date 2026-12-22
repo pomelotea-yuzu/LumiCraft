@@ -199,6 +199,7 @@ pub fn render_reference_thumbnail(
         creative_style: outcome.document.creative_style.clone(),
         photo_blur: None,
         layer_composition: None,
+        generative: None,
         source: SourceIdentity::new("ui02-reference"),
         source_kind: SourceKind::Ordinary,
         params: outcome.document.global,

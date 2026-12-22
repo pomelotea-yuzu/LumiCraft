@@ -240,6 +240,15 @@ pub fn prod_generative_request_cancel(
     draft_json(&state, state.service.generative_request_cancel(draft_id))
 }
 
+/// 采用当前候选补片：写入档库不可变对象并提交一步历史。
+#[tauri::command]
+pub fn prod_generative_adopt_patch(
+    state: State<'_, ProdState>,
+    draft_id: u64,
+) -> Result<serde_json::Value, String> {
+    draft_json(&state, state.service.generative_adopt_patch(draft_id))
+}
+
 /// 查询同一请求的结果，不重新提交生成。
 #[tauri::command]
 pub fn prod_generative_request_query(

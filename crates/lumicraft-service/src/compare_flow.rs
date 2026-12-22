@@ -869,6 +869,7 @@ impl EditorService {
                 &ranges,
             )?
         };
+        let plan = self.with_generative_binding(plan, &view.snapshot)?;
         let trace = self.lens_trace(
             TraceContext::source(session.source.log_label())
                 .with_seq(intent)

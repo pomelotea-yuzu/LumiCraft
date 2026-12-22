@@ -48,6 +48,7 @@ fn snapshot(kind: SourceKind, pairs: &[(&str, f32)]) -> ImagingSnapshot {
         creative_style: None,
         photo_blur: None,
         layer_composition: None,
+        generative: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,
@@ -1338,6 +1339,7 @@ fn v3_07_frame_extras_version_labels_and_schema() {
         creative_style: None,
         photo_blur: None,
         layer_composition: None,
+        generative: None,
         versions: ImageVersions {
             engine: crate::ENGINE_VERSION.to_string(),
             ..snap.versions.clone()
@@ -1348,6 +1350,7 @@ fn v3_07_frame_extras_version_labels_and_schema() {
         creative_style: None,
         photo_blur: None,
         layer_composition: None,
+        generative: None,
         versions: ImageVersions {
             engine: FRAME_EXTRAS_ENGINE_VERSION.to_string(),
             ..snap.versions.clone()
@@ -1364,6 +1367,7 @@ fn v3_07_neutral_frame_extras_normalizes_away() {
         creative_style: None,
         photo_blur: None,
         layer_composition: None,
+        generative: None,
         frame_extras: Some(FrameExtras::default()),
         light_color: None,
         ..Default::default()

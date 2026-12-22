@@ -652,6 +652,14 @@ impl ImageRecipe {
                     tree,
                     inputs: crate::TreeInputs::default(),
                 }),
+            // V3-25：生成段本体从快照进配方与身份；补片像素数据由服务在窄入口注入。
+            generative: snapshot
+                .generative
+                .clone()
+                .map(|segment| crate::GenerativeBinding {
+                    patches: vec![None; segment.patches.len()],
+                    segment,
+                }),
             film: film_ops,
             color_ops,
             effect_ops,
@@ -922,6 +930,12 @@ impl ImageRecipe {
     #[must_use]
     pub fn layer_tree(&self) -> Option<&crate::LayerTreeBinding> {
         self.layer_tree.as_ref()
+    }
+
+    /// V3-25：随确切方案派生的生成段绑定；段本体进身份，补片像素由服务注入后可读。
+    #[must_use]
+    pub fn generative(&self) -> Option<&crate::GenerativeBinding> {
+        self.generative.as_ref()
     }
 
     /// C20：从胶片段派生的可执行算子；无有效分量时为 `None`。

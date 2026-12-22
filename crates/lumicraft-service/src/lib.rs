@@ -69,6 +69,7 @@ mod frame_flow;
 /// C32 · 帧传输一次性登记与 ACK/到期原子仲裁。
 pub mod frame_ledger;
 pub mod generative;
+mod generative_candidate;
 mod generative_flow;
 mod generative_net;
 mod generative_openai;
@@ -2261,6 +2262,7 @@ impl EditorService {
                 .map(|attachment| attachment.ops.clone()),
         );
         let plan = plan.with_layer_tree(tree_binding);
+        let plan = self.with_generative_binding(plan, snapshot)?;
         if !expected_plan.is_empty() && plan.plan_id != expected_plan {
             return Err(ServiceError::Stale("plan"));
         }
@@ -4495,6 +4497,10 @@ const REOPEN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const LEAVE_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 观察配方对应的文档投影。只读，不写回账本。
+#[allow(
+    clippy::too_many_lines,
+    reason = "逐观察模式旁路对应段，集中列出避免遗漏"
+)]
 fn observed_document(candidate: &EditDocument, observation: &Observation) -> EditDocument {
     match observation {
         Observation::After => candidate.clone(),
@@ -4524,6 +4530,7 @@ fn observed_document(candidate: &EditDocument, observation: &Observation) -> Edi
             creative_style: None,
             photo_blur: None,
             layer_composition: None,
+            generative: None,
             // V3-07：裁剪工具视图要看叠加变换后的画面与框外内容，保留扩展段、只去裁框。
             crop: None,
             ..candidate.clone()
@@ -4532,6 +4539,7 @@ fn observed_document(candidate: &EditDocument, observation: &Observation) -> Edi
             creative_style: None,
             photo_blur: None,
             layer_composition: None,
+            generative: None,
             // FIX08/R03：修边工具帧保留全局/局部/调色与裁剪几何，但不叠合成层变换；
             // 画面回到未变换的 O 网格，笔迹据此落在正确 S 坐标。只读投影，不写回账本。
             // V3-07：构图扩展段属于照片几何本身，保留以便笔迹落点对准变换后的内容。

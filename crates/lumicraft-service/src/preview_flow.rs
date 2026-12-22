@@ -388,6 +388,7 @@ impl EditorService {
                 &range_bindings,
             )?
         };
+        let plan = self.with_generative_binding(plan, &snapshot)?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
         let decision = gate.request_with_lut(
@@ -666,6 +667,7 @@ impl EditorService {
                 &range_bindings,
             )?
         };
+        let plan = self.with_generative_binding(plan, &snapshot)?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
         let decision = gate.request_with_lut(

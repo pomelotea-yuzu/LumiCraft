@@ -133,12 +133,14 @@ impl ImageVersions {
                 | crate::CREATIVE_STYLE_ENGINE_VERSION
                 | crate::PHOTO_BLUR_ENGINE_VERSION
                 | crate::LAYER_COMPOSITION_ENGINE_VERSION
+                | crate::GENERATIVE_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && (!self.source_interpretation.contains(":hdr-")
                 || self.engine == crate::HDR_ENGINE_VERSION
                 || self.engine == crate::CREATIVE_STYLE_ENGINE_VERSION
                 || self.engine == crate::PHOTO_BLUR_ENGINE_VERSION
-                || self.engine == crate::LAYER_COMPOSITION_ENGINE_VERSION)
+                || self.engine == crate::LAYER_COMPOSITION_ENGINE_VERSION
+                || self.engine == crate::GENERATIVE_ENGINE_VERSION)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
     }
@@ -228,6 +230,9 @@ impl ImageVersions {
             crate::LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::LAYER_COMPOSITION_ENGINE_VERSION
             }
+            crate::GENERATIVE_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::GENERATIVE_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -240,6 +245,12 @@ impl ImageVersions {
         let mut versions = self.clone();
         versions.engine =
             if document
+                .generative
+                .as_ref()
+                .is_some_and(crate::GenerativeSegment::is_effective)
+            {
+                crate::GENERATIVE_ENGINE_VERSION.to_string()
+            } else if document
                 .layer_composition
                 .as_ref()
                 .is_some_and(crate::LayerComposition::is_effective)
@@ -393,6 +404,8 @@ pub struct ImagingSnapshot {
     /// V3-22：图层合成树。生效树进成像身份与块键，不进显影键；
     /// 素材与覆盖对象本体由服务按引用绑定，算子身份在下游追加。
     pub layer_composition: Option<crate::LayerComposition>,
+    /// V3-25：生成式处理段（补片与画幅扩展）。生效项进成像身份；像素对象由服务注入。
+    pub generative: Option<crate::GenerativeSegment>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -1075,6 +1088,7 @@ impl ImagingSnapshot {
                 | crate::CREATIVE_STYLE_ENGINE_VERSION
                 | crate::PHOTO_BLUR_ENGINE_VERSION
                 | crate::LAYER_COMPOSITION_ENGINE_VERSION
+                | crate::GENERATIVE_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -1107,6 +1121,7 @@ impl ImagingSnapshot {
 
     /// 身份的规范文本。抽出来是为了让测试能直接断言"顺序无关"，而不是只看摘要相等。
     #[must_use]
+    #[allow(clippy::too_many_lines, reason = "身份按固定顺序逐段编码")]
     pub fn canonical(&self) -> Vec<String> {
         let mut parts = vec![
             "source".to_string(),
@@ -1196,6 +1211,12 @@ impl ImagingSnapshot {
         {
             parts.extend(segment.imaging_canonical());
         }
+        // V3-25：生成段只把生效补片与扩图计入成像身份；停用项保留数据不击穿缓存。
+        if let Some(segment) = self.generative.as_ref()
+            && segment.is_effective()
+        {
+            parts.extend(segment.imaging_canonical());
+        }
         parts.push("curves".to_string());
         parts.push(canonical_curves(&self.curves));
         parts.push("color_mix".to_string());
@@ -1272,6 +1293,8 @@ impl ImagingSnapshot {
         snapshot.creative_style = None;
         // V3-21：景深与动态模糊是下游步骤，重估/显影分析时剔除。
         snapshot.photo_blur = None;
+        // V3-25：生成式是下游步骤，显影/分析剔除。
+        snapshot.generative = None;
         snapshot
     }
 
@@ -1834,6 +1857,8 @@ pub struct ImageRecipe {
     composition: Option<crate::CompositionBinding>,
     /// V3-22：从快照图层树派生的执行绑定；树本体进身份，逐像素场由服务注入。
     layer_tree: Option<crate::LayerTreeBinding>,
+    /// V3-25：从快照生成段派生的执行绑定；段本体进身份，补片像素由服务核对后注入。
+    pub(crate) generative: Option<crate::GenerativeBinding>,
     /// C20：从快照胶片段派生的可执行算子（含颗粒种子）；无有效分量时 `None`。
     pub(crate) film: Option<crate::FilmOps>,
     /// V3-20：从快照创意风格段派生的源图调色算子；无有效分项时 `None`。

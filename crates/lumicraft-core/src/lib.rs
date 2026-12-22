@@ -23,6 +23,7 @@ pub mod exposure;
 pub mod external;
 pub mod film;
 pub mod frame_extras;
+pub mod generative;
 pub mod geometry;
 pub mod grid;
 pub mod hdr;
@@ -198,6 +199,15 @@ pub use frame_extras::{
     FRAME_EXTRAS_ENGINE_VERSION, FRAME_EXTRAS_SEGMENT_VERSION, FrameExtras, FrameExtrasError,
     OFFSET_LIMIT_MILLI, PERSPECTIVE_LIMIT_MILLI, PERSPECTIVE_SUM_LIMIT_MILLI, ZOOM_MAX_MILLI,
     ZOOM_MIN_MILLI,
+};
+pub use generative::{
+    GENERATIVE_DOCUMENT_SCHEMA_VERSION, GENERATIVE_ENGINE_VERSION,
+    GENERATIVE_OBJECT_INTERPRETATION, GENERATIVE_OPERATOR_VERSION, GENERATIVE_SEGMENT_VERSION,
+    GenerativeBinding, GenerativeError, GenerativeExpansion, GenerativeOrigin, GenerativePatch,
+    GenerativePatchData, GenerativePatchKind, GenerativeRect, GenerativeSegment,
+    MAX_GENERATIVE_BLEND, MAX_GENERATIVE_EXTEND, MAX_GENERATIVE_FEATHER, MAX_GENERATIVE_ID_CHARS,
+    MAX_GENERATIVE_INNER_SEAM, MAX_GENERATIVE_LABEL_CHARS, MAX_GENERATIVE_OBJECT_PIXELS,
+    MAX_GENERATIVE_PATCHES, PlacementBasis, apply_patches, patch_content_id, segment_with_patch,
 };
 pub use geometry::{
     AspectRatio, Extent, FrameGeometry, Point, fit_crop, level_angle, reframe_crop,
