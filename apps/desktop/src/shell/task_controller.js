@@ -2,7 +2,7 @@
 // 只持有当前批、代次与轮询；照片、编辑与保存状态仍由页面拥有。
 import { acceptsResult, projectBatch, projectSync } from "./task_panel.js";
 
-export function createTaskController({ document: doc, invoke, status, fail, onSyncUndo }) {
+export function createTaskController({ document: doc, invoke, status, fail, onSyncUndo, onPanelOpen }) {
   const panel = doc.getElementById("task-panel");
   const rowsEl = doc.getElementById("task-rows");
   const stopBtn = doc.getElementById("task-stop");
@@ -244,6 +244,7 @@ export function createTaskController({ document: doc, invoke, status, fail, onSy
     if (open) {
       void loadUnfinished().catch(reportError);
       if (recentUndoBtn) void refreshRecentSyncUndo().catch(reportError);
+      onPanelOpen?.();
     }
   }
   openBtn.addEventListener("click", () => setOpen(panel.hidden));
@@ -338,6 +339,10 @@ export function createTaskController({ document: doc, invoke, status, fail, onSy
     noticeBatchFailure,
     reportError,
     setSyncRetry(handler) { openSyncRetry = handler; },
+    openPanel() {
+      if (panel.hidden) setOpen(true);
+      else onPanelOpen?.();
+    },
     nameOf(photoId, variantId) {
       return [names.get(photoId) ?? photoId, versionNames.get(variantId)].filter(Boolean).join(" · ");
     },

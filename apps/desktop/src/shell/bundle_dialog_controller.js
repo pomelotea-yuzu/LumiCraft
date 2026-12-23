@@ -1,7 +1,12 @@
 // V3-26 · 完整备份对话框接线：把纯控制器接到 DOM 与原生面板。
-import { createBundleController } from "./bundle_controller.js";
+import {
+  createBundleController,
+  formatRestoreCurrentState,
+  formatRestoreDependencies,
+  formatRestoreImpact,
+} from "./bundle_controller.js";
 
-export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLayer, status }) {
+export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLayer, status, openTaskMigration }) {
   const els = {
     create: document.getElementById("bundle-create"),
     restore: document.getElementById("bundle-restore"),
@@ -12,7 +17,10 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     note: document.getElementById("bundle-note"),
     confirm: document.getElementById("bundle-confirm-dialog"),
     confirmMeta: document.getElementById("bundle-confirm-meta"),
+    confirmState: document.getElementById("bundle-confirm-state"),
     confirmImpact: document.getElementById("bundle-confirm-impact"),
+    confirmDiff: document.getElementById("bundle-confirm-diff"),
+    confirmDependencies: document.getElementById("bundle-confirm-dependencies"),
     confirmChecks: document.getElementById("bundle-confirm-checks"),
     confirmNote: document.getElementById("bundle-confirm-note"),
     confirmCancel: document.getElementById("bundle-confirm-cancel"),
@@ -123,8 +131,20 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
       return;
     }
     const date = new Date(r.summary.createdAt * 1000);
-    els.confirmMeta.textContent = `备份时间：${Number.isNaN(date.getTime()) ? "未知" : date.toLocaleString()} · 方案 ${r.summary.variantCount} · 项目 ${r.summary.projectCount} · 来源 ${r.summary.sourceCount}`;
+    const unknown = "未知（摘要未提供）";
+    const countText = (value) => (Number.isFinite(value) ? String(value) : unknown);
+    els.confirmMeta.textContent = `备份时间：${Number.isNaN(date.getTime()) ? "未知" : date.toLocaleString()} · 来源 ${countText(r.summary.sourceCount)}（含无编辑来源） · 编辑版本 ${countText(r.summary.variantCount)} · 项目 ${countText(r.summary.projectCount)} · 档库版本 ${countText(r.summary.dbVersion)}`;
+    if (els.confirmState) {
+      els.confirmState.textContent = `替换影响：${formatRestoreCurrentState(r.summary.currentState)}`;
+    }
     els.confirmImpact.textContent = r.summary.notice;
+    if (els.confirmDiff) {
+      els.confirmDiff.textContent = formatRestoreImpact(r.summary.impact);
+    }
+    const deps = formatRestoreDependencies(r.summary.dependencies);
+    if (els.confirmDependencies) {
+      els.confirmDependencies.textContent = [deps.summary, ...deps.lines].join("\n");
+    }
     const attention = r.summary.checks.filter((c) => c.kind === "missing" || c.kind === "damaged");
     els.confirmChecks.textContent = attention.length
       ? `需留意 ${attention.length} 项缺件或损坏，恢复后仍可按身份重连。`
@@ -230,6 +250,11 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     await renderMigration(status);
   }
   els.migrationCheck?.addEventListener("click", async () => {
+    if (openTaskMigration) {
+      if (els.migrationNote) els.migrationNote.textContent = "恢复后的队列已在「任务」面板中展示。";
+      openTaskMigration();
+      return;
+    }
     if (els.migrationNote) els.migrationNote.textContent = "";
     await loadMigration();
   });

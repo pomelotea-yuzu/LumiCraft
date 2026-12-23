@@ -108,6 +108,115 @@ pub fn prod_bundle_migration_status(
     }
 }
 
+/// V4-02：只读核对迁移批次的旧发布证据（匹配成片补记，不写旧目录）。
+#[tauri::command]
+pub fn prod_bundle_migration_reconcile(
+    state: State<'_, ProdState>,
+    queue_kind: String,
+    batch_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let state_value = state
+        .service
+        .bundle_migration_reconcile(&queue_kind, &batch_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(state_value).map_err(|_| "migration.serialize".to_string())
+}
+
+/// V4-02：核对迁移队列冻结输入（原片/修订/素材/字形），逐行阻断缺件并保留其余可续。
+#[tauri::command]
+pub fn prod_bundle_migration_verify_inputs(
+    state: State<'_, ProdState>,
+    queue_kind: String,
+    batch_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let state_value = state
+        .service
+        .bundle_migration_verify_inputs(&queue_kind, &batch_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(state_value).map_err(|_| "migration.serialize".to_string())
+}
+
+/// V4-02：为待核对且输入齐备的行生成「另存一份」计划（只读）。
+#[tauri::command]
+pub fn prod_bundle_migration_save_as_plan(
+    state: State<'_, ProdState>,
+    queue_kind: String,
+    batch_id: String,
+    row_id: String,
+    target_dir: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let plan = state
+        .service
+        .bundle_migration_save_as_plan(&queue_kind, &batch_id, &row_id, Path::new(&target_dir))
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(plan).map_err(|_| "migration.serialize".to_string())
+}
+
+/// V4-02：确认待核对行的「另存一份」计划并保留旧尝试事实。
+#[tauri::command]
+pub fn prod_bundle_migration_save_as_confirm(
+    state: State<'_, ProdState>,
+    queue_kind: String,
+    batch_id: String,
+    row_id: String,
+    target_dir: String,
+    plan_digest: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let outcome = state
+        .service
+        .bundle_migration_save_as_confirm(
+            &queue_kind,
+            &batch_id,
+            &row_id,
+            Path::new(&target_dir),
+            &plan_digest,
+        )
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(outcome).map_err(|_| "migration.serialize".to_string())
+}
+
+/// V4-02：只读生成迁移批次的新目标计划（逐行路径、文件名、跳过与阻断原因）。
+#[tauri::command]
+pub fn prod_bundle_migration_plan_target(
+    state: State<'_, ProdState>,
+    queue_kind: String,
+    batch_id: String,
+    target_dir: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let plan = state
+        .service
+        .bundle_migration_plan_target(&queue_kind, &batch_id, Path::new(&target_dir))
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(plan).map_err(|_| "migration.serialize".to_string())
+}
+
+/// V4-02：确认新目标计划：只接纳原计划摘要并同事务落盘授权与队列变更。
+#[tauri::command]
+pub fn prod_bundle_migration_confirm_target(
+    state: State<'_, ProdState>,
+    queue_kind: String,
+    batch_id: String,
+    target_dir: String,
+    plan_digest: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let outcome = state
+        .service
+        .bundle_migration_confirm_target(
+            &queue_kind,
+            &batch_id,
+            Path::new(&target_dir),
+            &plan_digest,
+        )
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(outcome).map_err(|_| "migration.serialize".to_string())
+}
+
 /// 确认迁移队列的新输出目标：补结算已核实发布的行，按新尝试身份续跑可续行。
 #[tauri::command]
 pub fn prod_bundle_migration_confirm(

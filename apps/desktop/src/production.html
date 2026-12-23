@@ -1589,6 +1589,14 @@
       <div id="task-aux" aria-label="辅助任务（检查与下载）"></div>
       <button id="task-recent-sync-undo" type="button" hidden>撤销最近同步</button>
       <div id="task-unfinished" hidden aria-label="未完成导出队列"></div>
+      <section id="task-migration" hidden aria-label="恢复后的出片队列">
+        <div class="task-migration-head">
+          <strong>恢复后的出片队列</strong>
+          <button id="task-migration-refresh" type="button">刷新</button>
+        </div>
+        <div id="task-migration-list" role="list"></div>
+        <p id="task-migration-note" class="dlg-note" role="status"></p>
+      </section>
       <div id="export-reconcile" hidden>
         <div id="export-reconcile-text" class="dlg-note"></div>
         <button id="export-reconcile-run" hidden>核对并补回执</button>
@@ -1858,6 +1866,12 @@
         <button id="backup-dialog-close">关闭</button>
       </div>
       <p class="dlg-note" id="backup-note"></p>
+      <div id="backup-boot" hidden>
+        <p class="dlg-note" id="backup-boot-status" role="alert"></p>
+        <div class="dlg-actions">
+          <button id="backup-boot-retry" type="button">重新检查</button>
+        </div>
+      </div>
       <hr />
       <p class="dlg-title">完整备份（跨盘／换机）</p>
       <p class="dlg-note">目录包可带走编辑档库、受管素材与可选原片，恢复到另一位置或另一台 Mac。</p>
@@ -1892,13 +1906,29 @@
     <div class="dlg-card">
       <p class="dlg-title">从完整备份恢复</p>
       <p class="dlg-note" id="bundle-confirm-meta"></p>
+      <p class="dlg-note" id="bundle-confirm-state"></p>
       <p class="dlg-note" id="bundle-confirm-impact"></p>
+      <p class="dlg-note" id="bundle-confirm-diff"></p>
+      <p class="dlg-note" id="bundle-confirm-dependencies"></p>
       <p class="dlg-note" id="bundle-confirm-checks"></p>
       <div class="dlg-actions">
         <button id="bundle-confirm-cancel">取消</button>
         <button id="bundle-confirm-apply">替换本机编辑档库并恢复</button>
       </div>
       <p class="dlg-note" id="bundle-confirm-note"></p>
+    </div>
+  </div>
+  <!-- V4-02 迁移目标预览与确认 -->
+  <div id="migration-target-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="确认迁移新目标" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title" id="migration-target-title">确认新目标</p>
+      <p class="dlg-note" id="migration-target-meta"></p>
+      <div id="migration-target-rows" role="list"></div>
+      <div class="dlg-actions">
+        <button id="migration-target-cancel" type="button">取消</button>
+        <button id="migration-target-apply" type="button">确认并继续</button>
+      </div>
+      <p class="dlg-note" id="migration-target-note" role="status"></p>
     </div>
   </div>
   <!-- C29 恢复候选摘要与一次性确认 -->

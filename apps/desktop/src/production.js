@@ -187,6 +187,7 @@ import {
   exitPrompt,
 } from "./shell/exit_controller.js";
 import { createTaskController } from "./shell/task_controller.js";
+import { bindMigrationPanel } from "./shell/migration_panel.js";
 import { createOverlayRenderer } from "./shared/overlay_renderer.js";
 import { createWorkspaceView } from "./culling/workspace_view.js";
 import { createPairView, resolveEditTarget } from "./culling/pairing_view.js";
@@ -830,8 +831,17 @@ async function refreshVariantIdentity() {
   }
 }
 
+const migrationPanel = bindMigrationPanel({
+  document,
+  invoke,
+  openTopLayer,
+  closeTopLayer,
+  status,
+  openReconnect: () => document.getElementById("blank-reconnect")?.click(),
+});
 const taskController = createTaskController({
   document, invoke, status, fail,
+  onPanelOpen: () => { void migrationPanel.refresh?.(); },
   onSyncUndo: async () => {
     if (!state.currentPhotoId) return;
     const info = await invoke("prod_workspace_activate", { photoId: state.currentPhotoId });
@@ -7722,7 +7732,7 @@ if (layerTreeEl.ungroup) {
 }
 
 bindBackupDialogs({ document, invoke, openTopLayer, closeTopLayer, status, adoptVariantReceipt });
-bindBundleDialogs({ document, invoke, openTopLayer, closeTopLayer, status });
+bindBundleDialogs({ document, invoke, openTopLayer, closeTopLayer, status, openTaskMigration: () => { taskController.openPanel?.(); } });
 
 resizeSurfaces();
 // V3-03/1.2：按启动窗口宽度应用收纳规则并落布局状态。
@@ -7802,8 +7812,12 @@ async function refreshBootGate() {
   const st = await invoke("prod_boot_status").catch(() => ({}));
   if (!bootGateEl || !bootGateText) return st;
   if (st?.blocked) {
+    const reason = st.reason ? `，原因：${st.reason}` : "";
+    const locations = Array.isArray(st.locations) && st.locations.length
+      ? `；涉及位置：${st.locations.join("、")}`
+      : "";
     bootGateEl.hidden = false;
-    bootGateText.textContent = `启动检查未通过（${bootGateStageText(st.stage)}：${st.code}）。旧档库与队列保持原样，本次未接库；可重试启动检查，或在「备份与恢复」中从已验证副本恢复。`;
+    bootGateText.textContent = `启动检查未通过（${bootGateStageText(st.stage)}：${st.code}${reason}）${locations}。旧档库与队列保持原样，本次未接库；可重试启动检查，或在「备份与恢复」中从已验证副本恢复。`;
   } else {
     bootGateEl.hidden = true;
     bootGateText.textContent = "";

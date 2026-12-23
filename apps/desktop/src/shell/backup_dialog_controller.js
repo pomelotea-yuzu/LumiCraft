@@ -1,5 +1,16 @@
 import { createBackupController, IMPACT_NOTICE } from "./backup_controller.js";
 
+/** V4-02：正式备份与恢复入口展示启动受阻阶段、原因与涉及位置。 */
+export function formatBackupBootStatus(st) {
+  if (!st?.blocked) return "";
+  const stageText = st.stage === "restore" ? "恢复裁决" : st.stage === "upgrade" ? "档库升级" : "数据目录";
+  const reason = st.reason ? `，原因：${st.reason}` : "";
+  const locations = Array.isArray(st.locations) && st.locations.length
+    ? `；涉及位置：${st.locations.join("、")}`
+    : "";
+  return `启动检查未通过（${stageText}：${st.code}${reason}）${locations}。旧档库与恢复记录保持原样，本次未接库；可重试，或从已验证完整备份恢复。`;
+}
+
 export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLayer, status, adoptVariantReceipt }) {
   // ---- C29 备份与恢复对话框接线 ---------------------------------------------------
   const backupEls = {
@@ -14,6 +25,9 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
     confirmNote: document.getElementById("backup-confirm-note"),
     confirmCancel: document.getElementById("backup-confirm-cancel"),
     confirmApply: document.getElementById("backup-confirm-apply"),
+    boot: document.getElementById("backup-boot"),
+    bootStatus: document.getElementById("backup-boot-status"),
+    bootRetry: document.getElementById("backup-boot-retry"),
   };
 
   async function restartAfterRestore() {
@@ -64,16 +78,25 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
     onRestartRequired: () => void restartAfterRestore(),
   });
 
+  async function refreshBackupBoot() {
+    if (!backupEls.boot || !backupEls.bootStatus) return null;
+    const st = await invoke("prod_boot_status").catch(() => null);
+    const text = formatBackupBootStatus(st);
+    backupEls.boot.hidden = !text;
+    backupEls.bootStatus.textContent = text;
+    return st;
+  }
+  backupEls.bootRetry?.addEventListener("click", async () => {
+    const result = await invoke("prod_boot_retry").catch((error) => ({ blocked: true, code: String(error) }));
+    await refreshBackupBoot();
+    status(result?.blocked ? `启动检查仍未通过：${result.code}` : "启动检查已通过，可以重新打开照片或继续操作");
+  });
   function backupMenuOpen() {
     backupEls.note.textContent = "";
     backupEls.menu.hidden = false;
     openTopLayer(backupEls.menu, backupEls.create, backupMenuClose);
-    // V3-27：启动门槛受阻时，在备份恢复入口同样显示原因（可从已验证副本恢复）。
-    void invoke("prod_boot_status").then((st) => {
-      if (st?.blocked) {
-        backupEls.note.textContent = `启动检查未通过（${st.code}）：旧档库保持原样。可先从已验证备份恢复。`;
-      }
-    }).catch(() => {});
+    // V4-02：启动门槛受阻时在备份恢复入口显示原因与涉及位置，并可重新检查。
+    void refreshBackupBoot();
   }
   function backupMenuClose() {
     backupEls.menu.hidden = true;

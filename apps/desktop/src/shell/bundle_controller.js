@@ -10,6 +10,72 @@
 export const BUNDLE_IMPACT_NOTICE =
   "整库替换全部本机已保存的编辑（含项目外编辑），不合并；备份之后的编辑和仅存在于本机的作品与素材会从恢复结果中移出；完成后应用退出，需重新打开。携带的原片放到你指定的 Finder 目录，未携带的依赖按身份重连。";
 
+/** V4-02：当前本机库状态说明（未知不当作零）。 */
+export function formatRestoreCurrentState(currentState) {
+  if (!currentState) return "本机档库状态未知";
+  if (currentState.kind === "absent") return "本机尚无档库：将首次恢复";
+  if (currentState.kind === "present") {
+    return `将替换本机档库（已保存位置：${currentState.position || "未知"}）`;
+  }
+  if (currentState.kind === "unreadable") {
+    return `本机档库无法读取或比较（${currentState.reason || "原因未知"}）`;
+  }
+  return `本机档库状态：${currentState.kind}`;
+}
+
+function entryLabel(entry) {
+  return entry?.variantName || entry?.variantId || entry?.contentSha256 || "未命名";
+}
+
+function tokenLabel(entry) {
+  return entry?.revisionToken ? String(entry.revisionToken).slice(0, 8) : "无令牌";
+}
+
+/** V4-02：整库恢复编辑差异与替换影响摘要（逐项可见）。 */
+export function formatRestoreImpact(impact) {
+  const value = impact || {};
+  const list = (name) => (Array.isArray(value[name]) ? value[name] : []);
+  const backupOnly = list("backupOnly");
+  const currentOnly = list("currentOnly");
+  const changed = list("changed");
+  const incomparable = list("incomparable");
+  const sameCount = Number.isFinite(value.sameCount) ? value.sameCount : 0;
+  const names = (entries) => entries.map(entryLabel).join("、");
+  const lines = [];
+  lines.push(`备份独有版本 ${backupOnly.length} 项${backupOnly.length ? `：${names(backupOnly)}` : ""}`);
+  lines.push(`仅本机独有版本（恢复后移出）${currentOnly.length} 项${currentOnly.length ? `：${names(currentOnly)}` : ""}`);
+  lines.push(`同内容已保存修订不同 ${changed.length} 项${changed.length
+    ? `：${changed.map((item) => `${entryLabel(item.backup)}（备份修订 ${item.backup?.revision ?? "?"}·${tokenLabel(item.backup)} / 本机修订 ${item.current?.revision ?? "?"}·${tokenLabel(item.current)}）`).join("、")}`
+    : ""}`);
+  lines.push(`两边已保存修订一致 ${sameCount} 项`);
+  if (incomparable.length) {
+    const sideLabel = (side) => (side === "backup" ? "备份侧" : "本机侧");
+    lines.push(`无法比较：${incomparable.map((range) => `${sideLabel(range.side)} ${range.count} 项（${range.reason}）`).join("；")}`);
+  }
+  return lines.join("\n");
+}
+
+/** V4-02：依赖核验汇总与缺件/损坏逐项明细（名称、来源提示、受影响项）。 */
+export function formatRestoreDependencies(dependencies) {
+  const list = Array.isArray(dependencies) ? dependencies : [];
+  const count = (status) => list.filter((dep) => dep.status === status).length;
+  const summary = `依赖核验：通过 ${count("verified")} 项 · 外部引用 ${count("external")} 项 · 缺件 ${count("missing")} 项 · 损坏 ${count("damaged")} 项`;
+  const statusText = { missing: "缺件", damaged: "损坏", external: "外部引用", verified: "通过" };
+  const lines = list
+    .filter((dep) => dep.status === "missing" || dep.status === "damaged")
+    .map((dep) => {
+      const parts = [
+        `${dep.name || dep.identity || "未命名依赖"}（${dep.kind || "依赖"}${dep.identity ? `：${dep.identity}` : ""}）`,
+        statusText[dep.status] || dep.status,
+      ];
+      if (dep.sourceHint) parts.push(`来源提示：${dep.sourceHint}`);
+      const affected = Array.isArray(dep.affected) ? dep.affected : [];
+      if (affected.length) parts.push(`受影响：${affected.join("、")}`);
+      return parts.join(" · ");
+    });
+  return { summary, lines };
+}
+
 /**
  * 创建控制器。
  * @param {object} deps
@@ -84,6 +150,9 @@ export function createBundleController(deps) {
         (c) => c.kind === "verified" && typeof c.detail?.path === "string" && c.detail.path.startsWith("payload/original-"),
       ),
       hasPreferences: Boolean(summary.hasPreferences),
+      currentState: summary.currentState ?? null,
+      impact: summary.impact ?? { backupOnly: [], currentOnly: [], changed: [], sameCount: 0, incomparable: [] },
+      dependencies: Array.isArray(summary.dependencies) ? summary.dependencies : [],
       notice: summary.impactNotice,
     };
     phase = "restore-summary";

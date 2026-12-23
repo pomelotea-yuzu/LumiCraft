@@ -219,9 +219,13 @@ export function bindProjectDialogs({ document, invoke, openTopLayer, closeTopLay
 
   async function reconnectPicked(source) {
     try {
-      const chosen = await invoke("plugin:dialog|open", {
-        options: { multiple: false, filters: photoDialogFilter() },
-      });
+      const hint = await invoke("prod_boot_hint").catch(() => ({}));
+      let chosen = hint?.v402ReconnectFile;
+      if (!chosen) {
+        chosen = await invoke("plugin:dialog|open", {
+          options: { multiple: false, filters: photoDialogFilter() },
+        });
+      }
       if (!chosen) return;
       const newPath = Array.isArray(chosen) ? chosen[0] : chosen;
       const oldPath = source.oldLocation && source.fileName
