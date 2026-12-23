@@ -95,12 +95,24 @@ impl Observation {
     }
 }
 
+/// V4-05：全局曝光等活跃手势候选的冻结身份：意图、已接纳补丁序号与草稿内容摘要。
+/// 同一活跃手势、同一取景内，即使输入已接纳后续补丁，早先冻结的候选仍可完成并显示；
+/// 确认、取消或切换后活跃手势结束/改变，服务在完成与中止点按账本严格作废。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GestureScope {
+    pub intent: u64,
+    pub patch_seq: u64,
+    pub content_key: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewIdentity {
     pub source_id: String,
     pub view_generation: u64,
     pub viewport: ViewportSignature,
     pub edit_generation: u64,
+    /// V4-05：仅全局曝光等活跃手势候选携带；其他工具保持按编辑代次严格校验。
+    pub gesture: Option<GestureScope>,
 }
 
 /// 一张预览票据。**入场即冻结**成像输入：执行时只用 `snapshot`，
@@ -374,7 +386,22 @@ impl PreviewGate {
     pub fn is_superseded(&self, task: &PreviewTask) -> bool {
         match self.context.as_ref() {
             None => true,
-            Some(current) => current != &task.identity,
+            Some(current) => {
+                if current == &task.identity {
+                    return false;
+                }
+                // V4-05：同一活跃手势、同一取景内，后续补丁不让先前已接纳的候选过期；
+                // 手势是否仍有效由服务按账本在停止点与完成点核对。
+                if let (Some(scope), Some(current_scope)) =
+                    (&task.identity.gesture, &current.gesture)
+                {
+                    return !(scope.intent == current_scope.intent
+                        && current.source_id == task.identity.source_id
+                        && current.view_generation == task.identity.view_generation
+                        && current.viewport == task.identity.viewport);
+                }
+                true
+            }
         }
     }
 
@@ -437,16 +464,24 @@ impl PreviewGate {
         match self.context.as_ref() {
             None => return Err(ServiceError::Stale("source")),
             Some(current) if current != &identity => {
-                let reason = if current.source_id != identity.source_id {
-                    "source"
-                } else if current.view_generation != identity.view_generation {
-                    "view"
-                } else if current.viewport != identity.viewport {
-                    "viewport"
-                } else {
-                    "edit"
-                };
-                return Err(ServiceError::Stale(reason));
+                // V4-05：手势候选允许同一激活/来源/取景下编辑代次前进（已接纳补丁序号不同），
+                // 账本核对在准备前后与完成点进行；其余请求仍按身份严格比对。
+                let compatible_gesture = identity.gesture.is_some()
+                    && current.source_id == identity.source_id
+                    && current.view_generation == identity.view_generation
+                    && current.viewport == identity.viewport;
+                if !compatible_gesture {
+                    let reason = if current.source_id != identity.source_id {
+                        "source"
+                    } else if current.view_generation != identity.view_generation {
+                        "view"
+                    } else if current.viewport != identity.viewport {
+                        "viewport"
+                    } else {
+                        "edit"
+                    };
+                    return Err(ServiceError::Stale(reason));
+                }
             }
             Some(_) => {}
         }
@@ -675,6 +710,15 @@ impl PreviewGate {
             Some(RejectReason::StaleView)
         } else if current.viewport != task.identity.viewport {
             Some(RejectReason::StaleViewport)
+        } else if let (Some(scope), Some(current_scope)) =
+            (&task.identity.gesture, &current.gesture)
+        {
+            // 同一活跃手势的候选在门禁层放行；账本核对在服务完成点进行。
+            if scope.intent == current_scope.intent {
+                None
+            } else {
+                Some(RejectReason::StaleEdit)
+            }
         } else if current.edit_generation != task.identity.edit_generation {
             Some(RejectReason::StaleEdit)
         } else {
@@ -744,6 +788,7 @@ mod tests {
             view_generation: view,
             viewport: viewport(width),
             edit_generation: edit,
+            gesture: None,
         }
     }
 

@@ -114,6 +114,8 @@ fn frame_roundtrip(service: &EditorService, task: &PreviewTask) -> (u32, u32, u6
         has_layer_transform: false,
         display_generation: 0,
         histogram: None,
+        gesture_intent: None,
+        gesture_patch_seq: None,
     };
     let bytes = frame::encode(&meta, &frame_data.pixels.rgba).expect("编码帧");
     let decoded = frame::decode(&bytes).expect("解码帧");

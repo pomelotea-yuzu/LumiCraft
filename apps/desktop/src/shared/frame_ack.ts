@@ -1,4 +1,4 @@
-// C31/T08 · 帧 IPC 租约的消费回执接缝（D3/R02）。
+// C31/T08 · 帧 IPC 租约的消费回执接缝（D3/R02）。V4-05 迁为严格 TS。
 //
 // 后端在把帧字节交给 Tauri 之前按请求身份登记了 IpcCopy 租约；命令返回不等于
 // 前端已消费。这里在**原始 invoke Promise 收全包时**立即发 ack，不等外层超时、
@@ -13,18 +13,31 @@
 
 // 尚未收包的帧请求身份。外层超时据此区分「迟到成功」与「真实封包从未到达」：
 // 迟到 then 仍会清掉 pending 并 ack；超时只检查本轮自己的 key。
-const pendingFrames = new Set();
+const pendingFrames = new Set<string>();
+
+export interface PreviewDeadlineGuard {
+  readonly expired: boolean;
+  trackFrame(key: string): void;
+}
 
 /** 为一轮从准备到绘制的预览设置截止点；不取消原始 IPC Promise，不提前归还租约。 */
-export async function withPreviewDeadline(run, onUnanswered, timeoutMs = 15000) {
+export async function withPreviewDeadline<T>(
+  run: (guard: PreviewDeadlineGuard) => Promise<T>,
+  onUnanswered: () => void,
+  timeoutMs = 15000,
+): Promise<T> {
   let expired = false;
-  let frameKey;
-  let timer;
-  const guard = {
-    get expired() { return expired; },
-    trackFrame(key) { frameKey = key; },
+  let frameKey: string | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const guard: PreviewDeadlineGuard = {
+    get expired(): boolean {
+      return expired;
+    },
+    trackFrame(key: string): void {
+      frameKey = key;
+    },
   };
-  const timeout = new Promise((_, reject) => {
+  const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       expired = true;
       const unanswered = frameKey !== undefined && pendingFrames.has(frameKey);
@@ -37,22 +50,21 @@ export async function withPreviewDeadline(run, onUnanswered, timeoutMs = 15000) 
   try {
     return await Promise.race([run(guard), timeout]);
   } finally {
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
 /**
  * 在原始帧 Promise 上挂收包即确认的回执，返回原 Promise（帧格式与交付顺序不变）。
- *
- * @param {Promise<unknown>} framePromise 原始 invoke Promise（未被外层 race 包裹）
- * @param {(key: string) => Promise<unknown>} ackInvoke 发 ack 的 invoke 函数
- * @param {string} key 请求身份（画布帧 `preview:<seq>`，比较帧 `compare:<sid>:<side>:<intent>`）
- * @param {(error: unknown) => void} [onError] ack 失败回调，供幂等补发/诊断
- * @returns {Promise<unknown>} 与入参同一个 Promise
  */
-export function withFrameAck(framePromise, ackInvoke, key, onError) {
+export function withFrameAck<T>(
+  framePromise: Promise<T>,
+  ackInvoke: (key: string) => Promise<unknown>,
+  key: string,
+  onError?: (error: unknown) => void,
+): Promise<T> {
   pendingFrames.add(key);
-  const settle = () => {
+  const settle = (): void => {
     pendingFrames.delete(key);
     ackInvoke(key).catch((error) => onError?.(error));
   };

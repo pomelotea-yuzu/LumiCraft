@@ -911,6 +911,7 @@ impl EditorService {
                 view.auto.as_ref(),
                 view.lens.as_ref(),
                 &ranges,
+                false,
             )
         });
         let mut delivered = delivered.map_err(|error| match error {

@@ -113,6 +113,11 @@ pub struct FrameMeta {
     /// 透明视口无有效样本时 `has_samples` 为 false；统计缺失为 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub histogram: Option<lumicraft_core::HistogramStats>,
+    /// V4-05：全局曝光等活跃手势候选的意图与已接纳补丁序号；确认帧与普通帧为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gesture_intent: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gesture_patch_seq: Option<u64>,
 }
 
 fn default_frame_kind() -> String {
@@ -379,6 +384,8 @@ mod tests {
             has_layer_transform: false,
             display_generation: 0,
             histogram: None,
+            gesture_intent: None,
+            gesture_patch_seq: None,
         }
     }
 

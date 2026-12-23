@@ -117,6 +117,8 @@ pub struct ProdState {
     /// V3-19：原生 EDR 呈现视图句柄（按需创建，附着到主窗口内容视图）。
     pub edr_view: Mutex<Option<lumicraft_service::edr_view::EdrView>>,
     pub edr_frame: edr::PendingFrame,
+    /// V4-05：主画布预览调度（一个执行槽 + 一个可替换待办）。
+    pub preview_scheduler: Arc<preview::PreviewScheduler>,
 }
 
 impl ProdState {
@@ -129,8 +131,14 @@ impl ProdState {
         service
             .set_generative_transport(Arc::new(lumicraft_service::CurlGenerativeTransport::new()));
         let clock_origin = Arc::new(service.observe_log().origin());
+        let preview_scheduler = Arc::new(preview::PreviewScheduler::new(
+            Arc::clone(&service),
+            log_dir.clone(),
+            Arc::clone(&clock_origin),
+        ));
         Self {
             service,
+            preview_scheduler,
             log_dir,
             export_dir,
             data_dir: Mutex::new(None),

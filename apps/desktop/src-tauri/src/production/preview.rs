@@ -47,6 +47,9 @@ pub struct PreviewReq {
     pub display_generation: u64,
     #[serde(default)]
     pub edr_headroom: Option<f32>,
+    /// V4-05：全局曝光等活跃手势候选的意图；普通/确认请求缺省。
+    #[serde(default)]
+    pub gesture_intent: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -423,11 +426,137 @@ pub fn prod_viewport_publish(
     }))
 }
 
+pub type PreviewResponse = (
+    Response,
+    Option<(u64, lumicraft_service::edr_view::EdrPixels)>,
+);
+
+struct QueuedPreview {
+    req: PreviewReq,
+    request_us: Option<u64>,
+    reply: tokio::sync::oneshot::Sender<Result<PreviewResponse, ServiceError>>,
+}
+
+#[derive(Default)]
+struct SchedulerState {
+    busy: bool,
+    pending: Option<QueuedPreview>,
+}
+
+/// V4-05：主画布预览调度（3.2）。统一持有一个执行槽和一个可替换待办：
+/// - 空槽立即派工作线程；占用时新请求只登记/替换待办，不开始昂贵准备；
+/// - 被替换的待办立即以 `preview.superseded` 回传作废结果；
+/// - 在途工作释放执行槽时由同一调度消费最新待办；完成后若无待办再释放槽；
+/// - 界面限时与帧租约各自结算：跨过界面截止的旧请求照常完成并回传，由其 ACK 归还。
+pub struct PreviewScheduler {
+    state: std::sync::Mutex<SchedulerState>,
+    runner:
+        Box<dyn Fn(PreviewReq, Option<u64>) -> Result<PreviewResponse, ServiceError> + Send + Sync>,
+}
+
+impl std::fmt::Debug for PreviewScheduler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviewScheduler")
+            .field("busy", &lock_scheduler(&self.state).busy)
+            .finish()
+    }
+}
+
+fn lock_scheduler<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl PreviewScheduler {
+    #[must_use]
+    pub fn new(
+        service: Arc<lumicraft_service::EditorService>,
+        log_dir: PathBuf,
+        origin: Arc<Instant>,
+    ) -> Self {
+        Self::with_runner(Box::new(move |req, request_us| {
+            prod_preview_blocking(&service, &log_dir, origin.as_ref(), request_us, req)
+        }))
+    }
+
+    /// 测试/受控接线：用显式执行体构造调度（不触碰真实成像）。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_runner(
+        runner: Box<
+            dyn Fn(PreviewReq, Option<u64>) -> Result<PreviewResponse, ServiceError> + Send + Sync,
+        >,
+    ) -> Self {
+        Self {
+            state: std::sync::Mutex::new(SchedulerState::default()),
+            runner,
+        }
+    }
+
+    /// 提交一个主画布预览请求，返回等待结果的接收端。
+    pub fn submit(
+        self: &Arc<Self>,
+        req: PreviewReq,
+        request_us: Option<u64>,
+    ) -> tokio::sync::oneshot::Receiver<Result<PreviewResponse, ServiceError>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let job = QueuedPreview {
+            req,
+            request_us,
+            reply: tx,
+        };
+        let mut state = lock_scheduler(&self.state);
+        if state.busy {
+            if let Some(old) = state.pending.replace(job) {
+                // 淘汰待办：立即结束被替换的请求并回传作废结果。
+                let _ = old
+                    .reply
+                    .send(Err(ServiceError::Stale("preview_superseded")));
+            }
+            return rx;
+        }
+        state.busy = true;
+        drop(state);
+        self.spawn_worker(job);
+        rx
+    }
+
+    fn spawn_worker(self: &Arc<Self>, first: QueuedPreview) {
+        let scheduler = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("lumicraft-preview".to_string())
+            .spawn(move || {
+                let mut job = Some(first);
+                while let Some(current) = job.take() {
+                    let outcome = (scheduler.runner)(current.req, current.request_us);
+                    let _ = current.reply.send(outcome);
+                    // 完成移交：取最新待办，或在同一把锁下释放执行槽。
+                    let next = {
+                        let mut state = lock_scheduler(&scheduler.state);
+                        match state.pending.take() {
+                            Some(next) => Some(next),
+                            None => {
+                                state.busy = false;
+                                None
+                            }
+                        }
+                    };
+                    job = next;
+                }
+            });
+        if spawned.is_err() {
+            // 线程创建失败：释放执行槽；首个任务随闭包丢弃，接收端按工作失败结束。
+            let mut state = lock_scheduler(&self.state);
+            state.busy = false;
+        }
+    }
+}
+
 /// 6.2：返回 4 字节小端元数长度 + JSON + RGBA8；控制消息永不带像素。
 ///
-/// V3-01/T03：异步命令。同步命令在主线程执行，成像／封包会把整个界面冻住；
-/// 这里在主线程只做快速门禁，取票→执行→编码→封包移入 `spawn_blocking`，
-/// 界面线程只派发工作与显示结果（service 内部锁与 C32 准入负责并发安全）。
+/// V3-01/T03：异步命令。主线程只做快速门禁，随后把请求交给调度排队；
+/// 调度持有唯一执行槽与可替换待办，跨过界面截止的旧请求完成后由其 ACK 回收租约。
 #[tauri::command]
 pub async fn prod_preview(
     state: State<'_, ProdState>,
@@ -443,30 +572,24 @@ pub async fn prod_preview(
     if req.width == 0 || req.height == 0 || req.width > 16_384 || req.height > 16_384 {
         return Err(state.fail(ServiceError::Fault("invalid_viewport")));
     }
-
-    // clone 出 'static 依赖进后台；State<'_> 借用不能直接进 spawn_blocking。
-    let service = Arc::clone(&state.service);
-    let log_dir = state.log_dir.clone();
-    let origin = Arc::clone(&state.clock_origin);
     let request_us = c12_trace_enabled().then(|| state.process_us());
-    let outcome = tauri::async_runtime::spawn_blocking(move || {
-        prod_preview_blocking(&service, &log_dir, origin.as_ref(), request_us, req)
-    })
-    .await
-    .map_err(|_| ServiceError::Fault("preview.worker"))
-    .and_then(|outcome| outcome);
-
-    let (response, native) = outcome.map_err(|e| state.fail(e))?;
-    if let Some((seq, frame)) = native {
-        state.edr_frame.store(format!("preview:{seq}"), frame);
+    let rx = state.preview_scheduler.submit(req, request_us);
+    let outcome = rx
+        .await
+        .map_err(|_| ServiceError::Fault("preview.worker"))
+        .and_then(|outcome| outcome);
+    match outcome {
+        Ok((response, native)) => {
+            if let Some((seq, frame)) = native {
+                state.edr_frame.store(format!("preview:{seq}"), frame);
+            }
+            Ok(response)
+        }
+        // 被更新待办替换：受控作废结果，前端按过期待办安静忽略。
+        Err(ServiceError::Stale("preview_superseded")) => Err("preview.superseded".to_string()),
+        Err(error) => Err(state.fail(error)),
     }
-    Ok(response)
 }
-
-type PreviewResponse = (
-    Response,
-    Option<(u64, lumicraft_service::edr_view::EdrPixels)>,
-);
 
 /// 预览的取票→执行→编码→封包（阻塞部分）。不含任何 `State<'_>` 借用；错误以
 /// `ServiceError` 返回，由 async 壳统一 `state.fail` 记录稳定码。
@@ -554,13 +677,14 @@ fn prod_preview_blocking(
     };
     // 先有同代尺寸再取片：请求带着它规划时用的构图身份与编辑代次，
     // 服务侧再核一次（旧 G／O 一律拒绝，不拿旧尺寸钳新视口）。
-    let mut task = match service.request_preview_composed(
+    let mut task = match service.request_preview_composed_scoped(
         req.seq,
         published,
         target,
         observation.clone(),
         &req.composition_id,
         req.edit_generation,
+        req.gesture_intent,
     )? {
         PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
     };
@@ -681,6 +805,9 @@ fn prod_preview_blocking(
         has_layer_transform: has_layer_transform && !is_tool,
         display_generation, // V3-03/3.4：发起时固定的显示环境代次，前端据此拒收旧环境迟到帧
         histogram,          // V3-08：工作图直方图（辅助数据，透明视口无样本）
+        // V4-05：手势候选冻结的意图与已接纳补丁序号，供前端按同一手势接纳递增候选。
+        gesture_intent: task.identity.gesture.as_ref().map(|scope| scope.intent),
+        gesture_patch_seq: task.identity.gesture.as_ref().map(|scope| scope.patch_seq),
     };
     let encode_started = Instant::now();
     let packet = service.encode_frame(&meta, &pixels.rgba)?;

@@ -241,6 +241,52 @@ impl CommitOutcome {
     }
 }
 
+/// 一次显式意图的可判别结算结果（V4-05）。
+///
+/// 服务按原激活、会话、手势令牌与意图保留近期记录，供回执丢失后的按身份核对与
+/// 安全重试；`unsettled` 表示账本已推进但确认快照尚未发布，可按原结算补齐发布，
+/// 不会把重试再记成一步历史。`unknown` 表示无法归属，前端提示未明并允许回原片核对。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentSettlement {
+    /// `confirmed` | `unchanged` | `cancelled` | `rejected` | `unsettled` | `unknown`
+    pub status: &'static str,
+    pub activation: u64,
+    pub session: u64,
+    pub gesture: u64,
+    pub intent: u64,
+    pub revision: Option<u64>,
+    pub reason: Option<String>,
+    /// 确认快照已发布并登记保存（仅 `confirmed` 为 true）。
+    pub published: bool,
+}
+
+impl IntentSettlement {
+    #[must_use]
+    pub fn unknown(activation: u64, token: GestureToken, intent: u64, reason: &str) -> Self {
+        Self {
+            status: "unknown",
+            activation,
+            session: token.session,
+            gesture: token.gesture,
+            intent,
+            revision: None,
+            reason: Some(reason.to_string()),
+            published: false,
+        }
+    }
+
+    /// 归属核对：原激活、意图，以及有令牌时的手势与会话。未带令牌的取消墓碑（gesture=0）
+    /// 只按激活与意图匹配。
+    #[must_use]
+    pub const fn matches(&self, activation: u64, token: GestureToken, intent: u64) -> bool {
+        self.activation == activation
+            && self.intent == intent
+            && (self.gesture == 0
+                || (self.session == token.session && self.gesture == token.gesture))
+    }
+}
+
 /// 账本层的拒绝原因。
 #[derive(Debug, Clone, PartialEq)]
 pub enum LedgerError {
@@ -303,6 +349,8 @@ struct ActiveGesture {
     /// 草稿代次：每次 `apply` 递增，供渲染侧区分同一手势内的连续预览。
     generation: u64,
     last_seq: u64,
+    /// V4-05：本手势已接纳的补丁快照（序号，草稿内容摘要），用于核对候选帧的冻结快照。
+    accepted: Vec<(u64, String)>,
 }
 
 /// 已登记、尚未落下第一批合法变化的显式意图。
@@ -726,6 +774,7 @@ impl EditLedger {
             draft: self.confirmed.document.clone(),
             generation: 0,
             last_seq: 0,
+            accepted: Vec::new(),
         });
         Ok(token)
     }
@@ -792,9 +841,12 @@ impl EditLedger {
                 return Err(LedgerError::StaleGesture);
             }
             let normalized = self.apply_batch(active.draft.clone(), patches)?;
-            let same = active.draft.content_key().eq(&normalized.content_key());
+            let content_key = normalized.content_key();
+            let same = active.draft.content_key().eq(&content_key);
             let active = self.gesture.as_mut().ok_or(LedgerError::NoGesture)?;
             active.last_seq = seq;
+            // V4-05：已接纳的补丁快照留作手势候选的冻结身份核对。
+            active.accepted.push((seq, content_key));
             if !same {
                 active.draft = normalized.clone();
                 active.generation += 1;
@@ -829,6 +881,7 @@ impl EditLedger {
             }
             return Ok(normalized);
         }
+        let content_key = normalized.content_key();
         self.pending = None;
         self.gesture = Some(ActiveGesture {
             token,
@@ -837,6 +890,7 @@ impl EditLedger {
             draft: normalized.clone(),
             generation: 1,
             last_seq: seq,
+            accepted: vec![(seq, content_key)],
         });
         self.render_generation += 1;
         Ok(normalized)
@@ -898,6 +952,42 @@ impl EditLedger {
             });
         }
         Err(LedgerError::StaleGesture)
+    }
+
+    /// V4-05：活跃显式手势的冻结快照（意图、最后已接纳补丁序号、草稿内容摘要）。
+    /// 供预览候选在入场时冻结身份；确认/取消后自然失效。
+    #[must_use]
+    pub fn active_gesture_snapshot(&self) -> Option<(u64, u64, String)> {
+        let active = self.gesture.as_ref()?;
+        let intent = active.intent?;
+        Some((intent, active.last_seq, active.draft.content_key()))
+    }
+
+    /// V4-05：活跃显式手势是否仍持有该已接纳补丁状态（意图、序号与内容均一致）。
+    /// 确认、取消、切换后活跃手势被清掉，旧候选一律不再成立。
+    #[must_use]
+    pub fn gesture_accepts(&self, intent: u64, patch_seq: u64, content_key: &str) -> bool {
+        self.gesture.as_ref().is_some_and(|active| {
+            active.intent == Some(intent)
+                && active
+                    .accepted
+                    .iter()
+                    .any(|(seq, key)| *seq == patch_seq && key == content_key)
+        })
+    }
+
+    /// 当前持有该意图的手势令牌（活跃手势或登记中的意图）；已结算或墓碑时返回 None。
+    #[must_use]
+    pub fn intent_token_of(&self, intent: u64) -> Option<GestureToken> {
+        if let Some(active) = self.gesture.as_ref()
+            && active.intent == Some(intent)
+        {
+            return Some(active.token);
+        }
+        self.pending
+            .as_ref()
+            .filter(|pending| pending.intent == intent)
+            .map(|pending| pending.token)
     }
 
     /// 取消显式意图；允许先于 begin 抵达（登记为已结算，迟到 begin 被拒）。

@@ -57,3 +57,24 @@ test("帧必须自证构图：旧版本、缺回执、旧构图一律拒绝", ()
   // 不声明期望构图时不额外拒绝（兼容诊断路径）
   assert.equal(frameRejection(meta, { ...expect, compositionId: null }, 11), null);
 });
+
+test("V4-05：同一活跃手势的候选允许编辑代次前进；确认/取消后旧候选严格拒绝", () => {
+  const gestureMeta = { ...meta, editGeneration: 10, gestureIntent: 3, gesturePatchSeq: 2 };
+  // 输入端已接纳后续补丁：expected.editGeneration 已是 12，较早规划的候选仍可接纳。
+  const active = { ...expect, editGeneration: 12, gestureIntent: 3 };
+  assert.equal(frameRejection(gestureMeta, active, 11), null, "同手势已接纳候选接纳");
+  assert.equal(frameRejection({ ...gestureMeta, gesturePatchSeq: 0 }, active, 11), "stale_edit", "无已接纳补丁序号拒绝");
+  assert.equal(frameRejection({ ...gestureMeta, gestureIntent: 2 }, active, 11), "stale_edit", "不同意图拒绝");
+  // 确认/取消/切版后 expected.gestureIntent 为空：即使编辑代次相等也拒绝旧手势候选。
+  assert.equal(frameRejection(gestureMeta, { ...expect, editGeneration: 10, gestureIntent: null }, 11), "stale_edit");
+  // 手势进行中，非手势的旧确认帧仅在编辑代次仍相等时接纳。
+  const plainOld = { ...meta, editGeneration: 9 };
+  assert.equal(frameRejection(plainOld, { ...expect, gestureIntent: 3 }, 11), null, "基础确认帧与当前一致可接纳");
+  assert.equal(frameRejection(plainOld, { ...active }, 11), "stale_edit", "编辑代次已前进的旧普通帧拒绝");
+  // 换取景/构图/显示环境仍严格作废手势候选。
+  assert.equal(frameRejection({ ...gestureMeta, viewGeneration: 3 }, active, 11), "stale_view");
+  assert.equal(frameRejection({ ...gestureMeta, composition: { compositionId: "comp-0" } }, active, 11), "stale_composition");
+  assert.equal(frameRejection({ ...gestureMeta, displayGeneration: 1 }, { ...active, displayGeneration: 2 }, 11), "stale_display");
+  // 帧序号仍须递增。
+  assert.equal(frameRejection({ ...gestureMeta, seq: 11 }, active, 11), "stale_seq");
+});

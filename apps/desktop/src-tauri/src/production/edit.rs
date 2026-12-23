@@ -949,7 +949,55 @@ pub fn prod_gesture_apply_intent(
     }))
 }
 
-/// 确认显式意图；重复结束返回 `unchanged` 回执。
+/// 结算结果 → 线上 JSON（确认回执与按身份查询共用同一形状）。
+fn settlement_json(
+    state: &State<'_, ProdState>,
+    settlement: &lumicraft_service::IntentSettlement,
+) -> serde_json::Value {
+    let snapshot = state.service.committed();
+    let confirmed_like = matches!(settlement.status, "confirmed" | "unchanged");
+    json!({
+        "status": settlement.status,
+        "outcome": if settlement.status == "confirmed" { "committed" } else { "unchanged" },
+        "revision": settlement.revision.or_else(|| snapshot.as_ref().map(|s| s.revision)),
+        "imagingId": snapshot.as_ref().map(|s| s.imaging_id()),
+        "document": if confirmed_like { state.service.document().map(|d| document_json(&d)) } else { None },
+        "renderGeneration": state.service.render_generation(),
+        "save": save_state_json(&state.service.save_state()),
+        "reason": settlement.reason,
+        "published": settlement.published,
+        "activation": settlement.activation,
+        "intent": settlement.intent,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettleStatusReq {
+    #[serde(default)]
+    pub token: Option<GestureTokenReq>,
+    pub intent: u64,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V4-05：按原激活、会话、手势令牌与意图查询结算（回执丢失后的核对与补齐发布）。
+/// 不因激活变化报错：无法归属时返回 `status: "unknown"`，前端提示未明并允许回原片核对。
+#[tauri::command]
+pub fn prod_gesture_settle_status(
+    state: State<'_, ProdState>,
+    req: SettleStatusReq,
+) -> serde_json::Value {
+    let settlement = state.service.intent_settlement(
+        req.token.map(GestureTokenReq::token),
+        req.intent,
+        req.activation,
+    );
+    settlement_json(&state, &settlement)
+}
+
+/// 确认显式意图；重复结束按原身份复用结算（已确认/无变化/取消/拒绝/未明），
+/// 已推进账本但快照未发布时补齐发布，不重复写历史。
 #[tauri::command]
 pub fn prod_gesture_commit_intent(
     state: State<'_, ProdState>,
@@ -959,29 +1007,18 @@ pub fn prod_gesture_commit_intent(
         .guard_activation(req.activation)
         .map_err(|e| state.fail(e))?;
     let start = state.service.observe_log().start_work();
-    let outcome = state
+    let settlement = state
         .service
         .draft_commit_intent(req.token.token(), req.intent)
         .map_err(|e| state.fail(e))?;
-    let snapshot = state
-        .service
-        .committed()
-        .ok_or_else(|| state.fail(ServiceError::NotCommitted))?;
-    if matches!(outcome, CommitOutcome::Committed { .. }) {
+    if settlement.status == "confirmed" {
         state.service.observe_log().finish_work("gesture.commit", start, || json!({
-            "activation": req.activation, "intent": req.intent, "revision": snapshot.revision,
+            "activation": req.activation, "intent": req.intent, "revision": settlement.revision,
             "generation": state.service.render_generation(),
             "sourceId": state.service.open_info().map(|i| i.source_id),
         }));
     }
-    Ok(json!({
-        "outcome": if matches!(outcome, CommitOutcome::Committed { .. }) { "committed" } else { "unchanged" },
-        "revision": snapshot.revision,
-        "imagingId": snapshot.imaging_id(),
-        "document": state.service.document().map(|d| document_json(&d)),
-        "renderGeneration": state.service.render_generation(),
-        "save": save_state_json(&state.service.save_state()),
-    }))
+    Ok(settlement_json(&state, &settlement))
 }
 
 /// 取消显式意图（可早于 begin 抵达）。

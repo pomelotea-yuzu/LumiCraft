@@ -4,7 +4,8 @@ import { contentKind } from "./layers_controller.js";
 import { isAutoKind } from "./auto_mask_controller.js";
 import { withFrameAck, withPreviewDeadline } from "../shared/frame_ack.js";
 import { regionForZoom } from "../shared/zoom_view.js";
-import { compareTarget, frameMapping, previewTarget } from "../shared/region.js";
+import { compareTarget, frameMapping } from "../shared/region.js";
+import { buildPreviewRequest, gestureScopeIntent } from "./preview_request.js";
 import { clampOutputRegion, outputSize, visibleGrid } from "../shared/geometry.js";
 import {
   decodeFrame as decodeFrameBuffer, frameDigest as digestFrame,
@@ -268,27 +269,21 @@ export function createCanvasPreview({
       state.editGeneration = report.editGeneration ?? state.editGeneration;
       const plan = targetPlan(vp, report);
       const edrHeadroom = !state.compare && plan.observe === "after" ? nativeHeadroom?.() : null;
-      const req = {
+      // V4-05/3.1：请求形状与手势候选作用域抽出到严格 TS 边界。
+      const gestureIntent = gestureScopeIntent(state.gesture, {
+        tool: state.tool, observe: plan.observe, compare: state.compare,
+      });
+      const req = buildPreviewRequest({
         seq,
         viewGeneration: published.generation,
         viewport: published.viewport,
-        compositionId: plan.composition.compositionId,
+        plan,
         editGeneration: report.editGeneration,
         activation: state.activationId,
-        mode: plan.mode,
-        observe: plan.observe,
-        x: plan.origin.x,
-        y: plan.origin.y,
-        // Fit／观察配方的目标尺寸是画布设备像素，不是源尺寸：把 grid 当目标送过去，
-        // 大图会按原始分辨率出帧，回来又被"帧比画布大"拒掉，画面永远空白（2026-12-03 真 GUI 复跑发现）。
-        ...previewTarget(plan.mode, plan.grid, vp),
-        // V3-03/2.1：scaled 档额外带成片取样矩形尺寸（width/height 已是输出物理像素）。
-        ...(plan.region
-          ? { regionWidth: plan.region.width, regionHeight: plan.region.height }
-          : {}),
         ...displayReqFields(),
+        gestureIntent,
         edrHeadroom,
-      };
+      });
       const requestedDisplay = { ...displayReqFields() };
       const tSent = performance.now();
       fix02("preview", {
@@ -333,6 +328,10 @@ export function createCanvasPreview({
             compositionId: plan.composition.compositionId,
             displayGeneration: requestedDisplay.displayGeneration,
             colorSpace: requestedDisplay.displayTarget,
+            // 当前活跃手势（确认/取消/换片/切版后为 null，旧候选严格拒绝）。
+            gestureIntent: gestureScopeIntent(state.gesture, {
+              tool: state.tool, observe: plan.observe, compare: state.compare,
+            }),
           },
           state.lastFrameSeq,
         );
@@ -422,6 +421,8 @@ export function createCanvasPreview({
         await recordFrontend("draw", state.sourceId, seq, Math.round(tDrawn - tBytes), "putImageData");
       } catch (error) {
         if (deadline.expired) return;
+        // V4-05/3.2：被更新待办替换的请求由调度回传受控作废结果，安静忽略。
+        if (String(error?.message || error).includes("preview.superseded")) return;
         fix02("preview", {
           intent: state.gesture?.intent ?? 0, seq, phase: "error",
           generation: state.editGeneration, reason: String(error?.message || error).slice(0, 80),

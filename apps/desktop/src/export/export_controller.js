@@ -36,6 +36,8 @@ export function createExportController({
   invoke,
   listen,
   readExportContext,
+  beforeOpenExport = null,
+  canRequestOpen = null,
   status,
   clearError,
   fail,
@@ -511,6 +513,24 @@ export function createExportController({
     }
   }
 
+  /** V4-05/2.4：正式单张导出按钮与 ⌘E 共用同一异步结算入口。先过确认结算闸口，再捕获预检上下文。 */
+  async function requestOpenExport(named = null, returnToSet = null) {
+    if (!named && beforeOpenExport) {
+      let verdict = null;
+      try {
+        verdict = await beforeOpenExport();
+      } catch (error) {
+        fail(error?.message ?? String(error));
+        return;
+      }
+      if (!verdict?.proceed) {
+        if (verdict?.message) fail(verdict.message);
+        return;
+      }
+    }
+    openExportDialog(named, returnToSet);
+  }
+
   function openExportDialog(named = null, returnToSet = null) {
     try {
       if (pendingExport) retireIntent();
@@ -931,7 +951,19 @@ export function createExportController({
     };
     el.dialog?.addEventListener?.("scroll", refreshHdrLayout, true);
     doc.defaultView?.addEventListener?.("resize", refreshHdrLayout);
-    doc.getElementById("export-open").addEventListener("click", openExportDialog);
+    doc.getElementById("export-open").addEventListener("click", () => { void requestOpenExport(); });
+    // V4-05/2.4：⌘E 与导出按钮共用同一异步结算入口；输入框、已打开的导出面板与其他弹窗不接管。
+    doc.defaultView?.addEventListener?.("keydown", (event) => {
+      if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return;
+      if (String(event.key).toLowerCase() !== "e") return;
+      const target = event.target;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || target?.isContentEditable) return;
+      if (el.dialog && !el.dialog.hidden) return;
+      if (canRequestOpen && !canRequestOpen()) return;
+      event.preventDefault();
+      void requestOpenExport();
+    });
     doc.getElementById("export-cancel").addEventListener("click", closeDialog);
     doc.getElementById("export-dismiss")?.addEventListener("click", closeDialog);
     doc.getElementById("export-preset-apply")?.addEventListener("click", applyPreset);
@@ -1021,6 +1053,7 @@ export function createExportController({
     closeDialog,
     pickDirectory,
     openExportDialog,
+    requestOpenExport,
     submitExport,
     refreshBatch,
     refreshReconcile,

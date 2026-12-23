@@ -2,7 +2,7 @@ import { createHistoryController, validPointName } from "../develop/history_cont
 
 export function createVersionWorkspace({
   document, invoke, openTopLayer, closeTopLayer, readContext, adoptOpened,
-  onViewChange, status, fail, clearError,
+  onViewChange, status, fail, clearError, beforeSwitch = null,
 }) {
   // ---- C26：方案条、另存、切换与并排比较 ----
   const variantBar = document.getElementById("variant-bar");
@@ -174,6 +174,8 @@ export function createVersionWorkspace({
       abandon: false,
     };
     try {
+      // V4-05/2.3：版本切换前先等末值确认结算，不等待清晰帧。
+      if (beforeSwitch) await beforeSwitch();
       await invoke("prod_variant_switch", { req });
       await adoptVariantReceipt();
       status(`已切到方案「${variantSelect.selectedOptions[0]?.textContent ?? target}」`);

@@ -27,7 +27,7 @@ function radioGroups() {
   return groups;
 }
 
-function harness(reconcileItems = []) {
+function harness(reconcileItems = [], extras = {}) {
   const context = {
     sessionToken: "7",
     activationId: 7,
@@ -82,6 +82,10 @@ function harness(reconcileItems = []) {
       return { tag, value: "", textContent: "", checked: false, appendChild() {} };
     },
     defaultView: {
+      keydownHandlers: [],
+      addEventListener(type, handler) {
+        if (type === "keydown") this.keydownHandlers.push(handler);
+      },
       localStorage: {
         _map: new Map(),
         getItem(k) { return this._map.get(k) ?? null; },
@@ -158,9 +162,11 @@ function harness(reconcileItems = []) {
       listeners.set(name, handler);
     },
     readExportContext: () => context,
+    beforeOpenExport: extras.beforeOpenExport ?? null,
+    canRequestOpen: extras.canRequestOpen ?? null,
     status: () => {},
     clearError: () => {},
-    fail: (message) => { throw new Error(message); },
+    fail: extras.fail ?? ((message) => { throw new Error(message); }),
   });
   return { context, calls, dialogs, manifests, listeners, elements, radios, doc, choose, rows, manifestValue, controller };
 }
@@ -384,4 +390,42 @@ test("V3-18 导出预设保存后应用可恢复格式与尺寸", () => {
   // 删除后列表为空。
   h.elements.get("export-preset-delete").fire("click");
   assert.equal(h.elements.get("export-preset-list").value, "");
+});
+
+test("V4-05 单张导出按钮与 ⌘E 共用异步结算闸口", async () => {
+  const pending = [];
+  const fails = [];
+  const h = harness([], {
+    beforeOpenExport: () => new Promise((resolve) => pending.push(resolve)),
+    fail: (message) => fails.push(String(message)),
+  });
+  h.elements.get("export-dialog").hidden = true;
+  h.controller.bindButtons();
+  const opens = () => h.calls.filter((call) => call.command === "prod_export_capabilities").length;
+
+  // 按钮：先过结算闸口，闸口未放行前不捕获上下文、不做预检。
+  h.elements.get("export-open").fire("click");
+  await dispatched();
+  assert.equal(pending.length, 1, "导出按钮先等结算闸口");
+  assert.equal(opens(), 0, "闸口未放行不打开面板");
+  pending.shift()({ proceed: false, message: "末值确认被拒绝，请先核对当前确认值后再导出" });
+  await dispatched();
+  assert.equal(opens(), 0);
+  assert.match(fails.at(-1), /末值确认被拒绝/);
+
+  // ⌘E 走同一闸口；输入框中的 ⌘E 不接管。
+  const keydown = h.doc.defaultView.keydownHandlers[0];
+  assert.ok(keydown, "导出控制器绑定 ⌘E");
+  let prevented = false;
+  keydown({ metaKey: true, key: "e", target: { tagName: "INPUT" }, preventDefault() { prevented = true; } });
+  await dispatched();
+  assert.equal(pending.length, 0, "输入框内不触发导出");
+  assert.equal(prevented, false);
+  keydown({ metaKey: true, key: "e", target: {}, preventDefault() { prevented = true; } });
+  await dispatched();
+  assert.equal(pending.length, 1, "⌘E 同样等待结算闸口");
+  assert.equal(prevented, true);
+  pending.shift()({ proceed: true });
+  await dispatched();
+  assert.equal(opens(), 1, "闸口放行后才打开单张导出面板");
 });

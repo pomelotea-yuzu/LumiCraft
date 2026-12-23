@@ -92,10 +92,10 @@ import {
   singlePointStroke,
   toggleItem,
 } from "./develop/sampled_repair_tools.js";
-import { createPatchQueue } from "./shared/patch_queue.js";
 import { createSampledRepairQueue } from "./develop/sampled_repair_queue.js";
 import { createSettleGuard } from "./shared/gesture_settle.js";
-import { createSliderGesture } from "./shared/slider_gesture.js";
+import { bindSliderControl } from "./develop/slider_binding.js";
+import { createGestureController } from "./develop/gesture_controller.js";
 import { createCanvasPreview } from "./develop/canvas_preview.js";
 import {
   fitZoom as computeFitZoom,
@@ -734,7 +734,7 @@ async function finishExitSaveGate(generation) {
   };
   exitState = { ...exitState, status: "saving", finish };
   exitEl.dialog.dataset.open = "0";
-  if (await leaveController.mayLeave("close", finish, stay)) await finish();
+  if (await mayLeaveWithSettle("close", finish, stay)) await finish();
 }
 
 /** 选择与落定分开；只有服务的同代任务门允许时才进入保存流程。 */
@@ -878,11 +878,41 @@ const taskController = createTaskController({
   },
 });
 
+let exportEntrySeq = 0;
+/** V4-05/2.4：单张导出的异步结算闸口。等待中换片/换版/新导出请求作废原意图；末值被拒或未明停在预检前。 */
+async function guardExportEntry() {
+  const entry = ++exportEntrySeq;
+  const identity = {
+    activation: state.activationId,
+    sourceId: state.sourceId,
+    currentPhotoId: state.currentPhotoId,
+    variantId: state.variant?.variantId ?? null,
+  };
+  const decision = await gestureController.awaitSettleDecision();
+  const sameIdentity = identity.activation === state.activationId
+    && identity.sourceId === state.sourceId
+    && identity.currentPhotoId === state.currentPhotoId
+    && identity.variantId === (state.variant?.variantId ?? null);
+  if (!sameIdentity || entry !== exportEntrySeq) return { proceed: false };
+  if (decision && decision.activation === state.activationId
+      && (decision.status === "rejected" || decision.status === "unknown" || decision.status === "unsettled")) {
+    return {
+      proceed: false,
+      message: decision.status === "rejected"
+        ? "末值确认被拒绝，请先核对当前确认值后再导出"
+        : "末值确认状态未明，请回到原片核对当前确认值后再导出",
+    };
+  }
+  return { proceed: true };
+}
+
 const exportController = createExportController({
   document,
   invoke,
   listen,
   readExportContext: readEditorContext,
+  beforeOpenExport: () => guardExportEntry(),
+  canRequestOpen: () => !state.gridOpen && !dialogs.active,
   status: (text) => status(text),
   clearError: () => clearError(),
   fail: (message) => fail(message),
@@ -3300,9 +3330,7 @@ async function invalidateContext() {
   state.localDrag = null;
   state.pendingPointer = null;
   // V3-01 / R1：若刚松手、确认仍在途，先等末值落档再清理上下文。
-  // 落档后 commitGesture 已清空 state.gesture，下面的 cancelGesture 变成 no-op，
-  // 不会把这次确认当取消 discard。拖动中（未松手）不登记守卫，仍是即时取消。
-  await settleGuard.beforeContextChange();
+  await settleBeforeContextChange();
   await cancelGesture().catch(() => {});
   try {
     const out = await invoke("prod_edit_context_bump");
@@ -4609,76 +4637,80 @@ async function maybeAutoBackup() {
   }
 }
 
-// ---- 手势：显式意图 + 补丁序号；一次拖动 = 一个修订 ----
+// ---- 手势：严格 TS 控制器（V4-05）：绑定激活身份、合并草稿、冲刷末值、确认或取消 ----
+// 松手确认结算与清晰帧等待拆开；慢 begin/apply 回执不回拨更新的本地输入。
+const gestureController = createGestureController({
+  invoke,
+  readActivation: () => state.activationId,
+  readSourceId: () => state.sourceId,
+  readEditContext: () => state.editContext,
+  requestPreview: () => requestPreview(),
+  requestClearFrame: () => requestPreviewFinal(),
+  trace: (event, fields = {}) => fix02(event, fields),
+  onGestureChange: (view) => {
+    state.gesture = view;
+    state.gesturePending = view && view.session == null ? gestureController.pendingPromise : null;
+    if (view) state.intent = Math.max(state.intent ?? 0, view.intent);
+  },
+  onDraft: (receipt) => {
+    if (receipt.draft != null) state.draft = receipt.draft;
+    if (receipt.renderGeneration != null) state.editGeneration = receipt.renderGeneration;
+    // 较慢的 begin/apply 回执不会回拨新输入：只有仍对应当前最新输入时才回写控件。
+    if (receipt.latest) syncControlsFrom(state.draft);
+    void refreshStatus();
+  },
+  onConfirmed: (result) => {
+    if (result.activation !== state.activationId) return;
+    if (result.revision != null) state.revision = result.revision;
+    if (result.imagingId != null) state.imagingId = result.imagingId;
+    void refreshVariantIdentity();
+    if (result.document != null) state.doc = result.document;
+    state.draft = null;
+    state.editGeneration = result.renderGeneration ?? state.editGeneration + 1;
+    saveStatus.invalidate("confirmation");
+    // 确认值回读：仅在当前没有更新的手势在途时按确认文档重画控件，避免回拨新输入。
+    if (!gestureController.activeGesture) syncControlsFrom(state.doc);
+    void refreshStatus();
+    clearError();
+    // V4-04/3.2：确认保存配对文件上的编辑后记下实际续修侧。
+    void recordEditSideForPhoto(state.currentPhotoId);
+  },
+  onSettled: (result) => {
+    // 取消/被拒后回到已确认显示；未明由 onUnknown 提示并可回原片核对。
+    if (result.status === "cancelled" || result.status === "rejected") {
+      state.draft = null;
+      syncControlsFrom(state.doc);
+    }
+  },
+  onUnknown: (result) => {
+    fail(result.status === "unsettled"
+      ? "末值已写入但确认快照尚未完成；请核对当前版本后再继续"
+      : "末值确认状态未明；请回到原片核对当前版本后再继续");
+  },
+  onSealed: (promise) => {
+    settleGuard.track(promise);
+  },
+});
+// V3-01 / R1：松手确认在途时，上下文清理/导出先等它落档（可判别结果）。
+const settleGuard = createSettleGuard();
+
+async function settleBeforeContextChange() {
+  // 等必要的确认结算；未明时按原结算返回，不无限阻塞上下文切换。
+  return gestureController.awaitSettleDecision();
+}
+
+/** V4-05/2.3：换片/切版/退出前先等末值确认结算（不含清晰帧），再按既有保存策略离页。 */
+async function mayLeaveWithSettle(kind, resume, onStay = null) {
+  await settleBeforeContextChange();
+  return leaveController.mayLeave(kind, resume, onStay);
+}
+
 async function ensureGesture() {
   if (state.compare || state.serviceFrozen) {
     throw new Error(state.compare ? "「前」对比下不可编辑" : "离页处理中不可编辑");
   }
-  if (state.gesture) return state.gesture;
-  if (state.gesturePending) return state.gesturePending;
-  state.gesturePending = (async () => {
-    const intent = ++state.intent;
-    const token = await invoke("prod_gesture_begin_intent", {
-      req: { intent, activation: state.activationId },
-    });
-    state.gesture = { ...token, intent };
-    state.patchSeq = 0;
-    fix02("gesture", { intent, phase: "begin", source: state.sourceId });
-    return state.gesture;
-  })().finally(() => {
-    state.gesturePending = null;
-  });
-  return state.gesturePending;
+  return gestureController.ensure();
 }
-
-async function sendBatch(patches) {
-  const gesture = await ensureGesture();
-  const seq = ++state.patchSeq;
-  const contextAtSend = state.editContext;
-  try {
-    const out = await invoke("prod_gesture_apply_intent", {
-      req: {
-        token: { session: gesture.session, gesture: gesture.gesture },
-        intent: gesture.intent, seq, patches, activation: state.activationId,
-      },
-    });
-    // 迟到回执守卫（review P2）：手势已被取消或提交作废后，这份回执不得回填草稿，
-    // 也不得用旧草稿回显控件；下一个有效手势重新开始。
-    // 迟到回执守卫（review P1）：手势被取消、提交作废，或发送后编辑上下文已推进
-    // （切图／切工具／切选区／取景变化），这份回执不得回填草稿或回显控件。
-    if (state.gesture !== gesture || gesture.cancelled || contextAtSend !== state.editContext) {
-      return out;
-    }
-    state.draft = out.draft;
-    state.editGeneration = out.renderGeneration ?? state.editGeneration;
-    syncControlsFrom(state.draft);
-    fix02("candidate", {
-      intent: gesture.intent, seq, phase: "accepted",
-      generation: state.editGeneration, kinds: patches.map((p) => p.kind).join(","),
-    });
-    await refreshStatus();
-  } catch (error) {
-    fix02("candidate", {
-      intent: gesture.intent, seq, phase: "rejected",
-      kinds: patches.map((p) => p.kind).join(","),
-      error: String(error?.message || error).replace(/[\r\n]/g, " ").slice(0, 120),
-    });
-    // 首批非法由 Rust 作废该意图：不留草稿，下一次输入重新登记
-    if (seq === 1) {
-      state.gesture = null;
-      discardPendingPatches();
-    }
-    throw error;
-  }
-}
-
-const patchQueue = createPatchQueue({
-  sendPatch: (patches) => sendBatch(patches),
-  commit: () => commitGesture(),
-  requestPreview: () => requestPreview(),
-});
-// V3-01 / R1：松手确认在途时，上下文清理先等它落档，避免末值被 discard 作废。
-const settleGuard = createSettleGuard();
 // V3-04/1.3（R1）：单张打开的回执序号。快速连续打开时只有最后一次能接替会话，
 // 先发出的慢回执即使晚到也不得把路径／激活代次改回旧图。
 const openSequence = createOpenSequence();
@@ -4708,79 +4740,20 @@ async function commitNewMaskBaseline() {
 }
 
 function applyPatches(patches, options = {}) {
-  fix02("candidate", {
-    intent: state.gesture?.intent ?? state.intent, seq: state.patchSeq + 1,
-    phase: "enqueued", kinds: patches.map((p) => p.kind).join(","),
-  });
-  return patchQueue.apply(patches, options);
+  return gestureController.apply(patches, options);
 }
 
-async function commitGesture() {
-  if (!state.gesture) return;
-  const gesture = state.gesture;
-  state.gesture = null;
-  patchQueue.discard();
-  const out = await invoke("prod_gesture_commit_intent", {
-    req: {
-      token: { session: gesture.session, gesture: gesture.gesture },
-      intent: gesture.intent, activation: state.activationId,
-    },
-  });
-  state.revision = out.revision;
-  state.imagingId = out.imagingId;
-  await refreshVariantIdentity();
-  state.doc = out.document ?? state.doc;
-  state.draft = null;
-  state.editGeneration = out.renderGeneration ?? state.editGeneration + 1;
-  fix02("finish", {
-    intent: gesture.intent, phase: "commit", generation: state.editGeneration,
-    revision: state.revision ?? 0,
-  });
-  saveStatus.invalidate("confirmation");
-  // 确认值回读：面板、曲线与构图条都按确认文档重画，不依赖拖动时的乐观状态
-  syncControlsFrom(state.doc);
-  await refreshStatus();
-  clearError();
-  // V4-04/3.2：确认保存配对文件上的编辑后记下实际续修侧。
-  void recordEditSideForPhoto(state.currentPhotoId);
-  await requestPreviewFinal();
-}
-
-function discardPendingPatches() {
-  patchQueue.discard();
-}
-
-/** 松手先冲刷最新目标，再确认一次；在途补丁期间只登记"待确认"。 */
+/** 松手先冲刷最新目标，再确认一次；确认结算不等待清晰帧（清晰帧独立请求）。 */
 async function finishGesture() {
-  fix02("finish", { intent: state.gesture?.intent ?? 0, phase: "release" });
-  // 登记到守卫：松手到确认落档之间的上下文切换（切视图／切图／撤销／导出）
-  // 会先等这里的 promise，避免末值补丁被当作旧草稿 discard。
-  const settling = patchQueue.finish();
-  settleGuard.track(settling);
-  await settling;
+  const result = await gestureController.finish();
+  if (result && result.status === "rejected") {
+    fail(`末值确认被拒绝：${result.reason || "请核对当前确认值"}`);
+  }
+  return result;
 }
 
 async function cancelGesture() {
-  const gesture = state.gesture;
-  const pendingIntent = state.gesturePending ? state.intent : null;
-  fix02("cancel", { intent: gesture?.intent ?? pendingIntent ?? 0, phase: "begin" });
-  if (gesture) gesture.cancelled = true;
-  state.gesture = null;
-  patchQueue.discard();
-  if (gesture) {
-    await invoke("prod_gesture_cancel_intent", {
-      req: { intent: gesture.intent, activation: state.activationId },
-    }).catch(() => {});
-  } else if (pendingIntent !== null) {
-    // 取消先于 begin/apply 抵达：Rust 登记墓碑，迟到的 begin 不得复活
-    await invoke("prod_gesture_cancel_intent", {
-      req: { intent: pendingIntent, activation: state.activationId },
-    }).catch(() => {});
-  }
-  if (!gesture && pendingIntent === null) return;
-  state.draft = null;
-  syncControlsFrom(state.doc);
-  await requestPreviewFinal();
+  await gestureController.cancel();
 }
 
 /** 撤销／重做的可用性由服务侧历史深度与禁编辑成因共同决定。 */
@@ -6040,48 +6013,26 @@ function setReadout(outEl, text) {
 }
 
 function bindSlider(el, patchOf, outEl, format = (v) => Number(v).toFixed(2)) {
-  const gesture = createSliderGesture();
-  async function settle(action) {
-    if (!action) return;
-    try {
-      if (action === "cancel") await cancelGesture();
-      else await finishGesture();
-    } catch (error) {
-      fail(error?.message || String(error));
-    }
-  }
-  el.addEventListener("pointerdown", () => { gesture.pointerDown(); });
-  el.addEventListener("keydown", () => { gesture.keyPressed(); });
-  el.addEventListener("keyup", () => { settle(gesture.keyReleased()); });
-  el.addEventListener("input", async () => {
-    setReadout(outEl, format(Number(el.value)));
-    syncSliderVisuals();
-    // C23 D3：滑杆原始末输入的目标值端点，绝对 JS 钟；与 gesture/candidate/finish/draw
-    // 按 intent 配对，供「末有效输入→同确认修订 putImageData」复算。只写受控标签与数值。
-    // 只在手势在期内发：松手后到新手势 begin 前的 re-zero 输入没有活动 intent，
-    // 若回退到 state.intent 会被误配到上一轮，破坏 D3 的按票配对。
-    if (state.gesture) {
+  // V4-05/2.1：严格 TS 绑定（滑块手势 + 即时读数）；窗口级监听清理函数由右栏实例持有。
+  return bindSliderControl(el, patchOf, {
+    setReadout: () => setReadout(outEl, format(Number(el.value))),
+    syncVisuals: () => syncSliderVisuals(),
+    // C23 D3：滑杆原始末输入的目标值端点，与 gesture/candidate/finish/draw 按 intent 配对。
+    // 只在手势在期内发：松手后到新手势 begin 前的 re-zero 输入没有活动 intent。
+    traceTarget: (value) => {
+      if (!state.gesture) return;
       fix02("target", {
         intent: state.gesture.intent,
         label: (el.getAttribute("aria-label") || el.id || "slider").slice(0, 24),
-        value: Number(el.value),
+        value,
       });
-    }
-    try {
-      await applyPatches([patchOf(Number(el.value))]);
-    } catch (error) {
-      fail(error?.message || String(error));
-    }
+    },
+    apply: (patches) => applyPatches(patches),
+    finish: () => finishGesture(),
+    cancel: () => cancelGesture(),
+    fail: (error) => fail(error?.message || String(error)),
+    windowTarget: window,
   });
-  // 浏览器为键盘/辅助功能合成 change：只接受辅助功能单步的独立收尾。
-  el.addEventListener("change", () => { settle(gesture.changed()); });
-  el.addEventListener("pointerup", () => { settle(gesture.pointerUp()); });
-  el.addEventListener("pointercancel", () => { settle(gesture.pointerCancel()); });
-  el.addEventListener("blur", () => { settle(gesture.elementBlur()); });
-  const onWindowBlur = () => { settle(gesture.windowBlur()); };
-  window.addEventListener("blur", onWindowBlur);
-  // V4-01/3.1：返回窗口级监听的清理函数，由右栏实例（或一次性复用控件）持有。
-  return () => window.removeEventListener("blur", onWindowBlur);
 }
 
 /** 右栏完全由 Rust 规格生成；没有会话就保持隐藏。 */
@@ -6350,7 +6301,7 @@ async function refreshPanel() {
       onSamplePick: (button) => toggleSampleMode("split", button),
       onSampleAdopt: () => adoptSplitDraft(),
       onSampleCancel: () => cancelSample(),
-      // 手势由 sendBatch → ensureGesture 在首笔补丁时自动开始，这里只做松手确认。
+      // 手势由手势控制器在首笔补丁时自动开始，这里只做松手确认。
       onGestureEnd: () => finishGesture().catch((error) => fail(error?.message || String(error))),
     });
     // V3-19：HDR 高光控件——只提交高光意图，冻结解释由服务层继承。
@@ -6437,14 +6388,14 @@ async function resetParam(key) {
   await applyPatches([{ kind: "global", key, value: 0 }], { commit: true });
 }
 
-// UI01 D3：默认界面没有「确认快照」按钮。滑块与画布松手统一走 patchQueue.finish()
-// 的收尾（冲刷最新候选后至多确认一次）；数字输入与按钮仍走各自原有的提交路径。
+// UI01 D3：默认界面没有「确认快照」按钮。滑块与画布松手统一走手势控制器 finish()
+// 的收尾（冲刷最新候选后至多确认一次）；数字输入与按钮走同一控制器的提交路径。
 
 async function doUndo() {
   try {
     // V3-01 / R1：松手确认在途时先等末值落档，撤销才退回到"本次拖动后"的修订，
-    // 一次撤销回到拖动前的值；拖动中被打断则守卫不 active，照旧即时取消。
-    await settleGuard.beforeContextChange();
+    // 一次撤销回到拖动前的值；拖动中被打断走既有取消规则。
+    await settleBeforeContextChange();
     // V3-07：未完成的构图草稿先作为一步确认，撤销才退到这整组构图之前。
     if (state.cropDraft) await completeCropDraft();
     await cancelGesture();
@@ -6471,7 +6422,7 @@ async function doUndo() {
 
 async function doRedo() {
   try {
-    await settleGuard.beforeContextChange();
+    await settleBeforeContextChange();
     if (state.cropDraft) await completeCropDraft();
     const requestedVariant = state.variant?.variantId ?? null;
     const out = await invoke("prod_redo", { activation: state.activationId, variantId: requestedVariant });
@@ -6543,7 +6494,7 @@ document.getElementById("compare").addEventListener("click", async () => {
   try {
     if (!state.compare) {
       await invalidateContext();
-      patchQueue.discard();
+      gestureController.resetLocal();
       exitLevelMode();
       // 对比切换会推进服务侧渲染代次；不回填的话首帧必被帧闸判成 stale_edit。
       const out = await invoke("prod_compare_enter");
@@ -6822,7 +6773,7 @@ document.getElementById("check-final").addEventListener("click", async () => {
 // 这里只呈现「等待／失败」并提供留下、重试、明确放弃三条出路。
 async function pickAndOpen() {
   try {
-    if (!(await leaveController.mayLeave("switch"))) {
+    if (!(await mayLeaveWithSettle("switch"))) {
       status("已留在当前照片：请先处理未保存的编辑");
       return;
     }
@@ -6850,6 +6801,7 @@ async function openPath(path) {
   const previousPath = state.sourcePath;
   const seq = openSequence.next();
   try {
+    await settleBeforeContextChange();
     const info = await invoke("prod_open", { path });
     // R1：过期的打开回执直接丢弃——快速连开 A、B 时 A 的慢回执不得把会话改回旧图。
     if (!openSequence.isCurrent(seq)) return;
@@ -6906,10 +6858,8 @@ async function adoptOpenInfo(info, path) {
     state.compositionMode = "fit";
     state.mapping = null;
     state.pan = { x: 0, y: 0 };
-    state.gesture = null;
-    state.intent = 0;
+    gestureController.resetLocal();
     state.patchSeq = 0;
-    patchQueue.discard();
     state.draft = null;
     state.taskId = null;
     state.compare = false;
@@ -6979,12 +6929,13 @@ async function adoptOpenInfo(info, path) {
     showFileName(info.fileName ?? path);
     const noteText = archiveNoteText(info.archive);
     status(state.sourceLabel);
-    // 重开没有历史：撤销／重做必须先禁用，否则点了才报 service.history.empty
+    // 重开先禁用撤销/重做，待服务回执后再按恢复后的历史深度回显（持久历史可继续撤销/重做）。
     syncHistory({ undo: 0, redo: 0 });
     // 查档结论单独占一格：它原先写在 #status 上，下一帧状态行一来就被冲掉，
     // 用户根本来不及看到"接回第几版"。
     archiveNoteEl.textContent = noteText;
-    await saveStatus.refresh();
+    const restoredStatus = await saveStatus.refresh();
+    if (restoredStatus) syncHistory(restoredStatus.history ?? { undo: 0, redo: 0 });
     clearError();
     // UI03 D1/T02：同组激活（切图／切方案／另存）保留仍属该组的勾选；
     // 成功换组或回到单图才整体重置。
@@ -7058,7 +7009,7 @@ function setGridOpen(on) {
 /** 原生两种组图入口：只把路径交给服务，清单、排序与验证全在 Rust 侧。 */
 async function pickGroup(directory) {
   try {
-    if (!(await leaveController.mayLeave("switch", () => pickGroup(directory)))) {
+    if (!(await mayLeaveWithSettle("switch", () => pickGroup(directory)))) {
       status("已留在当前照片：请先处理未保存的编辑");
       return;
     }
@@ -7298,6 +7249,7 @@ async function toggleWorkspaceStar(photoId, starred) {
 }
 
 async function openWorkspacePaths(paths, source = "directory") {
+  await settleBeforeContextChange();
   const info = await invoke("prod_workspace_open", { paths, source });
   // C26：组图也要记住当前原片的规范路径，方案条与方案回执都按它归属。
   state.sourcePath = info.sourceDir && info.fileName
@@ -7311,6 +7263,8 @@ async function openWorkspacePaths(paths, source = "directory") {
 async function performGroupActivation(photoId) {
   const requestWorkspace = state.workspaceState?.workspaceId ?? null;
   const requestEpoch = browseEpoch;
+  // V4-05/2.3：松手后立即换片先等末值确认结算；清晰帧不阻塞切换。
+  await settleBeforeContextChange();
   const info = await invoke("prod_workspace_activate", { photoId });
   // V4-04/3.2：旧来源的激活反馈不得接管新来源。
   if ((state.workspaceState?.workspaceId ?? null) !== requestWorkspace || browseEpoch !== requestEpoch) {
@@ -7376,7 +7330,7 @@ async function activateGroupPhotoNow(photoId) {
   // 不走单图选择器。离开被拦时保留原卡片与触发控件（留在这里不导航）。
   const resume = () => performGroupActivation(targetId);
   try {
-    if (!(await leaveController.mayLeave("switch", resume))) {
+    if (!(await mayLeaveWithSettle("switch", resume))) {
       status("已留在当前照片：请先处理未保存的编辑");
       return "stay";
     }
@@ -7420,7 +7374,7 @@ async function keepCurrentSession(note) {
 bindProjectDialogs({
   document, invoke, openTopLayer, closeTopLayer, status, fail, keepCurrentSession,
   readWorkspace: () => state.workspaceState,
-  mayLeave: (kind, resume) => leaveController.mayLeave(kind, resume),
+  mayLeave: (kind, resume) => mayLeaveWithSettle(kind, resume),
   adoptOpened: async (info, path) => {
     state.sourcePath = path;
     await adoptOpenInfo(info, path);
@@ -7517,6 +7471,7 @@ const { c10Candidates, openItemDialog, openNamedSetSync } = createAdjustmentActi
 
 const versions = createVersionWorkspace({
   document, invoke, openTopLayer, closeTopLayer, status, fail, clearError,
+  beforeSwitch: () => settleBeforeContextChange(),
   readContext: () => ({
     sourcePath: state.sourcePath, variant: state.variant, activationId: state.activationId,
     workspace: state.workspaceState, workspaceExportId: state.workspaceExportId, photoId: state.currentPhotoId,
@@ -7921,7 +7876,7 @@ const curation = createCurationWorkspace({
   openModels: modelDialogController.open,
   openNamedSetExport: (named, returnToSet) => exportController.openExportDialog(named, returnToSet),
   openNamedSetSync,
-  mayLeave: (resume) => leaveController.mayLeave("switch", resume),
+  mayLeave: (resume) => mayLeaveWithSettle("switch", resume),
   adoptOpened: async (info, path) => {
     state.sourcePath = path;
     await adoptOpenInfo(info, path);

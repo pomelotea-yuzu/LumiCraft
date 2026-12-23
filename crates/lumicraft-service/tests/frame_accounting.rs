@@ -84,6 +84,8 @@ fn meta_of(frame: &lumicraft_service::PreviewFrame) -> FrameMeta {
         has_layer_transform: false,
         display_generation: 0,
         histogram: None,
+        gesture_intent: None,
+        gesture_patch_seq: None,
     }
 }
 

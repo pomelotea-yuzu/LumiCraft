@@ -163,7 +163,7 @@ pub mod warp_analysis;
 pub mod workspace;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -233,8 +233,8 @@ pub use frame::{
     FramePacket, decode_compare, is_known_frame_color_space,
 };
 pub use gesture::{
-    CommitOutcome, EditLedger, EditPatch, FreezeReason, GestureToken, LedgerError,
-    MAX_UNDO_HISTORY, RevisionRecord,
+    CommitOutcome, EditLedger, EditPatch, FreezeReason, GestureToken, IntentSettlement,
+    LedgerError, MAX_UNDO_HISTORY, RevisionRecord,
 };
 pub use layout_assets::{
     LayoutAssetProvider, assemble_layout_inputs, assemble_layout_inputs_with_masks,
@@ -278,8 +278,8 @@ pub use patch::{
 pub use person::{PersonCandidateWire, PersonConfirmWire, PersonDetectionWire};
 pub use preset::PresetThumb;
 pub use preview::{
-    Observation, PreviewCompletion, PreviewDecision, PreviewEvent, PreviewFrame, PreviewTask,
-    ViewportSignature,
+    GestureScope, Observation, PreviewCompletion, PreviewDecision, PreviewEvent, PreviewFrame,
+    PreviewTask, ViewportSignature,
 };
 pub use style_catalog_service::{ImportOutcome, ReportWire};
 pub use sync::{
@@ -806,6 +806,11 @@ pub struct EditorService {
     /// C31/T08：整帧从未应答时隔离本实例的新帧接纳。只置位不复位：
     /// 租约不靠超时归还，旧进程退出后由系统回收，新实例从干净状态启动。
     frame_quarantined: AtomicBool,
+    /// V4-05：近期显式意图结算（原激活/会话/令牌/意图），有界保留，供回执丢失后的
+    /// 按身份核对与安全重试；`unsettled` 可补齐发布但不重复入历史。
+    settlements: Mutex<std::collections::VecDeque<IntentSettlement>>,
+    /// V4-05 测试专用：模拟「账本已推进、确认快照发布失败」的次数（产品默认 0）。
+    settle_publish_failures: AtomicUsize,
     /// V3-25 · 生成式处理运行时：凭据接口、传输与待确认代次；启动与开图不触发它。
     generative: Arc<Mutex<generative::GenerativeRuntime>>,
     /// C13 本机 LUT 库：接入存档后建立，孤立诊断路径下为空。
@@ -992,6 +997,8 @@ impl EditorService {
             frame_leases: Mutex::new(std::collections::HashMap::new()),
             frame_ledger: Mutex::new(frame_ledger::FrameAckLedger::new()),
             frame_quarantined: AtomicBool::new(false),
+            settlements: Mutex::new(std::collections::VecDeque::new()),
+            settle_publish_failures: AtomicUsize::new(0),
             generative: Arc::new(Mutex::new(generative::GenerativeRuntime::default())),
             lut: Mutex::new(None),
             external: Mutex::new(None),
@@ -1347,6 +1354,7 @@ impl EditorService {
             view_generation: view,
             viewport,
             edit_generation: edit,
+            gesture: None,
         };
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
@@ -1685,7 +1693,8 @@ impl EditorService {
         patches: &[EditPatch],
     ) -> Result<EditDocument, ServiceError> {
         self.invalidate_trial();
-        {
+        let activation = self.activation_id();
+        let result = (|| -> Result<EditDocument, ServiceError> {
             let mut state = lock(&self.state)?;
             state.session.as_ref().ok_or(ServiceError::NoSession)?;
             let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
@@ -1694,11 +1703,145 @@ impl EditorService {
                 state.draft = draft.global.clone();
             }
             Ok(draft)
+        })();
+        match &result {
+            Ok(_) => self.sync_preview_generations(),
+            Err(ServiceError::Ledger(e))
+                if seq == 1
+                    && matches!(
+                        e,
+                        LedgerError::Document(_) | LedgerError::ScopeMismatch { .. }
+                    ) =>
+            {
+                // 首批非法：账本已作废该意图，记录拒绝结算供原身份核对。
+                self.record_intent_settlement(IntentSettlement {
+                    status: "rejected",
+                    activation,
+                    session: token.session,
+                    gesture: token.gesture,
+                    intent,
+                    revision: None,
+                    reason: Some(e.stable_code().to_string()),
+                    published: false,
+                });
+                self.sync_preview_generations();
+            }
+            Err(_) => {}
         }
-        .inspect(|_| self.sync_preview_generations())
+        result
+    }
+
+    /// 按原身份保存近期结算（有界 32 条）。同激活同意图只留最新一条。
+    fn record_intent_settlement(&self, settlement: IntentSettlement) {
+        if let Ok(mut queue) = self.settlements.lock() {
+            queue.retain(|existing| {
+                !(existing.activation == settlement.activation
+                    && existing.intent == settlement.intent
+                    && (existing.gesture == 0
+                        || settlement.gesture == 0
+                        || existing.gesture == settlement.gesture))
+            });
+            if queue.len() >= 32 {
+                queue.pop_front();
+            }
+            queue.push_back(settlement);
+        }
+    }
+
+    fn find_intent_settlement(
+        &self,
+        activation: u64,
+        token: Option<GestureToken>,
+        intent: u64,
+    ) -> Option<IntentSettlement> {
+        let queue = self.settlements.lock().ok()?;
+        queue
+            .iter()
+            .rev()
+            .find(|existing| {
+                existing.activation == activation
+                    && existing.intent == intent
+                    && match token {
+                        Some(token) => existing.matches(activation, token, intent),
+                        None => true,
+                    }
+            })
+            .cloned()
+    }
+
+    /// `unsettled`（账本已推进、快照未发布）按原结算补齐发布；成功转 confirmed，
+    /// 仍失败维持不可判别。不会重新提交账本，因此不增加历史。
+    /// 快照发布统一入口：仅在测试注入计数非零时模拟一次发布失败（产品默认为 0）。
+    fn publish_committed_checked(&self) -> Result<ImagingSnapshot, ServiceError> {
+        let mut remaining = self.settle_publish_failures.load(Ordering::SeqCst);
+        while remaining > 0 {
+            match self.settle_publish_failures.compare_exchange(
+                remaining,
+                remaining - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Err(ServiceError::Fault("test.publish_failed")),
+                Err(next) => remaining = next,
+            }
+        }
+        self.publish_committed()
+    }
+
+    fn resolve_unsettled_settlement(&self, mut previous: IntentSettlement) -> IntentSettlement {
+        if previous.status != "unsettled" {
+            return previous;
+        }
+        match self.publish_committed_checked() {
+            Ok(snapshot) => {
+                previous.status = "confirmed";
+                previous.published = true;
+                previous.revision = Some(snapshot.revision);
+                previous.reason = None;
+            }
+            Err(error) => {
+                previous.reason = Some(error.stable_code().clone());
+            }
+        }
+        self.record_intent_settlement(previous.clone());
+        previous
+    }
+
+    /// V4-05：按原激活、会话、手势令牌与意图查询结算；`unsettled` 会补齐发布。
+    /// 无法归属时返回 `unknown`（前端提示未明并允许回原片核对）。
+    #[must_use]
+    pub fn intent_settlement(
+        &self,
+        token: Option<GestureToken>,
+        intent: u64,
+        activation: Option<u64>,
+    ) -> IntentSettlement {
+        let current = self.activation_id();
+        let activation = activation.unwrap_or(current);
+        let identity = token.unwrap_or(GestureToken {
+            session: 0,
+            gesture: 0,
+        });
+        if activation != current {
+            return IntentSettlement::unknown(activation, identity, intent, "activation");
+        }
+        match self.find_intent_settlement(activation, token, intent) {
+            Some(previous) => self.resolve_unsettled_settlement(previous),
+            None => IntentSettlement::unknown(activation, identity, intent, "no_settlement"),
+        }
+    }
+
+    /// V4-05 测试专用：注入一次「账本已推进、确认快照发布失败」。
+    #[doc(hidden)]
+    pub fn inject_settle_publish_failure_for_test(&self, count: usize) {
+        self.settle_publish_failures.store(count, Ordering::SeqCst);
     }
 
     /// 确认显式意图：内容变了才产生一个修订；重复结束返回受控回执。
+    ///
+    /// V4-05：按原激活/令牌/意图保留并复用近期结算；已确认回执要等确认快照发布并
+    /// 登记保存后才返回。账本已推进但快照发布失败时记 `unsettled`，同身份重试只补齐
+    /// 发布，不再写一步历史。
     ///
     /// # Errors
     ///
@@ -1707,8 +1850,12 @@ impl EditorService {
         &self,
         token: GestureToken,
         intent: u64,
-    ) -> Result<CommitOutcome, ServiceError> {
+    ) -> Result<IntentSettlement, ServiceError> {
         self.invalidate_trial();
+        let activation = self.activation_id();
+        if let Some(previous) = self.find_intent_settlement(activation, Some(token), intent) {
+            return Ok(self.resolve_unsettled_settlement(previous));
+        }
         let outcome = {
             let mut state = lock(&self.state)?;
             let outcome = {
@@ -1726,10 +1873,47 @@ impl EditorService {
             outcome.0
         };
         self.sync_preview_generations();
-        if matches!(outcome, CommitOutcome::Committed { .. }) {
-            self.publish_committed()?;
-        }
-        Ok(outcome)
+        let settlement = match outcome {
+            CommitOutcome::Committed { revision, .. } => {
+                let mut settlement = IntentSettlement {
+                    status: "confirmed",
+                    activation,
+                    session: token.session,
+                    gesture: token.gesture,
+                    intent,
+                    revision: Some(revision),
+                    reason: None,
+                    published: false,
+                };
+                match self.publish_committed_checked() {
+                    Ok(snapshot) => {
+                        settlement.revision = Some(snapshot.revision);
+                        settlement.published = true;
+                    }
+                    Err(error) => {
+                        settlement.status = "unsettled";
+                        settlement.reason = Some(error.stable_code().clone());
+                    }
+                }
+                self.record_intent_settlement(settlement.clone());
+                settlement
+            }
+            CommitOutcome::Unchanged { revision, .. } => {
+                let settlement = IntentSettlement {
+                    status: "unchanged",
+                    activation,
+                    session: token.session,
+                    gesture: token.gesture,
+                    intent,
+                    revision: Some(revision),
+                    reason: None,
+                    published: false,
+                };
+                self.record_intent_settlement(settlement.clone());
+                settlement
+            }
+        };
+        Ok(settlement)
     }
 
     /// 取消显式意图；可以早于 begin 抵达（登记墓碑，迟到 begin 被拒）。
@@ -1739,17 +1923,37 @@ impl EditorService {
     /// 没有会话。
     pub fn draft_cancel_intent(&self, intent: u64) -> Result<EditDocument, ServiceError> {
         self.invalidate_trial();
-        let restored = {
+        let activation = self.activation_id();
+        let (restored, token) = {
             let mut state = lock(&self.state)?;
-            let restored = state
-                .ledger
-                .as_mut()
-                .ok_or(ServiceError::NoSession)?
-                .cancel_intent(intent);
+            let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+            let token = ledger.intent_token_of(intent);
+            let restored = ledger.cancel_intent(intent);
             state.draft = restored.global.clone();
-            restored
+            (restored, token)
         };
         self.sync_preview_generations();
+        // 已确认/无变化/被拒/未明的记录不被迟到取消覆盖。
+        let settled = self
+            .find_intent_settlement(activation, None, intent)
+            .is_some_and(|existing| {
+                matches!(
+                    existing.status,
+                    "confirmed" | "unchanged" | "rejected" | "unsettled"
+                )
+            });
+        if !settled {
+            self.record_intent_settlement(IntentSettlement {
+                status: "cancelled",
+                activation,
+                session: token.map_or(0, |t| t.session),
+                gesture: token.map_or(0, |t| t.gesture),
+                intent,
+                revision: None,
+                reason: None,
+                published: false,
+            });
+        }
         Ok(restored)
     }
 
@@ -2298,6 +2502,7 @@ impl EditorService {
         auto: Option<&auto_mask::AutoAttachment>,
         lens: Option<&lens::LensAttachment>,
         ranges: &[lumicraft_core::RangeBinding],
+        interactive: bool,
     ) -> Result<RenderedWork, ServiceError> {
         self.render_with(
             source,
@@ -2318,6 +2523,7 @@ impl EditorService {
             lens,
             ranges,
             &mut None,
+            interactive,
         )
     }
 
@@ -2344,6 +2550,7 @@ impl EditorService {
         lens: Option<&lens::LensAttachment>,
         ranges: &[lumicraft_core::RangeBinding],
         lease: &mut Option<&mut LeaseSource<'_>>,
+        interactive: bool,
     ) -> Result<RenderedWork, ServiceError> {
         // C19：合成绑定只从这份快照（已冻结的方案内容）解析，主体消费者复用同一次
         // 已核对的 C18 附件；未启用合成或空栈时解析为 None，下面全部走旧链。
@@ -2482,6 +2689,13 @@ impl EditorService {
         // 跳过对全尺寸工作图的重复面积采样（trace 实测 119ms 大头）。仅在判据完全
         // 满足时生效；任何失败回退下面既有完整路径。
         if let Some(fast) = self.try_fit_exposure_fast(source, bytes, &plan)? {
+            return Ok(fast);
+        }
+        // V4-05/T3.4：全局手势候选（仅适窗、仅逐像素步骤）在同一配方与算子下于适窗分辨率
+        // 求值：省去每帧全尺寸显影与全图面积采样。确认帧、100% 与其他请求仍走完整正式路径。
+        if interactive
+            && let Some(fast) = self.try_interactive_fit_candidate(source, bytes, &plan, cancel)?
+        {
             return Ok(fast);
         }
         // V3-01 诊断：把工作图派生/解码从成像执行分开计时（默认关闭零开销）。
@@ -3209,6 +3423,26 @@ impl EditorService {
         bytes: &VerifiedBytes,
         plan: &lumicraft_core::RenderPlan,
     ) -> Result<Option<RenderedWork>, ServiceError> {
+        if !plan.can_raw_fit_fast() {
+            return Ok(None);
+        }
+        self.raw_scaled_develop_work(source, bytes, plan)
+    }
+
+    /// V3-01/T02·V4-05：RAW 适窗按视口缩放显影（显影参数在 `CIRAWFilter` 里生效一次）。
+    /// 入口不检查步骤数量：调用方决定仅显影一步（`try_raw_fit_fast`）还是
+    /// 交互候选（后续逐像素步骤在适窗小图上按同一配方执行）。
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "scale ∈ (0,1]、effective ≤ 16384，ceil 结果必在 u32 范围；f32 与 CIRAWFilter 对齐"
+    )]
+    fn raw_scaled_develop_work(
+        &self,
+        source: &SourceRef,
+        bytes: &VerifiedBytes,
+        plan: &lumicraft_core::RenderPlan,
+    ) -> Result<Option<RenderedWork>, ServiceError> {
         const BASE_CACHE_MIN_PIXELS: u64 = 1_000_000;
         let lumicraft_core::RenderTarget::Fit { width, height } = plan.target else {
             return Ok(None);
@@ -3242,12 +3476,6 @@ impl EditorService {
                 .map(|seg| lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective())),
         };
         settings.validate()?;
-        // V3-04/3.2：缩放显影只能表达显影阶段，之后作用在成片网格上的步骤一律无法用
-        // 缩小图代替。计划只要含 DevelopRaw 以外的任一步骤（曲线/锐化/降噪/裁剪/局部/
-        // 胶片/合成等）就退避到完整计划，避免适窗静默漏效果、与成片不一致。
-        if !plan.can_raw_fit_fast() {
-            return Ok(None);
-        }
         // V3-04/2.5：暗角/紫边须在整幅浮点图上以未裁剪坐标施加（邻域与半径语义），
         // 缩放显影无法表达它们；此时退避到完整计划（全尺寸显影→算子→取样到适窗）。
         // 保留此显式检查：它是 develop 算子语义的一部分，不依赖 plan 步骤是否覆盖。
@@ -3284,6 +3512,187 @@ impl EditorService {
             image: out.image,
             _lease: Some(lease),
         }))
+    }
+
+    /// V4-05/T3.4：全局曝光等活跃手势候选的适窗交互求值。
+    ///
+    /// 适用条件（全部满足才启用，否则返回 `None` 回退完整正式路径）：
+    /// - 请求是活跃全局手势的候选且目标为 `Fit`；观察为 `after`、无裁框/构图/局部/修补/
+    ///   邻域/LUT/胶片/合成/镜头/生成式等非逐像素步骤（白名单 `PlanStep`）；
+    /// - 非 HDR 源；预算可获准（资源紧张回退完整路径）。
+    ///
+    /// 实现：同一份配方与算子先在适窗分辨率取底图（普通图 = 缓存的 0 EV 适窗底图 + 同一
+    /// `ExposurePlan` 增益；RAW = 同参数缩放显影），再以 `RenderTarget::Full` 执行同配方
+    /// （`PointOps`/曲线/混色等逐像素步骤），因此完整效果保留、颜色与覆盖同源。
+    /// 与正式路径的唯一差异是缩放与非线性逐像素步骤的先后（交互近似，已记录）；
+    /// 松手后的确认帧不再带手势范围，回到完整正式求值，100% 保持真实细节。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "两类源（RAW 缩放显影 / 普通图适窗底图）共用同一白名单与预算退回分支"
+    )]
+    fn try_interactive_fit_candidate(
+        &self,
+        source: &SourceRef,
+        bytes: &VerifiedBytes,
+        plan: &lumicraft_core::RenderPlan,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<RenderedWork>, ServiceError> {
+        use lumicraft_core::PlanStep;
+        let lumicraft_core::RenderTarget::Fit { width, height } = plan.target else {
+            return Ok(None);
+        };
+        if width == 0 || height == 0 || source.is_hdr() {
+            return Ok(None);
+        }
+        if plan.has_lens()
+            || plan.has_film()
+            || plan.placed_photo()
+            || plan.has_generative()
+            || plan.has_photo_blur()
+        {
+            return Ok(None);
+        }
+        let pointwise = plan.steps.iter().all(|step| {
+            matches!(
+                step,
+                PlanStep::NormalizeInput
+                    | PlanStep::WorkingLinearGain { .. }
+                    | PlanStep::OrdinaryWhiteBalance { .. }
+                    | PlanStep::DevelopRaw { .. }
+                    | PlanStep::HdrHighlight { .. }
+                    | PlanStep::LightAdjustments(_)
+                    | PlanStep::ContrastAdjustment(_)
+                    | PlanStep::VibranceAdjustment(_)
+                    | PlanStep::SaturationAdjustment(_)
+                    | PlanStep::LumaCurve
+                    | PlanStep::Curves
+                    | PlanStep::ColorMix
+                    | PlanStep::Split
+                    | PlanStep::Grading
+                    | PlanStep::Monochrome
+            )
+        });
+        if !pointwise {
+            return Ok(None);
+        }
+        let max_pixels = self.budget.config().max_pixels;
+        let small_plan = lumicraft_core::RenderPlan::for_target(
+            plan.recipe().clone(),
+            &plan.snapshot,
+            lumicraft_core::RenderTarget::Full,
+        )?;
+        match source.source_kind() {
+            lumicraft_core::SourceKind::Raw => {
+                let Some(scaled) = self.raw_scaled_develop_work(source, bytes, plan)? else {
+                    return Ok(None);
+                };
+                let (sw, sh) = (scaled.image.width(), scaled.image.height());
+                let needed = ResourceBudget::estimate_work_bytes(sw.max(1), sh.max(1))?;
+                let Ok(out_lease) = self.budget.try_acquire(BudgetKind::Work, needed) else {
+                    return Ok(None);
+                };
+                let stages =
+                    SourceStages::of(&small_plan, &scaled.image).map(|stages| match cancel {
+                        Some(check) => stages.with_cancel(check),
+                        None => stages,
+                    });
+                let image = lumicraft_core::exec::execute_plan_with_cancel(
+                    &small_plan,
+                    &scaled.image,
+                    max_pixels,
+                    stages.as_ref(),
+                    cancel,
+                )?;
+                Ok(Some(RenderedWork {
+                    image,
+                    _lease: Some(out_lease),
+                }))
+            }
+            lumicraft_core::SourceKind::Ordinary => {
+                let base_key = plan.snapshot.base_develop_key();
+                let Some(base) = self.ensure_ordinary_base(source, bytes, &base_key)? else {
+                    return Ok(None);
+                };
+                let fit_key = format!("{base_key}:{width}x{height}");
+                {
+                    let mut fit = lock(&self.fit_base_cache)?;
+                    if fit.get(&fit_key).is_none() {
+                        // 0 EV、无下游步骤的适窗底图：与纯曝光快路径同一口径，逐像素步骤随后施加。
+                        let mut zero = plan.snapshot.clone();
+                        zero.params = lumicraft_core::ParamSet::new();
+                        zero.curves = lumicraft_core::Curves::default();
+                        zero.color_mix = lumicraft_core::ColorMix::default();
+                        zero.hdr = None;
+                        zero.light_color = None;
+                        zero.local_regions.clear();
+                        zero.repair_spots.clear();
+                        zero.sampled_repairs = None;
+                        zero.portrait = None;
+                        zero.refine = None;
+                        zero.photo_blur = None;
+                        zero.creative_style = None;
+                        zero.film_style = None;
+                        zero.composition = None;
+                        zero.layer_composition = None;
+                        zero.generative = None;
+                        zero.external_refs.clear();
+                        zero.local_lut = None;
+                        zero.crop = None;
+                        zero.framing = lumicraft_core::Framing::NEUTRAL;
+                        zero.frame_extras = None;
+                        zero.manual_masks = None;
+                        let zero_plan = lumicraft_core::RenderPlan::compile_with_ranges(
+                            &zero,
+                            lumicraft_core::RenderTarget::Fit { width, height },
+                            &[],
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            &[],
+                            None,
+                            None,
+                            &[],
+                        )?;
+                        let Ok(scaled) =
+                            lumicraft_core::exec::execute_plan(&zero_plan, &base.image, max_pixels)
+                        else {
+                            return Ok(None);
+                        };
+                        if fit.insert(&fit_key, scaled).is_err() {
+                            return Ok(None);
+                        }
+                    }
+                }
+                let Some(fit_base) = lock(&self.fit_base_cache)?.get(&fit_key) else {
+                    return Ok(None);
+                };
+                let mut image = fit_base.image.clone();
+                let ev = plan.develop_inputs().exposure_ev;
+                let exposure = exposure_plan(source, ev)?;
+                exposure.apply_working(&mut image);
+                let needed = ResourceBudget::estimate_work_bytes(image.width(), image.height())?;
+                let Ok(out_lease) = self.budget.try_acquire(BudgetKind::Work, needed) else {
+                    return Ok(None);
+                };
+                let stages = SourceStages::of(&small_plan, &image).map(|stages| match cancel {
+                    Some(check) => stages.with_cancel(check),
+                    None => stages,
+                });
+                let out = lumicraft_core::exec::execute_plan_with_cancel(
+                    &small_plan,
+                    &image,
+                    max_pixels,
+                    stages.as_ref(),
+                    cancel,
+                )?;
+                Ok(Some(RenderedWork {
+                    image: out,
+                    _lease: Some(out_lease),
+                }))
+            }
+        }
     }
 
     /// V3-01/T01：纯曝光适窗快路径。适窗面积采样（trace 实测 119ms 大头）只做一次

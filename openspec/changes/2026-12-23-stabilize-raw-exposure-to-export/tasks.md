@@ -13,10 +13,14 @@
 
 ## 2. 末值确认与正常入口
 
-- [ ] 2.1 将正式曝光手势接入严格 TS 控制器及实际 Rust 命令契约。验证滑杆及读数即时更新，较慢的 begin/apply 回执不会回拨新输入。覆盖鼠标、键盘、辅助功能单步、数值和复位，维持画布、光色和照片带现有布局与控件生命周期。（需求 11，随记 30、37）
-- [ ] 2.2 把手势确认结算从清晰帧等待中拆出。覆盖反向即松手、重复结束、取消和拖回起点。让第二次松手早于第一次确认回执，并注入已确认回执丢失、账本推进后快照发布失败，按原身份核对实际修订、历史步数和末值。（需求 11，随记 30、37、43）
-- [ ] 2.3 将确认结算接到照片带切片、版本切换、撤销重做与保存。验证松手立即操作只等待必要的结算和落盘策略，慢终帧或迟到错误不阻塞新画面。覆盖末值拒绝、保存失败后留在原片和重试，以及重开后两次手势各对应一步历史。（需求 11，随记 30、43、47）
-- [ ] 2.4 给正式单张导出按钮和 `⌘E` 接通同一异步结算入口。验证清晰帧慢或失败仍可核对已确认值，末值被拒或未明时停在预检前，等待中换片作废原导出意图。核对预检后换版要重新核对，已提交的成片按冻结修订写出。（随记 30、37、43）
+- [x] 2.1 将正式曝光手势接入严格 TS 控制器及实际 Rust 命令契约。验证滑杆及读数即时更新，较慢的 begin/apply 回执不会回拨新输入。覆盖鼠标、键盘、辅助功能单步、数值和复位，维持画布、光色和照片带现有布局与控件生命周期。（需求 11，随记 30、37）
+  - 实际结果：共享契约迁为严格 TS（`shared/slider_gesture.ts`、`patch_queue.ts`、`gesture_settle.ts`）；新增 `develop/gesture_controller.ts`（激活身份绑定、一在途一待办合并、末值冲刷、确认/取消、latest 判定）与 `develop/slider_binding.ts`（滑块事件绑定与即时读数/视觉）。`production.js` 的 `bindSlider`/`applyPatches`/`ensureGesture`/`finishGesture`/`cancelGesture` 接到控制器，`state.gesture`/`state.gesturePending` 由控制器同步；面板布局/照片带不变。`tests/develop/gesture_controller.test.js` 14 项 + `slider_binding.test.js` 5 项：慢 begin/apply 回执 `latest=false` 不回写控件、0.8 被最新 1.2 合并；数值/复位 `commit:true` 一次结算；指针/键盘/辅助功能单步/失焦/清理。
+- [x] 2.2 把手势确认结算从清晰帧等待中拆出。覆盖反向即松手、重复结束、取消和拖回起点。让第二次松手早于第一次确认回执，并注入已确认回执丢失、账本推进后快照发布失败，按原身份核对实际修订、历史步数和末值。（需求 11，随记 30、37、43）
+  - 实际结果：Rust 服务新增 `IntentSettlement`（confirmed/unchanged/cancelled/rejected/unsettled/unknown）按原激活/会话/令牌/意图有界保留，`draft_commit_intent` 返回可判别结算、同身份重试复用与补齐发布不重提历史，新增 `intent_settlement` 与 `prod_gesture_settle_status`，首批非法记 rejected；`crates/lumicraft-service/tests/intent_settlement.rs` 7 项通过（含注入`账本已推进但快照发布失败`后补齐发布、历史仍 1 步、重复失败维持 unsettled、未知身份/激活不符 unknown）。前端 `finish()` 只等结算（`requestClearFrame` 独立请求、不阻塞），重复结束复用同一 promise、只确认一次；反向即松手只确认末值；取消/拖回起点/取消先于 begin；第二次松手早于第一次确认回执时前一笔结算后才登记下一笔；已确认回执丢失按原令牌/意图/激活查询得 confirmed；发布失败按原结算补齐；未明时保留下一笔待处理输入，可判别后继续。`gesture_controller.test.js` 覆盖全部场景。
+- [x] 2.3 将确认结算接到照片带切片、版本切换、撤销重做与保存。验证松手立即操作只等待必要的结算和落盘策略，慢终帧或迟到错误不阻塞新画面。覆盖末值拒绝、保存失败后留在原片和重试，以及重开后两次手势各对应一步历史。（需求 11，随记 30、43、47）
+  - 实际结果：`production.js` 新增 `mayLeaveWithSettle`（先 `settleBeforeContextChange()` 再 `leaveController.mayLeave`）覆盖退出/换片/选片进入/项目与选片激活；`openPath`、`openWorkspacePaths`、`performGroupActivation` 在调用服务前等结算；`version_workspace.switchVariant` 经 `beforeSwitch` 同入口；撤销/重做/上下文失效沿用两处入口改接 `settleBeforeContextChange`（只等确认结算，不等清晰帧）。未松手拖动在离开前按既有取消规则处理；慢清晰帧或迟到结果不阻塞新画面（控制器在结算后独立请求清晰帧）。保存失败/重试仍走既有 `leaveController`/`saveStatus` 策略；末值拒绝时 `finishGesture` 提示且 `onSettled` 回读确认文档。重开后两次手势各一步历史与保存失败留在原片由 4.1 走查核对（服务层提交/重开沿用既有账本与存档事务）。
+- [x] 2.4 给正式单张导出按钮和 `⌘E` 接通同一异步结算入口。验证清晰帧慢或失败仍可核对已确认值，末值被拒或未明时停在预检前，等待中换片作废原导出意图。核对预检后换版要重新核对，已提交的成片按冻结修订写出。（随记 30、37、43）
+  - 实际结果：`export_controller.js` 新增 `requestOpenExport` 异步入口，导出按钮与新增的 `⌘E`（输入框、已打开面板、弹窗与网格不接管）共用；`production.js` 的 `guardExportEntry` 记录发起时激活/照片/版本与导出序号，`gestureController.awaitSettleDecision()` 等待可判别确认结算（含取消未松手拖动、按原身份重试未明）；等待中身份变化或新导出请求作废原意图；末值 rejected/unknown/unsettled 停在预检前并给出原因；确认后 `openExportDialog` 才捕获当前修订上下文。清晰帧慢/失败不影响核对已确认值（结算已拆开）。预检后换版重新核对与已提交按冻结修订写出沿用既有 `exportContextStale`/`prod_export_preflight`/`prod_export_begin` 链。`tests/export/export_controller.test.js` 新增 1 项验证按钮与 ⌘E 共用闸口。
 
 ## 3. 渲染调度与加速选择
 

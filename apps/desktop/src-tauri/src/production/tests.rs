@@ -177,6 +177,8 @@ fn protocol_stage_names_are_fixed() {
         has_layer_transform: false,
         display_generation: 0,
         histogram: None,
+        gesture_intent: None,
+        gesture_patch_seq: None,
     };
     let bytes = lumicraft_service::frame::encode(&meta, &[0; 16]).unwrap();
     let decoded = lumicraft_service::frame::decode(&bytes).unwrap();
@@ -917,4 +919,136 @@ fn boot_resolves_prepared_switch_before_attach() {
     state.ensure_archive();
     assert!(state.service.archive_attached());
     std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn preview_scheduler_owns_slot_replaces_pending_and_hands_off_latest() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    struct Gate {
+        open: Mutex<bool>,
+        cv: Condvar,
+    }
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                open: Mutex::new(false),
+                cv: Condvar::new(),
+            })
+        }
+        fn wait(&self) {
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.cv.wait(open).unwrap();
+            }
+        }
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+    }
+    let gates: Arc<Mutex<HashMap<u64, Arc<Gate>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let calls: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let g = Arc::clone(&gates);
+    let c = Arc::clone(&calls);
+    let scheduler = Arc::new(super::preview::PreviewScheduler::with_runner(Box::new(
+        move |req: super::preview::PreviewReq, _request_us| {
+            let seq = req.seq;
+            c.lock().unwrap().push(seq);
+            let gate = {
+                let mut map = g.lock().unwrap();
+                map.entry(seq).or_insert_with(Gate::new).clone()
+            };
+            gate.wait();
+            Err(ServiceError::Fault("test.done"))
+        },
+    )));
+    let req = |seq: u64| super::preview::PreviewReq {
+        seq,
+        view_generation: 1,
+        viewport: super::preview::WireViewport {
+            width: 8,
+            height: 8,
+            dpr_milli: 1000,
+            pan_x: 0,
+            pan_y: 0,
+        },
+        mode: "fit".to_string(),
+        region_width: 0,
+        region_height: 0,
+        observe: "after".to_string(),
+        x: 0,
+        y: 0,
+        width: 8,
+        height: 8,
+        composition_id: "c".to_string(),
+        edit_generation: 1,
+        activation: None,
+        display_target: "srgb".to_string(),
+        display_generation: 0,
+        edr_headroom: None,
+        gesture_intent: None,
+    };
+    let wait_calls = |target: usize| {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if calls.lock().unwrap().len() >= target {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("worker did not start in time: {calls:?}");
+    };
+
+    // 旧命令占住执行槽（可跨过界面截止继续运行）。
+    let rx1 = scheduler.submit(req(1), None);
+    wait_calls(1);
+    // 占用时提交 B：只登记待办，不开始准备/执行。
+    let mut rx2 = scheduler.submit(req(2), None);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![1],
+        "执行槽占用时不并行执行待办"
+    );
+    assert!(rx2.try_recv().is_err(), "待办 B 等待执行槽");
+    // 提交 C 替换待办 B：B 立即收到受控作废结果，不会随后执行。
+    let mut rx3 = scheduler.submit(req(3), None);
+    assert!(
+        matches!(
+            rx2.try_recv(),
+            Ok(Err(ServiceError::Stale("preview_superseded")))
+        ),
+        "被替换的待办应立即回传作废结果"
+    );
+    assert!(rx3.try_recv().is_err(), "最新待办 C 仍等待执行槽");
+    // 旧命令 1 完成：回传其结果，并由同一调度消费最新待办 3（不执行 2）。
+    gates.lock().unwrap().get(&1).unwrap().open();
+    assert!(
+        matches!(
+            rx1.blocking_recv(),
+            Ok(Err(ServiceError::Fault("test.done")))
+        ),
+        "旧命令应正常结算"
+    );
+    wait_calls(2);
+    assert_eq!(*calls.lock().unwrap(), vec![1, 3], "只有最新待办随后执行");
+    gates.lock().unwrap().get(&3).unwrap().open();
+    assert!(
+        matches!(
+            rx3.blocking_recv(),
+            Ok(Err(ServiceError::Fault("test.done")))
+        ),
+        "最新待办应正常结算"
+    );
+    // 槽释放后新请求可再次占用。
+    let rx4 = scheduler.submit(req(4), None);
+    wait_calls(3);
+    assert_eq!(*calls.lock().unwrap(), vec![1, 3, 4]);
+    gates.lock().unwrap().get(&4).unwrap().open();
+    assert!(matches!(
+        rx4.blocking_recv(),
+        Ok(Err(ServiceError::Fault("test.done")))
+    ));
 }

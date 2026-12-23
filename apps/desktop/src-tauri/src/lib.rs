@@ -944,6 +944,7 @@ pub fn run() {
             production::edit::prod_gesture_begin_intent,
             production::edit::prod_gesture_apply_intent,
             production::edit::prod_gesture_commit_intent,
+            production::edit::prod_gesture_settle_status,
             production::edit::prod_gesture_cancel_intent,
             production::edit::prod_gesture_apply,
             production::edit::prod_gesture_commit,

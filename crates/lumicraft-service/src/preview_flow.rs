@@ -6,10 +6,10 @@
 )]
 use super::{
     Arc, BoundInput, BudgetKind, CompositionWire, EditorService, Extent, FaultPoint, FrameGeometry,
-    FrameMeta, FramePacket, ImagingSnapshot, Observation, PreviewCompletion, PreviewDecision,
-    PreviewFrame, PreviewIdentity, PreviewTask, PublishedView, RenderPlan, RenderTarget,
-    ServiceError, TaskClass, TaskPriority, ViewportSignature, lock, observed_document, preview,
-    to_display_p3_8, to_srgb8,
+    FrameMeta, FramePacket, GestureScope, ImagingSnapshot, Observation, PreviewCompletion,
+    PreviewDecision, PreviewFrame, PreviewIdentity, PreviewTask, PublishedView, RenderPlan,
+    RenderTarget, ServiceError, TaskClass, TaskPriority, ViewportSignature, lock,
+    observed_document, preview, to_display_p3_8, to_srgb8,
 };
 use crate::{RenderedWork, lens::LensTrace, trace::TraceContext};
 use std::time::Duration;
@@ -217,6 +217,7 @@ impl EditorService {
             auto.as_ref(),
             lens.as_ref(),
             &ranges,
+            false,
         )?;
         Ok((rendered, snapshot.hdr.is_some(), permit))
     }
@@ -307,7 +308,27 @@ impl EditorService {
         target: RenderTarget,
         observation: Observation,
     ) -> Result<PreviewDecision, ServiceError> {
-        let (session, mut snapshot, view, edit, observed_warp) = {
+        self.request_preview_published_scoped(seq, published, target, observation, None)
+    }
+
+    /// V4-05：带活跃手势意图的已发布视图预览请求；候选按账本已接纳补丁快照冻结身份。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`Self::request_preview`]；手势不属于活跃显式手势时返回 `service.stale.gesture`。
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "公开预览 API 保持按值传入观察配方，兼容既有调用方"
+    )]
+    pub fn request_preview_published_scoped(
+        &self,
+        seq: u64,
+        published: PublishedView,
+        target: RenderTarget,
+        observation: Observation,
+        gesture_intent: Option<u64>,
+    ) -> Result<PreviewDecision, ServiceError> {
+        let (session, mut snapshot, view, edit, observed_warp, gesture) = {
             let state = lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
             if state.view_generation != published.generation
@@ -323,12 +344,14 @@ impl EditorService {
             let observed = observed_document(&candidate, &observation);
             let snapshot =
                 lumicraft_io::snapshot_with_document(&session.source, &observed, ledger.revision());
+            let gesture = freeze_gesture_scope(state.trial.is_some(), ledger, gesture_intent)?;
             (
                 session,
                 snapshot,
                 published.generation,
                 ledger.render_generation(),
                 observed.warp,
+                gesture,
             )
         };
         let identity = PreviewIdentity {
@@ -336,6 +359,7 @@ impl EditorService {
             view_generation: view,
             viewport: published.viewport,
             edit_generation: edit,
+            gesture,
         };
         let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
         // V3-09：LUT 失联时降级为无 LUT 临时配方，画布标注恢复态；其它错误照常返回。
@@ -528,10 +552,31 @@ impl EditorService {
         if state.view_generation != identity.view_generation {
             return Err(ServiceError::Stale("view"));
         }
-        if ledger.render_generation() != identity.edit_generation {
+        if let Some(scope) = &identity.gesture {
+            // V4-05：手势候选凭账本核对冻结快照仍属活跃手势已接纳补丁；不要求编辑代次相等。
+            if !ledger.gesture_accepts(scope.intent, scope.patch_seq, &scope.content_key) {
+                return Err(ServiceError::Stale("gesture"));
+            }
+        } else if ledger.render_generation() != identity.edit_generation {
             return Err(ServiceError::Stale("edit"));
         }
         Ok(())
+    }
+
+    /// V4-05：执行中止点核对。手势候选在活跃手势仍持有其冻结快照时继续；
+    /// 确认、取消、切换或取景/来源/视图变化后立即标记为被取代。
+    fn preview_task_superseded(&self, task: &PreviewTask) -> bool {
+        if let Some(scope) = &task.identity.gesture {
+            let live = lock(&self.state).is_ok_and(|state| {
+                state.ledger.as_ref().is_some_and(|ledger| {
+                    ledger.gesture_accepts(scope.intent, scope.patch_seq, &scope.content_key)
+                })
+            });
+            if !live {
+                return true;
+            }
+        }
+        lock(&self.preview).is_ok_and(|gate| gate.is_superseded(task))
     }
 
     /// 慢绑定接线：先登记上下文与序号，锁外准备，入队边界再原子复核。
@@ -591,7 +636,27 @@ impl EditorService {
         target: RenderTarget,
         observation: Observation,
     ) -> Result<PreviewDecision, ServiceError> {
-        let (session, mut snapshot, view, edit, observed_warp) = {
+        self.request_preview_observed_scoped(seq, viewport, target, observation, None)
+    }
+
+    /// V4-05：带活跃手势意图的观察请求；候选按账本已接纳补丁快照冻结身份。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`Self::request_preview`]；手势不属于活跃显式手势时返回 `service.stale.gesture`。
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "公开预览 API 保持按值传入观察配方，兼容既有调用方"
+    )]
+    pub fn request_preview_observed_scoped(
+        &self,
+        seq: u64,
+        viewport: ViewportSignature,
+        target: RenderTarget,
+        observation: Observation,
+        gesture_intent: Option<u64>,
+    ) -> Result<PreviewDecision, ServiceError> {
+        let (session, mut snapshot, view, edit, observed_warp, gesture) = {
             let state = lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
@@ -602,12 +667,14 @@ impl EditorService {
             let observed = observed_document(&candidate, &observation);
             let snapshot =
                 lumicraft_io::snapshot_with_document(&session.source, &observed, ledger.revision());
+            let gesture = freeze_gesture_scope(state.trial.is_some(), ledger, gesture_intent)?;
             (
                 session,
                 snapshot,
                 state.view_generation,
                 ledger.render_generation(),
                 observed.warp,
+                gesture,
             )
         };
         let identity = PreviewIdentity {
@@ -615,6 +682,7 @@ impl EditorService {
             view_generation: view,
             viewport,
             edit_generation: edit,
+            gesture,
         };
         let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
         // V3-09：LUT 失联时降级为无 LUT 临时配方，画布标注恢复态；其它错误照常返回。
@@ -753,11 +821,45 @@ impl EditorService {
         composition_id: &str,
         edit_generation: u64,
     ) -> Result<PreviewDecision, ServiceError> {
+        self.request_preview_composed_scoped(
+            seq,
+            published,
+            target,
+            observation,
+            composition_id,
+            edit_generation,
+            None,
+        )
+    }
+
+    /// V4-05：带活跃手势意图的组合请求。手势候选允许编辑代次在输入端前进（已接纳后续补丁），
+    /// 构图身份仍须一致；冻结快照与序号由账本核对。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::request_preview_composed`]；手势候选资格不符时返回 `service.stale.gesture`。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "组合请求在既有参数上追加一项可选手势意图"
+    )]
+    pub fn request_preview_composed_scoped(
+        &self,
+        seq: u64,
+        published: PublishedView,
+        target: RenderTarget,
+        observation: Observation,
+        composition_id: &str,
+        edit_generation: u64,
+        gesture_intent: Option<u64>,
+    ) -> Result<PreviewDecision, ServiceError> {
         let current = self.composition(&observation)?;
-        if current.composition_id != composition_id || current.edit_generation != edit_generation {
+        if current.composition_id != composition_id {
             return Err(ServiceError::Stale("composition"));
         }
-        self.request_preview_published(seq, published, target, observation)
+        if gesture_intent.is_none() && current.edit_generation != edit_generation {
+            return Err(ServiceError::Stale("composition"));
+        }
+        self.request_preview_published_scoped(seq, published, target, observation, gesture_intent)
     }
 
     /// 执行一张预览票。可由调用方放到后台线程；不持状态锁。
@@ -798,8 +900,8 @@ impl EditorService {
             TaskPriority::Normal,
             Duration::from_secs(2),
         )?;
-        // 被新请求取代时不再白算：块之间与修补候选之间都可中止。
-        let superseded = || lock(&self.preview).is_ok_and(|gate| gate.is_superseded(task));
+        // 被新请求/确认/取消/换片取代时不再白算：块之间与修补候选之间都可中止。
+        let superseded = || self.preview_task_superseded(task);
         // C23 T08 复测：无镜头附件的预览不构建逐帧回执（请求/交付两端的 JSON 与
         // 有界日志写入在 Release 上有可测开销，会把 EV 确认 p95 抬出锁定值）；
         // 有镜头附件时保持 lens-* 回执，含零强度／未启用的合法旁路。
@@ -837,6 +939,7 @@ impl EditorService {
                 task.auto.as_ref(),
                 task.lens.as_ref(),
                 &task.ranges,
+                task.identity.gesture.is_some(),
             )
         });
         let mut delivered = delivered?;
@@ -915,7 +1018,7 @@ impl EditorService {
         outcome: Result<PreviewFrame, ServiceError>,
     ) -> PreviewCompletion {
         let generation = lock(&self.state).map_or(0, |state| state.analysis.generation);
-        let completion = match lock(&self.preview) {
+        let mut completion = match lock(&self.preview) {
             Ok(mut gate) => gate.complete(token, outcome, generation),
             Err(_) => PreviewCompletion {
                 events: vec![preview::PreviewEvent::Discarded {
@@ -924,6 +1027,25 @@ impl EditorService {
                 }],
             },
         };
+        // V4-05：手势候选完成时按账本核对冻结快照仍属活跃手势已接纳补丁；
+        // 确认、取消、切换后旧候选严格作废（不改变画面或状态）。
+        for event in &mut completion.events {
+            if let preview::PreviewEvent::FrameAccepted(frame) = event
+                && let Some(scope) = &frame.identity.gesture
+            {
+                let valid = lock(&self.state).is_ok_and(|state| {
+                    state.ledger.as_ref().is_some_and(|ledger| {
+                        ledger.gesture_accepts(scope.intent, scope.patch_seq, &scope.content_key)
+                    })
+                });
+                if !valid {
+                    *event = preview::PreviewEvent::Discarded {
+                        token,
+                        reason: preview::RejectReason::StaleEdit,
+                    };
+                }
+            }
+        }
         for event in &completion.events {
             if let preview::PreviewEvent::FrameAccepted(frame) = event
                 && let Some(receipt) = &frame.lens_receipt
@@ -932,5 +1054,29 @@ impl EditorService {
             }
         }
         completion
+    }
+}
+
+/// V4-05：按账本冻结手势候选身份。只有活跃显式手势且未处于试用旁路时成立。
+fn freeze_gesture_scope(
+    trial_active: bool,
+    ledger: &crate::gesture::EditLedger,
+    gesture_intent: Option<u64>,
+) -> Result<Option<GestureScope>, ServiceError> {
+    let Some(intent) = gesture_intent else {
+        return Ok(None);
+    };
+    if trial_active {
+        return Err(ServiceError::Stale("gesture"));
+    }
+    match ledger.active_gesture_snapshot() {
+        Some((active_intent, patch_seq, content_key)) if active_intent == intent => {
+            Ok(Some(GestureScope {
+                intent,
+                patch_seq,
+                content_key,
+            }))
+        }
+        _ => Err(ServiceError::Stale("gesture")),
     }
 }
