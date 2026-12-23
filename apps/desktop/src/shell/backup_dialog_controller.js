@@ -11,7 +11,7 @@ export function formatBackupBootStatus(st) {
   return `启动检查未通过（${stageText}：${st.code}${reason}）${locations}。旧档库与恢复记录保持原样，本次未接库；可重试，或从已验证完整备份恢复。`;
 }
 
-export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLayer, status, adoptVariantReceipt }) {
+export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLayer, status, adoptVariantReceipt, restoreBundleFromPath, reconcileBundleCreations }) {
   // ---- C29 备份与恢复对话框接线 ---------------------------------------------------
   const backupEls = {
     menu: document.getElementById("backup-dialog"),
@@ -28,6 +28,10 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
     boot: document.getElementById("backup-boot"),
     bootStatus: document.getElementById("backup-boot-status"),
     bootRetry: document.getElementById("backup-boot-retry"),
+    autoStatus: document.getElementById("auto-backup-status"),
+    autoRetry: document.getElementById("auto-backup-retry"),
+    autoList: document.getElementById("auto-backup-list"),
+    autoNote: document.getElementById("auto-backup-note"),
   };
 
   async function restartAfterRestore() {
@@ -97,7 +101,78 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
     openTopLayer(backupEls.menu, backupEls.create, backupMenuClose);
     // V4-02：启动门槛受阻时在备份恢复入口显示原因与涉及位置，并可重新检查。
     void refreshBackupBoot();
+    void refreshAutoBackup();
+    void reconcileBundleCreations?.();
   }
+  function formatTime(sec) {
+    if (!Number.isFinite(sec)) return "时间未知";
+    const date = new Date(sec * 1000);
+    return Number.isNaN(date.getTime()) ? "时间未知" : date.toLocaleString();
+  }
+  async function refreshAutoBackup() {
+    if (!backupEls.autoStatus) return;
+    let st;
+    try {
+      st = await invoke("prod_auto_backup_status");
+    } catch (error) {
+      backupEls.autoStatus.textContent = `自动副本状态读取失败：${error?.message || String(error)}`;
+      return;
+    }
+    const success = st?.lastSuccess;
+    const failure = st?.lastFailure;
+    const successLine = success
+      ? `最近成功 ${formatTime(success.createdAt)} · ${success.kind === "bundle" ? "含受管素材的目录包" : "旧封装"} · ${success.path || success.fileName}`
+      : "尚无已验证的自动副本";
+    const failLine = failure ? `；最近尝试失败（${failure.stage || "未知阶段"}）：${failure.message || failure.code}` : "";
+    const busyLine = st?.busy ? "；正在创建中" : "";
+    backupEls.autoStatus.textContent = `${successLine}${failLine}${busyLine}`;
+    if (backupEls.autoRetry) backupEls.autoRetry.disabled = Boolean(st?.busy);
+    if (!backupEls.autoList) return;
+    backupEls.autoList.replaceChildren();
+    for (const entry of st?.entries || []) {
+      const row = document.createElement("div");
+      row.setAttribute("role", "listitem");
+      const label = document.createElement("span");
+      label.textContent = `${formatTime(entry.createdAt)} · ${entry.kind === "bundle" ? "目录包" : "旧备份"} · ${entry.path || entry.fileName} · ${entry.sizeBytes ?? "?"} 字节`;
+      row.appendChild(label);
+      const pick = document.createElement("button");
+      pick.type = "button";
+      pick.textContent = "选中恢复预检";
+      pick.addEventListener("click", async () => {
+        if (backupEls.autoNote) backupEls.autoNote.textContent = "";
+        backupMenuClose();
+        try {
+          if (entry.kind === "bundle") {
+            await restoreBundleFromPath?.(entry.path || entry.fileName);
+          } else {
+            await openLegacyRestore(entry.path || entry.fileName);
+          }
+        } catch (error) {
+          if (backupEls.autoNote) {
+            backupEls.autoNote.textContent = `预检失败：${error?.message || String(error)}`;
+          }
+        }
+      });
+      row.appendChild(pick);
+      backupEls.autoList.appendChild(row);
+    }
+  }
+  backupEls.autoRetry?.addEventListener("click", async () => {
+    if (backupEls.autoNote) backupEls.autoNote.textContent = "";
+    try {
+      const created = await invoke("prod_auto_backup_now");
+      if (backupEls.autoNote) {
+        backupEls.autoNote.textContent = created
+          ? `自动副本已创建：${created.path || created.fileName}`
+          : "当天已有验证通过的自动副本，或稍后重试";
+      }
+    } catch (error) {
+      if (backupEls.autoNote) {
+        backupEls.autoNote.textContent = `自动副本未成功：${error?.message || String(error)}；已保存编辑保持不变`;
+      }
+    }
+    await refreshAutoBackup();
+  });
   function backupMenuClose() {
     backupEls.menu.hidden = true;
     closeTopLayer(backupEls.menu);
@@ -126,9 +201,9 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
       backupEls.note.textContent = error?.message || String(error);
     }
   });
-  backupEls.restore?.addEventListener("click", async () => {
+  async function openLegacyRestore(pathOverride) {
     try {
-      const r = await backupController.beginRestore();
+      const r = await backupController.beginRestore(pathOverride);
       if (r.ok) {
         backupMenuClose();
         backupConfirmOpen(r.summary);
@@ -136,7 +211,8 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
     } catch (error) {
       backupEls.note.textContent = error?.message || String(error);
     }
-  });
+  }
+  backupEls.restore?.addEventListener("click", () => void openLegacyRestore());
   document.getElementById("backup-import-copy")?.addEventListener("click", () => void importEditCopy());
   async function importEditCopy() {
     try {

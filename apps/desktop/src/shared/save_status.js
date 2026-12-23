@@ -10,7 +10,7 @@ export function createSaveStatus({ invoke, onProjection, fail, matches = () => t
     sequence += 1;
     projection = null;
     if (reason === "activation") retryPending = null;
-    onProjection?.({ save: null, retry: null, reason });
+    onProjection?.({ save: null, retry: null, reason, detail: null });
   }
 
   async function refresh() {
@@ -25,7 +25,16 @@ export function createSaveStatus({ invoke, onProjection, fail, matches = () => t
     }
     if (ticket !== sequence || mine !== generation || !matches(status)) return null;
     projection = canRetry() ? status?.saveRetry ?? null : null;
-    onProjection?.({ save: status?.save ?? null, retry: retryPending ? null : projection, reason: "status" });
+    onProjection?.({
+      save: status?.save ?? null,
+      retry: retryPending ? null : projection,
+      reason: "status",
+      detail: {
+        lastSavedAt: status?.lastSavedAt ?? null,
+        archivePath: status?.archivePath ?? null,
+        failureReason: status?.saveFailureReason ?? null,
+      },
+    });
     return status;
   }
 

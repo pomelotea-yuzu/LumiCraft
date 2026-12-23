@@ -28,6 +28,11 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     migrationCheck: document.getElementById("bundle-migration-check"),
     migrationList: document.getElementById("bundle-migration-list"),
     migrationNote: document.getElementById("bundle-migration-note"),
+    createPreflightDialog: document.getElementById("bundle-create-preflight-dialog"),
+    createPreflightMeta: document.getElementById("bundle-create-preflight-meta"),
+    createPreflightNote: document.getElementById("bundle-create-preflight-note"),
+    createPreflightBack: document.getElementById("bundle-create-preflight-back"),
+    createPreflightApply: document.getElementById("bundle-create-preflight-apply"),
   };
   if (!els.create || !els.restore) return;
 
@@ -57,6 +62,8 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
       }).catch(() => null);
       return typeof chosen === "string" ? chosen : null;
     },
+    preflightCreate: (path, includeOriginals) =>
+      invoke("prod_bundle_create_preflight", { path, includeOriginals }),
     publish: (path, includeOriginals, preferences) =>
       invoke("prod_bundle_publish", { path, includeOriginals, preferences }),
     pickBundleDir: async () => {
@@ -111,21 +118,73 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     closeTopLayer(els.inventoryDialog);
   });
 
+  function formatBytes(value) {
+    if (!Number.isFinite(value)) return "未知";
+    if (value < 1024 * 1024) return `${Math.round(value / 1024)} KB`;
+    return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  function closeCreatePreflight() {
+    if (!els.createPreflightDialog) return;
+    els.createPreflightDialog.hidden = true;
+    closeTopLayer(els.createPreflightDialog);
+  }
   els.create?.addEventListener("click", async () => {
     els.note.textContent = "";
     // V3-27：用显式勾选代替原生 confirm，界面明确可选且可自动化核对。
     const carry = Boolean(document.getElementById("bundle-carry-originals")?.checked);
-    const r = await controller.publish(carry, {});
-    if (!r.ok) {
-      els.note.textContent = r.reason === "cancelled" ? "已取消" : `创建失败：${r.reason}`;
+    let r;
+    try {
+      r = await controller.prepareCreate(carry);
+    } catch (error) {
+      els.note.textContent = `创建预检失败：${error?.message || String(error)}`;
       return;
     }
-    els.note.textContent = `完整备份已创建：载荷 ${r.summary.payloadCount} 项，外部引用 ${r.summary.externalCount} 项，缺件 ${r.summary.missingCount} 项。`;
+    if (!r.ok) {
+      els.note.textContent = {
+        cancelled: "已取消",
+        target_occupied: "目标名称已被占用，请换位置或改名",
+        target_not_writable: "目标目录不可写，请换可写卷或位置",
+        space_insufficient: "目标卷空间不足，保留已有编辑与备份，可换位置",
+      }[r.reason] || `创建预检失败：${r.reason}`;
+      return;
+    }
+    const p = r.preflight.preflight || {};
+    const vol = p.volume || {};
+    if (els.createPreflightMeta) {
+      els.createPreflightMeta.textContent = `目标：${p.finalName || r.preflight.path}（父目录 ${p.targetParent || vol.parent || "未知"}；卷 ${vol.dev ?? "未知"}） · 估算 ${formatBytes(p.estimatedBytes)} · 可用 ${formatBytes(vol.availableBytes)} · 空间 ${p.spaceVerdict === "ok" ? "充足" : p.spaceVerdict === "insufficient" ? "不足" : "无法可靠估算"}`;
+    }
+    if (els.createPreflightNote) {
+      els.createPreflightNote.textContent = `将携带 ${p.carriedCount ?? 0} 项、仅引用 ${p.externalCount ?? 0} 项、缺件 ${p.missingCount ?? 0} 项；原片${p.includeOriginals ? "随包携带" : "仅保留引用"}。确认后在同一卷暂存、校验并无覆盖发布。`;
+    }
+    els.createPreflightDialog.hidden = false;
+    openTopLayer(els.createPreflightDialog, els.createPreflightBack, () => els.createPreflightBack.click());
+  });
+  els.createPreflightBack?.addEventListener("click", () => {
+    controller.cancelCreate();
+    closeCreatePreflight();
+  });
+  els.createPreflightApply?.addEventListener("click", async () => {
+    els.createPreflightApply.disabled = true;
+    if (els.createPreflightNote) els.createPreflightNote.textContent = "正在写入并校验…";
+    try {
+      const r = await controller.confirmCreate({});
+      closeCreatePreflight();
+      if (!r.ok) {
+        els.note.textContent = r.reason === "cancelled" ? "已取消" : `创建失败：${r.reason}；可换位置或重试`;
+        return;
+      }
+      els.note.textContent = `完整备份已创建：载荷 ${r.summary.payloadCount} 项，外部引用 ${r.summary.externalCount} 项，缺件 ${r.summary.missingCount} 项。`;
+    } catch (error) {
+      els.note.textContent = `创建失败：${error?.message || String(error)}`;
+      closeCreatePreflight();
+    } finally {
+      els.createPreflightApply.disabled = false;
+    }
   });
 
-  els.restore?.addEventListener("click", async () => {
+  async function openRestore(pathOverride) {
     els.note.textContent = "";
-    const r = await controller.beginRestore();
+    const r = await controller.beginRestore(pathOverride);
     if (!r.ok) {
       els.note.textContent = r.reason === "cancelled" ? "已取消" : `预检失败：${r.reason}`;
       return;
@@ -152,7 +211,8 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     els.confirmNote.textContent = "";
     els.confirm.hidden = false;
     openTopLayer(els.confirm, els.confirmCancel, () => els.confirmCancel.click());
-  });
+  }
+  els.restore?.addEventListener("click", () => void openRestore());
 
   els.confirmCancel?.addEventListener("click", () => {
     controller.cancel();
@@ -258,4 +318,16 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     if (els.migrationNote) els.migrationNote.textContent = "";
     await loadMigration();
   });
+  return {
+    restoreFromPath: (path) => openRestore(path),
+    reconcileCreations: async () => {
+      const records = await invoke("prod_bundle_reconcile_creations");
+      const published = (records || []).filter((r) => r.status === "published");
+      const pending = (records || []).filter((r) => r.status === "pending");
+      if (published.length && els.note) {
+        els.note.textContent = `已补记 ${published.length} 份完整包发布回执；待核对 ${pending.length} 份${pending[0]?.reason ? `（${pending[0].reason}）` : ""}。`;
+      }
+      return records;
+    },
+  };
 }

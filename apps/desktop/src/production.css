@@ -636,6 +636,8 @@
     #save-chip[data-state="failed"]::before { background: var(--danger); }
     /* UI04：就地重试与保存反馈同组；窄窗只压缩错误文案，不压缩按钮命中区。 */
     #save-slot { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+    #save-detail { display: inline-block; max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); font-size: 11px; }
+    #save-detail[hidden] { display: none !important; }
     #save-retry { min-width: 62px; height: 20px; padding: 0 8px; white-space: nowrap; }
     #archive-note, #status {
       color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;

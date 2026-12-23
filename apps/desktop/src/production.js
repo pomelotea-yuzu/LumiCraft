@@ -346,6 +346,7 @@ const panelEl = document.getElementById("panel");
 const panelBody = document.getElementById("panel-body");
 const stageWrap = document.getElementById("stage-wrap");
 const saveChip = document.getElementById("save-chip");
+const saveDetailEl = document.getElementById("save-detail");
 const saveRetryBtn = document.getElementById("save-retry");
 const undoBtn = document.getElementById("undo");
 const redoBtn = document.getElementById("redo");
@@ -638,7 +639,7 @@ const saveStatus = createSaveStatus({
   matches: (status) => status.activationId === state.activationId
     && (status.revision == null || status.revision >= state.revision),
   canRetry: () => leaveController.idle(),
-  onProjection: ({ save, retry }) => applySaveProjection(save, retry),
+  onProjection: ({ save, retry, detail }) => applySaveProjection(save, retry, detail),
   fail: (message) => fail(message),
 });
 const leaveController = createLeaveController({
@@ -4525,7 +4526,7 @@ function watchSave() {
   }, 300);
 }
 
-function setSave(save) {
+function setSave(save, detail) {
   if (!save) return;
   state.save = save.state;
   saveChip.dataset.state = save.state;
@@ -4539,12 +4540,25 @@ function setSave(save) {
     failed: `保存失败 r${save.revision ?? "-"}${save.code ? ` · ${save.code}` : ""}`,
   }[save.state];
   saveChip.textContent = label ?? save.state;
+  saveChip.title = save.state === "failed" && detail?.failureReason ? detail.failureReason : "";
   if (savePending(save.state)) watchSave();
 }
 
 /** UI04：保存区只认同一快照的投影；没有有效失败凭据就不显示就地动作。 */
-function applySaveProjection(save, retry) {
-  if (save) setSave(save);
+function applySaveProjection(save, retry, detail) {
+  if (save) setSave(save, detail);
+  if (saveDetailEl) {
+    const parts = [];
+    if (detail?.failureReason && save?.state === "failed") parts.push(detail.failureReason);
+    else if (detail?.lastSavedAt != null) {
+      const when = new Date(detail.lastSavedAt * 1000);
+      parts.push(`最近保存 ${Number.isNaN(when.getTime()) ? "时间未知" : when.toLocaleString()}`);
+    }
+    if (detail?.archivePath) parts.push(`档库 ${detail.archivePath}`);
+    saveDetailEl.textContent = parts.join(" · ");
+    saveDetailEl.title = parts.join("\n");
+    saveDetailEl.hidden = !parts.length;
+  }
   state.saveRetry = retry && retry.available ? retry : null;
   saveRetryBtn.hidden = !state.saveRetry;
   saveRetryBtn.disabled = !state.saveRetry;
@@ -7731,8 +7745,8 @@ if (layerTreeEl.ungroup) {
   };
 }
 
-bindBackupDialogs({ document, invoke, openTopLayer, closeTopLayer, status, adoptVariantReceipt });
-bindBundleDialogs({ document, invoke, openTopLayer, closeTopLayer, status, openTaskMigration: () => { taskController.openPanel?.(); } });
+const bundleDialogs = bindBundleDialogs({ document, invoke, openTopLayer, closeTopLayer, status, openTaskMigration: () => { taskController.openPanel?.(); } });
+bindBackupDialogs({ document, invoke, openTopLayer, closeTopLayer, status, adoptVariantReceipt, restoreBundleFromPath: bundleDialogs.restoreFromPath, reconcileBundleCreations: bundleDialogs.reconcileCreations });
 
 resizeSurfaces();
 // V3-03/1.2：按启动窗口宽度应用收纳规则并落布局状态。

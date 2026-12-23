@@ -7,6 +7,7 @@ export function statusLabel(item) {
     case "pending": return "排队中";
     case "running": return "进行中";
     case "published": return `已发布${item.fileName ? ` · ${item.fileName}` : ""}`;
+    case "receiptPending": return `成片已写出，待补发布回执${item.fileName ? ` · ${item.fileName}` : ""}`;
     case "saved": return "已保存";
     case "unchanged": return "无变化";
     case "skipped": return `跳过${item.reason ? `（${item.reason}）` : ""}`;

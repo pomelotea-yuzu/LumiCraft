@@ -637,15 +637,26 @@ export function createExportController({
       return;
     }
     const items = result.items ?? [];
-    if (items.length === 0) {
+    const damaged = result.damaged ?? [];
+    const readError = result.readError ?? null;
+    if (items.length === 0 && damaged.length === 0 && !readError) {
       el.reconcile.hidden = true;
       return;
     }
     el.reconcile.hidden = false;
-    const label = { settling: "正在落定", published: "已发布", needs_review: "待核对" };
-    const lines = items.map((item) => `${item.fileName}：${label[item.status] ?? item.status}`);
+    const label = { settling: "正在落定", published: "已确认发布", needs_review: "待核对" };
+    const lines = items.map((item) => {
+      const when = item.publishedAt ? ` · ${new Date(item.publishedAt * 1000).toLocaleString()}` : "";
+      const where = item.path ? ` · ${item.path}` : "";
+      const why = item.reason ? `（${item.reason}）` : "";
+      return `${item.fileName}：${label[item.status] ?? item.status}${when}${where}${why}`;
+    });
+    if (readError) lines.push(`发布记录读取受阻：${readError}；修复访问条件后可重新核对`);
+    if (damaged.length) lines.push(`损坏记录 ${damaged.length} 项：${damaged.join("、")}；其余健康项照常显示`);
     if (el.reconcileText) el.reconcileText.textContent = `发布核对：\n${lines.join("\n")}`;
-    const reviewable = items.some((item) => item.status === "needs_review" && !item.inFlight);
+    const reviewable = Boolean(readError)
+      || damaged.length > 0
+      || items.some((item) => item.status === "needs_review" && !item.inFlight);
     if (el.reconcileRun) el.reconcileRun.hidden = !reviewable;
   }
 

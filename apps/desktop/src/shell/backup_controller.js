@@ -34,9 +34,9 @@ export function createBackupController(deps) {
     return { ok: true, summary };
   }
 
-  async function beginRestore() {
+  async function beginRestore(pathOverride) {
     if (phase !== "menu") return { ok: false, reason: "phase" };
-    const path = await deps.pickBackupPath();
+    const path = pathOverride || (await deps.pickBackupPath());
     if (!path) return { ok: false, reason: "cancelled" };
     const summary = await deps.precheck(path);
     if (!summary || !summary.ticket) return { ok: false, reason: "no_ticket" };

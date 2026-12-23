@@ -81,6 +81,7 @@ export function formatRestoreDependencies(dependencies) {
  * @param {object} deps
  * @param {() => Promise<object>} deps.inventory 生成依赖清单预览
  * @param {() => Promise<string|null>} deps.pickPublishDir 原生选择发布目录（尚不存在）
+ * @param {(path:string, includeOriginals:boolean)=>Promise<object>} [deps.preflightCreate] 创建前单次预检
  * @param {(path:string, includeOriginals:boolean, prefs:object)=>Promise<object>} deps.publish 发布目录包
  * @param {() => Promise<string|null>} deps.pickBundleDir 原生选择候选目录包
  * @param {(path:string)=>Promise<object>} deps.precheck 目录包预检
@@ -90,15 +91,17 @@ export function formatRestoreDependencies(dependencies) {
  * @param {(prefs:object)=>Promise<object>} [deps.restorePreferences] 单独恢复偏好
  */
 export function createBundleController(deps) {
-  let phase = "menu"; // menu | creating | restore-summary | done
+  let phase = "menu"; // menu | creating | create-preflight | restore-summary | done
   let candidate = null;
   let inventory = null;
+  let createPreflight = null;
 
   function state() {
     return {
       phase,
       candidate: candidate ? { ...candidate } : null,
       inventory: inventory ? { ...inventory } : null,
+      createPreflight: createPreflight ? { ...createPreflight } : null,
     };
   }
 
@@ -127,10 +130,59 @@ export function createBundleController(deps) {
     }
   }
 
-  /** 恢复预检：先展示覆盖范围与影响，拿到一次性票。 */
-  async function beginRestore() {
+  /** V4-03：创建前单次预检，绑定本次快照、目标卷、空间估算与携带／缺件情况。 */
+  async function prepareCreate(includeOriginals) {
     if (phase !== "menu") return { ok: false, reason: "phase" };
-    const path = await deps.pickBundleDir();
+    createPreflight = null;
+    const path = await deps.pickPublishDir();
+    if (!path) return { ok: false, reason: "cancelled" };
+    try {
+      const preflight = deps.preflightCreate
+        ? await deps.preflightCreate(path, Boolean(includeOriginals))
+        : { targetParent: path, volume: { writable: true, nameFree: true }, spaceVerdict: "unknown" };
+      if (preflight?.volume && !preflight.volume.nameFree) {
+        return { ok: false, reason: "target_occupied", preflight };
+      }
+      if (preflight?.volume && !preflight.volume.writable) {
+        return { ok: false, reason: "target_not_writable", preflight };
+      }
+      if (preflight?.spaceVerdict === "insufficient") {
+        return { ok: false, reason: "space_insufficient", preflight };
+      }
+      createPreflight = { path, includeOriginals: Boolean(includeOriginals), preflight };
+      phase = "create-preflight";
+      return { ok: true, preflight: createPreflight };
+    } catch (error) {
+      return { ok: false, reason: error?.stableCode || error?.message || "preflight_failed" };
+    }
+  }
+
+  /** V4-03：确认预检后发布；失败保留预检，可换位置或重试。 */
+  async function confirmCreate(preferences) {
+    if (phase !== "create-preflight" || !createPreflight) return { ok: false, reason: "phase" };
+    const { path, includeOriginals } = createPreflight;
+    phase = "creating";
+    try {
+      const summary = await deps.publish(path, includeOriginals, preferences ?? {});
+      createPreflight = null;
+      phase = "menu";
+      return { ok: true, summary };
+    } catch (error) {
+      phase = "create-preflight";
+      return { ok: false, reason: error?.stableCode || error?.message || "publish_failed" };
+    }
+  }
+
+  function cancelCreate() {
+    createPreflight = null;
+    if (phase === "create-preflight" || phase === "creating") phase = "menu";
+    deps.cancel?.();
+  }
+
+  /** 恢复预检：先展示覆盖范围与影响，拿到一次性票。可指定已有副本路径。 */
+  async function beginRestore(pathOverride) {
+    if (phase !== "menu") return { ok: false, reason: "phase" };
+    const path = pathOverride || (await deps.pickBundleDir());
     if (!path) return { ok: false, reason: "cancelled" };
     const summary = await deps.precheck(path);
     if (!summary || !summary.ticket) return { ok: false, reason: "no_ticket" };
@@ -208,6 +260,7 @@ export function createBundleController(deps) {
 
   function cancel() {
     candidate = null;
+    createPreflight = null;
     phase = "menu";
     deps.cancel?.();
   }
@@ -216,6 +269,9 @@ export function createBundleController(deps) {
     state,
     previewInventory,
     publish,
+    prepareCreate,
+    confirmCreate,
+    cancelCreate,
     beginRestore,
     confirmRestore,
     restorePreferences,

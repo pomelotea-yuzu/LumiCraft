@@ -1398,6 +1398,7 @@
   <footer id="statusbar">
     <span id="save-slot">
       <span id="save-chip" data-state="detached">未接入存档</span>
+      <span id="save-detail" hidden></span>
       <button id="save-retry" hidden>重试保存</button>
       <button id="save-copy" hidden title="把当前修法另存为 .lcedit 副本">另存副本…</button>
     </span>
@@ -1873,6 +1874,14 @@
         </div>
       </div>
       <hr />
+      <p class="dlg-title">日常自动副本</p>
+      <p class="dlg-note" id="auto-backup-status">尚未生成自动副本</p>
+      <div class="dlg-actions">
+        <button id="auto-backup-retry" type="button">重试自动副本</button>
+      </div>
+      <div id="auto-backup-list" role="list"></div>
+      <p class="dlg-note" id="auto-backup-note"></p>
+      <hr />
       <p class="dlg-title">完整备份（跨盘／换机）</p>
       <p class="dlg-note">目录包可带走编辑档库、受管素材与可选原片，恢复到另一位置或另一台 Mac。</p>
       <label class="dlg-check"><input id="bundle-carry-originals" type="checkbox" aria-label="携带关联原片"> 携带关联原片（复制到备份）</label>
@@ -1899,6 +1908,18 @@
       <p class="dlg-note" id="bundle-inventory-hint">返回后可创建完整备份，按需勾选携带原片。</p>
       <div class="dlg-actions">
         <button id="bundle-inventory-close">返回</button>
+      </div>
+    </div>
+  </div>
+  <!-- V4-03 完整包创建前单次预检 -->
+  <div id="bundle-create-preflight-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="完整备份创建预检" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">创建完整备份 · 最后确认</p>
+      <p class="dlg-note" id="bundle-create-preflight-meta"></p>
+      <p class="dlg-note" id="bundle-create-preflight-note"></p>
+      <div class="dlg-actions">
+        <button id="bundle-create-preflight-back" type="button">取消／换位置</button>
+        <button id="bundle-create-preflight-apply" type="button">确认创建</button>
       </div>
     </div>
   </div>
