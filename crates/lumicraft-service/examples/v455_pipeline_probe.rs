@@ -20,7 +20,7 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use lumicraft_core::{
@@ -210,7 +210,7 @@ fn apply_patch(service: &EditorService, patch: EditPatch) {
     service.draft_commit(token).expect("提交手势");
 }
 
-fn probe_source(path: &PathBuf, out: &mut BufWriter<File>) {
+fn probe_source(path: &Path, out: &mut BufWriter<File>) {
     let service = EditorService::new();
     let info = service.open(path).expect("打开样片");
     let effective = info.effective_size;

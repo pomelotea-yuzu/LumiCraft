@@ -143,6 +143,8 @@ pub mod preset_convert;
 mod preset_flow;
 pub mod preview;
 mod preview_flow;
+/// V4-5.5 · 预览 GPU 资源与 RAW→Metal 纹理显影（2.1）。
+pub mod preview_metal;
 mod project_flow;
 pub mod publish_flow;
 pub mod refine;
@@ -733,6 +735,9 @@ pub struct EditorService {
     fit_base_cache: Mutex<WorkCache>,
     /// V4-05：交互适窗候选的 GPU 逐像素链上下文（单会话复用一个尺寸的输入缓冲）。
     pointwise_gpu: pointwise_metal::PointwiseGpu,
+    /// V4-5.5：预览 GPU 资源（常驻 f32 纹理 + Core Image→Metal 纹理 RAW 显影）。
+    #[allow(dead_code, reason = "2.2–2.3 预览 GPU 链接入后读取")]
+    preview_gpu: preview_metal::PreviewGpu,
     /// C31 目标块／前缀块复用缓存：与显影缓存分工，共用 Work 分项预算。
     /// 初始驻留上限取 `max_work_bytes` 的 1/8（D1），锁定实测配置后再定是否调整。
     block_cache: Mutex<block_cache::BlockCache>,
@@ -955,6 +960,7 @@ impl EditorService {
             base_cache: Mutex::new(WorkCache::new(&budget, base_cache_bytes)),
             fit_base_cache: Mutex::new(WorkCache::new(&budget, cache_bytes)),
             pointwise_gpu: pointwise_metal::PointwiseGpu::new(),
+            preview_gpu: preview_metal::PreviewGpu::new(),
             block_cache: Mutex::new(block_cache::BlockCache::new(&budget, block_cache_bytes)),
             scheduler: Arc::new(Scheduler::new(Arc::clone(&budget))),
             ledger,

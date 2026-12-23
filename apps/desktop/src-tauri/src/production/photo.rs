@@ -154,11 +154,11 @@ pub fn prod_photo_present(
 /// 隐藏原生照片层（切到无照片界面/离开修图时调用）。
 #[tauri::command]
 pub fn prod_photo_hide(state: State<'_, ProdState>) -> bool {
-    if let Ok(slot) = state.photo_layer.lock() {
-        if let Some(layer) = slot.as_ref() {
-            layer.set_hidden(true);
-            return true;
-        }
+    if let Ok(slot) = state.photo_layer.lock()
+        && let Some(layer) = slot.as_ref()
+    {
+        layer.set_hidden(true);
+        return true;
     }
     state.photo_stage.clear();
     false

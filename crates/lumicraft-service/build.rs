@@ -14,6 +14,7 @@ fn main() {
     println!("cargo:rerun-if-changed=pointwise_metal_bridge.m");
     println!("cargo:rerun-if-changed=edr_view_bridge.m");
     println!("cargo:rerun-if-changed=photo_layer_bridge.m");
+    println!("cargo:rerun-if-changed=preview_metal_bridge.m");
     println!("cargo:rerun-if-changed=shaders/lc_lens_blur.metal");
     println!("cargo:rerun-if-changed=shaders/lc_pointwise.metal");
     // 自定义 cfg 必须对所有目标声明，否则非 macOS 上 rustc 报 unexpected cfg。
@@ -36,6 +37,7 @@ fn main() {
         "pointwise_metal_bridge.m",
         "edr_view_bridge.m",
         "photo_layer_bridge.m",
+        "preview_metal_bridge.m",
     ] {
         let object = std::path::Path::new(&out_dir).join(source.replace(".m", ".o"));
         let status = std::process::Command::new("clang")
