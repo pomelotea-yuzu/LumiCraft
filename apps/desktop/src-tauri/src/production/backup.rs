@@ -129,3 +129,19 @@ pub fn prod_auto_backup_now(state: State<'_, ProdState>) -> Result<serde_json::V
         .map_err(|e| state.fail(e))?;
     Ok(serde_json::to_value(created).unwrap_or(serde_json::Value::Null))
 }
+
+/// V4-03：日常自动副本的最近成功、最近失败与旧副本列表。
+#[tauri::command]
+pub fn prod_auto_backup_status(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let status = state.service.auto_backup_status();
+    let entries = state
+        .service
+        .auto_backup_list()
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "lastSuccess": status.last_success,
+        "lastFailure": status.last_failure,
+        "busy": status.busy,
+        "entries": entries,
+    }))
+}

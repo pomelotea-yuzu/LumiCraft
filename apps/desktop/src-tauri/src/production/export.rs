@@ -346,7 +346,8 @@ pub fn prod_export_begin(
                             BatchItemState::Failed { .. } => counts.1 += 1,
                             BatchItemState::NotRun
                             | BatchItemState::Cancelled { .. }
-                            | BatchItemState::Skipped { .. } => counts.2 += 1,
+                            | BatchItemState::Skipped { .. }
+                            | BatchItemState::ReceiptPending { .. } => counts.2 += 1,
                             BatchItemState::Pending | BatchItemState::Running => {}
                         }
                     }
@@ -470,10 +471,12 @@ pub fn prod_export_unfinished(state: State<'_, ProdState>) -> Result<serde_json:
 /// 记录不可用时明确返回 `available=false`，不伪装成空结果。
 #[tauri::command]
 pub fn prod_publish_reconcile(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
-    match state.service.reconcile_publishes() {
-        Ok(items) => Ok(serde_json::json!({
+    match state.service.publish_reconcile_report() {
+        Ok(report) => Ok(serde_json::json!({
             "available": true,
-            "items": items,
+            "items": report.views,
+            "damaged": report.damaged,
+            "readError": report.read_error,
         })),
         Err(e) => Err(state.fail(e)),
     }

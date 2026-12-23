@@ -5,24 +5,38 @@ use super::*;
 /// 生成已提交档库快照的依赖清单预览（创建页展示"将带走哪些编辑与素材"）。
 #[tauri::command]
 pub fn prod_bundle_inventory(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
-    let inventory = state
+    let summary = state
         .service
         .bundle_inventory()
         .map_err(|e| state.fail(e))?;
-    let mut by_kind = std::collections::BTreeMap::new();
-    for dep in &inventory.manifest.dependencies {
-        *by_kind
-            .entry(dep.kind.as_str().to_string())
-            .or_insert(0usize) += 1;
-    }
-    Ok(json!({
-        "snapshotDigest": inventory.snapshot_digest,
-        "snapshotBytes": inventory.snapshot_bytes,
-        "dbVersion": inventory.db_version,
-        "dependencyCount": inventory.manifest.dependencies.len(),
-        "byKind": by_kind,
-        "schema": inventory.manifest.schema,
-    }))
+    serde_json::to_value(summary).map_err(|_| "bundle.serialize".to_string())
+}
+
+/// V4-03：绑定本次快照的创建预检（目标卷、空间估算、原片选项与缺件）。
+#[tauri::command]
+#[allow(non_snake_case, reason = "Tauri 命令参数沿用前端 camelCase 调用口径")]
+pub fn prod_bundle_create_preflight(
+    state: State<'_, ProdState>,
+    path: String,
+    includeOriginals: bool,
+) -> Result<serde_json::Value, String> {
+    let preflight = state
+        .service
+        .bundle_create_preflight(&PathBuf::from(&path), includeOriginals)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(preflight).map_err(|_| "bundle.serialize".to_string())
+}
+
+/// V4-03：重开后核对完整包发布的待补回执记录。
+#[tauri::command]
+pub fn prod_bundle_reconcile_creations(
+    state: State<'_, ProdState>,
+) -> Result<serde_json::Value, String> {
+    let records = state
+        .service
+        .bundle_reconcile_creations()
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(records).map_err(|_| "bundle.serialize".to_string())
 }
 
 /// 发布完整备份目录包。目标目录由前端经原生面板选定（尚不存在）。
