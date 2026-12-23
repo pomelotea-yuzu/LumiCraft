@@ -292,6 +292,15 @@ pub struct BatchExportRequest {
     pub privacy: Option<crate::export_privacy::PrivacySpec>,
 }
 
+/// V4-02：迁移授权出片的目录策略（普通票为 None）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationPublishGuard {
+    pub batch_id: String,
+    pub row_id: String,
+    pub generation: u64,
+    pub dir_identity: String,
+}
+
 /// 冻结后的单项票；所有字段在接纳后不再变化。
 #[derive(Debug, Clone)]
 pub struct ExportTicket {
@@ -344,6 +353,8 @@ pub struct ExportTicket {
     pub(crate) output: Option<Arc<crate::export_finish::FrozenOutput>>,
     pub(crate) dimensions: Option<(u32, u32)>,
     pub(crate) journal_key: Option<String>,
+    /// V4-02：迁移授权出片策略；发布时核对目录身份并相对目录句柄写出。
+    pub migration_guard: Option<MigrationPublishGuard>,
 }
 
 impl ExportTicket {
@@ -485,6 +496,8 @@ pub struct ActiveBatch {
     /// UI03 R07：退役重试时同批其他项仍有效的轻量原票。终态重建时并回，
     /// 不让只点了一项的重试抹掉同批其他结果与原票资格。
     pub retained_tickets: Vec<RetiredTicket>,
+    /// V4-02：迁移批次的授权代次；普通批次为 None。领取与结算按它拒绝晚到结果。
+    pub migration_generation: Option<u64>,
 }
 
 /// 终态只留重试所需的原票约束与轻量元数据，不持有资源字节或租约。
@@ -532,6 +545,8 @@ pub struct RetiredBatch {
     pub(crate) queue_id: Option<String>,
     pub batch: ExportBatch,
     pub tickets: Vec<RetiredTicket>,
+    /// V4-02：迁移批次的授权代次（普通批次为 None）。
+    pub migration_generation: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -806,6 +821,7 @@ pub(crate) fn failed_ticket(
         output: None,
         dimensions: None,
         journal_key: None,
+        migration_guard: None,
     }
 }
 

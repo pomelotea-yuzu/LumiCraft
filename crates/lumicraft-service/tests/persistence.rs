@@ -326,7 +326,7 @@ fn old_v14_database_and_backup_upgrade_to_v15_with_generative_tables() {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, lumicraft_service::archive::ARCHIVE_USER_VERSION);
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
@@ -336,6 +336,15 @@ fn old_v14_database_and_backup_upgrade_to_v15_with_generative_tables() {
             )
             .unwrap();
         assert_eq!(tables, 3);
+        let migration_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+                  AND name IN ('restore_identity','queue_migration_batch','queue_migration_row','queue_migration_import')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(migration_tables, 4, "升级到 v16 应建立迁移状态表");
     }
 
     // 旧备份也能经正式预检/恢复升级到当前结构并冷读回。

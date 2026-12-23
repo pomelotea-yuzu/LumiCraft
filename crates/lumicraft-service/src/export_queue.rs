@@ -10,6 +10,7 @@ use std::sync::atomic::Ordering;
 
 use crate::EditorService;
 use crate::archive::{ExportQueueRecord, QueueItem, QueueItemState, QueueState, SourceBinding};
+use crate::backup::bundle::migration::{self, MigrationAccess};
 use crate::error::ServiceError;
 
 pub(crate) struct ExportRowInput {
@@ -169,6 +170,12 @@ impl EditorService {
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;
+        // V4-02：统一迁移判断；暂停的迁移批次禁止续跑、重试与旧目录写入。
+        let authorized = match migration::access(&archive, "photo", batch_id)? {
+            MigrationAccess::Paused(reason) => return Err(ServiceError::Fault(reason)),
+            MigrationAccess::Ordinary => None,
+            MigrationAccess::Authorized(batch) => Some(batch),
+        };
         let mut record = archive
             .export_queue(batch_id)
             .map_err(|_| ServiceError::Fault("queue.read"))?
@@ -180,9 +187,9 @@ impl EditorService {
             .iter()
             .any(|item| item.frozen_document.is_some())
         {
-            return self.export_continue_frozen(&mut record);
+            return self.export_continue_frozen(&mut record, authorized.as_ref());
         }
-        // 只重派未完成项；已发布项不重复输出。
+        // 只重派未完成项；迁移批次仅限已确认的行。
         let pending_ids: Vec<String> = record
             .items
             .iter()
@@ -193,11 +200,26 @@ impl EditorService {
                         | QueueItemState::Failed
                         | QueueItemState::NotRun
                         | QueueItemState::NeedsReconcile
-                )
+                ) && authorized
+                    .as_ref()
+                    .is_none_or(|batch| migration::row_authorized(batch, item.identity()).is_some())
             })
             .map(|item| item.identity().to_string())
             .collect();
         if pending_ids.is_empty() {
+            if authorized.is_some()
+                && record.items.iter().any(|item| {
+                    matches!(
+                        item.state,
+                        QueueItemState::Pending
+                            | QueueItemState::Failed
+                            | QueueItemState::NotRun
+                            | QueueItemState::NeedsReconcile
+                    )
+                })
+            {
+                return Err(ServiceError::Fault("migration.paused"));
+            }
             return Err(ServiceError::Fault("queue.empty"));
         }
         // V3-11/R1：续跑的变体身份取自队列行冻结值，不取当前工作区。
@@ -300,7 +322,7 @@ impl EditorService {
         clippy::single_match_else,
         reason = "按冻结依赖逐项解析并一次核验，集中便于审计"
     )]
-    fn rebuild_frozen_ticket(
+    pub(crate) fn rebuild_frozen_ticket(
         &self,
         record: &ExportQueueRecord,
         item: &QueueItem,
@@ -557,6 +579,7 @@ impl EditorService {
             output,
             dimensions: Some(dimensions),
             journal_key: None,
+            migration_guard: None,
         })
     }
 
@@ -567,7 +590,11 @@ impl EditorService {
         clippy::too_many_lines,
         reason = "keep durable row reconciliation and resume installation together"
     )]
-    fn export_continue_frozen(&self, record: &mut ExportQueueRecord) -> Result<u64, ServiceError> {
+    fn export_continue_frozen(
+        &self,
+        record: &mut ExportQueueRecord,
+        authorized: Option<&crate::archive::StoredMigrationBatch>,
+    ) -> Result<u64, ServiceError> {
         use crate::batch_export::{
             ActiveBatch, BatchItem, BatchItemState, ExportBatch, ExportTicket,
         };
@@ -593,8 +620,12 @@ impl EditorService {
             .ok_or(ServiceError::Fault("publish_journal_unavailable"))?;
         let mut tickets: Vec<ExportTicket> = Vec::new();
         for index in 0..record.items.len() {
-            let item = &mut record.items[index];
-            if item.state == QueueItemState::Published {
+            if record.items[index].state == QueueItemState::Published {
+                if authorized.is_some() {
+                    // 迁移批次的源档已完成行保留完成事实，不按旧目录离线降级。
+                    continue;
+                }
+                let item = &mut record.items[index];
                 if let Some(key) = &item.journal_key
                     && journal
                         .intent(key)?
@@ -605,9 +636,48 @@ impl EditorService {
                 }
                 continue;
             }
-            if !pending(item) {
+            if !pending(&record.items[index]) {
                 continue;
             }
+            if let Some(batch) = &authorized {
+                // V4-02：迁移批次只重建已确认行；未授权行保持原状且不清理旧目录。
+                let identity = record.items[index].identity().to_string();
+                let Some(mrow) = migration::row_authorized(batch, &identity) else {
+                    continue;
+                };
+                if mrow.planned_file_name.as_deref() != Some(record.items[index].file_name.as_str())
+                {
+                    continue;
+                }
+                let planned_target = mrow.planned_target.clone().unwrap_or_default();
+                if record.items[index].destination.as_deref()
+                    != Some(std::path::Path::new(&planned_target))
+                {
+                    continue;
+                }
+                let Some(dir_identity) = batch.dir_identity.clone() else {
+                    continue;
+                };
+                match self.rebuild_frozen_ticket(record, &record.items[index]) {
+                    Ok(mut ticket) if ticket.target.to_string_lossy() == planned_target => {
+                        ticket.migration_guard = Some(crate::batch_export::MigrationPublishGuard {
+                            batch_id: record.batch_id.clone(),
+                            row_id: identity.clone(),
+                            generation: batch.generation,
+                            dir_identity,
+                        });
+                        tickets.push(ticket);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let item = &mut record.items[index];
+                        item.state = QueueItemState::Failed;
+                        item.reason = Some(error.stable_code());
+                    }
+                }
+                continue;
+            }
+            let item = &mut record.items[index];
             if let Some(key) = &item.journal_key {
                 match journal.intent(key) {
                     Ok(Some(intent))
@@ -733,6 +803,7 @@ impl EditorService {
             attempts: std::collections::HashMap::new(),
             retry: None,
             retained_tickets: Vec::new(),
+            migration_generation: authorized.map(|batch| batch.generation),
         });
         Ok(id)
     }
@@ -821,7 +892,7 @@ impl EditorService {
         }
         let record = ExportQueueRecord {
             batch_id: batch_id.clone(),
-            target_dir,
+            target_dir: target_dir.clone(),
             items,
             format: active.batch.format.as_str().into(),
             size: active.batch.size.spec_string(),
@@ -831,6 +902,9 @@ impl EditorService {
             .put_export_queue(&record, QueueState::Running)
             .map_err(|_| ServiceError::Fault("queue.persist"))?;
         active.queue_id = Some(batch_id);
+        if !target_dir.as_os_str().is_empty() {
+            let _ = self.remember_export_directory(&target_dir);
+        }
         Ok(())
     }
 
@@ -848,10 +922,20 @@ impl EditorService {
         &self,
         queue_id: &str,
         ticket: &mut crate::batch_export::ExportTicket,
+        migration_generation: Option<u64>,
     ) -> Result<(), ServiceError> {
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;
+        // V4-02：领取时核对恢复身份、行与确认的新目标计划；不满足则停住且不写发布意图。
+        migration::ensure_photo_row_claim(
+            &archive,
+            queue_id,
+            ticket.identity(),
+            &ticket.target,
+            &ticket.file_name,
+            migration_generation,
+        )?;
         let mut record = archive
             .export_queue(queue_id)
             .map_err(|_| ServiceError::Fault("queue.read"))?
@@ -875,12 +959,19 @@ impl EditorService {
         &self,
         batch: &crate::batch_export::ExportBatch,
         queue_id: Option<&str>,
+        migration_generation: Option<u64>,
     ) {
         let Some(queue_id) = queue_id else { return };
-        if let Some(archive) = self.archive_handle()
-            && let Ok(Some(record)) = archive.export_queue(queue_id)
-        {
-            let _ = self.export_queue_settle(batch, record);
+        if let Some(archive) = self.archive_handle() {
+            // V4-02：晚到的结算（代次变化或被暂停）不覆盖后续确认。
+            if !migration::settlement_allowed(&archive, queue_id, migration_generation)
+                .unwrap_or(false)
+            {
+                return;
+            }
+            if let Ok(Some(record)) = archive.export_queue(queue_id) {
+                let _ = self.export_queue_settle(batch, record);
+            }
         }
     }
 }

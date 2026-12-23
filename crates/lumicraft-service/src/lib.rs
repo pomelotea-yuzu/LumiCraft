@@ -594,6 +594,16 @@ pub enum ArchiveNote {
     Detached,
 }
 
+/// V4-02：排版核对写回前测试钩子（手动 Debug，不输出闭包内容）。
+#[derive(Clone)]
+pub(crate) struct ReconcileHook(pub(crate) Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for ReconcileHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReconcileHook")
+    }
+}
+
 /// V4-02：启动裁决／升级与接库的结果摘要。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BootReport {
@@ -684,6 +694,8 @@ pub struct EditorService {
     boot_block: Mutex<Option<backup::bundle::restore::BootBlock>>,
     /// V4-02：测试／诊断用的恢复中断点与故障注入；生产路径默认全空。
     restore_hooks: Mutex<backup::bundle::restore::RestoreHooks>,
+    /// V4-02：测试／诊断用的排版核对写回前钩子（模拟确认与核对交错）；生产为 None。
+    layout_reconcile_hook: Mutex<Option<ReconcileHook>>,
     trace: Arc<TraceLog>,
     /// 已接入的本机存档（`None` = 只读诊断路径）。
     archive: Mutex<Option<Arc<Archive>>>,
@@ -795,6 +807,14 @@ pub struct EditorService {
     trial_apply_resume_barrier: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
 }
 
+/// V4-02 · 本机上次确认的日常导出目录（本机偏好，不随完整备份迁移，也不作为迁移授权）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportDirectoryDefault {
+    pub path: String,
+    pub available: bool,
+}
+
 impl EditorService {
     #[must_use]
     pub fn new() -> Self {
@@ -876,6 +896,7 @@ impl EditorService {
             bundle_ticket: Mutex::new(None),
             boot_block: Mutex::new(None),
             restore_hooks: Mutex::new(backup::bundle::restore::RestoreHooks::default()),
+            layout_reconcile_hook: Mutex::new(None),
             trace: Arc::new(TraceLog::new()),
             archive: Mutex::new(None),
             queue: Arc::new(SaveQueue::new()),
@@ -3466,6 +3487,13 @@ impl EditorService {
         }
     }
 
+    /// V4-02 测试／诊断：排版核对的写回前钩子（模拟确认与核对交错；生产为 None）。
+    pub fn set_layout_reconcile_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut slot) = self.layout_reconcile_hook.lock() {
+            *slot = hook.map(ReconcileHook);
+        }
+    }
+
     /// V4-02：启动／「重新检查」的统一入口：在同一把 `workspace.lock` 内完成恢复与归属
     /// 裁决、归档、必要的档库升级以及接库；锁交给打开的档库。裁决通过后才启动保存线程与
     /// 开放写入；受阻时不接库、不迁移、不动旧库与记录。
@@ -3550,6 +3578,75 @@ impl EditorService {
         if let Ok(mut slot) = self.data_root.lock() {
             *slot = Some(root);
         }
+    }
+
+    fn local_data_root(&self) -> Option<PathBuf> {
+        if let Ok(slot) = self.data_root.lock()
+            && let Some(root) = slot.as_ref()
+        {
+            return Some(root.clone());
+        }
+        let archive = self.archive_handle()?;
+        let workspace = archive.db_path().parent()?;
+        if workspace
+            .file_name()
+            .is_some_and(|name| name == "workspace")
+        {
+            return workspace.parent().map(Path::to_path_buf);
+        }
+        None
+    }
+
+    fn export_directory_pref(&self) -> Option<PathBuf> {
+        self.local_data_root()
+            .map(|root| root.join("export-directory.json"))
+    }
+
+    /// V4-02：记住本机上次明确确认的日常导出目录。
+    ///
+    /// # Errors
+    /// 目录当前不可用或偏好写入失败时返回稳定错误码。
+    pub fn remember_export_directory(&self, dir: &Path) -> Result<(), ServiceError> {
+        let Some(pref) = self.export_directory_pref() else {
+            return Ok(());
+        };
+        let canonical = std::fs::canonicalize(dir)
+            .map_err(|_| ServiceError::Fault("export_directory.unavailable"))?;
+        if !canonical.is_dir() {
+            return Err(ServiceError::Fault("export_directory.unavailable"));
+        }
+        let Some(root) = pref.parent() else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(root)
+            .map_err(|_| ServiceError::Fault("export_directory.persist"))?;
+        let body = serde_json::json!({
+            "version": 1,
+            "lastConfirmedDir": canonical.to_string_lossy(),
+        })
+        .to_string();
+        let tmp = root.join(format!(".export-directory.json.tmp-{}", std::process::id()));
+        std::fs::write(&tmp, body).map_err(|_| ServiceError::Fault("export_directory.persist"))?;
+        std::fs::rename(&tmp, &pref).map_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+            ServiceError::Fault("export_directory.persist")
+        })
+    }
+
+    /// V4-02：本机上次确认的日常导出目录；目录离线时保留路径并标记不可用。
+    #[must_use]
+    pub fn default_export_directory(&self) -> Option<ExportDirectoryDefault> {
+        let pref = self.export_directory_pref()?;
+        let text = std::fs::read_to_string(pref).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let path = value.get("lastConfirmedDir")?.as_str()?;
+        if path.is_empty() {
+            return None;
+        }
+        Some(ExportDirectoryDefault {
+            path: path.to_string(),
+            available: Path::new(path).is_dir(),
+        })
     }
 
     /// 已接入的存档句柄（诊断与故障注入用）。
@@ -4335,275 +4432,237 @@ impl EditorService {
         self.bundle_confirm_at(ticket_id, digest, None).map(|_| ())
     }
 
-    /// V3-27：读取完整备份恢复后的迁移暂停状态（重开时重新核对已核实发布的文件）。
+    /// V4-02：读取当前档库的迁移状态（恢复身份与逐批逐行分类）；普通本机库返回 `None`。
     ///
     /// # Errors
-    /// 无工作区或暂停记录损坏。
+    ///
+    /// 无工作区、读取失败或记录损坏。
     pub fn bundle_migration_status(
         &self,
     ) -> Result<Option<backup::bundle::migration::MigrationState>, ServiceError> {
         use backup::bundle::migration;
+        if let Some(archive) = self.archive_handle() {
+            return migration::read_state(&archive).map_err(ServiceError::from);
+        }
         let workspace = self.backup_workspace_dir()?;
-        let Some(mut state) = migration::read_state(&workspace).map_err(ServiceError::from)? else {
-            return Ok(None);
-        };
-        migration::refresh_migration_state(&mut state, &workspace);
-        migration::write_state(&workspace, &state).map_err(ServiceError::from)?;
-        Ok(Some(state))
+        migration::read_state_file(&workspace.join(crate::archive::DB_FILE_NAME))
+            .map_err(ServiceError::from)
     }
 
-    /// V3-27：用户确认新的输出目标目录：补结算已核实发布的行，按新尝试身份续跑可续行，
-    /// 待核对与缺件行保持不调度。
+    /// V4-02：只读核对迁移批次的旧发布证据（匹配成片补记、证据不足保持待核对，旧目录只读）。
     ///
     /// # Errors
-    /// 目标目录不可用、无暂停记录、批次未知或已确认、二次运行失败。
-    #[allow(
-        clippy::too_many_lines,
-        reason = "照片与排版两类冻结队列的目标确认与续跑在同一入口按稳定行身份逐行处理"
-    )]
+    ///
+    /// 无已接档库、旁文件导入暂停中、批次不存在或写档失败。
+    pub fn bundle_migration_reconcile(
+        &self,
+        queue_kind: &str,
+        batch_id: &str,
+    ) -> Result<backup::bundle::migration::MigrationState, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let workspace = self.backup_workspace_dir()?;
+        backup::bundle::migration::reconcile_batch(&archive, &workspace, queue_kind, batch_id)
+    }
+
+    /// V4-02：核对迁移队列冻结输入（原片/修订/素材/字形），逐行阻断缺件并保留其余可续。
+    ///
+    /// # Errors
+    ///
+    /// 无已接档库、旁文件导入暂停中、批次或队列记录缺失。
+    pub fn bundle_migration_verify_inputs(
+        &self,
+        queue_kind: &str,
+        batch_id: &str,
+    ) -> Result<backup::bundle::migration::MigrationState, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        backup::bundle::migration::verify_inputs(self, &archive, queue_kind, batch_id)
+    }
+
+    /// V4-02：为待核对且输入齐备的行生成「另存一份」计划（只读）。
+    ///
+    /// # Errors
+    ///
+    /// 无已接档库、批次或行不可另存、输入缺失或目标与旧路径重叠。
+    pub fn bundle_migration_save_as_plan(
+        &self,
+        queue_kind: &str,
+        batch_id: &str,
+        row_id: &str,
+        target_dir: &Path,
+    ) -> Result<backup::bundle::migration::MigrationSaveAsPlan, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        backup::bundle::migration::save_as_plan(&archive, queue_kind, batch_id, row_id, target_dir)
+    }
+
+    /// V4-02：确认另存计划：仅接纳原计划并保留旧尝试事实，新授权与队列载荷同事务落盘。
+    ///
+    /// # Errors
+    ///
+    /// 无已接档库、计划过时、行不可另存、输入缺失或写档失败。
+    pub fn bundle_migration_save_as_confirm(
+        &self,
+        queue_kind: &str,
+        batch_id: &str,
+        row_id: &str,
+        target_dir: &Path,
+        plan_digest: &str,
+    ) -> Result<backup::bundle::migration::MigrationSaveAsOutcome, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        backup::bundle::migration::save_as_confirm(
+            &archive,
+            queue_kind,
+            batch_id,
+            row_id,
+            target_dir,
+            plan_digest,
+        )
+    }
+
+    /// V4-02：为新目标目录生成迁移出片计划（只读）：实际路径、逐行文件名、避让与阻断。
+    ///
+    /// # Errors
+    ///
+    /// 无已接档库、批次不存在、目标与旧路径重叠或导入暂停中。
+    pub fn bundle_migration_plan_target(
+        &self,
+        queue_kind: &str,
+        batch_id: &str,
+        target_dir: &Path,
+    ) -> Result<backup::bundle::migration::MigrationTargetPlan, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        backup::bundle::migration::plan_target(&archive, queue_kind, batch_id, target_dir)
+    }
+
+    /// V4-02：确认新目标计划：只接纳原计划并同事务落盘授权与队列变更。
+    ///
+    /// # Errors
+    ///
+    /// 无已接档库、计划过时、批次不存在、目标重叠或写档失败。
+    pub fn bundle_migration_confirm_target(
+        &self,
+        queue_kind: &str,
+        batch_id: &str,
+        target_dir: &Path,
+        plan_digest: &str,
+    ) -> Result<backup::bundle::migration::MigrationTargetConfirm, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        backup::bundle::migration::confirm_target(
+            &archive,
+            queue_kind,
+            batch_id,
+            target_dir,
+            plan_digest,
+        )
+    }
+
+    /// V4-02：兼容入口：按新目标计划确认并继续可续行（等价于 `plan_target` + `confirm_target` + 续跑）。
+    ///
+    /// # Errors
+    ///
+    /// 目标目录不可用、无迁移记录、批次未知或已确认、二次运行失败。
     pub fn bundle_migration_confirm(
         &self,
         queue_kind: &str,
         batch_id: &str,
         target_dir: &Path,
     ) -> Result<MigrationConfirmOutcome, ServiceError> {
-        use crate::archive::QueueItemState;
         use crate::layout_ticket::RowState;
-        use backup::bundle::apply;
         use backup::bundle::migration;
-        use backup::bundle::queue_migration::MigrationClass;
-        if !target_dir.is_dir() {
-            return Err(ServiceError::Fault("migration.target_dir"));
-        }
-        let workspace = self.backup_workspace_dir()?;
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;
-        let mut state = migration::read_state(&workspace)
-            .map_err(ServiceError::from)?
-            .ok_or(ServiceError::Fault("migration.none"))?;
-        migration::refresh_migration_state(&mut state, &workspace);
-        let batch = state
-            .batch_mut(queue_kind, batch_id)
-            .ok_or(ServiceError::Fault("migration.unknown_batch"))?;
-        if !batch.paused {
+        if let Some(existing) = archive
+            .migration_batch(queue_kind, batch_id)
+            .map_err(|_| ServiceError::Fault("migration.read"))?
+            && existing.state == "confirmed"
+            && !existing.paused
+        {
             return Err(ServiceError::Fault("migration.already_confirmed"));
         }
-        let old_target = batch.old_target.clone();
+        let plan = migration::plan_target(&archive, queue_kind, batch_id, target_dir)?;
+        let confirmed = migration::confirm_target(
+            &archive,
+            queue_kind,
+            batch_id,
+            target_dir,
+            &plan.plan_digest,
+        )?;
+        if confirmed.already_confirmed {
+            return Err(ServiceError::Fault("migration.already_confirmed"));
+        }
         let mut outcome = MigrationConfirmOutcome {
             queue_kind: queue_kind.to_string(),
             batch_id: batch_id.to_string(),
-            target_dir: target_dir.to_string_lossy().to_string(),
+            target_dir: confirmed.target_dir.clone(),
             settled: Vec::new(),
             attention: Vec::new(),
             continued: Vec::new(),
             continued_batch: None,
             failed: Vec::new(),
         };
+        for row in &plan.rows {
+            match row.action.as_str() {
+                "skip" => {
+                    if row.reason.as_deref() != Some("migration.existing_result") {
+                        outcome.settled.push(row.row_id.clone());
+                    }
+                }
+                "blocked" => outcome.attention.push(row.row_id.clone()),
+                _ => {}
+            }
+        }
+        if confirmed.authorized.is_empty() {
+            return Ok(outcome);
+        }
         match queue_kind {
-            "layout" => {
-                let mut ticket = archive
-                    .load_layout_ticket(batch_id)
-                    .map_err(|_| ServiceError::Fault("migration.ticket_load"))?
-                    .ok_or(ServiceError::Fault("migration.ticket_missing"))?;
-                for mrow in &mut batch.rows {
-                    let Some(row) = ticket.rows.iter_mut().find(|r| r.row_id == mrow.row_id) else {
-                        mrow.class = MigrationClass::MissingDependency;
-                        mrow.reason = "migration.row_missing".to_string();
-                        mrow.new_attempt = false;
-                        mrow.attempt_id.clear();
-                        outcome.attention.push(mrow.row_id.clone());
-                        continue;
-                    };
-                    match mrow.class {
-                        MigrationClass::SourceCompleted => {
-                            outcome.settled.push(mrow.row_id.clone());
-                        }
-                        MigrationClass::VerifiedPublished => {
-                            let old_path = PathBuf::from(&old_target).join(&mrow.file_name);
-                            let verified = mrow.sha256.as_deref().is_some_and(|want| {
-                                apply::file_sha256(&old_path)
-                                    .is_some_and(|got| got == want.to_ascii_lowercase())
-                            });
-                            if verified {
-                                row.state = RowState::Published;
-                                row.bytes = std::fs::metadata(&old_path).map(|m| m.len()).ok();
-                                row.reason = None;
-                                // 成片留在旧目标目录；切到新目标后不再按新目录重核该行。
-                                row.sha256 = None;
-                                outcome.settled.push(mrow.row_id.clone());
-                            } else {
-                                mrow.class = MigrationClass::NeedsReconcile;
-                                mrow.reason = "migration.needs_reconcile".to_string();
-                                row.state = RowState::NeedsReconcile;
-                                row.reason = Some("migration.needs_reconcile".to_string());
-                                outcome.attention.push(mrow.row_id.clone());
+            "layout" => match self.layout_export_run(batch_id) {
+                Ok(ran) => {
+                    for row_id in &confirmed.authorized {
+                        let Some(row) = ran.rows.iter().find(|row| row.row_id == *row_id) else {
+                            continue;
+                        };
+                        match row.state {
+                            RowState::Published => outcome.continued.push(row_id.clone()),
+                            RowState::Failed | RowState::NeedsReconcile => {
+                                outcome.failed.push((
+                                    row_id.clone(),
+                                    row.reason
+                                        .clone()
+                                        .unwrap_or_else(|| "layout_export.failed".to_string()),
+                                ));
                             }
-                        }
-                        MigrationClass::NeedsReconcile | MigrationClass::MissingDependency => {
-                            row.state = RowState::NeedsReconcile;
-                            row.reason = Some(mrow.reason.clone());
-                            outcome.attention.push(mrow.row_id.clone());
-                        }
-                        MigrationClass::Resumable => {
-                            let name = apply::conflict_free_name(target_dir, &mrow.file_name);
-                            mrow.file_name.clone_from(&name);
-                            row.file_name = name;
-                            row.state = RowState::Pending;
-                            row.bytes = None;
-                            row.reason = None;
-                            row.sha256 = None;
-                            outcome.continued.push(mrow.row_id.clone());
+                            _ => {}
                         }
                     }
                 }
-                ticket.target_dir = target_dir.to_string_lossy().to_string();
-                ticket.stopped = false;
-                let ticket_state = if ticket.is_settled() {
-                    "finished"
-                } else {
-                    "running"
-                };
-                archive
-                    .put_layout_ticket(&ticket, ticket_state)
-                    .map_err(|_| ServiceError::Fault("migration.ticket_persist"))?;
-                if !outcome.continued.is_empty() {
-                    outcome.continued.clear();
-                    match self.layout_export_run(batch_id) {
-                        Ok(ran) => {
-                            for mrow in &batch.rows {
-                                if !mrow.new_attempt {
-                                    continue;
-                                }
-                                let Some(row) = ran.rows.iter().find(|r| r.row_id == mrow.row_id)
-                                else {
-                                    continue;
-                                };
-                                match row.state {
-                                    RowState::Published => {
-                                        outcome.continued.push(mrow.row_id.clone());
-                                    }
-                                    RowState::Failed | RowState::NeedsReconcile => {
-                                        outcome.failed.push((
-                                            mrow.row_id.clone(),
-                                            row.reason.clone().unwrap_or_else(|| {
-                                                "layout_export.failed".to_string()
-                                            }),
-                                        ));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            for row_id in outcome.continued.clone() {
-                                outcome.failed.push((row_id, error.stable_code()));
-                            }
-                            outcome.continued.clear();
-                        }
+                Err(error) => {
+                    for row_id in &confirmed.authorized {
+                        outcome.failed.push((row_id.clone(), error.stable_code()));
                     }
                 }
-            }
-            "photo" => {
-                let mut record = archive
-                    .export_queue(batch_id)
-                    .map_err(|_| ServiceError::Fault("migration.queue_load"))?
-                    .ok_or(ServiceError::Fault("migration.queue_missing"))?;
-                let journal = lumicraft_io::PublishJournal::new(&workspace);
-                let mut any_resumable = false;
-                for mrow in &mut batch.rows {
-                    let Some(item) = record
-                        .items
-                        .iter_mut()
-                        .find(|i| i.identity() == mrow.row_id)
-                    else {
-                        mrow.class = MigrationClass::MissingDependency;
-                        mrow.reason = "migration.row_missing".to_string();
-                        mrow.new_attempt = false;
-                        mrow.attempt_id.clear();
-                        outcome.attention.push(mrow.row_id.clone());
-                        continue;
-                    };
-                    match mrow.class {
-                        MigrationClass::SourceCompleted => {
-                            outcome.settled.push(mrow.row_id.clone());
-                        }
-                        MigrationClass::VerifiedPublished => {
-                            let verified = mrow.old_attempt_key.as_deref().is_some_and(|key| {
-                                match journal.intent(key) {
-                                    Ok(Some(intent))
-                                        if !matches!(
-                                            journal.terminal(key),
-                                            Some(lumicraft_io::PublishSettlement::NotPublished(_))
-                                        ) && journal.verify_target(&intent) =>
-                                    {
-                                        let _ = journal.settle(
-                                            key,
-                                            &lumicraft_io::PublishSettlement::Published,
-                                        );
-                                        item.bytes = Some(intent.bytes);
-                                        true
-                                    }
-                                    _ => false,
-                                }
-                            });
-                            if verified {
-                                item.state = QueueItemState::Published;
-                                item.reason = None;
-                                outcome.settled.push(mrow.row_id.clone());
-                            } else {
-                                mrow.class = MigrationClass::NeedsReconcile;
-                                mrow.reason = "migration.needs_reconcile".to_string();
-                                item.state = QueueItemState::NeedsReconcile;
-                                item.reason = Some("migration.needs_reconcile".to_string());
-                                outcome.attention.push(mrow.row_id.clone());
-                            }
-                        }
-                        MigrationClass::NeedsReconcile | MigrationClass::MissingDependency => {
-                            item.state = QueueItemState::NeedsReconcile;
-                            item.reason = Some(mrow.reason.clone());
-                            outcome.attention.push(mrow.row_id.clone());
-                        }
-                        MigrationClass::Resumable => {
-                            let name = apply::conflict_free_name(target_dir, &item.file_name);
-                            mrow.file_name.clone_from(&name);
-                            item.file_name = name;
-                            item.state = QueueItemState::Pending;
-                            item.bytes = None;
-                            item.reason = None;
-                            item.journal_key = Some(mrow.attempt_id.clone());
-                            item.destination = Some(target_dir.join(&item.file_name));
-                            any_resumable = true;
-                            outcome.continued.push(mrow.row_id.clone());
-                        }
+            },
+            "photo" => match self.export_continue(batch_id) {
+                Ok(id) => outcome.continued_batch = Some(id.to_string()),
+                Err(error) => {
+                    for row_id in &confirmed.authorized {
+                        outcome.failed.push((row_id.clone(), error.stable_code()));
                     }
                 }
-                record.target_dir = target_dir.to_path_buf();
-                record.stopped = false;
-                archive
-                    .put_export_queue(&record, crate::archive::QueueState::Stopped)
-                    .map_err(|_| ServiceError::Fault("migration.queue_persist"))?;
-                if any_resumable {
-                    outcome.continued.clear();
-                    match self.export_continue(batch_id) {
-                        Ok(id) => outcome.continued_batch = Some(id.to_string()),
-                        Err(error) => {
-                            for mrow in &batch.rows {
-                                if mrow.new_attempt {
-                                    outcome
-                                        .failed
-                                        .push((mrow.row_id.clone(), error.stable_code()));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            },
             _ => return Err(ServiceError::Fault("migration.queue_kind")),
         }
-        batch.paused = false;
-        batch.target_dir = Some(target_dir.to_string_lossy().to_string());
-        migration::write_state(&workspace, &state).map_err(ServiceError::from)?;
         Ok(outcome)
     }
 
@@ -5273,6 +5332,8 @@ pub struct FrozenExport {
     pub(crate) output: Option<Arc<export_finish::FrozenOutput>>,
     pub(crate) dimensions: Option<(u32, u32)>,
     pub(crate) journal_key: Option<String>,
+    /// V4-02：迁移授权出片策略；普通票为 None。
+    pub migration_guard: Option<batch_export::MigrationPublishGuard>,
 }
 
 /// 准备失败项的票占位源与快照：只满足类型约束，永不被派工。

@@ -29,7 +29,7 @@ fn shape(columns: &'static [&'static str]) -> TableShape {
     clippy::too_many_lines,
     reason = "逐表列出 v10 合法列集合：集中在白名单一处，避免散落多处漏检"
 )]
-fn whitelist() -> BTreeMap<&'static str, TableShape> {
+fn whitelist(version: i32) -> BTreeMap<&'static str, TableShape> {
     let mut m = BTreeMap::new();
     m.insert(
         "photo_source",
@@ -452,6 +452,53 @@ fn whitelist() -> BTreeMap<&'static str, TableShape> {
             "data",
         ]),
     );
+    // V4-02：恢复身份、队列迁移状态与目标授权表随 v16 建立；v15 旧包不含这些表。
+    if version >= 16 {
+        m.insert("restore_identity", shape(&["id", "op_id", "created_at"]));
+        m.insert(
+            "queue_migration_batch",
+            shape(&[
+                "queue_kind",
+                "batch_id",
+                "restore_op_id",
+                "paused",
+                "old_target",
+                "target_dir",
+                "state",
+                "plan_digest",
+                "dir_identity",
+                "confirmed_at",
+                "generation",
+            ]),
+        );
+        m.insert(
+            "queue_migration_row",
+            shape(&[
+                "queue_kind",
+                "batch_id",
+                "row_id",
+                "ordinal",
+                "class",
+                "reason",
+                "new_attempt",
+                "attempt_id",
+                "old_target",
+                "old_destination",
+                "file_name",
+                "sha256",
+                "old_attempt_key",
+                "source_hint",
+                "planned_file_name",
+                "planned_target",
+                "confirmed",
+                "generation",
+            ]),
+        );
+        m.insert(
+            "queue_migration_import",
+            shape(&["id", "state", "pause_all", "imported_at"]),
+        );
+    }
     m
 }
 
@@ -471,11 +518,11 @@ pub fn validate_schema(path: &std::path::Path) -> Result<(), BackupError> {
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|_| BackupError::Schema("version_probe"))?;
-    if version != ARCHIVE_USER_VERSION {
+    if version != ARCHIVE_USER_VERSION && version != 15 {
         return Err(BackupError::Rejected("db_version"));
     }
 
-    let allowed = whitelist();
+    let allowed = whitelist(version);
     let allowed_indexes: BTreeSet<&str> = [
         "photo_edit_variant",
         "photo_edit_source_variant",
@@ -649,7 +696,11 @@ mod tests {
                  CREATE TABLE layout_confirmed_document (content_id TEXT NOT NULL, variant_id TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL, document_schema INTEGER NOT NULL, document TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (content_id, variant_id, revision));
                  CREATE TABLE generative_config (service TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)), model TEXT NOT NULL, updated_at INTEGER NOT NULL);
                  CREATE TABLE generative_object (object_id TEXT PRIMARY KEY, kind TEXT NOT NULL, width INTEGER NOT NULL CHECK (width > 0), height INTEGER NOT NULL CHECK (height > 0), chunk_size INTEGER NOT NULL CHECK (chunk_size > 0), chunks_x INTEGER NOT NULL CHECK (chunks_x > 0), chunks_y INTEGER NOT NULL CHECK (chunks_y > 0), pixel_format TEXT NOT NULL, content_id TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, request_id TEXT NOT NULL DEFAULT '', provenance TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
-                 CREATE TABLE generative_chunk (object_id TEXT NOT NULL, chunk_x INTEGER NOT NULL, chunk_y INTEGER NOT NULL, codec TEXT NOT NULL, raw_len INTEGER NOT NULL CHECK (raw_len > 0), data BLOB NOT NULL, PRIMARY KEY (object_id, chunk_x, chunk_y));"
+                 CREATE TABLE generative_chunk (object_id TEXT NOT NULL, chunk_x INTEGER NOT NULL, chunk_y INTEGER NOT NULL, codec TEXT NOT NULL, raw_len INTEGER NOT NULL CHECK (raw_len > 0), data BLOB NOT NULL, PRIMARY KEY (object_id, chunk_x, chunk_y));
+                 CREATE TABLE restore_identity (id INTEGER PRIMARY KEY CHECK (id = 1), op_id TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE queue_migration_batch (queue_kind TEXT NOT NULL, batch_id TEXT NOT NULL, restore_op_id TEXT NOT NULL DEFAULT '', paused INTEGER NOT NULL DEFAULT 1, old_target TEXT NOT NULL DEFAULT '', target_dir TEXT, state TEXT NOT NULL DEFAULT 'paused', plan_digest TEXT, dir_identity TEXT, confirmed_at INTEGER, generation INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (queue_kind, batch_id));
+                 CREATE TABLE queue_migration_row (queue_kind TEXT NOT NULL, batch_id TEXT NOT NULL, row_id TEXT NOT NULL, ordinal INTEGER NOT NULL, class TEXT NOT NULL, reason TEXT NOT NULL, new_attempt INTEGER NOT NULL DEFAULT 0, attempt_id TEXT NOT NULL DEFAULT '', old_target TEXT NOT NULL DEFAULT '', old_destination TEXT, file_name TEXT NOT NULL DEFAULT '', sha256 TEXT, old_attempt_key TEXT, source_hint TEXT, planned_file_name TEXT, planned_target TEXT, confirmed INTEGER NOT NULL DEFAULT 0, generation INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (queue_kind, batch_id, row_id));
+                 CREATE TABLE queue_migration_import (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL DEFAULT 'imported', pause_all INTEGER NOT NULL DEFAULT 0, imported_at INTEGER NOT NULL);"
             )
             .unwrap();
             conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)

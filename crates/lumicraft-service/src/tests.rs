@@ -1346,6 +1346,7 @@ mod c31_tiled_tests {
             output: None,
             dimensions: None,
             journal_key: None,
+            migration_guard: None,
             skin: None,
             warp: None,
             makeup: None,

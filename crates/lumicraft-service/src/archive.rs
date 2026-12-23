@@ -46,9 +46,10 @@ pub const LOCK_FILE_NAME: &str = "workspace.lock";
 /// → V3-05 加配对关系／共享标记／解除记录表升到 12
 /// → V3-06 加普通文件标记／撤回与命名组图表升到 13
 /// → V3-23 加排版作品／模板／历史表升到 14
-/// → V3-25 加生成式配置／不可变像素对象与分块表升到 15。
+/// → V3-25 加生成式配置／不可变像素对象与分块表升到 15
+/// → V4-02 加恢复身份／队列迁移状态与授权表升到 16。
 /// 档库版本与文档版本彼此独立。
-pub const ARCHIVE_USER_VERSION: i32 = 15;
+pub const ARCHIVE_USER_VERSION: i32 = 16;
 /// C04 的库版本，只用于事务性升级判断。
 const PRESET_MIGRATION_FROM: i32 = 1;
 
@@ -129,6 +130,12 @@ pub(crate) use generative::GENERATIVE_SCHEMA_SQL;
 pub use generative::{
     GENERATIVE_CHUNK_SIZE, GENERATIVE_PIXEL_FORMAT, GenerativeConfigRecord, GenerativeObjectMeta,
     StoredGenerativeObject,
+};
+pub(crate) mod queue_migration;
+pub(crate) use queue_migration::QUEUE_MIGRATION_SCHEMA_SQL;
+pub use queue_migration::{
+    StoredMigrationBatch, StoredMigrationRow, StoredMigrationState,
+    read_state_file as read_migration_state_file,
 };
 pub(crate) use variants::new_id;
 
@@ -685,6 +692,11 @@ impl Archive {
         // V3-25：生成式配置与不可变像素对象表幂等补齐。
         conn.execute_batch(GENERATIVE_SCHEMA_SQL)
             .map_err(|_| ArchiveError::Init("ensure_generative"))?;
+        // V4-02：队列迁移状态／授权表幂等补齐；旧结构已由上方迁移链建表。
+        conn.execute_batch(QUEUE_MIGRATION_SCHEMA_SQL)
+            .map_err(|_| ArchiveError::Init("ensure_queue_migration"))?;
+        // V4-02：V3-27 已恢复库首次升级后核对并导入迁移旁文件（开放派工前完成）。
+        queue_migration::settle_sidecar_import(&conn, data_dir)?;
         // FULL：提交返回即落盘，"提交后强杀必须恢复完整 B" 靠这一条而不是运气。
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|_| ArchiveError::Init("journal_mode"))?;
@@ -1571,6 +1583,44 @@ impl Archive {
     pub(crate) fn test_connection(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.connection().unwrap()
     }
+}
+
+/// V4-02：在私有候选副本上把受支持的旧整库版本升级到当前结构（不触碰活动库）。
+/// 原先受支持的旧整库副本（v15）仍可只读预检，并在已验证的私有候选中升级；其他版本拒绝。
+///
+/// # Errors
+///
+/// 版本不受支持、结构迁移或 checkpoint 失败。
+pub fn upgrade_restore_candidate(db: &Path) -> Result<(), ArchiveError> {
+    let (version, fresh) = variants::inspect_version(db)?;
+    if fresh || version <= 0 {
+        return Err(ArchiveError::Unavailable("candidate_version"));
+    }
+    if version > ARCHIVE_USER_VERSION {
+        return Err(ArchiveError::UnknownSchemaVersion(version));
+    }
+    if version == ARCHIVE_USER_VERSION {
+        return Ok(());
+    }
+    if version != 15 {
+        return Err(ArchiveError::Unavailable("candidate_version"));
+    }
+    let staging = db
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let mut conn = Connection::open(db).map_err(|_| ArchiveError::Unavailable("candidate_open"))?;
+    variants::migrate_to_current(&mut conn, &staging, version)?;
+    let busy: (i32, i32, i32) = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|_| ArchiveError::Write("candidate_checkpoint"))?;
+    if busy.0 != 0 {
+        return Err(ArchiveError::Write("candidate_checkpoint_busy"));
+    }
+    conn.close()
+        .map_err(|_| ArchiveError::Write("candidate_close"))?;
+    Ok(())
 }
 
 /// 把一条存档原始行解释成查档结论。激活查档与 C11 冻结视图共用这一条迁读路径，

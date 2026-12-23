@@ -9,6 +9,7 @@
 pub mod declarations;
 pub mod decode;
 pub mod develop_preset;
+pub mod dir_fs;
 /// V3-18 · 六格式成片编码的统一分派入口。
 pub mod encode;
 pub mod error;

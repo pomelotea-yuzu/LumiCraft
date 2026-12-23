@@ -266,6 +266,22 @@ pub async fn prod_export_row_preview(
     Ok(tauri::ipc::Response::new(packet))
 }
 
+/// V4-02：本机上次确认的日常导出目录；未设置返回 null，离线时 available=false。
+#[tauri::command]
+pub fn prod_export_directory_default(
+    state: State<'_, ProdState>,
+) -> Result<serde_json::Value, String> {
+    Ok(state
+        .service
+        .default_export_directory()
+        .map_or(serde_json::Value::Null, |default| {
+            json!({
+                "path": default.path,
+                "available": default.available,
+            })
+        }))
+}
+
 /// C11：确认范围后接纳一批导出。前端只给 ID、格式、尺寸与目标目录，不接受源路径。
 #[tauri::command]
 pub fn prod_export_begin(

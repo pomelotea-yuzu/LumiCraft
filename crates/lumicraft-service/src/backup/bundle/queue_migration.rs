@@ -28,6 +28,27 @@ pub enum MigrationClass {
     MissingDependency,
 }
 
+impl MigrationClass {
+    /// 稳定字符串（持久化与界面共用）。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        class_str(self)
+    }
+
+    /// 从持久化的稳定字符串解析；未知值返回 `None`。
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "sourceCompleted" => Some(Self::SourceCompleted),
+            "verifiedPublished" => Some(Self::VerifiedPublished),
+            "needsReconcile" => Some(Self::NeedsReconcile),
+            "resumable" => Some(Self::Resumable),
+            "missingDependency" => Some(Self::MissingDependency),
+            _ => None,
+        }
+    }
+}
+
 /// 一行冻结输入的迁移决策。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowDecision {

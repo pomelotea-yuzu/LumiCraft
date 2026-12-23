@@ -279,6 +279,146 @@ fn bundle_contains_secret(dir: &Path, needle: &[u8]) -> bool {
     false
 }
 
+fn pause_photo_queue(service: &EditorService, target: &Path) -> String {
+    use lumicraft_service::batch_export::{
+        BatchExportRequest, BatchItemState, BatchStart, ExportScope, OutputSize,
+    };
+    std::fs::create_dir_all(target).unwrap();
+    let ws = service.workspace_snapshot().unwrap();
+    let variant = service.variant_info();
+    let req = BatchExportRequest {
+        workspace_id: ws.id.clone(),
+        current_photo_id: ws.current.clone().unwrap(),
+        activation_id: service.activation_id(),
+        base_revision: service.revision().unwrap_or(0),
+        variant_id: variant.as_ref().map(|v| v.variant_id.clone()),
+        base_revision_token: variant.as_ref().map(|v| v.revision_token.clone()),
+        current_confirmation: None,
+        target_variants: Vec::new(),
+        scope: ExportScope::Current,
+        format: lumicraft_service::OutputFormat::Png,
+        size: OutputSize::Original,
+        target_dir: target.to_path_buf(),
+        target_file: None,
+        manifest_id: None,
+        naming: None,
+        privacy: None,
+    };
+    let batch = match service.export_begin(&req).unwrap() {
+        BatchStart::Accepted(batch) => batch,
+        BatchStart::Busy => panic!("首批不应忙"),
+    };
+    assert!(service.export_stop(batch.id));
+    let done = service.export_drive(batch.id).unwrap();
+    assert!(done.done);
+    assert!(
+        done.items
+            .iter()
+            .all(|item| matches!(item.state, BatchItemState::NotRun)),
+        "停止后应留下未执行行：{:?}",
+        done.items
+            .iter()
+            .map(|i| format!("{:?}", i.state))
+            .collect::<Vec<_>>()
+    );
+    service
+        .export_unfinished()
+        .unwrap()
+        .into_iter()
+        .find(|record| record.target_dir == target)
+        .expect("未完成照片队列应保留")
+        .batch_id
+}
+
+fn snapshot_dir(root: &Path) -> BTreeMap<String, String> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else if path.is_file() {
+                    let rel = path
+                        .strip_prefix(base)
+                        .unwrap()
+                        .to_string_lossy()
+                        .to_string();
+                    out.insert(rel, file_sha(&path));
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn pause_photo_queue_selected(service: &EditorService, target: &Path) -> String {
+    use lumicraft_service::batch_export::{
+        BatchExportRequest, BatchItemState, BatchStart, ExportScope, OutputSize,
+    };
+    use lumicraft_service::export_manifest::ExportManifestRequest;
+    std::fs::create_dir_all(target).unwrap();
+    let ws = service.workspace_snapshot().unwrap();
+    let selected: Vec<String> = ws
+        .entries
+        .iter()
+        .filter(|entry| entry.path.to_string_lossy().contains("sample"))
+        .map(|entry| entry.photo_id.clone())
+        .collect();
+    assert!(selected.len() >= 2, "需要两张样例来源：{selected:?}");
+    let manifest = service
+        .prepare_export_manifest(&ExportManifestRequest {
+            workspace_id: ws.id.clone(),
+            current_photo_id: ws.current.clone().unwrap(),
+            activation_id: service.activation_id(),
+            scope: ExportScope::Selected {
+                selected_ids: selected.clone(),
+            },
+            intent: 17,
+        })
+        .unwrap();
+    let req = BatchExportRequest {
+        workspace_id: ws.id.clone(),
+        current_photo_id: ws.current.clone().unwrap(),
+        activation_id: service.activation_id(),
+        base_revision: manifest.base_revision,
+        variant_id: manifest.variant_id.clone(),
+        base_revision_token: manifest.revision_token.clone(),
+        current_confirmation: None,
+        target_variants: Vec::new(),
+        scope: ExportScope::Selected {
+            selected_ids: selected,
+        },
+        format: lumicraft_service::OutputFormat::Png,
+        size: OutputSize::Original,
+        target_dir: target.to_path_buf(),
+        target_file: None,
+        manifest_id: Some(manifest.manifest_id),
+        naming: None,
+        privacy: None,
+    };
+    let batch = match service.export_begin(&req).unwrap() {
+        BatchStart::Accepted(batch) => batch,
+        BatchStart::Busy => panic!("首批不应忙"),
+    };
+    assert!(service.export_stop(batch.id));
+    let done = service.export_drive(batch.id).unwrap();
+    assert!(done.done);
+    assert!(
+        done.items
+            .iter()
+            .all(|item| matches!(item.state, BatchItemState::NotRun))
+    );
+    service
+        .export_unfinished()
+        .unwrap()
+        .into_iter()
+        .find(|record| record.target_dir == target)
+        .expect("未完成照片队列应保留")
+        .batch_id
+}
+
 struct Seeded {
     root: PathBuf,
     data_a: PathBuf,
@@ -743,9 +883,13 @@ fn bundle_restore_publishes_rebinds_and_migrates_mixed_queue() {
     let after = service_c.bundle_migration_status().unwrap().unwrap();
     let batch = after.batch("layout", "mix-batch").unwrap();
     assert!(!batch.paused);
+    let new_out_canonical = std::fs::canonicalize(&new_out)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
     assert_eq!(
         batch.target_dir.as_deref(),
-        Some(new_out.to_string_lossy().as_ref())
+        Some(new_out_canonical.as_str())
     );
     assert!(
         service_c
@@ -1894,6 +2038,1800 @@ fn bundle_publish_and_restore_strip_external_service_state() {
     service_c.close_archive().unwrap();
 
     std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn restore_accepts_v15_old_package_and_upgrades_candidate() {
+    let seeded = seed_source("old-pkg");
+    let bundle_dir = seeded.root.join("backup.bundle");
+    seeded
+        .service_a
+        .bundle_publish(&bundle_dir, true, &BTreeMap::new())
+        .unwrap();
+    let old_bundle = seeded.root.join("old.bundle");
+    copy_dir_all(&bundle_dir, &old_bundle).unwrap();
+    let old_snapshot = old_bundle.join("snapshot.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&old_snapshot).unwrap();
+        conn.execute_batch(
+            "DROP TABLE queue_migration_row;
+             DROP TABLE queue_migration_batch;
+             DROP TABLE queue_migration_import;
+             DROP TABLE restore_identity;
+             PRAGMA user_version = 15;",
+        )
+        .unwrap();
+    }
+    let digest = file_sha(&old_snapshot);
+    let bytes = std::fs::metadata(&old_snapshot).unwrap().len();
+    let manifest_path = old_bundle.join("manifest.json");
+    let mut manifest = lumicraft_service::backup::bundle::package::BundleManifest::from_json(
+        &std::fs::read_to_string(&manifest_path).unwrap(),
+    )
+    .unwrap();
+    manifest.snapshot_digest = digest.clone();
+    manifest.snapshot_bytes = bytes;
+    manifest.db_version = 15;
+    std::fs::write(&manifest_path, manifest.to_json().unwrap()).unwrap();
+
+    // v15 旧包仍可只读预检（只读视图里看到该版本能核实的覆盖范围）。
+    let data_b = seeded.root.join("data-b");
+    let service_b = EditorService::new();
+    service_b.set_data_root(data_b.clone());
+    let summary = service_b.bundle_precheck(&old_bundle).unwrap();
+    assert_eq!(summary.db_version, 15);
+    assert_eq!(summary.impact.same_count, 0);
+    assert!(summary.source_count >= 1);
+
+    // 私有候选升级到 v16 后接通：迁移状态与数据同时可用。
+    let originals_target = seeded.root.join("old-pkg-originals");
+    let outcome = service_b
+        .bundle_confirm_at(
+            &summary.ticket,
+            &summary.snapshot_digest,
+            Some(&originals_target),
+        )
+        .unwrap();
+    assert_eq!(outcome.migration_batches, 1);
+    let report = service_b.boot_and_attach(&data_b).unwrap();
+    assert!(report.recovered);
+    let state = service_b.archive().unwrap().migration_state().unwrap();
+    assert_eq!(state.restore_op_id.as_deref(), Some(outcome.op_id.as_str()));
+    let batch = state
+        .batch("layout", "mix-batch")
+        .expect("旧包队列应重建暂停");
+    assert!(batch.paused);
+    assert_eq!(batch.target_dir, None);
+    let restored: Vec<PathBuf> = std::fs::read_dir(&originals_target)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    let restored_a = restored
+        .iter()
+        .find(|path| file_sha(path) == seeded.sha_a)
+        .expect("旧包原片应已恢复")
+        .clone();
+    service_b
+        .open_group_with_source(std::slice::from_ref(&restored_a), OpenSource::Files)
+        .unwrap();
+    let key = lumicraft_core::spec_for_str("exposure.ev")
+        .unwrap()
+        .key
+        .clone();
+    let exposure = service_b.document().unwrap().global.f32(&key);
+    assert!(
+        (exposure - 0.45).abs() < 1e-6,
+        "旧包编辑应随恢复保留：{exposure}"
+    );
+    let conn =
+        rusqlite::Connection::open(data_b.join("workspace/lumicraft.edits.sqlite3")).unwrap();
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 16, "恢复后档库为当前 v16 结构");
+    service_b.close_archive().unwrap();
+    let _ = seeded.asset_id;
+    std::fs::remove_dir_all(&seeded.root).ok();
+}
+
+#[test]
+fn restore_failure_keeps_old_queue_state_and_retry_writes_identity() {
+    use lumicraft_service::backup::bundle::restore::{RestoreBreakpoint, RestoreHooks};
+
+    let seeded = seed_source("fail-state");
+    let bundle_dir = seeded.root.join("backup.bundle");
+    seeded
+        .service_a
+        .bundle_publish(&bundle_dir, true, &BTreeMap::new())
+        .unwrap();
+    let originals_target = seeded.root.join("fail-state-originals");
+    seeded.service_a.set_restore_hooks_for_test(RestoreHooks {
+        break_at: None,
+        fail_at: Some(RestoreBreakpoint::AfterProvenance),
+    });
+    let summary = seeded.service_a.bundle_precheck(&bundle_dir).unwrap();
+    let error = seeded
+        .service_a
+        .bundle_confirm_at(
+            &summary.ticket,
+            &summary.snapshot_digest,
+            Some(&originals_target),
+        )
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.stable_code(),
+        "service.fault.restore.after_provenance"
+    );
+    // 失败回退：旧库的队列与迁移表保持原样（未写入恢复身份或批次）。
+    let old_ws = seeded.data_a.join("workspace");
+    {
+        let archive = seeded.service_a.archive().unwrap();
+        let state = archive.migration_state().unwrap();
+        assert!(state.is_empty(), "失败恢复不改变旧库迁移状态");
+        let ticket = archive.load_layout_ticket("mix-batch").unwrap().unwrap();
+        assert_eq!(ticket.rows.len(), 4);
+    }
+    // 撤掉故障后重试成功：恢复身份与暂停批次写入候选并随切库接通。
+    seeded
+        .service_a
+        .set_restore_hooks_for_test(RestoreHooks::default());
+    let summary = seeded.service_a.bundle_precheck(&bundle_dir).unwrap();
+    let outcome = seeded
+        .service_a
+        .bundle_confirm_at(
+            &summary.ticket,
+            &summary.snapshot_digest,
+            Some(&originals_target),
+        )
+        .unwrap();
+    assert_eq!(outcome.migration_batches, 1);
+    assert!(
+        std::fs::read_to_string(old_ws.join(".c29-restore/prepare.json"))
+            .unwrap()
+            .contains("\"had_original\":true"),
+        "有旧库时应记录可信旧库身份"
+    );
+    let boot = EditorService::new();
+    let report = boot.boot_and_attach(&seeded.data_a).unwrap();
+    assert!(report.recovered);
+    let state = boot.archive().unwrap().migration_state().unwrap();
+    assert_eq!(state.restore_op_id.as_deref(), Some(outcome.op_id.as_str()));
+    let batch = state.batch("layout", "mix-batch").unwrap();
+    assert!(batch.paused);
+    assert_eq!(batch.target_dir, None);
+    boot.close_archive().unwrap();
+    let _ = seeded.asset_id;
+    std::fs::remove_dir_all(&seeded.root).ok();
+}
+
+#[test]
+fn restore_without_queues_records_identity_only() {
+    use lumicraft_service::backup::bundle::restore::CurrentLibraryState;
+
+    let root = temp_dir("no-queues");
+    let group = root.join("originals");
+    std::fs::create_dir_all(&group).unwrap();
+    let src = group.join("single.png");
+    std::fs::write(&src, png(7)).unwrap();
+    let data_a = root.join("data-a");
+    let ws_a = data_a.join("workspace");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    let service_a = EditorService::new();
+    service_a.set_data_root(data_a.clone());
+    service_a.attach_archive(&ws_a).unwrap();
+    service_a.open_group(std::slice::from_ref(&src)).unwrap();
+    service_a
+        .set_param("exposure.ev", ParamValue::F32(0.4))
+        .unwrap();
+    service_a.commit().unwrap();
+    assert!(matches!(
+        service_a.flush_saves(Duration::from_secs(5)),
+        SaveState::Saved { .. }
+    ));
+    let bundle_dir = root.join("backup.bundle");
+    service_a
+        .bundle_publish(&bundle_dir, false, &BTreeMap::new())
+        .unwrap();
+    let data_b = root.join("data-b");
+    let service_b = EditorService::new();
+    service_b.set_data_root(data_b.clone());
+    service_b.set_generative_credential_store(std::sync::Arc::new(
+        lumicraft_service::generative::MemoryCredentialStore::new(),
+    ));
+    let summary = service_b.bundle_precheck(&bundle_dir).unwrap();
+    assert!(matches!(summary.current_state, CurrentLibraryState::Absent));
+    let outcome = service_b
+        .bundle_confirm_at(&summary.ticket, &summary.snapshot_digest, None)
+        .unwrap();
+    assert_eq!(outcome.migration_batches, 0);
+    let report = service_b.boot_and_attach(&data_b).unwrap();
+    assert!(report.recovered);
+    let state = service_b.archive().unwrap().migration_state().unwrap();
+    assert_eq!(state.restore_op_id.as_deref(), Some(outcome.op_id.as_str()));
+    assert!(state.batches.is_empty(), "无待续队列只记录恢复身份");
+    let status = service_b
+        .bundle_migration_status()
+        .unwrap()
+        .expect("无队列也保留本次恢复身份");
+    assert_eq!(status.op_id, outcome.op_id);
+    assert_eq!(status.batches.len(), 0);
+    service_b.close_archive().unwrap();
+    service_a.close_archive().unwrap();
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn re_restore_rebuilds_pause_and_invalidates_old_target_authorization() {
+    let seeded = seed_source("re-restore");
+    let bundle1 = seeded.root.join("backup1.bundle");
+    seeded
+        .service_a
+        .bundle_publish(&bundle1, true, &BTreeMap::new())
+        .unwrap();
+    let data_b = seeded.root.join("data-b");
+    let ws_b = data_b.join("workspace");
+    std::fs::create_dir_all(&ws_b).unwrap();
+    let service_b = EditorService::new();
+    service_b.set_data_root(data_b.clone());
+    service_b.set_coretext_binary(Some(fake_glyphs(&seeded.root)));
+    let summary = service_b.bundle_precheck(&bundle1).unwrap();
+    let originals1 = seeded.root.join("originals1");
+    let first = service_b
+        .bundle_confirm_at(&summary.ticket, &summary.snapshot_digest, Some(&originals1))
+        .unwrap();
+    let report = service_b.boot_and_attach(&data_b).unwrap();
+    assert!(report.recovered);
+    // 确认一次新目标，形成旧授权（目标目录与批次的确认状态）。
+    let new_out = seeded.root.join("first-restored-out");
+    std::fs::create_dir_all(&new_out).unwrap();
+    service_b
+        .bundle_migration_confirm("layout", "mix-batch", &new_out)
+        .unwrap();
+    let confirmed = service_b.archive().unwrap().migration_state().unwrap();
+    let batch = confirmed.batch("layout", "mix-batch").unwrap();
+    assert!(!batch.paused);
+    let new_out_canonical = std::fs::canonicalize(&new_out)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    assert_eq!(
+        batch.target_dir.as_deref(),
+        Some(new_out_canonical.as_str())
+    );
+    assert_eq!(batch.rows.iter().filter(|row| row.confirmed).count(), 1);
+    // 用恢复后的库再发布一份完整备份（快照自带旧目标授权）。
+    let bundle2 = seeded.root.join("backup2.bundle");
+    service_b
+        .bundle_publish(&bundle2, true, &BTreeMap::new())
+        .unwrap();
+    let snapshot_conn = rusqlite::Connection::open_with_flags(
+        bundle2.join("snapshot.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let target: Option<String> = snapshot_conn
+        .query_row(
+            "SELECT target_dir FROM queue_migration_batch WHERE queue_kind = 'layout' AND batch_id = 'mix-batch'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(target.as_deref(), Some(new_out_canonical.as_str()));
+    drop(snapshot_conn);
+    service_b.close_archive().unwrap();
+
+    // 再次完整恢复到新位置：旧目标授权失效，按来源快照的发布事实重建暂停。
+    let data_c = seeded.root.join("data-c");
+    let service_c = EditorService::new();
+    service_c.set_data_root(data_c.clone());
+    let summary2 = service_c.bundle_precheck(&bundle2).unwrap();
+    let originals2 = seeded.root.join("originals2");
+    let second = service_c
+        .bundle_confirm_at(
+            &summary2.ticket,
+            &summary2.snapshot_digest,
+            Some(&originals2),
+        )
+        .unwrap();
+    assert_ne!(second.op_id, first.op_id);
+    let report = service_c.boot_and_attach(&data_c).unwrap();
+    assert!(report.recovered);
+    let state = service_c.archive().unwrap().migration_state().unwrap();
+    assert_eq!(state.restore_op_id.as_deref(), Some(second.op_id.as_str()));
+    let batch = state
+        .batch("layout", "mix-batch")
+        .expect("应有重建的暂停批次");
+    assert!(batch.paused, "再次恢复后重新暂停");
+    assert_eq!(batch.target_dir, None, "旧目标授权不得沿用");
+    assert!(
+        batch
+            .rows
+            .iter()
+            .all(|row| !row.confirmed && row.planned_target.is_none()),
+        "旧计划与确认不得迁移"
+    );
+    let restored_row = batch
+        .rows
+        .iter()
+        .find(|row| row.row_id == "mix:r4")
+        .unwrap();
+    assert_eq!(
+        restored_row.class, "sourceCompleted",
+        "第二次恢复按第一次恢复后的快照发布事实重建分类"
+    );
+    service_c.close_archive().unwrap();
+    let _ = seeded.asset_id;
+    std::fs::remove_dir_all(&seeded.root).ok();
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "覆盖暂停迁移批次的所有入口拒写、旧票拒绝与确认后只写新目标"
+)]
+fn restored_paused_queues_reject_all_entry_points_without_old_writes() {
+    let seeded = seed_source("guard-paused");
+    let photo_batch = pause_photo_queue(&seeded.service_a, &seeded.old_out);
+    let old_before = snapshot_dir(&seeded.old_out);
+    let bundle_dir = seeded.root.join("backup.bundle");
+    seeded
+        .service_a
+        .bundle_publish(&bundle_dir, true, &BTreeMap::new())
+        .unwrap();
+    let data_b = seeded.root.join("data-b");
+    let service_b = EditorService::new();
+    service_b.set_data_root(data_b.clone());
+    service_b.set_coretext_binary(Some(fake_glyphs(&seeded.root)));
+    let summary = service_b.bundle_precheck(&bundle_dir).unwrap();
+    let originals_target = seeded.root.join("guard-originals");
+    service_b
+        .bundle_confirm_at(
+            &summary.ticket,
+            &summary.snapshot_digest,
+            Some(&originals_target),
+        )
+        .unwrap();
+    let report = service_b.boot_and_attach(&data_b).unwrap();
+    assert!(report.recovered);
+    let status = service_b.bundle_migration_status().unwrap().unwrap();
+    assert!(
+        status
+            .batches
+            .iter()
+            .any(|batch| batch.queue_kind == "photo"
+                && batch.batch_id == photo_batch
+                && batch.paused),
+        "恢复后照片与排版队列都应暂停：{:?}",
+        status
+            .batches
+            .iter()
+            .map(|b| (b.queue_kind.clone(), b.batch_id.clone(), b.paused))
+            .collect::<Vec<_>>()
+    );
+
+    // 暂停态：照片普通续跑被拒且旧目录不变。
+    let err = service_b.export_continue(&photo_batch).err().unwrap();
+    assert_eq!(err.stable_code(), "service.fault.migration.paused");
+    // 暂停态：排版继续、行推进被拒；只读核对不改票；整票重提交被拒。
+    let err = service_b.layout_export_run("mix-batch").err().unwrap();
+    assert_eq!(err.stable_code(), "service.fault.migration.paused");
+    let err = service_b
+        .layout_advance_ticket("mix-batch", "resume", None, 0, "")
+        .err()
+        .unwrap();
+    assert_eq!(err.stable_code(), "service.fault.migration.paused");
+    let err = service_b
+        .layout_advance_ticket("mix-batch", "start", Some("mix:r4"), 0, "")
+        .err()
+        .unwrap();
+    assert_eq!(err.stable_code(), "service.fault.migration.paused");
+    let ticket_before = service_b
+        .archive()
+        .unwrap()
+        .load_layout_ticket("mix-batch")
+        .unwrap()
+        .unwrap();
+    let reconciled = service_b.layout_export_reconcile("mix-batch").unwrap();
+    assert_eq!(reconciled.batch_id, "mix-batch");
+    let ticket_after = service_b
+        .archive()
+        .unwrap()
+        .load_layout_ticket("mix-batch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(ticket_before, ticket_after, "暂停态的只读核对不得写回票");
+    let mut old_ticket = ticket_before.clone();
+    old_ticket.target_dir = seeded.root.join("resent").to_string_lossy().to_string();
+    let mut available = old_ticket.scene.source_refs.clone();
+    available.extend(old_ticket.scene.object_refs.clone());
+    let err = service_b
+        .layout_accept_ticket(&old_ticket, &available)
+        .err()
+        .unwrap();
+    assert_eq!(err.stable_code(), "service.fault.layout_ticket.migrated");
+    let still = service_b
+        .archive()
+        .unwrap()
+        .load_layout_ticket("mix-batch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        still.target_dir, ticket_before.target_dir,
+        "旧票重提交不得覆盖迁移批次"
+    );
+    assert_eq!(
+        snapshot_dir(&seeded.old_out),
+        old_before,
+        "暂停态入口不得写旧目录"
+    );
+
+    // 确认新目标后：排版只写新目录，旧目录保持原样。
+    let new_layout_out = seeded.root.join("new-layout-out");
+    std::fs::create_dir_all(&new_layout_out).unwrap();
+    let confirmed_layout = service_b
+        .bundle_migration_confirm("layout", "mix-batch", &new_layout_out)
+        .unwrap();
+    assert!(
+        confirmed_layout.failed.is_empty(),
+        "排版续跑不应失败：{:?}",
+        confirmed_layout.failed
+    );
+    assert_eq!(
+        std::fs::read_dir(&new_layout_out)
+            .unwrap()
+            .flatten()
+            .count(),
+        1,
+        "可续排版行应写入确认的新目录"
+    );
+    assert_eq!(
+        snapshot_dir(&seeded.old_out),
+        old_before,
+        "旧排版目录保持只读"
+    );
+
+    // 确认新目标后：照片只写新目录；结算后再请求不重复出片。
+    let new_photo_out = seeded.root.join("new-photo-out");
+    std::fs::create_dir_all(&new_photo_out).unwrap();
+    let confirmed_photo = service_b
+        .bundle_migration_confirm("photo", &photo_batch, &new_photo_out)
+        .unwrap();
+    let batch_id: u64 = confirmed_photo
+        .continued_batch
+        .as_deref()
+        .expect("确认后应续跑照片队列")
+        .parse()
+        .unwrap();
+    let done = service_b.export_drive(batch_id).unwrap();
+    assert!(
+        done.items.iter().all(|item| matches!(
+            item.state,
+            lumicraft_service::batch_export::BatchItemState::Published { .. }
+        )),
+        "授权行应发布成功"
+    );
+    let after_photo = snapshot_dir(&new_photo_out);
+    assert_eq!(after_photo.len(), 1, "新照片目录应出一张");
+    assert_eq!(
+        snapshot_dir(&seeded.old_out),
+        old_before,
+        "旧照片目录不得新增或改写"
+    );
+    // 结算后重复请求：队列已结束或无非授权项，不产生新文件。
+    assert!(service_b.export_continue(&photo_batch).is_err());
+    assert_eq!(
+        snapshot_dir(&new_photo_out),
+        after_photo,
+        "重复请求不得重复出片"
+    );
+    assert_eq!(snapshot_dir(&seeded.old_out), old_before);
+    service_b.close_archive().unwrap();
+    let _ = seeded.asset_id;
+    std::fs::remove_dir_all(&seeded.root).ok();
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "覆盖延迟任务领取、重试受限与晚到排版核对不覆盖确认"
+)]
+fn restored_revoked_tasks_and_late_reconcile_are_rejected() {
+    // 排版：确认后晚到的核对（代次已变）不能覆盖后续确认。
+    let seeded = seed_source("guard-late-layout");
+    let bundle_dir = seeded.root.join("backup-layout.bundle");
+    seeded
+        .service_a
+        .bundle_publish(&bundle_dir, true, &BTreeMap::new())
+        .unwrap();
+    let data_b = seeded.root.join("data-layout");
+    let service_b = EditorService::new();
+    service_b.set_data_root(data_b.clone());
+    service_b.set_coretext_binary(Some(fake_glyphs(&seeded.root)));
+    let summary = service_b.bundle_precheck(&bundle_dir).unwrap();
+    let originals_target = seeded.root.join("late-layout-originals");
+    service_b
+        .bundle_confirm_at(
+            &summary.ticket,
+            &summary.snapshot_digest,
+            Some(&originals_target),
+        )
+        .unwrap();
+    service_b.boot_and_attach(&data_b).unwrap();
+    let new_layout_out = seeded.root.join("late-layout-out");
+    std::fs::create_dir_all(&new_layout_out).unwrap();
+    service_b
+        .bundle_migration_confirm("layout", "mix-batch", &new_layout_out)
+        .unwrap();
+    let archive = service_b.archive().unwrap();
+    let before_ticket = archive.load_layout_ticket("mix-batch").unwrap().unwrap();
+    let hook_archive = std::sync::Arc::clone(&archive);
+    service_b.set_layout_reconcile_hook_for_test(Some(std::sync::Arc::new(move || {
+        if let Ok(Some(mut batch)) = hook_archive.migration_batch("layout", "mix-batch") {
+            batch.generation += 1;
+            let _ = hook_archive.put_migration_batch(&batch);
+        }
+    })));
+    let err = service_b
+        .layout_export_reconcile("mix-batch")
+        .expect_err("晚到的核对应被代次拒绝");
+    assert_eq!(err.stable_code(), "service.fault.migration.generation");
+    service_b.set_layout_reconcile_hook_for_test(None);
+    let after_ticket = archive.load_layout_ticket("mix-batch").unwrap().unwrap();
+    assert_eq!(before_ticket, after_ticket, "晚到核对不得覆盖已确认票");
+    drop(archive);
+    service_b.close_archive().unwrap();
+    let _ = seeded.asset_id;
+    std::fs::remove_dir_all(&seeded.root).ok();
+
+    // 照片：延迟领取遇暂停/换代次不写目标；退役重试共用迁移判断。
+    let seeded = seed_source("guard-delayed-photo");
+    let photo_batch = pause_photo_queue(&seeded.service_a, &seeded.old_out);
+    let old_before = snapshot_dir(&seeded.old_out);
+    let bundle_dir = seeded.root.join("backup-photo.bundle");
+    seeded
+        .service_a
+        .bundle_publish(&bundle_dir, true, &BTreeMap::new())
+        .unwrap();
+    let data_c = seeded.root.join("data-photo");
+    let service_c = EditorService::new();
+    service_c.set_data_root(data_c.clone());
+    let summary = service_c.bundle_precheck(&bundle_dir).unwrap();
+    let originals_target = seeded.root.join("delayed-originals");
+    service_c
+        .bundle_confirm_at(
+            &summary.ticket,
+            &summary.snapshot_digest,
+            Some(&originals_target),
+        )
+        .unwrap();
+    service_c.boot_and_attach(&data_c).unwrap();
+    let new_photo_out = seeded.root.join("delayed-out");
+    std::fs::create_dir_all(&new_photo_out).unwrap();
+    let confirmed = service_c
+        .bundle_migration_confirm("photo", &photo_batch, &new_photo_out)
+        .unwrap();
+    let batch_id: u64 = confirmed
+        .continued_batch
+        .as_deref()
+        .expect("确认后应得续跑批次")
+        .parse()
+        .unwrap();
+    let archive = service_c.archive().unwrap();
+    // 模拟确认后授权代次推进并被暂停：已领取/延迟任务不得再写盘。
+    let mut stored = archive
+        .migration_batch("photo", &photo_batch)
+        .unwrap()
+        .unwrap();
+    stored.generation += 1;
+    stored.paused = true;
+    stored.state = "paused".to_string();
+    archive.put_migration_batch(&stored).unwrap();
+    assert!(
+        !lumicraft_service::backup::bundle::migration::settlement_allowed(
+            &archive,
+            &photo_batch,
+            Some(1)
+        )
+        .unwrap(),
+        "旧代次结算不得写回"
+    );
+    let done = service_c.export_drive(batch_id).unwrap();
+    assert!(done.done);
+    assert!(
+        !done.items.iter().any(|item| matches!(
+            item.state,
+            lumicraft_service::batch_export::BatchItemState::Published { .. }
+        )),
+        "暂停/换代次后延迟任务不得发布"
+    );
+    assert_eq!(
+        snapshot_dir(&new_photo_out).len(),
+        0,
+        "延迟任务不得写入目标目录"
+    );
+    assert_eq!(snapshot_dir(&seeded.old_out), old_before);
+    // 退役重试在暂停态同样被拒，且不写任何目录。
+    let identity = done.items[0].identity().to_string();
+    let retry_error = service_c
+        .export_retry(batch_id, &identity, None, Some(1))
+        .err();
+    assert_ne!(retry_error, None, "暂停态重试必须失败");
+    assert_eq!(
+        snapshot_dir(&new_photo_out).len(),
+        0,
+        "暂停态重试不得写入目标目录"
+    );
+    assert_eq!(snapshot_dir(&seeded.old_out), old_before);
+    drop(archive);
+    service_c.close_archive().unwrap();
+    let _ = seeded.asset_id;
+    std::fs::remove_dir_all(&seeded.root).ok();
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "一个恢复批次内构造匹配、不符、无账本、未发布、离线与已完成证据"
+)]
+fn migration_reconcile_classifies_evidence_and_keeps_old_dirs_read_only() {
+    use lumicraft_io::publish_journal::{DigestKind, digest_of_kind};
+    use lumicraft_io::{PublishIntent, PublishJournal, PublishSettlement};
+    use lumicraft_service::archive::StoredMigrationRow;
+
+    let seeded = seed_source("reconcile");
+    let photo_batch = pause_photo_queue(&seeded.service_a, &seeded.old_out);
+    let bundle_dir = seeded.root.join("backup.bundle");
+    seeded
+        .service_a
+        .bundle_publish(&bundle_dir, true, &BTreeMap::new())
+        .unwrap();
+    let data_b = seeded.root.join("data-b");
+    let ws_b = data_b.join("workspace");
+    let service_b = EditorService::new();
+    service_b.set_data_root(data_b.clone());
+    service_b.set_coretext_binary(Some(fake_glyphs(&seeded.root)));
+    let summary = service_b.bundle_precheck(&bundle_dir).unwrap();
+    let originals_target = seeded.root.join("reconcile-originals");
+    service_b
+        .bundle_confirm_at(
+            &summary.ticket,
+            &summary.snapshot_digest,
+            Some(&originals_target),
+        )
+        .unwrap();
+    service_b.boot_and_attach(&data_b).unwrap();
+
+    // 在恢复后的工作区构造各类旧发布证据（旧目录只读）。
+    let journal = PublishJournal::new(&ws_b);
+    let review_dir = seeded.root.join("old-review");
+    std::fs::create_dir_all(&review_dir).unwrap();
+    let write_artifact = |name: &str, content: &[u8]| {
+        let path = review_dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        path
+    };
+    let begin_intent = |key: &str, target: &Path| {
+        let digest = digest_of_kind(target, DigestKind::Full).unwrap_or_else(|_| "00".repeat(32));
+        let bytes = std::fs::metadata(target).map_or(0, |m| m.len());
+        journal
+            .begin(&PublishIntent {
+                key: key.to_string(),
+                target: target.to_path_buf(),
+                staging_name: format!("{key}.stage"),
+                digest_hex: digest,
+                bytes,
+                digest_kind: DigestKind::Full,
+            })
+            .unwrap();
+    };
+    let matched = write_artifact("match.png", b"published-artifact");
+    begin_intent("pub-r-match", &matched);
+    let wrong_target_file = write_artifact("elsewhere.png", b"other-artifact");
+    begin_intent("pub-r-mismatch", &wrong_target_file);
+    let not_published_target = review_dir.join("cancelled.png");
+    begin_intent("pub-r-notpub", &not_published_target);
+    journal
+        .settle(
+            "pub-r-notpub",
+            &PublishSettlement::NotPublished("cancelled"),
+        )
+        .unwrap();
+    let offline_target = review_dir.join("missing.png");
+    begin_intent("pub-r-offline", &offline_target);
+
+    let archive = service_b.archive().unwrap();
+    let mut batch = archive
+        .migration_batch("photo", &photo_batch)
+        .unwrap()
+        .unwrap();
+    let old_target = seeded.old_out.to_string_lossy().to_string();
+    let row = |row_id: &str,
+               class: &str,
+               key: Option<&str>,
+               old_destination: Option<String>,
+               file_name: &str| StoredMigrationRow {
+        row_id: row_id.to_string(),
+        ordinal: 1,
+        class: class.to_string(),
+        reason: "migration.needs_reconcile".to_string(),
+        new_attempt: false,
+        attempt_id: String::new(),
+        old_target: old_target.clone(),
+        old_destination,
+        file_name: file_name.to_string(),
+        sha256: None,
+        old_attempt_key: key.map(str::to_string),
+        source_hint: None,
+        planned_file_name: None,
+        planned_target: None,
+        confirmed: false,
+        generation: 0,
+    };
+    batch.rows = vec![
+        row(
+            "r-match",
+            "needsReconcile",
+            Some("pub-r-match"),
+            Some(matched.to_string_lossy().to_string()),
+            "match.png",
+        ),
+        row(
+            "r-mismatch",
+            "needsReconcile",
+            Some("pub-r-mismatch"),
+            Some(review_dir.join("other.png").to_string_lossy().to_string()),
+            "other.png",
+        ),
+        row(
+            "r-noledger",
+            "needsReconcile",
+            Some("pub-r-noledger"),
+            Some(review_dir.join("none.png").to_string_lossy().to_string()),
+            "none.png",
+        ),
+        row(
+            "r-notpub",
+            "needsReconcile",
+            Some("pub-r-notpub"),
+            Some(not_published_target.to_string_lossy().to_string()),
+            "cancelled.png",
+        ),
+        row(
+            "r-offline",
+            "needsReconcile",
+            Some("pub-r-offline"),
+            Some(offline_target.to_string_lossy().to_string()),
+            "missing.png",
+        ),
+        row(
+            "r-done",
+            "sourceCompleted",
+            Some("pub-old"),
+            Some(review_dir.join("gone.png").to_string_lossy().to_string()),
+            "gone.png",
+        ),
+    ];
+    archive.put_migration_batch(&batch).unwrap();
+    let old_out_before = snapshot_dir(&seeded.old_out);
+    let review_before = snapshot_dir(&review_dir);
+
+    let state = service_b
+        .bundle_migration_reconcile("photo", &photo_batch)
+        .unwrap();
+    let class_of = |id: &str| {
+        state
+            .batch("photo", &photo_batch)
+            .unwrap()
+            .rows
+            .iter()
+            .find(|row| row.row_id == id)
+            .unwrap()
+            .clone()
+    };
+    let matched_row = class_of("r-match");
+    assert_eq!(matched_row.class, MigrationClass::VerifiedPublished);
+    assert_eq!(
+        journal.terminal("pub-r-match"),
+        Some(PublishSettlement::Published),
+        "证据吻合应补记发布账本终态"
+    );
+    let mismatch = class_of("r-mismatch");
+    assert_eq!(mismatch.class, MigrationClass::NeedsReconcile);
+    assert_eq!(mismatch.reason, "migration.target_mismatch");
+    let no_ledger = class_of("r-noledger");
+    assert_eq!(no_ledger.class, MigrationClass::NeedsReconcile);
+    assert_eq!(no_ledger.reason, "migration.ledger_missing");
+    let not_published = class_of("r-notpub");
+    assert_eq!(not_published.class, MigrationClass::Resumable);
+    assert_eq!(not_published.reason, "migration.not_published");
+    assert!(not_published.new_attempt);
+    assert!(not_published.attempt_id.contains("reconcile"));
+    assert_eq!(
+        not_published.old_attempt_key.as_deref(),
+        Some("pub-r-notpub"),
+        "旧尝试事实保留"
+    );
+    let offline = class_of("r-offline");
+    assert_eq!(offline.class, MigrationClass::NeedsReconcile);
+    assert_eq!(offline.reason, "migration.needs_reconcile");
+    let done = class_of("r-done");
+    assert_eq!(
+        done.class,
+        MigrationClass::SourceCompleted,
+        "源档已完成行不因旧盘离线降级"
+    );
+
+    // 排版：源档已完成（旧文件缺失）保持完成；预期摘要文件缺失仍待核对。
+    let layout_state = service_b
+        .bundle_migration_reconcile("layout", "mix-batch")
+        .unwrap();
+    let layout = layout_state.batch("layout", "mix-batch").unwrap();
+    let layout_row = |id: &str| layout.rows.iter().find(|row| row.row_id == id).unwrap();
+    assert_eq!(layout_row("mix:r1").class, MigrationClass::SourceCompleted);
+    let r3 = layout_row("mix:r3");
+    assert_eq!(r3.class, MigrationClass::NeedsReconcile);
+    assert_eq!(r3.reason, "migration.file_missing");
+    assert_eq!(
+        r3.old_attempt_key.as_deref(),
+        Some("layout:mix-batch:mix:r3:2")
+    );
+    // 只读核对不改动旧目录任何文件。
+    assert_eq!(snapshot_dir(&seeded.old_out), old_out_before);
+    assert_eq!(snapshot_dir(&review_dir), review_before);
+    drop(archive);
+    service_b.close_archive().unwrap();
+    let _ = seeded.asset_id;
+    std::fs::remove_dir_all(&seeded.root).ok();
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "另存计划覆盖重叠拒绝、原计划确认、重复确认与只续授权行"
+)]
+fn migration_save_as_plans_and_confirms_single_reconcile_row() {
+    let seeded = seed_source("save-as");
+    let bundle_dir = seeded.root.join("backup.bundle");
+    seeded
+        .service_a
+        .bundle_publish(&bundle_dir, true, &BTreeMap::new())
+        .unwrap();
+    let data_b = seeded.root.join("data-b");
+    let service_b = EditorService::new();
+    service_b.set_data_root(data_b.clone());
+    service_b.set_coretext_binary(Some(fake_glyphs(&seeded.root)));
+    let summary = service_b.bundle_precheck(&bundle_dir).unwrap();
+    let originals_target = seeded.root.join("save-as-originals");
+    service_b
+        .bundle_confirm_at(
+            &summary.ticket,
+            &summary.snapshot_digest,
+            Some(&originals_target),
+        )
+        .unwrap();
+    service_b.boot_and_attach(&data_b).unwrap();
+    let old_out_before = snapshot_dir(&seeded.old_out);
+
+    // 与旧目录重叠、非待核对行都会被拒。
+    let overlap = service_b
+        .bundle_migration_save_as_plan("layout", "mix-batch", "mix:r3", &seeded.old_out)
+        .err()
+        .unwrap();
+    assert_eq!(
+        overlap.stable_code(),
+        "service.fault.migration.target_overlap"
+    );
+    let not_reconcilable = service_b
+        .bundle_migration_save_as_plan("layout", "mix-batch", "mix:r4", &seeded.root)
+        .err()
+        .unwrap();
+    assert_eq!(
+        not_reconcilable.stable_code(),
+        "service.fault.migration.row_not_reconcilable"
+    );
+    let save_as_dir = seeded.root.join("save-as-out");
+    std::fs::create_dir_all(&save_as_dir).unwrap();
+    let plan = service_b
+        .bundle_migration_save_as_plan("layout", "mix-batch", "mix:r3", &save_as_dir)
+        .unwrap();
+    assert_eq!(plan.file_name, "待核对.png");
+    assert!(plan.planned_target.ends_with("待核对.png"));
+    assert_eq!(
+        plan.old_attempt_key.as_deref(),
+        Some("layout:mix-batch:mix:r3:2")
+    );
+    assert_eq!(plan.plan_digest.len(), 64);
+
+    // 只接纳原计划；重复确认返回已接纳状态且不推进代次。
+    let wrong = service_b
+        .bundle_migration_save_as_confirm("layout", "mix-batch", "mix:r3", &save_as_dir, "deadbeef")
+        .err()
+        .unwrap();
+    assert_eq!(wrong.stable_code(), "service.stale.migration.plan");
+    let confirmed = service_b
+        .bundle_migration_save_as_confirm(
+            "layout",
+            "mix-batch",
+            "mix:r3",
+            &save_as_dir,
+            &plan.plan_digest,
+        )
+        .unwrap();
+    assert!(!confirmed.already_confirmed);
+    assert_eq!(confirmed.planned_target, plan.planned_target);
+    let archive = service_b.archive().unwrap();
+    let generation_after_first = archive
+        .migration_batch("layout", "mix-batch")
+        .unwrap()
+        .unwrap()
+        .generation;
+    let repeat = service_b
+        .bundle_migration_save_as_confirm(
+            "layout",
+            "mix-batch",
+            "mix:r3",
+            &save_as_dir,
+            &plan.plan_digest,
+        )
+        .unwrap();
+    assert!(repeat.already_confirmed);
+    let stored = archive
+        .migration_batch("layout", "mix-batch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.generation, generation_after_first,
+        "重复确认不重复推进"
+    );
+    let saved_row = stored
+        .rows
+        .iter()
+        .find(|row| row.row_id == "mix:r3")
+        .unwrap();
+    assert_eq!(saved_row.class, "resumable");
+    assert!(saved_row.confirmed);
+    assert_eq!(saved_row.planned_file_name.as_deref(), Some("待核对.png"));
+    assert_eq!(
+        saved_row.planned_target.as_deref(),
+        Some(plan.planned_target.as_str())
+    );
+    assert_eq!(
+        saved_row.old_attempt_key.as_deref(),
+        Some("layout:mix-batch:mix:r3:2"),
+        "保留旧尝试事实"
+    );
+    assert_eq!(saved_row.sha256.as_deref(), Some("b".repeat(64).as_str()));
+    assert!(!stored.paused);
+    assert_eq!(stored.state, "confirmed");
+
+    // 授权后只执行另存行；未确认的 r4 保持未执行，旧目录不变。
+    let ran = service_b.layout_export_run("mix-batch").unwrap();
+    let written = std::fs::read_dir(&save_as_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    assert_eq!(written.len(), 1, "只应写出另存行");
+    assert_eq!(
+        std::fs::canonicalize(&written[0])
+            .unwrap()
+            .to_string_lossy(),
+        plan.planned_target,
+        "应写出确认的新文件"
+    );
+    let image = image::load_from_memory(&std::fs::read(&written[0]).unwrap()).unwrap();
+    assert_eq!(image.dimensions(), (320, 240));
+    let r3 = ran.rows.iter().find(|row| row.row_id == "mix:r3").unwrap();
+    assert_eq!(r3.state, RowState::Published);
+    let r4 = ran.rows.iter().find(|row| row.row_id == "mix:r4").unwrap();
+    assert_eq!(r4.state, RowState::Pending, "未授权行不得执行");
+    assert_eq!(snapshot_dir(&seeded.old_out), old_out_before);
+    drop(archive);
+    service_b.close_archive().unwrap();
+    let _ = seeded.asset_id;
+    std::fs::remove_dir_all(&seeded.root).ok();
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "覆盖离线原片、同名异内容、缺排版来源与字形、重连后重新核对及旧票冻结缺失"
+)]
+fn migration_verify_inputs_blocks_missing_rows_and_recovers_after_reconnect() {
+    let seeded = seed_source("inputs");
+    let photo_batch = pause_photo_queue_selected(&seeded.service_a, &seeded.old_out);
+    let bundle_dir = seeded.root.join("backup.bundle");
+    seeded
+        .service_a
+        .bundle_publish(&bundle_dir, true, &BTreeMap::new())
+        .unwrap();
+    let data_b = seeded.root.join("data-b");
+    let service_b = EditorService::new();
+    service_b.set_data_root(data_b.clone());
+    service_b.set_coretext_binary(Some(fake_glyphs(&seeded.root)));
+    let summary = service_b.bundle_precheck(&bundle_dir).unwrap();
+    let originals_target = seeded.root.join("inputs-originals");
+    service_b
+        .bundle_confirm_at(
+            &summary.ticket,
+            &summary.snapshot_digest,
+            Some(&originals_target),
+        )
+        .unwrap();
+    service_b.boot_and_attach(&data_b).unwrap();
+
+    // 初次核对：两张照片与排版行输入齐备。
+    let verified = service_b
+        .bundle_migration_verify_inputs("photo", &photo_batch)
+        .unwrap();
+    let photo = verified.batch("photo", &photo_batch).unwrap();
+    assert_eq!(photo.rows.len(), 2);
+    assert!(
+        photo
+            .rows
+            .iter()
+            .all(|row| row.class == MigrationClass::Resumable),
+        "输入齐备应保持可续：{:?}",
+        photo
+            .rows
+            .iter()
+            .map(|r| (r.row_id.clone(), r.class))
+            .collect::<Vec<_>>()
+    );
+    let first_sample_row_id = photo
+        .rows
+        .iter()
+        .find(|row| row.file_name.contains("A-sample"))
+        .expect("应有 A-sample 行")
+        .row_id
+        .clone();
+    let second_sample_row_id = photo
+        .rows
+        .iter()
+        .find(|row| row.file_name.contains("B-sample"))
+        .expect("应有 B-sample 行")
+        .row_id
+        .clone();
+    let class_of = |state: &lumicraft_service::backup::bundle::migration::MigrationState,
+                    row_id: &str| {
+        state
+            .batch("photo", &photo_batch)
+            .unwrap()
+            .rows
+            .iter()
+            .find(|row| row.row_id == row_id)
+            .unwrap()
+            .clone()
+    };
+    let layout_verified = service_b
+        .bundle_migration_verify_inputs("layout", "mix-batch")
+        .unwrap();
+    assert!(
+        layout_verified
+            .batch("layout", "mix-batch")
+            .unwrap()
+            .rows
+            .iter()
+            .all(|row| row.class != MigrationClass::MissingDependency),
+        "排版依赖应齐备"
+    );
+
+    let restored: Vec<PathBuf> = std::fs::read_dir(&originals_target)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    let restored_a = restored
+        .iter()
+        .find(|path| file_sha(path) == seeded.sha_a)
+        .expect("应有恢复的 A 原片")
+        .clone();
+    let a_bytes = std::fs::read(&restored_a).unwrap();
+
+    // 离线原片：只阻断受影响行，其余行可续。
+    let offline_a = seeded.root.join("offline-A.png");
+    std::fs::rename(&restored_a, &offline_a).unwrap();
+    let checked = service_b
+        .bundle_migration_verify_inputs("photo", &photo_batch)
+        .unwrap();
+    let blocked_a = class_of(&checked, &first_sample_row_id);
+    assert_eq!(blocked_a.class, MigrationClass::MissingDependency);
+    assert_ne!(blocked_a.reason, "");
+    assert!(
+        blocked_a
+            .source_hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("A-sample.png")),
+        "应报告已知来源：{:?}",
+        blocked_a.source_hint
+    );
+    let still_b = class_of(&checked, &second_sample_row_id);
+    assert_eq!(still_b.class, MigrationClass::Resumable, "其余行可继续");
+
+    // 排版：来源原片离线时共享该来源的行被阻断，已完成行保持完成。
+    let layout_blocked = service_b
+        .bundle_migration_verify_inputs("layout", "mix-batch")
+        .unwrap();
+    let layout_batch = layout_blocked.batch("layout", "mix-batch").unwrap();
+    let lrow = |id: &str| {
+        layout_batch
+            .rows
+            .iter()
+            .find(|row| row.row_id == id)
+            .unwrap()
+    };
+    assert_eq!(lrow("mix:r1").class, MigrationClass::SourceCompleted);
+    assert_eq!(lrow("mix:r2").class, MigrationClass::VerifiedPublished);
+    assert_eq!(lrow("mix:r3").class, MigrationClass::MissingDependency);
+    assert_eq!(lrow("mix:r4").class, MigrationClass::MissingDependency);
+
+    // 重连（原片回到带身份的位置）后重新核对：受影响行恢复可续/待核对。
+    std::fs::rename(&offline_a, &restored_a).unwrap();
+    let rechecked = service_b
+        .bundle_migration_verify_inputs("photo", &photo_batch)
+        .unwrap();
+    let back_a = class_of(&rechecked, &first_sample_row_id);
+    assert_eq!(back_a.class, MigrationClass::Resumable);
+    assert_eq!(back_a.reason, "migration.resumable");
+    assert!(back_a.attempt_id.contains("recheck"));
+    let layout_back = service_b
+        .bundle_migration_verify_inputs("layout", "mix-batch")
+        .unwrap();
+    let layout_batch = layout_back.batch("layout", "mix-batch").unwrap();
+    let lrow = |id: &str| {
+        layout_batch
+            .rows
+            .iter()
+            .find(|row| row.row_id == id)
+            .unwrap()
+    };
+    assert_eq!(lrow("mix:r3").class, MigrationClass::NeedsReconcile);
+    assert_eq!(lrow("mix:r4").class, MigrationClass::Resumable);
+
+    // 同名异内容：同一路径内容被替换不能按身份接回，只阻断该行。
+    std::fs::write(&restored_a, b"different-content-same-name").unwrap();
+    let mismatched = service_b
+        .bundle_migration_verify_inputs("photo", &photo_batch)
+        .unwrap();
+    let changed_a = class_of(&mismatched, &first_sample_row_id);
+    assert_eq!(changed_a.class, MigrationClass::MissingDependency);
+    assert_eq!(
+        class_of(&mismatched, &second_sample_row_id).class,
+        MigrationClass::Resumable
+    );
+    std::fs::write(&restored_a, &a_bytes).unwrap();
+    let restored_ok = service_b
+        .bundle_migration_verify_inputs("photo", &photo_batch)
+        .unwrap();
+    assert_eq!(
+        class_of(&restored_ok, &first_sample_row_id).class,
+        MigrationClass::Resumable
+    );
+    service_b.close_archive().unwrap();
+    drop(service_b);
+    let _ = seeded.asset_id;
+    std::fs::remove_dir_all(&seeded.root).ok();
+}
+
+#[test]
+fn migration_verify_inputs_detects_missing_glyph_and_old_frozen_record() {
+    use lumicraft_service::archive::{StoredMigrationBatch, StoredMigrationRow};
+
+    // 缺字形：清掉冻结场景登记的节点字形引用，排版行被阻断。
+    let seeded = seed_source("input-glyph");
+    let archive_a = seeded.service_a.archive().unwrap();
+    let mut ticket = archive_a.load_layout_ticket("mix-batch").unwrap().unwrap();
+    ticket.scene.object_refs.clear();
+    archive_a.put_layout_ticket(&ticket, "running").unwrap();
+    drop(archive_a);
+    let bundle_dir = seeded.root.join("backup.bundle");
+    seeded
+        .service_a
+        .bundle_publish(&bundle_dir, true, &BTreeMap::new())
+        .unwrap();
+    let data_b = seeded.root.join("data-b");
+    let service_b = EditorService::new();
+    service_b.set_data_root(data_b.clone());
+    service_b.set_coretext_binary(Some(fake_glyphs(&seeded.root)));
+    let summary = service_b.bundle_precheck(&bundle_dir).unwrap();
+    let originals_target = seeded.root.join("glyph-originals");
+    service_b
+        .bundle_confirm_at(
+            &summary.ticket,
+            &summary.snapshot_digest,
+            Some(&originals_target),
+        )
+        .unwrap();
+    service_b.boot_and_attach(&data_b).unwrap();
+    let state = service_b
+        .bundle_migration_verify_inputs("layout", "mix-batch")
+        .unwrap();
+    let batch = state.batch("layout", "mix-batch").unwrap();
+    let r4 = batch
+        .rows
+        .iter()
+        .find(|row| row.row_id == "mix:r4")
+        .unwrap();
+    assert_eq!(r4.class, MigrationClass::MissingDependency);
+    assert!(
+        r4.reason.contains("glyph_changed"),
+        "应报告缺字形原因：{}",
+        r4.reason
+    );
+    assert_eq!(
+        batch
+            .rows
+            .iter()
+            .find(|row| row.row_id == "mix:r1")
+            .unwrap()
+            .class,
+        MigrationClass::SourceCompleted,
+        "已完成行不受缺字形影响"
+    );
+    service_b.close_archive().unwrap();
+    drop(service_b);
+    let _ = seeded.asset_id;
+    std::fs::remove_dir_all(&seeded.root).ok();
+
+    // 旧票缺冻结记录：保留可检查的行并阻断，绝不借用当前编辑出片。
+    let root = temp_dir("input-old-frozen");
+    let ws = root.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    {
+        let _archive = lumicraft_service::archive::Archive::open(&ws).unwrap();
+    }
+    let item = serde_json::json!({
+        "photoId": "old-photo",
+        "rowId": null,
+        "bindingSha256": "c".repeat(64),
+        "variantId": null,
+        "revisionToken": null,
+        "fileName": "old.png",
+        "format": "png",
+        "size": "original",
+        "imagingEngine": "0.30.0",
+        "dependencyDigest": "d",
+        "frozenDocument": null,
+        "frozenPrivacy": null,
+        "output": null,
+        "configuredOutput": false,
+        "dimensions": null,
+        "journalKey": null,
+        "destination": null,
+        "sourcePath": "/offline/old-photo.png",
+        "reason": null,
+        "ordinal": 1,
+        "state": "pending",
+        "bytes": null
+    });
+    let payload = serde_json::json!({
+        "batchId": "old-batch",
+        "targetDir": "/old/out",
+        "format": "png",
+        "size": "original",
+        "items": [item],
+        "stopped": false
+    })
+    .to_string();
+    {
+        let conn = rusqlite::Connection::open(ws.join("lumicraft.edits.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT INTO export_queue (batch_id, payload, state, created_at, updated_at) VALUES ('old-batch', ?1, 'stopped', 0, 0)",
+            [payload],
+        )
+        .unwrap();
+    }
+    let service = EditorService::new();
+    service.set_data_root(root.clone());
+    service.boot_and_attach(&root).unwrap();
+    let archive = service.archive().unwrap();
+    archive
+        .put_migration_batch(&StoredMigrationBatch {
+            queue_kind: "photo".to_string(),
+            batch_id: "old-batch".to_string(),
+            restore_op_id: "op-old".to_string(),
+            paused: true,
+            old_target: "/old/out".to_string(),
+            target_dir: None,
+            state: "paused".to_string(),
+            plan_digest: None,
+            dir_identity: None,
+            confirmed_at: None,
+            generation: 0,
+            rows: vec![StoredMigrationRow {
+                row_id: "old-photo".to_string(),
+                ordinal: 1,
+                class: "resumable".to_string(),
+                reason: "migration.resumable".to_string(),
+                new_attempt: true,
+                attempt_id: "pub-old-1".to_string(),
+                old_target: "/old/out".to_string(),
+                old_destination: None,
+                file_name: "old.png".to_string(),
+                sha256: None,
+                old_attempt_key: None,
+                source_hint: None,
+                planned_file_name: None,
+                planned_target: None,
+                confirmed: false,
+                generation: 0,
+            }],
+        })
+        .unwrap();
+    let state = service
+        .bundle_migration_verify_inputs("photo", "old-batch")
+        .unwrap();
+    let row = &state.batch("photo", "old-batch").unwrap().rows[0];
+    assert_eq!(row.class, MigrationClass::MissingDependency);
+    assert!(
+        row.reason.starts_with("io.") || row.reason.contains("queue."),
+        "应报告缺件原因而非借用当前编辑出片：{}",
+        row.reason
+    );
+    assert!(
+        row.source_hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("old-photo.png")),
+        "保留可检查的来源提示：{:?}",
+        row.source_hint
+    );
+    drop(archive);
+    service.close_archive().unwrap();
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "覆盖计划预览、别名/旧目标拒绝、确认落盘、重开续跑、并发同名与逐行停住"
+)]
+fn migration_target_plan_confirm_persists_and_stops_conflicting_rows() {
+    let seeded = seed_source("plan-confirm");
+    let photo_batch = pause_photo_queue_selected(&seeded.service_a, &seeded.old_out);
+    let old_out_before = snapshot_dir(&seeded.old_out);
+    let bundle_dir = seeded.root.join("backup.bundle");
+    seeded
+        .service_a
+        .bundle_publish(&bundle_dir, true, &BTreeMap::new())
+        .unwrap();
+    let data_b = seeded.root.join("data-b");
+    let service_b = EditorService::new();
+    service_b.set_data_root(data_b.clone());
+    service_b.set_coretext_binary(Some(fake_glyphs(&seeded.root)));
+    let summary = service_b.bundle_precheck(&bundle_dir).unwrap();
+    let originals_target = seeded.root.join("plan-originals");
+    service_b
+        .bundle_confirm_at(
+            &summary.ticket,
+            &summary.snapshot_digest,
+            Some(&originals_target),
+        )
+        .unwrap();
+    service_b.boot_and_attach(&data_b).unwrap();
+
+    // 排版计划：旧目录/别名重叠拒绝；重名顺延避让；阻断与跳过逐行列出。
+    let alias = seeded.root.join("old-out-alias");
+    std::os::unix::fs::symlink(&seeded.old_out, &alias).unwrap();
+    let err = service_b
+        .bundle_migration_plan_target("layout", "mix-batch", &alias)
+        .err()
+        .unwrap();
+    assert_eq!(err.stable_code(), "service.fault.migration.target_overlap");
+    let layout_out = seeded.root.join("plan-layout-out");
+    std::fs::create_dir_all(&layout_out).unwrap();
+    std::fs::write(layout_out.join("续跑.png"), b"user-existing").unwrap();
+    let layout_plan = service_b
+        .bundle_migration_plan_target("layout", "mix-batch", &layout_out)
+        .unwrap();
+    let layout_row = |id: &str| {
+        layout_plan
+            .rows
+            .iter()
+            .find(|row| row.row_id == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(layout_row("mix:r1").action, "skip");
+    assert_eq!(layout_row("mix:r2").action, "skip");
+    assert_eq!(layout_row("mix:r3").action, "blocked");
+    let r4 = layout_row("mix:r4");
+    assert_eq!(r4.action, "write");
+    assert_eq!(
+        r4.file_name.as_deref(),
+        Some("续跑-1.png"),
+        "重名应顺延避让"
+    );
+    assert!(
+        r4.old_destination
+            .as_deref()
+            .is_some_and(|p| p.contains("old-out"))
+    );
+
+    // 确认只接纳原计划；重复确认返回已接纳状态且不推进代次。
+    let err = service_b
+        .bundle_migration_confirm_target("layout", "mix-batch", &layout_out, "deadbeef")
+        .err()
+        .unwrap();
+    assert_eq!(err.stable_code(), "service.stale.migration.plan");
+    let confirmed = service_b
+        .bundle_migration_confirm_target(
+            "layout",
+            "mix-batch",
+            &layout_out,
+            &layout_plan.plan_digest,
+        )
+        .unwrap();
+    assert!(!confirmed.already_confirmed);
+    assert_eq!(confirmed.authorized, vec!["mix:r4".to_string()]);
+    assert_eq!(confirmed.skipped.len(), 2);
+    assert_eq!(
+        confirmed.blocked,
+        vec![(
+            "mix:r3".to_string(),
+            "migration.needs_reconcile".to_string()
+        )]
+    );
+    let archive = service_b.archive().unwrap();
+    let gen_after = archive
+        .migration_batch("layout", "mix-batch")
+        .unwrap()
+        .unwrap()
+        .generation;
+    let repeat = service_b
+        .bundle_migration_confirm_target(
+            "layout",
+            "mix-batch",
+            &layout_out,
+            &layout_plan.plan_digest,
+        )
+        .unwrap();
+    assert!(repeat.already_confirmed);
+    assert_eq!(
+        archive
+            .migration_batch("layout", "mix-batch")
+            .unwrap()
+            .unwrap()
+            .generation,
+        gen_after,
+        "重复确认不重复推进代次"
+    );
+    drop(archive);
+    service_b.close_archive().unwrap();
+    drop(service_b);
+
+    // 落盘后重开：有效计划保留，可手动继续并写出确认目标（用户同名文件不覆盖）。
+    let service_c = EditorService::new();
+    service_c.set_data_root(data_b.clone());
+    service_c.set_coretext_binary(Some(fake_glyphs(&seeded.root)));
+    service_c.boot_and_attach(&data_b).unwrap();
+    let ran = service_c.layout_export_run("mix-batch").unwrap();
+    let r4_after = ran.rows.iter().find(|row| row.row_id == "mix:r4").unwrap();
+    assert_eq!(r4_after.state, RowState::Published);
+    assert_eq!(
+        r4_after.bytes,
+        Some(
+            r4.planned_target
+                .as_deref()
+                .map(|p| std::fs::metadata(p).unwrap().len())
+                .unwrap()
+        )
+    );
+    assert_eq!(
+        std::fs::read(layout_out.join("续跑.png")).unwrap(),
+        b"user-existing",
+        "既有同名文件不得被覆盖"
+    );
+    let planned_layout = PathBuf::from(r4.planned_target.clone().unwrap());
+    let image = image::load_from_memory(&std::fs::read(&planned_layout).unwrap()).unwrap();
+    assert_eq!(image.dimensions(), (320, 240));
+
+    // 照片计划：两行按序规划，逐行列出实际旧目的地；确认后并发出现同名文件只停住该行。
+    let photo_out = seeded.root.join("plan-photo-out");
+    std::fs::create_dir_all(&photo_out).unwrap();
+    std::fs::write(photo_out.join("A-sample.png"), b"user-photo").unwrap();
+    let photo_plan = service_c
+        .bundle_migration_plan_target("photo", &photo_batch, &photo_out)
+        .unwrap();
+    assert_eq!(photo_plan.rows.len(), 2);
+    assert!(photo_plan.rows.iter().all(|row| row.action == "write"));
+    assert!(
+        photo_plan
+            .rows
+            .iter()
+            .all(|row| row.old_destination.is_some()),
+        "计划应保留每行实际旧目的地"
+    );
+    let find_row = |plan: &lumicraft_service::backup::bundle::migration::MigrationTargetPlan,
+                    tag: &str| {
+        plan.rows
+            .iter()
+            .find(|row| {
+                row.file_name
+                    .as_deref()
+                    .is_some_and(|name| name.contains(tag))
+                    || row
+                        .old_destination
+                        .as_deref()
+                        .is_some_and(|dest| dest.contains(tag))
+            })
+            .unwrap()
+            .clone()
+    };
+    let plan_a = find_row(&photo_plan, "A-sample");
+    let plan_b = find_row(&photo_plan, "B-sample");
+    assert_ne!(
+        plan_a.file_name.as_deref(),
+        Some("A-sample.png"),
+        "既有同名应顺延避让"
+    );
+    let confirmed_photo = service_c
+        .bundle_migration_confirm_target("photo", &photo_batch, &photo_out, &photo_plan.plan_digest)
+        .unwrap();
+    assert!(!confirmed_photo.already_confirmed);
+    assert_eq!(confirmed_photo.authorized.len(), 2);
+    // 确认后并发出现另一行同名文件：该行停住等待重新核对，其余行按规格出片。
+    let late_b = photo_out.join("B-sample.png");
+    std::fs::write(&late_b, b"late-same-name").unwrap();
+    let photo_active = service_c.export_continue(&photo_batch).unwrap();
+    let done = service_c.export_drive(photo_active).unwrap();
+    assert!(done.done);
+    let published: Vec<_> = done
+        .items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.state,
+                lumicraft_service::batch_export::BatchItemState::Published { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        published.len(),
+        1,
+        "仅无冲突行发布：{:?}",
+        done.items
+            .iter()
+            .map(|i| format!("{:?}", i.state))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        done.items.iter().any(|item| matches!(&item.state, lumicraft_service::batch_export::BatchItemState::Failed { reason, .. } if reason.contains("target_exists"))),
+        "同名冲突行应停住并报告 target_exists"
+    );
+    assert_eq!(std::fs::read(&late_b).unwrap(), b"late-same-name");
+    assert_eq!(
+        std::fs::read(photo_out.join("A-sample.png")).unwrap(),
+        b"user-photo"
+    );
+    let planned_a = PathBuf::from(plan_a.planned_target.unwrap());
+    assert!(planned_a.exists(), "授权行应按计划文件名出片");
+    let decoded = image::load_from_memory(&std::fs::read(&planned_a).unwrap()).unwrap();
+    assert_eq!(decoded.dimensions(), (48, 32));
+    let stored = service_c
+        .archive()
+        .unwrap()
+        .migration_batch("photo", &photo_batch)
+        .unwrap()
+        .unwrap();
+    let row_b = stored
+        .rows
+        .iter()
+        .find(|row| row.file_name.contains("B-sample"))
+        .unwrap();
+    assert!(!row_b.confirmed, "冲突行应取消授权等待重新核对");
+    assert_eq!(row_b.reason, "migration.target_exists");
+    let _ = plan_b;
+    assert_eq!(
+        snapshot_dir(&seeded.old_out),
+        old_out_before,
+        "旧目录保持只读"
+    );
+    service_c.close_archive().unwrap();
+    let _ = seeded.asset_id;
+    std::fs::remove_dir_all(&seeded.root).ok();
+}
+
+#[test]
+fn migration_target_dir_replaced_after_confirm_stops_and_replans() {
+    let seeded = seed_source("dir-replace");
+    let bundle_dir = seeded.root.join("backup.bundle");
+    seeded
+        .service_a
+        .bundle_publish(&bundle_dir, true, &BTreeMap::new())
+        .unwrap();
+    let data_b = seeded.root.join("data-b");
+    let service_b = EditorService::new();
+    service_b.set_data_root(data_b.clone());
+    service_b.set_coretext_binary(Some(fake_glyphs(&seeded.root)));
+    let summary = service_b.bundle_precheck(&bundle_dir).unwrap();
+    let originals_target = seeded.root.join("replace-originals");
+    service_b
+        .bundle_confirm_at(
+            &summary.ticket,
+            &summary.snapshot_digest,
+            Some(&originals_target),
+        )
+        .unwrap();
+    service_b.boot_and_attach(&data_b).unwrap();
+    let old_out_before = snapshot_dir(&seeded.old_out);
+    let target = seeded.root.join("replace-out");
+    std::fs::create_dir_all(&target).unwrap();
+    let plan = service_b
+        .bundle_migration_plan_target("layout", "mix-batch", &target)
+        .unwrap();
+    service_b
+        .bundle_migration_confirm_target("layout", "mix-batch", &target, &plan.plan_digest)
+        .unwrap();
+    // 确认后目录被替换（同路径新目录、身份不同）：受影响行停住，不写入新目录或旧目录。
+    let moved = seeded.root.join("replace-out-old");
+    std::fs::rename(&target, &moved).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    let ran = service_b.layout_export_run("mix-batch").unwrap();
+    let r4 = ran.rows.iter().find(|row| row.row_id == "mix:r4").unwrap();
+    assert_eq!(r4.state, RowState::NeedsReconcile);
+    assert_eq!(r4.reason.as_deref(), Some("migration.target_changed"));
+    assert_eq!(
+        std::fs::read_dir(&target).unwrap().flatten().count(),
+        0,
+        "被替换目录不得写入"
+    );
+    assert_eq!(
+        std::fs::read_dir(&moved).unwrap().flatten().count(),
+        0,
+        "旧目录身份不再被写入"
+    );
+    assert_eq!(snapshot_dir(&seeded.old_out), old_out_before);
+    // 受影响行重新规划并确认后按新身份写出。
+    let replan = service_b
+        .bundle_migration_plan_target("layout", "mix-batch", &target)
+        .unwrap();
+    assert!(
+        replan
+            .rows
+            .iter()
+            .any(|row| row.row_id == "mix:r4" && row.action == "write"),
+        "受影响行应可重新规划：{:?}",
+        replan
+            .rows
+            .iter()
+            .map(|r| (r.row_id.clone(), r.action.clone(), r.reason.clone()))
+            .collect::<Vec<_>>()
+    );
+    service_b
+        .bundle_migration_confirm_target("layout", "mix-batch", &target, &replan.plan_digest)
+        .unwrap();
+    let rerun = service_b.layout_export_run("mix-batch").unwrap();
+    let r4 = rerun
+        .rows
+        .iter()
+        .find(|row| row.row_id == "mix:r4")
+        .unwrap();
+    assert_eq!(r4.state, RowState::Published);
+    assert_eq!(std::fs::read_dir(&target).unwrap().flatten().count(), 1);
+    service_b.close_archive().unwrap();
+    let _ = seeded.asset_id;
+    std::fs::remove_dir_all(&seeded.root).ok();
+}
+
+#[test]
+fn daily_export_remembers_confirmed_dir_and_restore_still_requires_new_target() {
+    let seeded = seed_source("export-dir-pref");
+    seeded.service_a.set_data_root(seeded.data_a.clone());
+    assert_eq!(seeded.service_a.default_export_directory(), None);
+
+    // 照片日常导出确认目录 A 后成为默认；换到 B 后更新。
+    let dir_a = seeded.root.join("daily-a");
+    let dir_b = seeded.root.join("daily-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let _ = export_current_png(&seeded.service_a, &dir_a);
+    let first = seeded.service_a.default_export_directory().unwrap();
+    assert_eq!(
+        first.path,
+        std::fs::canonicalize(&dir_a).unwrap().to_string_lossy()
+    );
+    assert!(first.available);
+    let _ = export_current_png(&seeded.service_a, &dir_b);
+    let changed = seeded.service_a.default_export_directory().unwrap();
+    assert_eq!(
+        changed.path,
+        std::fs::canonicalize(&dir_b).unwrap().to_string_lossy()
+    );
+    assert!(changed.available);
+
+    // 重启后仍记住上次确认目录。
+    seeded.service_a.close_archive().unwrap();
+    let service_r = EditorService::new();
+    service_r.set_data_root(seeded.data_a.clone());
+    service_r.set_coretext_binary(Some(fake_glyphs(&seeded.root)));
+    service_r.boot_and_attach(&seeded.data_a).unwrap();
+    let reopened = service_r.default_export_directory().unwrap();
+    assert_eq!(reopened.path, changed.path);
+    assert!(reopened.available);
+    service_r
+        .open_group(&[seeded.source_a.clone(), seeded.source_b.clone()])
+        .unwrap();
+
+    // 目录离线时保留路径并标记不可用，用户改选 C 后恢复为可用默认值。
+    let offline = seeded.root.join("daily-b-offline");
+    std::fs::rename(&dir_b, &offline).unwrap();
+    let missing = service_r.default_export_directory().unwrap();
+    assert_eq!(missing.path, changed.path);
+    assert!(!missing.available, "离线目录应提示改选");
+    let dir_c = seeded.root.join("daily-c");
+    std::fs::create_dir_all(&dir_c).unwrap();
+    let _ = export_current_png(&service_r, &dir_c);
+    let reselected = service_r.default_export_directory().unwrap();
+    assert_eq!(
+        reselected.path,
+        std::fs::canonicalize(&dir_c).unwrap().to_string_lossy()
+    );
+    assert!(reselected.available);
+
+    // 排版整幅出片确认目录 D 后同样成为默认。
+    let dir_d = seeded.root.join("daily-layout-d");
+    std::fs::create_dir_all(&dir_d).unwrap();
+    service_r
+        .layout_export_freeze(&seeded.asset_id, &dir_d, 320, "png", "作品")
+        .unwrap();
+    let layout_default = service_r.default_export_directory().unwrap();
+    assert_eq!(
+        layout_default.path,
+        std::fs::canonicalize(&dir_d).unwrap().to_string_lossy()
+    );
+    assert!(layout_default.available);
+
+    // 含未完成照片队列与排版票的完整备份恢复到新数据目录：本机偏好不随包迁移。
+    let pause_dir = seeded.root.join("daily-paused");
+    let photo_batch = pause_photo_queue(&service_r, &pause_dir);
+    let bundle_dir = seeded.root.join("pref-backup.bundle");
+    service_r
+        .bundle_publish(&bundle_dir, true, &BTreeMap::new())
+        .unwrap();
+    let data_b = seeded.root.join("pref-data-b");
+    let service_b = EditorService::new();
+    service_b.set_data_root(data_b.clone());
+    service_b.set_coretext_binary(Some(fake_glyphs(&seeded.root)));
+    let summary = service_b.bundle_precheck(&bundle_dir).unwrap();
+    let originals_target = seeded.root.join("pref-originals");
+    service_b
+        .bundle_confirm_at(
+            &summary.ticket,
+            &summary.snapshot_digest,
+            Some(&originals_target),
+        )
+        .unwrap();
+    service_b.boot_and_attach(&data_b).unwrap();
+    assert_eq!(
+        service_b.default_export_directory(),
+        None,
+        "默认目录是本机偏好，不随完整备份迁移"
+    );
+    let status = service_b.bundle_migration_status().unwrap().unwrap();
+    assert!(
+        status
+            .batches
+            .iter()
+            .any(|batch| batch.queue_kind == "photo"
+                && batch.batch_id == photo_batch
+                && batch.paused)
+    );
+    let err = service_b.export_continue(&photo_batch).err().unwrap();
+    assert_eq!(
+        err.stable_code(),
+        "service.fault.migration.paused",
+        "完整恢复的队列仍须先确认新目标"
+    );
+    let err = service_b.layout_export_run("mix-batch").err().unwrap();
+    assert_eq!(err.stable_code(), "service.fault.migration.paused");
+    service_b.close_archive().unwrap();
+    drop(service_b);
+    service_r.close_archive().unwrap();
+    drop(service_r);
+    let _ = std::fs::remove_dir_all(&seeded.root);
+    let _ = std::fs::remove_dir_all(&data_b);
 }
 
 #[test]

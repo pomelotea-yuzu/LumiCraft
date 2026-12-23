@@ -887,6 +887,7 @@ pub fn run() {
             production::export::prod_export_manifest,
             production::export::prod_export_manifest_cancel,
             production::export::prod_export_begin,
+            production::export::prod_export_directory_default,
             production::export::prod_export_preflight,
             production::export::prod_export_capabilities,
             production::export::prod_export_row_preview,

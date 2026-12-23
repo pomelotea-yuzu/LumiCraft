@@ -29,7 +29,8 @@ use lumicraft_core::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::archive::{Archive, Lookup, SourceBinding};
+use crate::archive::{Archive, ArchiveError, Lookup, SourceBinding};
+use crate::backup::bundle::migration::{self, MigrationAccess};
 use crate::error::ServiceError;
 use crate::layout_export::{LayoutExportFormat, LayoutExportSpec, export_layout_bytes};
 use crate::layout_glyphs::{
@@ -260,10 +261,29 @@ fn ticket_state(ticket: &LayoutTicket) -> &'static str {
     }
 }
 
-fn persist(archive: &Archive, ticket: &LayoutTicket) -> Result<(), ServiceError> {
+fn map_ticket_write(error: ArchiveError) -> ServiceError {
+    match error {
+        ArchiveError::Write("layout_ticket.migrated_paused") => {
+            ServiceError::Fault("migration.paused")
+        }
+        ArchiveError::Write(
+            "layout_ticket.migration_stale" | "layout_ticket.migration_missing",
+        ) => ServiceError::Fault("migration.generation"),
+        ArchiveError::Write("layout_ticket.migrated") => {
+            ServiceError::Fault("migration.row_unauthorized")
+        }
+        _ => ServiceError::Fault("layout_ticket.persist"),
+    }
+}
+
+fn persist(
+    archive: &Archive,
+    ticket: &LayoutTicket,
+    expected_generation: Option<u64>,
+) -> Result<(), ServiceError> {
     archive
-        .put_layout_ticket(ticket, ticket_state(ticket))
-        .map_err(|_| ServiceError::Fault("layout_ticket.persist"))
+        .put_layout_ticket_generation(ticket, ticket_state(ticket), expected_generation)
+        .map_err(map_ticket_write)
 }
 
 fn mark_failed(ticket: &mut LayoutTicket, index: usize, reason: &str) {
@@ -286,6 +306,21 @@ impl EditorService {
         }
         crate::layout_glyphs::resolve_coretext_binary()
             .ok_or(ServiceError::Fault("layout_export.glyphs_unavailable"))
+    }
+
+    /// V4-02：核对排版冻结场景的依赖（不渲染整行）：来源原片与指定修订、受管素材与字形。
+    /// 只读取与校验，缺少任一实际用到的依赖时返回对应稳定码，供逐行阻断。
+    pub(crate) fn check_layout_scene_dependencies(
+        &self,
+        archive: &Archive,
+        scene: &crate::layout_ticket::FrozenScene,
+    ) -> Result<(), ServiceError> {
+        if scene.engine.trim().is_empty() {
+            return Err(ServiceError::Fault("layout_export.engine_missing"));
+        }
+        let document: LayoutDocument = serde_json::from_str(&scene.document_json)
+            .map_err(|_| ServiceError::Fault("layout_export.document_corrupt"))?;
+        check_node_dependencies(self, archive, scene, &document.root.children)
     }
 
     /// V3-27：预检并冻结整幅出片；返回已持久化工作票（未写文件）。
@@ -346,7 +381,8 @@ impl EditorService {
             stopped: false,
             frozen_revision: record.revision,
         };
-        persist(&archive, &ticket)?;
+        persist(&archive, &ticket, None)?;
+        let _ = self.remember_export_directory(target_dir);
         Ok(ticket)
     }
 
@@ -360,6 +396,14 @@ impl EditorService {
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;
+        // V4-02：统一迁移判断；暂停的迁移批次不写票、不写旧目录、不派工。
+        let access = migration::access(&archive, "layout", batch_id)?;
+        let authorized = match &access {
+            MigrationAccess::Paused(reason) => return Err(ServiceError::Fault(reason)),
+            MigrationAccess::Ordinary => None,
+            MigrationAccess::Authorized(batch) => Some(batch.clone()),
+        };
+        let expected_generation = authorized.as_ref().map(|batch| batch.generation);
         let mut ticket = archive
             .load_layout_ticket(batch_id)
             .map_err(|_| ServiceError::Fault("layout_ticket.load"))?
@@ -368,7 +412,7 @@ impl EditorService {
         let document: LayoutDocument = serde_json::from_str(&ticket.scene.document_json)
             .map_err(|_| ServiceError::Fault("layout_export.document_corrupt"))?;
         reconcile_rows(&mut ticket, &target_dir);
-        persist(&archive, &ticket)?;
+        persist(&archive, &ticket, expected_generation)?;
         if ticket.stopped {
             return Ok(ticket);
         }
@@ -380,27 +424,75 @@ impl EditorService {
             if !runnable {
                 continue;
             }
-            execute_row(self, &archive, &mut ticket, &document, index)?;
+            let authorized_target = if let Some(batch) = &authorized {
+                // 只执行已确认的行，并按确认计划的实际目标与文件名发布；未授权行保持原状态。
+                let Some(row) = migration::row_authorized(batch, &ticket.rows[index].row_id) else {
+                    continue;
+                };
+                let Some(planned_target) = row.planned_target.clone() else {
+                    continue;
+                };
+                let Some(dir_identity) = batch.dir_identity.clone() else {
+                    continue;
+                };
+                let expected_file = row.planned_file_name.clone().unwrap_or_default();
+                if ticket.rows[index].file_name != expected_file {
+                    continue;
+                }
+                Some((
+                    batch.generation,
+                    PathBuf::from(planned_target),
+                    dir_identity,
+                ))
+            } else {
+                None
+            };
+            execute_row(
+                self,
+                &archive,
+                &mut ticket,
+                &document,
+                index,
+                authorized_target.as_ref(),
+            )?;
         }
-        persist(&archive, &ticket)?;
+        persist(&archive, &ticket, expected_generation)?;
         Ok(ticket)
     }
 
     /// V3-27：重开后核对整幅出片票（只读文件摘要并补结算，不渲染、不写文件）。
     ///
+    /// V4-02：暂停的迁移批次只返回内存核对视图，不写回票；已确认批次按捕获代次写回，
+    /// 晚到的核对（确认已推进代次）被拒绝，不覆盖后续确认。
+    ///
     /// # Errors
-    /// 无存档、票不存在或票内冻结文档损坏时返回稳定错误。
+    /// 无存档、票不存在、票内冻结文档损坏或核对结果已过时。
     pub fn layout_export_reconcile(&self, batch_id: &str) -> Result<LayoutTicket, ServiceError> {
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;
+        let access = migration::access(&archive, "layout", batch_id)?;
         let mut ticket = archive
             .load_layout_ticket(batch_id)
             .map_err(|_| ServiceError::Fault("layout_ticket.load"))?
             .ok_or(ServiceError::Fault("layout_ticket.missing"))?;
         let target_dir = PathBuf::from(&ticket.target_dir);
         reconcile_rows(&mut ticket, &target_dir);
-        persist(&archive, &ticket)?;
+        match access {
+            MigrationAccess::Paused(_) => return Ok(ticket),
+            MigrationAccess::Ordinary => persist(&archive, &ticket, None)?,
+            MigrationAccess::Authorized(batch) => {
+                let hook = self
+                    .layout_reconcile_hook
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone());
+                if let Some(hook) = hook {
+                    (hook.0)();
+                }
+                persist(&archive, &ticket, Some(batch.generation))?;
+            }
+        }
         Ok(ticket)
     }
 }
@@ -445,21 +537,169 @@ fn reconcile_rows(ticket: &mut LayoutTicket, target_dir: &Path) {
     }
 }
 
+fn check_node_dependencies(
+    service: &EditorService,
+    archive: &Archive,
+    scene: &crate::layout_ticket::FrozenScene,
+    nodes: &[LayoutNode],
+) -> Result<(), ServiceError> {
+    for node in nodes {
+        if !node.visible {
+            continue;
+        }
+        match &node.kind {
+            LayoutNodeKind::Group | LayoutNodeKind::Root => {
+                check_node_dependencies(service, archive, scene, &node.children)?;
+            }
+            LayoutNodeKind::Frame { binding, .. } => {
+                let Some(binding) = binding else {
+                    continue;
+                };
+                let source = archive
+                    .binding_by_sha(&binding.content_id)
+                    .map_err(|_| ServiceError::Fault("layout_export.archive"))?
+                    .ok_or(ServiceError::Fault("layout_export.source_missing"))?;
+                let prepared =
+                    service.prepare_source_expected(&source.canonical_path, Some(&source))?;
+                let extent = prepared.info.effective_size;
+                if !binding.input_interpretation.is_empty()
+                    && binding.input_interpretation != format!("{}:{}", extent.0, extent.1)
+                {
+                    return Err(ServiceError::Fault("layout_export.source_changed"));
+                }
+                let kind = prepared.info.source_kind;
+                let document =
+                    load_frozen_binding_document(archive, &source, binding, kind, extent)?;
+                document
+                    .validate(extent, kind)
+                    .map_err(|_| ServiceError::Fault("layout_export.binding_invalid"))?;
+                if !binding.imaging_deps.is_empty()
+                    && lumicraft_core::plan::digest(&document.canonical_parts())
+                        != binding.imaging_deps
+                {
+                    return Err(ServiceError::Fault("layout_export.binding_mismatch"));
+                }
+                let (crop_w, crop_h) = crate::layout_flow::effective_crop_size(&document, extent);
+                if crop_w != binding.crop_width || crop_h != binding.crop_height {
+                    return Err(ServiceError::Fault("layout_export.binding_size"));
+                }
+            }
+            LayoutNodeKind::Text(text) => {
+                let expected_ref = glyph_ref(node.node_id, text, &node.transform);
+                if !scene
+                    .object_refs
+                    .iter()
+                    .any(|reference| reference == &expected_ref)
+                {
+                    return Err(ServiceError::Fault("layout_export.glyph_changed"));
+                }
+                let _ = service.coretext_binary()?;
+            }
+            LayoutNodeKind::Shape(_) => {}
+            LayoutNodeKind::Caption(_) => {
+                return Err(ServiceError::Fault("layout_export.unsupported_caption"));
+            }
+            LayoutNodeKind::Foreground(_) => {
+                return Err(ServiceError::Fault("layout_export.unsupported_foreground"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mark_needs_reconcile(ticket: &mut LayoutTicket, index: usize, reason: &str) {
+    let row = &mut ticket.rows[index];
+    row.state = RowState::NeedsReconcile;
+    row.reason = Some(reason.to_string());
+}
+
+/// V4-02：相对已授权目录句柄的原子无覆盖发布：暂存、链接与清理只用同一句柄，
+/// 目标已存在（即使同内容）或目录被替换时停住，只删除本次尝试自有文件。
+fn publish_relative_no_overwrite(
+    handle: &lumicraft_io::dir_fs::DirHandle,
+    file_name: &str,
+    bytes: &[u8],
+    expected_sha: &str,
+    token: &str,
+) -> Result<u64, &'static str> {
+    if !handle.still_resolves() {
+        return Err("migration.target_changed");
+    }
+    if handle.exists(file_name).unwrap_or(true) {
+        return Err("migration.target_exists");
+    }
+    let temp_name = format!(".lc-mig-{token}-{file_name}");
+    let _ = handle.unlink(&temp_name);
+    let mut file = handle
+        .create_new(&temp_name)
+        .map_err(|_| "layout_export.io")?;
+    if file.write_all(bytes).is_err() || file.sync_all().is_err() {
+        let _ = handle.unlink(&temp_name);
+        return Err("layout_export.io");
+    }
+    drop(file);
+    let mut temp_bytes = Vec::new();
+    let Ok(mut reader) = handle.open_read(&temp_name) else {
+        let _ = handle.unlink(&temp_name);
+        return Err("layout_export.io");
+    };
+    if std::io::Read::read_to_end(&mut reader, &mut temp_bytes).is_err()
+        || sha256_hex(&temp_bytes) != expected_sha.to_ascii_lowercase()
+    {
+        let _ = handle.unlink(&temp_name);
+        return Err("layout_export.publish_digest");
+    }
+    match handle.link_exclusive(&temp_name, file_name) {
+        Ok(()) => {
+            let _ = handle.unlink(&temp_name);
+            let _ = handle.sync();
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = handle.unlink(&temp_name);
+            return Err("migration.target_exists");
+        }
+        Err(_) => {
+            let _ = handle.unlink(&temp_name);
+            return Err("layout_export.io");
+        }
+    }
+    let mut final_bytes = Vec::new();
+    let Ok(mut reader) = handle.open_read(file_name) else {
+        let _ = handle.unlink(file_name);
+        return Err("layout_export.publish_verify");
+    };
+    if std::io::Read::read_to_end(&mut reader, &mut final_bytes).is_err()
+        || sha256_hex(&final_bytes) != expected_sha.to_ascii_lowercase()
+    {
+        let _ = handle.unlink(file_name);
+        return Err("layout_export.publish_verify");
+    }
+    u64::try_from(final_bytes.len()).map_err(|_| "layout_export.publish_verify")
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "迁移授权行与普通行共用渲染，发布分别走目录句柄或普通路径"
+)]
 fn execute_row(
     service: &EditorService,
     archive: &Archive,
     ticket: &mut LayoutTicket,
     document: &LayoutDocument,
     index: usize,
+    authorized_target: Option<&(u64, PathBuf, String)>,
 ) -> Result<(), ServiceError> {
     let row = ticket.rows[index].clone();
-    let target_dir = PathBuf::from(&ticket.target_dir);
-    let target_path = target_dir.join(&row.file_name);
+    let target_path = authorized_target.map_or_else(
+        || PathBuf::from(&ticket.target_dir).join(&row.file_name),
+        |(_, path, _)| path.clone(),
+    );
+    let expected_generation = authorized_target.map(|(generation, _, _)| *generation);
     let bytes = match render_row(service, archive, &ticket.scene, document, &row) {
         Ok(bytes) => bytes,
         Err(error) => {
             mark_failed(ticket, index, &error.stable_code());
-            persist(archive, ticket)?;
+            persist(archive, ticket, expected_generation)?;
             return Ok(());
         }
     };
@@ -469,8 +709,58 @@ fn execute_row(
     {
         // 冻结行重算摘要与原预期不符：不发布、不覆盖，留给用户核对。
         mark_failed(ticket, index, "layout_export.render_changed");
-        persist(archive, ticket)?;
+        persist(archive, ticket, expected_generation)?;
         return Ok(());
+    }
+    let mut authorized_handle = None;
+    if let Some((generation, _, dir_identity)) = authorized_target {
+        // 领取时复核恢复身份与行计划：代次变化、暂停或授权失效则停住本行且不写盘。
+        migration::ensure_row_authorized(
+            archive,
+            "layout",
+            &ticket.batch_id,
+            &row.row_id,
+            *generation,
+        )?;
+        let parent = target_path
+            .parent()
+            .ok_or(ServiceError::Fault("migration.target_dir"))?;
+        let file_name = target_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(ServiceError::Fault("migration.target_file"))?;
+        let opened = lumicraft_io::dir_fs::DirHandle::open(parent);
+        let valid = opened.as_ref().is_ok_and(|handle| {
+            handle.identity().as_string() == *dir_identity && handle.still_resolves()
+        });
+        if !valid {
+            // 目录被替换或身份不符：受影响行停住并等待重新核对。
+            mark_needs_reconcile(ticket, index, "migration.target_changed");
+            let _ = migration::mark_row_requires_replan(
+                archive,
+                "layout",
+                &ticket.batch_id,
+                &row.row_id,
+                "migration.target_changed",
+            );
+            persist(archive, ticket, expected_generation)?;
+            return Ok(());
+        }
+        let opened = opened.map_err(|_| ServiceError::Fault("migration.target_changed"))?;
+        if opened.exists(file_name).unwrap_or(true) {
+            // 确认后出现同名文件（即使同内容）：不覆盖、不复用，停住等待重新核对。
+            mark_needs_reconcile(ticket, index, "migration.target_exists");
+            let _ = migration::mark_row_requires_replan(
+                archive,
+                "layout",
+                &ticket.batch_id,
+                &row.row_id,
+                "migration.target_exists",
+            );
+            persist(archive, ticket, expected_generation)?;
+            return Ok(());
+        }
+        authorized_handle = Some(opened);
     }
     // 写盘前先持久化发布意图与预期摘要：中断后重开可按行身份核对文件。
     {
@@ -480,18 +770,57 @@ fn execute_row(
         intent.reason = None;
         intent.sha256 = Some(actual_sha.clone());
     }
-    persist(archive, ticket)?;
+    persist(archive, ticket, expected_generation)?;
+    if let (Some(handle), Some((generation, _, _))) =
+        (authorized_handle.as_ref(), authorized_target)
+    {
+        let file_name = target_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("layout");
+        let token = format!(
+            "{}-{}",
+            row.row_id.replace([':', '/'], "_"),
+            ticket.rows[index].attempt
+        );
+        match publish_relative_no_overwrite(handle, file_name, &bytes, &actual_sha, &token) {
+            Ok(bytes_written) => {
+                let settled = &mut ticket.rows[index];
+                settled.state = RowState::Published;
+                settled.bytes = Some(bytes_written);
+                settled.reason = None;
+                persist(archive, ticket, expected_generation)?;
+            }
+            Err(code) => {
+                if code == "migration.target_exists" || code == "migration.target_changed" {
+                    mark_needs_reconcile(ticket, index, code);
+                    let _ = migration::mark_row_requires_replan(
+                        archive,
+                        "layout",
+                        &ticket.batch_id,
+                        &row.row_id,
+                        code,
+                    );
+                } else {
+                    mark_failed(ticket, index, code);
+                }
+                persist(archive, ticket, expected_generation)?;
+            }
+        }
+        let _ = generation;
+        return Ok(());
+    }
     match publish_no_overwrite(&target_path, &bytes, &actual_sha) {
         Ok(bytes_written) => {
             let settled = &mut ticket.rows[index];
             settled.state = RowState::Published;
             settled.bytes = Some(bytes_written);
             settled.reason = None;
-            persist(archive, ticket)?;
+            persist(archive, ticket, expected_generation)?;
         }
         Err(code) => {
             mark_failed(ticket, index, &code);
-            persist(archive, ticket)?;
+            persist(archive, ticket, expected_generation)?;
         }
     }
     Ok(())

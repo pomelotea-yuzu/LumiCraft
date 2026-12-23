@@ -83,6 +83,7 @@ impl EditorService {
                         queue_id: active.queue_id.clone(),
                         batch,
                         tickets: rollback_tickets,
+                        migration_generation: active.migration_generation,
                     });
                 }
             }
@@ -96,6 +97,10 @@ impl EditorService {
     /// # Errors
     ///
     /// 批次或照片不存在、状态不可重试、目标目录非法、原片已变化。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "重试入口按当前批与退役批共用迁移判断与核验"
+    )]
     pub fn export_retry(
         &self,
         id: u64,
@@ -113,7 +118,7 @@ impl EditorService {
                 return self.retry_retired(id, photo_id, target_dir, expected_attempt);
             }
         }
-        let (path, source, attempt) = {
+        let (path, source, attempt, queue_id, migration_generation, ticket_target, ticket_file) = {
             let slot = lock(&self.batch)?;
             let active = slot
                 .as_ref()
@@ -141,8 +146,52 @@ impl EditorService {
                 .find(|t| t.identity() == photo_id && t.prepare_failure.is_none())
                 .ok_or(ServiceError::Fault("batch.no_ticket"))?;
             crate::lens::check_frozen_backend(ticket.lens.as_ref())?;
-            (ticket.path.clone(), ticket.source.clone(), *attempt)
+            (
+                ticket.path.clone(),
+                ticket.source.clone(),
+                *attempt,
+                active.queue_id.clone(),
+                active.migration_generation,
+                ticket.target.clone(),
+                ticket.file_name.clone(),
+            )
         };
+        // V4-02：照片重试共用迁移判断；暂停、代次变化或未授权时停住，不写旧目标。
+        if let Some(queue_id) = &queue_id {
+            let archive = self
+                .archive_handle()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            match crate::backup::bundle::migration::access(&archive, "photo", queue_id)? {
+                crate::backup::bundle::migration::MigrationAccess::Paused(reason) => {
+                    return Err(ServiceError::Fault(reason));
+                }
+                crate::backup::bundle::migration::MigrationAccess::Ordinary => {
+                    if migration_generation.is_some() {
+                        return Err(ServiceError::Fault("migration.missing"));
+                    }
+                }
+                crate::backup::bundle::migration::MigrationAccess::Authorized(batch) => {
+                    let Some(expected) = migration_generation else {
+                        return Err(ServiceError::Fault("migration.generation"));
+                    };
+                    if batch.generation != expected {
+                        return Err(ServiceError::Fault("migration.generation"));
+                    }
+                    let Some(row) =
+                        crate::backup::bundle::migration::row_authorized(&batch, photo_id)
+                    else {
+                        return Err(ServiceError::Fault("migration.row_unauthorized"));
+                    };
+                    let planned_target = row.planned_target.clone().unwrap_or_default();
+                    let final_target = target_dir
+                        .map_or_else(|| ticket_target.clone(), |dir| dir.join(&ticket_file));
+                    if planned_target.is_empty() || final_target.to_string_lossy() != planned_target
+                    {
+                        return Err(ServiceError::Fault("migration.row_unauthorized"));
+                    }
+                }
+            }
+        }
         // C31/T07：在办重试的锁外重验走单一句柄限读接缝（仅核验，租约随函数结束归还）。
         // 失败不改回执、不清冻结值，也不碰停止标记。
         let (_verified, _verify_lease) = self.reopen_verified(&path, source.identity)?;
@@ -226,8 +275,51 @@ impl EditorService {
                 .find(|t| t.identity() == photo_id)
                 .ok_or(ServiceError::Fault("batch.no_ticket"))?
                 .clone();
-            (ticket, *attempt)
+            (
+                ticket,
+                *attempt,
+                retained.queue_id.clone(),
+                retained.migration_generation,
+            )
         };
+        // V4-02：终态重试同样共用迁移判断；暂停或未授权时停住，不写旧目标。
+        if let Some(queue_id) = &original.2 {
+            let archive = self
+                .archive_handle()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            match crate::backup::bundle::migration::access(&archive, "photo", queue_id)? {
+                crate::backup::bundle::migration::MigrationAccess::Paused(reason) => {
+                    return Err(ServiceError::Fault(reason));
+                }
+                crate::backup::bundle::migration::MigrationAccess::Ordinary => {
+                    if original.3.is_some() {
+                        return Err(ServiceError::Fault("migration.missing"));
+                    }
+                }
+                crate::backup::bundle::migration::MigrationAccess::Authorized(batch) => {
+                    let Some(expected) = original.3 else {
+                        return Err(ServiceError::Fault("migration.generation"));
+                    };
+                    if batch.generation != expected {
+                        return Err(ServiceError::Fault("migration.generation"));
+                    }
+                    let Some(row) =
+                        crate::backup::bundle::migration::row_authorized(&batch, photo_id)
+                    else {
+                        return Err(ServiceError::Fault("migration.row_unauthorized"));
+                    };
+                    let planned_target = row.planned_target.clone().unwrap_or_default();
+                    let final_target = target_dir.map_or_else(
+                        || original.0.target.clone(),
+                        |dir| dir.join(&original.0.file_name),
+                    );
+                    if planned_target.is_empty() || final_target.to_string_lossy() != planned_target
+                    {
+                        return Err(ServiceError::Fault("migration.row_unauthorized"));
+                    }
+                }
+            }
+        }
         if let Some(policy) = &original.0.lens_policy {
             policy.check()?;
         }
@@ -348,7 +440,7 @@ impl EditorService {
             .filter(|t| t.identity() != photo_id)
             .cloned()
             .collect();
-        let (constraint, attempt) = original;
+        let (constraint, attempt, _queue_id, migration_generation) = original;
         let target = match target_dir {
             Some(dir) => dir.join(&constraint.file_name),
             None => constraint.target,
@@ -386,6 +478,7 @@ impl EditorService {
             output: constraint.output,
             dimensions: constraint.dimensions,
             journal_key: constraint.journal_key,
+            migration_guard: None,
         };
         // 不再 retain：整批行都留下，只把所点行恢复到 Pending。
         if let Some(item) = batch.items.iter_mut().find(|i| i.identity() == photo_id) {
@@ -409,6 +502,7 @@ impl EditorService {
             attempts,
             retry: None,
             retained_tickets,
+            migration_generation,
         });
         *retired = None;
         Ok(())
@@ -497,6 +591,7 @@ impl EditorService {
                 queue_id: active.queue_id.clone(),
                 batch: active.batch.clone(),
                 tickets,
+                migration_generation: active.migration_generation,
             });
         }
         if let Ok(mut last) = self.last_batch.lock() {
@@ -505,7 +600,8 @@ impl EditorService {
         let result = active.batch;
         drop(slot);
         // V3-10：把每项终态写回持久队列；尽力而为，不改变出片结果。
-        self.export_queue_settle_active(&result, active.queue_id.as_deref());
+        let migration_generation = active.migration_generation;
+        self.export_queue_settle_active(&result, active.queue_id.as_deref(), migration_generation);
         if result.items.len() > 1 {
             self.reclaim_delivery_residency();
         }
@@ -520,7 +616,8 @@ impl EditorService {
         attempt: u64,
         cancel: &AtomicBool,
     ) -> Result<crate::ExportResult, ServiceError> {
-        self.execute_frozen_traced(
+        let guard = ticket.migration_guard.clone();
+        let result = self.execute_frozen_traced(
             &crate::FrozenExport {
                 snapshot: ticket.snapshot.clone(),
                 inputs: ticket.inputs.clone(),
@@ -544,12 +641,37 @@ impl EditorService {
                 output: ticket.output.clone(),
                 dimensions: ticket.dimensions,
                 journal_key: ticket.journal_key.clone(),
+                migration_guard: ticket.migration_guard.clone(),
             },
             cancel,
             || {
                 serde_json::json!({"batchId": batch, "photoId": ticket.photo_id, "attempt": attempt,
                 "variantId": ticket.variant_id, "revisionToken": ticket.revision_token})
             },
-        )
+        );
+        if let (Some(guard), Err(error)) = (&guard, &result) {
+            let code = error.stable_code();
+            if (code.contains("target_exists")
+                || code.contains("target_changed")
+                || code.contains("migration."))
+                && let Some(archive) = self.archive_handle()
+            {
+                let reason = if code.contains("target_exists") {
+                    "migration.target_exists"
+                } else if code.contains("target_changed") {
+                    "migration.target_changed"
+                } else {
+                    "migration.replan"
+                };
+                let _ = crate::backup::bundle::migration::mark_row_requires_replan(
+                    &archive,
+                    "photo",
+                    &guard.batch_id,
+                    &guard.row_id,
+                    reason,
+                );
+            }
+        }
+        result
     }
 }

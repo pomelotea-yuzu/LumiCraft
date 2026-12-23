@@ -361,11 +361,7 @@ impl EditorService {
         let journal = self.publish_journal();
         let key = attempt_key.map_or_else(|| self.next_publish_key(), str::to_owned);
         let target = staged.target_path().to_path_buf();
-        let staging_name = staged
-            .temp_path()
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
+        let staging_name = staged.staging_name();
 
         if cancel() {
             return Err(ServiceError::Cancelled("export"));
@@ -373,14 +369,8 @@ impl EditorService {
 
         // 有存档才记录；诊断路径（无存档）沿用原发布，但不冒充已记录。
         if let Some(journal) = &journal {
-            // V3-10：全文件摘要，能识别同大小但尾部被改动的成片；旧记录按 Limited 读。
-            let digest = lumicraft_io::publish_journal::digest_of_kind(
-                staged.temp_path(),
-                lumicraft_io::publish_journal::DigestKind::Full,
-            )?;
-            let bytes = std::fs::metadata(staged.temp_path())
-                .map_err(|_| ServiceError::Fault("publish_metadata"))?
-                .len();
+            // V3-10：全文件摘要，能识别同大小但尾部被改动的成片；目录句柄模式经句柄读取。
+            let (digest, bytes) = staged.digest_and_bytes().map_err(ServiceError::Io)?;
             let intent = PublishIntent {
                 key: key.clone(),
                 target: target.clone(),
@@ -820,10 +810,49 @@ impl EditorService {
         }
         let _slot = self.budget.try_acquire(BudgetKind::ExportSlot, 1)?;
         let faults = self.faults.file_fault();
-        let mut staged = Staged::stage(
-            &frozen.target,
-            frozen.journal_key.as_deref().unwrap_or("frozen"),
-        )?;
+        let mut staged = if let Some(guard) = &frozen.migration_guard {
+            // V4-02：迁移授权出片：核对恢复身份、行与目录身份，全部相对同一目录句柄操作。
+            let archive = self
+                .archive_handle()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            crate::backup::bundle::migration::ensure_row_authorized(
+                &archive,
+                "photo",
+                &guard.batch_id,
+                &guard.row_id,
+                guard.generation,
+            )?;
+            let dir = frozen
+                .target
+                .parent()
+                .ok_or(ServiceError::Fault("migration.target_dir"))?;
+            let file_name = frozen
+                .target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(ServiceError::Fault("migration.target_file"))?;
+            let handle = std::sync::Arc::new(
+                lumicraft_io::dir_fs::DirHandle::open(dir)
+                    .map_err(|_| ServiceError::Fault("migration.target_changed"))?,
+            );
+            if handle.identity().as_string() != guard.dir_identity || !handle.still_resolves() {
+                return Err(ServiceError::Fault("migration.target_changed"));
+            }
+            if handle.exists(file_name).unwrap_or(true) {
+                return Err(ServiceError::Fault("migration.target_exists"));
+            }
+            let token = format!(
+                "{}-{}",
+                guard.row_id.replace([':', '/'], "_"),
+                frozen.journal_key.as_deref().unwrap_or("frozen")
+            );
+            Staged::stage_in_handle(handle, file_name, &token)?
+        } else {
+            Staged::stage(
+                &frozen.target,
+                frozen.journal_key.as_deref().unwrap_or("frozen"),
+            )?
+        };
         let stop_now = || cancel.load(Ordering::SeqCst);
         let trace = self.lens_trace(
             TraceContext::source(frozen.source.log_label()).with_task(permit.id().get()),

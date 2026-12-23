@@ -656,6 +656,17 @@ impl Archive {
             .map_err(|_| ArchiveError::Write("layout_ticket_encode"))?;
         let now = now();
         let conn = self.connection()?;
+        let migrated: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM queue_migration_batch WHERE queue_kind = 'layout' AND batch_id = ?1)",
+                params![ticket.batch_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("layout_ticket_migration_probe"))?;
+        if migrated {
+            // 普通整票写入不覆盖已迁移批次；授权推进走代次受检入口。
+            return Err(ArchiveError::Write("layout_ticket.migrated"));
+        }
         conn.execute(
             "INSERT INTO layout_ticket (batch_id, payload, state, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?4)

@@ -2518,8 +2518,17 @@ function wireLayoutPanel() {
   async function pickLayoutExportDir() {
     const hint = await invoke("prod_boot_hint").catch(() => ({}));
     if (hint?.layoutExportDir) return hint.layoutExportDir;
+    const remembered = await invoke("prod_export_directory_default").catch(() => null);
+    let defaultPath;
+    if (remembered?.path) {
+      defaultPath = remembered.path;
+      if (!remembered.available) {
+        const note = document.getElementById("layout-export-note") || document.getElementById("layout-slice-note");
+        if (note) note.textContent = "上次确认的输出目录当前不可用，请重新选择";
+      }
+    }
     const chosen = await invoke("plugin:dialog|open", {
-      options: { title: "选择整幅成片输出目录", directory: true, multiple: false },
+      options: { title: "选择整幅成片输出目录", directory: true, multiple: false, defaultPath },
     }).catch(() => null);
     if (!chosen) return null;
     return Array.isArray(chosen) ? chosen[0] : chosen;

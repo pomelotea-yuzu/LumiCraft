@@ -6,6 +6,7 @@
 #![allow(clippy::missing_errors_doc)]
 
 use crate::archive::Archive;
+use crate::backup::bundle::migration::{self, MigrationAccess};
 use crate::error::ServiceError;
 use crate::layout_ticket::{
     FrozenScene, LayoutTicket, LayoutTicketRow, RowState, begin_row, cancel_row, cancel_ticket,
@@ -40,6 +41,14 @@ pub fn accept_layout_ticket(
     if ticket.rows.is_empty() {
         return Err(ServiceError::Fault("layout_ticket.no_rows"));
     }
+    // V4-02：已有迁移批次的整票重提交拒绝覆盖（旧票或重复接纳都不能改动迁移批次）。
+    if archive
+        .migration_batch("layout", &ticket.batch_id)
+        .map_err(|_| ServiceError::Fault("layout_ticket.migration_probe"))?
+        .is_some()
+    {
+        return Err(ServiceError::Fault("layout_ticket.migrated"));
+    }
     archive
         .put_layout_ticket(ticket, "running")
         .map_err(|_| ServiceError::Fault("layout_ticket.persist"))
@@ -60,6 +69,18 @@ pub fn load_layout_ticket(archive: &Archive, batch_id: &str) -> Result<LayoutTic
 ///
 /// # Errors
 /// 票不存在、状态非法或写盘失败时返回稳定错误。
+fn map_ticket_write(error: crate::archive::ArchiveError) -> ServiceError {
+    match error {
+        crate::archive::ArchiveError::Write(
+            "layout_ticket.migrated_paused" | "layout_ticket.migrated",
+        ) => ServiceError::Fault("migration.paused"),
+        crate::archive::ArchiveError::Write("layout_ticket.migration_stale") => {
+            ServiceError::Fault("migration.generation")
+        }
+        _ => ServiceError::Fault("layout_ticket.persist"),
+    }
+}
+
 pub fn advance_row<F>(
     archive: &Archive,
     batch_id: &str,
@@ -68,6 +89,12 @@ pub fn advance_row<F>(
 where
     F: FnOnce(&mut LayoutTicket) -> Result<(), &'static str>,
 {
+    // V4-02：行推进共用迁移判断；已迁移批次必须已确认，写入按当前代次受检。
+    let expected_generation = match migration::access(archive, "layout", batch_id)? {
+        MigrationAccess::Paused(reason) => return Err(ServiceError::Fault(reason)),
+        MigrationAccess::Ordinary => None,
+        MigrationAccess::Authorized(batch) => Some(batch.generation),
+    };
     let mut ticket = load_layout_ticket(archive, batch_id)?;
     mutate(&mut ticket).map_err(ServiceError::Fault)?;
     let state = if ticket.is_settled() {
@@ -78,8 +105,8 @@ where
         "running"
     };
     archive
-        .put_layout_ticket(&ticket, state)
-        .map_err(|_| ServiceError::Fault("layout_ticket.persist"))?;
+        .put_layout_ticket_generation(&ticket, state, expected_generation)
+        .map_err(map_ticket_write)?;
     Ok(ticket)
 }
 

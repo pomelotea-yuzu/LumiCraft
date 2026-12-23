@@ -9,7 +9,7 @@ use super::{
 use crate::archive::{
     AUTO_SCHEMA_SQL, BATCH_OPS_SCHEMA_SQL, CURATION_SCHEMA_SQL, DEPTH_SCHEMA_SQL,
     GENERATIVE_SCHEMA_SQL, HISTORY_SCHEMA_SQL, LAYOUT_SCHEMA_SQL, PAIRING_SCHEMA_SQL,
-    PROJECT_SCHEMA_SQL, RANGE_SCHEMA_SQL, STYLE_META_SCHEMA_SQL,
+    PROJECT_SCHEMA_SQL, QUEUE_MIGRATION_SCHEMA_SQL, RANGE_SCHEMA_SQL, STYLE_META_SCHEMA_SQL,
 };
 use lumicraft_core::DOCUMENT_SCHEMA_VERSION;
 
@@ -95,6 +95,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
         .map_err(|_| ArchiveError::Init("create_layout"))?;
     conn.execute_batch(GENERATIVE_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("create_generative"))?;
+    conn.execute_batch(QUEUE_MIGRATION_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_queue_migration"))?;
     conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
         .map_err(|_| ArchiveError::Init("user_version"))
 }
@@ -139,6 +141,9 @@ pub(crate) fn migrate_to_current(
     if version < 15 {
         migrate_v14_to_v15(conn, data_dir, version)?;
     }
+    if version < 16 {
+        migrate_v15_to_v16(conn, data_dir, version)?;
+    }
     // V3-09：升级路径幂等补齐风格目录元数据表，使迁移候选通过备份结构校验。
     conn.execute_batch(STYLE_META_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("migrate_style_meta"))?;
@@ -170,10 +175,32 @@ fn migrate_v12_to_v13(
         .map_err(|_| ArchiveError::Init("curation_migrate_begin"))?;
     tx.execute_batch(CURATION_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("curation_migrate_schema"))?;
-    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+    tx.pragma_update(None, "user_version", 13)
         .map_err(|_| ArchiveError::Init("curation_migrate_version"))?;
     tx.commit()
         .map_err(|_| ArchiveError::Init("curation_migrate_commit"))
+}
+
+/// v15 → v16：加恢复身份与队列迁移状态／授权表，幂等不改写任何既有对象。
+/// 原库本身是 v15 时先取一致备份并读回校验；更早库已由前序链备份。
+fn migrate_v15_to_v16(
+    conn: &mut Connection,
+    data_dir: &Path,
+    version: i32,
+) -> Result<(), ArchiveError> {
+    if version >= 15 {
+        let backup = consistent_backup(conn, data_dir, version)?;
+        verify_backup(&backup, version)?;
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("queue_migration_begin"))?;
+    tx.execute_batch(QUEUE_MIGRATION_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("queue_migration_schema"))?;
+    tx.pragma_update(None, "user_version", 16)
+        .map_err(|_| ArchiveError::Init("queue_migration_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("queue_migration_commit"))
 }
 
 /// v13／v14 → v15：补齐排版表与生成式配置／不可变像素对象表，写终版号。

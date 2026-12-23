@@ -1063,6 +1063,8 @@ pub struct RestoreAssembly {
     pub candidate_path: PathBuf,
     pub candidate_sha: String,
     pub rebound_rows: u64,
+    /// 写入候选档库的迁移暂停批次数（无待续队列为 0，但仍记录恢复身份）。
+    pub migration_batches: usize,
     pub plans: Vec<PlannedFile>,
     /// 与 `plans` 对齐：目标已存在同摘要文件（复用，不发布）。
     pub reused: Vec<bool>,
@@ -1222,6 +1224,19 @@ pub fn assemble_restore(
             }
         }
     };
+    // V4-02：旧包（v15）先在私有候选中升级到当前结构并复核；任何失败都清理私有副本。
+    if let Err(error) = crate::archive::upgrade_restore_candidate(&candidate_path) {
+        if candidate_path != ticket.staged_snapshot {
+            let _ = std::fs::remove_file(&candidate_path);
+        }
+        return Err(ServiceError::Archive(error));
+    }
+    if let Err(error) = crate::backup::schema::validate_schema(&candidate_path) {
+        if candidate_path != ticket.staged_snapshot {
+            let _ = std::fs::remove_file(&candidate_path);
+        }
+        return Err(ServiceError::Backup(error));
+    }
     // V4-02：恢复候选复用同一清理规则（含重绑定副本与旧包），在计算切换身份前清除
     // 机器级服务启用状态；源库与目标机钥匙串不受影响。
     if let Err(error) = super::scrub_service_state(&candidate_path) {
@@ -1230,6 +1245,18 @@ pub fn assemble_restore(
         }
         return Err(ServiceError::from(error));
     }
+    // V4-02：在候选私有副本上写入本次恢复身份与逐批暂停分类（旧授权失效）；无待续队列也记身份。
+    let migration_batches =
+        match migration::write_restore_state(&candidate_path, workspace, op_id, "pub-mig") {
+            Ok(count) => count,
+            Err(error) => {
+                if candidate_path != ticket.staged_snapshot {
+                    let _ = std::fs::remove_file(&candidate_path);
+                }
+                return Err(ServiceError::from(error));
+            }
+        };
+    // 候选改动已提交，再计算切库用的身份（准备与安装都认这份最终副本）。
     let candidate_sha =
         crate::backup::file_sha256(&candidate_path).map_err(ServiceError::Backup)?;
 
@@ -1258,6 +1285,7 @@ pub fn assemble_restore(
         candidate_path,
         candidate_sha,
         rebound_rows,
+        migration_batches,
         plans,
         reused,
     })
@@ -1354,7 +1382,6 @@ fn abort_install(
         }
     }
     provenance::clear(&assembly.workspace);
-    migration::clear_state(&assembly.workspace);
     let _ = switch::abort_prepared(&assembly.workspace, &assembly.op_id);
     assembly.cleanup_candidate_copy(&ticket.staged_snapshot);
     InstallOutcome::Aborted(error)
@@ -1483,27 +1510,7 @@ pub fn install_locked(
     if record_dirty && let Err(error) = provenance::write(workspace, &record) {
         return abort_install(assembly, ticket, &published, ServiceError::from(error));
     }
-    // 6) 迁移暂停状态随本次切换落盘，逐批逐行分类。
-    let migration_state = match migration::collect_migration_state(
-        &assembly.candidate_path,
-        workspace,
-        &assembly.op_id,
-        "pub-mig",
-    ) {
-        Ok(state) => state,
-        Err(error) => {
-            return abort_install(assembly, ticket, &published, ServiceError::from(error));
-        }
-    };
-    let migration_batches = migration_state.batches.len();
-    if migration_batches > 0 {
-        if let Err(error) = migration::write_state(workspace, &migration_state) {
-            return abort_install(assembly, ticket, &published, ServiceError::from(error));
-        }
-    } else {
-        migration::clear_state(workspace);
-    }
-    // 7) 安装并提交候选；安装之后的结果一律保留记录交由启动裁决处理。
+    // 6) 安装并提交候选；安装之后的结果一律保留记录交由启动裁决处理。
     match switch::install(&plan, &switch::SwitchHooks::default()) {
         Ok(switch::SwitchOutcome::Committed) => {
             if let Err(error) = hooks.hit(RestoreBreakpoint::AfterInstall, "restore.after_install")
@@ -1532,7 +1539,7 @@ pub fn install_locked(
             InstallOutcome::Committed {
                 published_files,
                 reused_files,
-                migration_batches,
+                migration_batches: assembly.migration_batches,
             }
         }
         Ok(switch::SwitchOutcome::PendingDecision) => InstallOutcome::Pending(
@@ -1730,7 +1737,6 @@ fn adjudicate_rollback(
     } else {
         false
     };
-    migration::clear_state(workspace_dir);
     if cleanup_pending {
         // 回退已验证成功，可接回旧库；待办与证据保留供复查，切库记录暂不归档。
         return Ok(BootOutcome {
@@ -1798,7 +1804,6 @@ fn adjudicate_without_switch(
     }
     let pending = reclaim_uncommitted(workspace_dir, &record)
         .map_err(|_| boot_block("restore", "provenance_write", locations()))?;
-    migration::clear_state(workspace_dir);
     if pending {
         return Ok(BootOutcome {
             recovered: true,

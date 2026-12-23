@@ -19,6 +19,8 @@ tiff = { version = "0.11.3", default-features = false }
 # V3-18：输出规格需要 JSON 贯通到服务请求与队列冻结串。
 serde = { version = "1", features = ["derive"] }
 webp = "0.3"
+# V4-02：迁移出片的目录句柄相对操作（openat/linkat/unlinkat）。
+libc = "0.2"
 
 # RAW 显影后端（D18）：Apple 框架只允许在 macOS 侧编译并链接。
 # 非 macOS 构建既不引入这些依赖，也不会看到任何 Apple 符号（任务 3.1）。

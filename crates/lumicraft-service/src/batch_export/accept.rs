@@ -428,6 +428,7 @@ impl EditorService {
                 output: output.cloned(),
                 dimensions: Some(dimensions),
                 journal_key: None,
+                migration_guard: None,
             });
         }
         Self::verify_reviewed_tickets(reviewed, &mut tickets)?;
@@ -473,6 +474,7 @@ impl EditorService {
             attempts: std::collections::HashMap::new(),
             retry: None,
             retained_tickets: Vec::new(),
+            migration_generation: None,
         };
         self.persist_new_export(&mut active)?;
         *slot = Some(active);
@@ -1004,6 +1006,7 @@ impl EditorService {
                 output: output.cloned(),
                 dimensions: Some(dimensions),
                 journal_key: None,
+                migration_guard: None,
             });
         }
         Self::verify_reviewed_tickets(reviewed, &mut tickets)?;
@@ -1066,6 +1069,7 @@ impl EditorService {
             attempts: std::collections::HashMap::new(),
             retry: None,
             retained_tickets: Vec::new(),
+            migration_generation: None,
         };
         self.persist_new_export(&mut active)?;
         manifest_state.current = None;

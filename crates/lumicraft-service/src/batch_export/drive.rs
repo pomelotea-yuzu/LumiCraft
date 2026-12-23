@@ -108,9 +108,10 @@ impl EditorService {
                     Arc::clone(&active.current_cancel),
                     attempt,
                     active.queue_id.clone(),
+                    active.migration_generation,
                 )
             };
-            let (mut ticket, cancel, attempt, queue_id) = claim;
+            let (mut ticket, cancel, attempt, queue_id, migration_generation) = claim;
             // C23 D3：逐项绝对时钟——领取/尝试已定，记一项 claim；同一 Rust 单调钟，
             // 与发布、终态按 batch/item/attempt/冻结修订配对，供首发布与项间间隔复算。
             self.observe_log().emit(
@@ -131,7 +132,9 @@ impl EditorService {
             }
             let result = queue_id
                 .as_deref()
-                .map_or(Ok(()), |id| self.persist_export_attempt(id, &mut ticket))
+                .map_or(Ok(()), |queue_id| {
+                    self.persist_export_attempt(queue_id, &mut ticket, migration_generation)
+                })
                 .and_then(|()| self.execute_ticket(id, &ticket, attempt, &cancel));
             // C23 D3：实际发布/失败时刻（同一 Rust 单调钟），绑定批次/项/尝试/冻结修订；
             // `export_batch.done` 是整批终态，不能替代逐项实际发布。

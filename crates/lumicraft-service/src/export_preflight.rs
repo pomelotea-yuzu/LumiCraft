@@ -459,6 +459,7 @@ impl EditorService {
             attempts: std::collections::HashMap::new(),
             retry: None,
             retained_tickets: Vec::new(),
+            migration_generation: None,
         };
         self.persist_new_export(&mut active)?;
         *slot = Some(active);

@@ -674,12 +674,20 @@ export function createExportController({
       if (typeof hint?.c23ExportDir === "string" && hint.c23ExportDir) {
         chosen = hint.c23ExportDir;
       } else {
+        let defaultPath = captured.chosenDir || captured.sourceDir || undefined;
+        if (!captured.chosenDir) {
+          const remembered = await invoke("prod_export_directory_default").catch(() => null);
+          if (remembered?.path) {
+            defaultPath = remembered.path;
+            if (!remembered.available) status("上次确认的目录当前不可用，请重新选择文件夹");
+          }
+        }
         chosen = await invoke("plugin:dialog|open", {
           options: {
             title: "选择导出文件夹",
             directory: true,
             multiple: false,
-            defaultPath: captured.chosenDir || captured.sourceDir || undefined,
+            defaultPath,
           },
         });
       }

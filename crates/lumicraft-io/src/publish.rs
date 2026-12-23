@@ -118,12 +118,21 @@ impl<W: Write> Write for StreamSink<W> {
 }
 
 #[derive(Debug)]
+struct DirStage {
+    handle: std::sync::Arc<crate::dir_fs::DirHandle>,
+    temp_name: String,
+    target_name: String,
+}
+
+#[derive(Debug)]
 pub struct Staged {
     tmp: PathBuf,
     target: PathBuf,
     /// 临时文件是否仍在（发布成功或已清理后为 false）。
     temp_present: bool,
     bytes: u64,
+    /// V4-02：迁移出片的目录句柄模式（所有操作相对同一句柄）。
+    dir_stage: Option<DirStage>,
 }
 
 impl Staged {
@@ -156,7 +165,90 @@ impl Staged {
             target: target.to_path_buf(),
             temp_present: true,
             bytes: 0,
+            dir_stage: None,
         })
+    }
+
+    /// V4-02：在已核对的目录句柄里独占暂存。后续写入、原子无覆盖发布与清理全部相对
+    /// 同一句柄执行，目标路径被替换也不会写到别的目录。
+    ///
+    /// # Errors
+    ///
+    /// 暂存文件已存在、句柄不可写或 IO 失败。
+    pub fn stage_in_handle(
+        handle: std::sync::Arc<crate::dir_fs::DirHandle>,
+        file_name: &str,
+        token: &str,
+    ) -> Result<Self, IoError> {
+        let token: String = token
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let temp_name = format!("{TEMP_PREFIX}{token}-{file_name}");
+        let mut file = handle
+            .create_new(&temp_name)
+            .map_err(|e| classify(&e, IoErrorCode::DiskWriteFailed))?;
+        file.flush()
+            .map_err(|e| classify(&e, IoErrorCode::DiskWriteFailed))?;
+        Ok(Self {
+            tmp: handle.path().join(&temp_name),
+            target: handle.path().join(file_name),
+            temp_present: true,
+            bytes: 0,
+            dir_stage: Some(DirStage {
+                handle,
+                temp_name,
+                target_name: file_name.to_string(),
+            }),
+        })
+    }
+
+    /// 当前暂存文件名（发布记录用）。
+    #[must_use]
+    pub fn staging_name(&self) -> String {
+        match &self.dir_stage {
+            Some(stage) => stage.temp_name.clone(),
+            None => self
+                .tmp
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// 暂存内容的全文件摘要与字节数（目录句柄模式下经句柄读取）。
+    ///
+    /// # Errors
+    ///
+    /// 暂存文件不可读或 IO 失败。
+    pub fn digest_and_bytes(&self) -> Result<(String, u64), IoError> {
+        use sha2::{Digest, Sha256};
+        let mut file = match &self.dir_stage {
+            Some(stage) => stage
+                .handle
+                .open_read(&stage.temp_name)
+                .map_err(|e| classify(&e, IoErrorCode::DiskWriteFailed))?,
+            None => std::fs::File::open(&self.tmp)
+                .map_err(|_| publish_error(IoErrorCode::DiskWriteFailed, "暂存不可读"))?,
+        };
+        let mut buf = vec![0_u8; 64 * 1024];
+        let mut hash = Sha256::new();
+        let mut total = 0_u64;
+        loop {
+            let read = std::io::Read::read(&mut file, &mut buf)
+                .map_err(|_| publish_error(IoErrorCode::DiskWriteFailed, "暂存读取失败"))?;
+            if read == 0 {
+                break;
+            }
+            hash.update(&buf[..read]);
+            total += read as u64;
+        }
+        let mut hex = String::with_capacity(64);
+        for byte in hash.finalize() {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        Ok((hex, total))
     }
 
     /// 写入并同步数据。同步失败按写盘失败处理，不进入发布。
@@ -171,10 +263,16 @@ impl Staged {
                 "注入：编码未完成",
             ));
         }
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&self.tmp)
-            .map_err(|e| classify(&e, IoErrorCode::DiskWriteFailed))?;
+        let mut file = match &self.dir_stage {
+            Some(stage) => stage
+                .handle
+                .open_write(&stage.temp_name)
+                .map_err(|e| classify(&e, IoErrorCode::DiskWriteFailed))?,
+            None => std::fs::OpenOptions::new()
+                .write(true)
+                .open(&self.tmp)
+                .map_err(|e| classify(&e, IoErrorCode::DiskWriteFailed))?,
+        };
         let half = data.len() / 2;
         if matches!(faults, Faults::DuringWrite) {
             // 只写一半就失败：留下的必须是临时文件里的半截数据，绝不能出现在目标名上
@@ -230,10 +328,16 @@ impl Staged {
                 "注入：编码未完成",
             ));
         }
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&self.tmp)
-            .map_err(|e| classify(&e, IoErrorCode::DiskWriteFailed))?;
+        let file = match &self.dir_stage {
+            Some(stage) => stage
+                .handle
+                .open_write(&stage.temp_name)
+                .map_err(|e| classify(&e, IoErrorCode::DiskWriteFailed))?,
+            None => std::fs::OpenOptions::new()
+                .write(true)
+                .open(&self.tmp)
+                .map_err(|e| classify(&e, IoErrorCode::DiskWriteFailed))?,
+        };
         let mut sink = StreamSink {
             inner: BufWriter::new(file),
             written: 0,
@@ -282,7 +386,13 @@ impl Staged {
             self.cleanup_temp();
             return Err(e);
         }
-        if let Err(e) = std::fs::hard_link(&self.tmp, &self.target) {
+        let link_result = match &self.dir_stage {
+            Some(stage) => stage
+                .handle
+                .link_exclusive(&stage.temp_name, &stage.target_name),
+            None => std::fs::hard_link(&self.tmp, &self.target),
+        };
+        if let Err(e) = link_result {
             let code = link_error_code(&e);
             let err = classify(&e, code);
             let _ = journal.record(TerminalState::Failed(err.stage_code()));
@@ -292,7 +402,15 @@ impl Staged {
         }
         // link 成功 = 截止点：此后取消不得删除成片，只清自己的临时名
         self.temp_present = false;
-        let _ = std::fs::remove_file(&self.tmp);
+        match &self.dir_stage {
+            Some(stage) => {
+                let _ = stage.handle.unlink(&stage.temp_name);
+                let _ = stage.handle.sync();
+            }
+            None => {
+                let _ = std::fs::remove_file(&self.tmp);
+            }
+        }
         let bytes = self.bytes;
         journal.record(TerminalState::Published)?;
         Ok(bytes)
@@ -318,7 +436,14 @@ impl Staged {
 
     fn cleanup_temp(&mut self) {
         if self.temp_present {
-            let _ = std::fs::remove_file(&self.tmp);
+            match &self.dir_stage {
+                Some(stage) => {
+                    let _ = stage.handle.unlink(&stage.temp_name);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&self.tmp);
+                }
+            }
             self.temp_present = false;
         }
     }
