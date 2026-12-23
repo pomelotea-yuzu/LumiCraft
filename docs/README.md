@@ -6,6 +6,7 @@
 
 - [界面走查与讨论](product/v4-ui-walkthrough.md)按九个使用场景整理反馈和建议，可按图号对照本机截图。
 - [问题与需求随记](engineering/v4-issues-and-requirements.md)保留 47 条记录的复现条件、源码位置和验证范围。[工程问题汇总](product/v4-positioning.md#工程问题)按影响归类。
+- [活动提案](../openspec/changes/README.md#活动提案)记录已进入具体设计的 Change。
 
 ## V3 产品与调研
 
@@ -24,4 +25,4 @@ V3 之前的资料保留在原位置，不列入当前索引，也不作为设�
 - [第六块 · Change 规划](engineering/v3-change-plan.md)记录单张修图到整组出片的范围与依赖。当前设计与任务见[活动提案](../openspec/changes/README.md#活动提案)。
 - [V3 开发流程](development/workflow.md)说明 Change 如何设计、审阅、验证和交付。
 - [开发目录](development/README.md)说明源码、测试输入、构建缓存和本机产物放在哪里。
-- [Change 索引](../openspec/changes/README.md)与[能力规范](../openspec/specs/README.md)仅列 V3 条目。
+- [Change 索引](../openspec/changes/README.md)保留 V3 归档入口，[能力规范](../openspec/specs/README.md)记录当前生效的能力。

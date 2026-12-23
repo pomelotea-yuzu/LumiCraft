@@ -1,10 +1,10 @@
-# LumiCraft V3 · Change 索引
+# LumiCraft · Change 索引
 
-只收录 V3 的 Change。按[开发流程](../../docs/development/workflow.md)在轮到具体需求时编写提案。
+按[开发流程](../../docs/development/workflow.md)在轮到具体需求时编写提案。V3 起启用的 Change 收录于此。
 
 ## 活动提案
 
-当前没有活动的 V3 提案。
+- [V4-01 · 统一桌面构建和测试](2026-12-23-unify-desktop-build-and-tests/proposal.md) · 统一正式前端的开发、测试和打包入口，开展严格 TS 试点，修复右栏监听累积并建立切换测量基线。
 
 ## 已归档
 
