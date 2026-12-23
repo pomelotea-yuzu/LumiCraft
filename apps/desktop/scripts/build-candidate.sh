@@ -112,12 +112,23 @@ cat >"$OUT/tauri.candidate.json" <<JSON
 JSON
 
 # 候选共用 Cargo target 时，清理、打包与复制 DMG 必须串行，避免互相删除 bundle。
+# 锁按 target 绝对路径哈希落在系统临时目录（不污染 target，也不受其残留文件影响）。
 mkdir -p "$BUILD_TARGET"
-LOCK_DIR="$BUILD_TARGET/.v401-candidate-lock"
+LOCK_KEY="$(printf '%s' "$BUILD_TARGET" | shasum -a 256 | cut -c1-16)"
+LOCK_DIR="${TMPDIR:-/tmp}/lumicraft-v401-candidate-${LOCK_KEY}"
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-  die "目标目录正被另一候选构建使用：$BUILD_TARGET（稍后重试，或设 LUMICRAFT_CANDIDATE_TARGET_DIR 指定独立 target）"
+  LOCK_PID_FILE="$LOCK_DIR/pid"
+  if [ ! -f "$LOCK_PID_FILE" ] || ! kill -0 "$(cat "$LOCK_PID_FILE" 2>/dev/null)" 2>/dev/null; then
+    # 上次进程异常退出留下的过期锁；重命名移开而非删除，避免受文件删除策略影响。
+    mv "$LOCK_DIR" "${LOCK_DIR}.stale-$$" 2>/dev/null || die "过期锁清理失败：$LOCK_DIR"
+    mkdir "$LOCK_DIR" 2>/dev/null || die "过期锁重建失败：$LOCK_DIR"
+  else
+    die "目标目录正被另一候选构建使用：${BUILD_TARGET}（稍后重试，或设 LUMICRAFT_CANDIDATE_TARGET_DIR 指定独立 target）"
+  fi
 fi
+printf '%s\n' "$$" > "$LOCK_DIR/pid"
 release_lock() {
+  rm -f "$LOCK_DIR/pid" 2>/dev/null || true
   rmdir "$LOCK_DIR" 2>/dev/null || true
 }
 trap release_lock EXIT
@@ -125,13 +136,23 @@ trap release_lock EXIT
 export CARGO_TARGET_DIR="$BUILD_TARGET"
 BUNDLE="$BUILD_TARGET/aarch64-apple-darwin/release/bundle"
 rm -rf "$BUNDLE/dmg"
-npm run tauri -- build --bundles dmg --target aarch64-apple-darwin --ci \
+# Tauri 自带的 create-dmg 1.2.1 在较新 macOS 上解析 hdiutil info 失败；
+# 仍由 Tauri 构建并签名 .app，再用系统 hdiutil 直接产出只读 DMG。
+npm run tauri -- build --bundles app --target aarch64-apple-darwin --ci \
   --config "$OUT/tauri.candidate.json" -- --locked
 
-[ -d "$BUNDLE/dmg" ] || die "bundle 输出缺失：$BUNDLE/dmg"
-DMG_COUNT="$(find "$BUNDLE/dmg" -maxdepth 1 -name '*.dmg' | wc -l | tr -d ' ')"
-[ "$DMG_COUNT" = "1" ] || die "候选 DMG 不唯一：$DMG_COUNT"
-DMG="$(find "$BUNDLE/dmg" -maxdepth 1 -name '*.dmg' -print -quit)"
+[ -d "$BUNDLE/macos/LumiCraft.app" ] || die "bundle 输出缺失：$BUNDLE/macos/LumiCraft.app"
+mkdir -p "$BUNDLE/dmg"
+DMG="$BUNDLE/dmg/LumiCraft_0.1.0_aarch64.dmg"
+RW_DMG="$BUNDLE/dmg/rw.$$.dmg"
+# 显式 HFS+ 与 fsargs 后转 UDZO：避免新版 hdiutil 默认 APFS 创建中间映像失败。
+hdiutil create -volname LumiCraft -srcfolder "$BUNDLE/macos" \
+  -fs HFS+ -fsargs "-c c=64,a=16,e=16" -ov -format UDRW "$RW_DMG" >/dev/null \
+  || die "DMG 中间映像失败：$RW_DMG"
+hdiutil convert "$RW_DMG" -format UDZO -o "$DMG" >/dev/null \
+  || die "DMG 压缩失败：$DMG"
+rm -f "$RW_DMG" 2>/dev/null || true
+[ -s "$DMG" ] || die "DMG 输出为空：$DMG"
 cp "$DMG" "$OUT/"
 # 通过 Tauri 嵌入资产枚举逐项核对路径与内容 SHA；与 macOS bundle 资源各自核对。
 TAURI_CONFIG="{\"build\":{\"frontendDist\":\"$FRONTEND_BUILD/frontend\"}}" \
