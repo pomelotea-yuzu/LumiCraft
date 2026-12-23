@@ -206,6 +206,20 @@ use faults::{FaultInjector, FaultPoint};
 struct RenderedWork {
     image: lumicraft_core::WorkingImage,
     _lease: Option<BudgetLease>,
+    /// GPU 直接交付的 sRGB 像素与直方图（交互候选快路）；存在时预览流程不再做 CPU 编码/统计。
+    fast: Option<preview_metal::FastPreview>,
+}
+
+fn fast_rendered_work(
+    fast: preview_metal::FastPreview,
+    lease: Option<BudgetLease>,
+) -> Option<RenderedWork> {
+    let image = lumicraft_core::WorkingImage::zeros(1, 1).ok()?;
+    Some(RenderedWork {
+        image,
+        _lease: lease,
+        fast: Some(fast),
+    })
 }
 
 use preview::{PreviewGate, PreviewIdentity};
@@ -960,7 +974,7 @@ impl EditorService {
             base_cache: Mutex::new(WorkCache::new(&budget, base_cache_bytes)),
             fit_base_cache: Mutex::new(WorkCache::new(&budget, cache_bytes)),
             pointwise_gpu: pointwise_metal::PointwiseGpu::new(),
-            preview_gpu: preview_metal::PreviewGpu::new(),
+            preview_gpu: preview_metal::PreviewGpu::with_budget(Arc::clone(&budget)),
             block_cache: Mutex::new(block_cache::BlockCache::new(&budget, block_cache_bytes)),
             scheduler: Arc::new(Scheduler::new(Arc::clone(&budget))),
             ledger,
@@ -2515,6 +2529,7 @@ impl EditorService {
         lens: Option<&lens::LensAttachment>,
         ranges: &[lumicraft_core::RangeBinding],
         interactive: bool,
+        fast_display: bool,
     ) -> Result<RenderedWork, ServiceError> {
         self.render_with(
             source,
@@ -2536,6 +2551,7 @@ impl EditorService {
             ranges,
             &mut None,
             interactive,
+            fast_display,
         )
     }
 
@@ -2563,6 +2579,7 @@ impl EditorService {
         ranges: &[lumicraft_core::RangeBinding],
         lease: &mut Option<&mut LeaseSource<'_>>,
         interactive: bool,
+        fast_display: bool,
     ) -> Result<RenderedWork, ServiceError> {
         // C19：合成绑定只从这份快照（已冻结的方案内容）解析，主体消费者复用同一次
         // 已核对的 C18 附件；未启用合成或空栈时解析为 None，下面全部走旧链。
@@ -2691,6 +2708,7 @@ impl EditorService {
             return Ok(RenderedWork {
                 image,
                 _lease: Some(result.pixels),
+                fast: None,
             });
         }
         // V3-01/T02：RAW 适窗按视口出图（曝光仍在显影里生效一次，小图不进工作图缓存）。
@@ -2706,18 +2724,26 @@ impl EditorService {
         // V4-05/T3.4：全局手势候选（仅适窗、仅逐像素步骤）在同一配方与算子下于适窗分辨率
         // 求值：省去每帧全尺寸显影与全图面积采样。确认帧、100% 与其他请求仍走完整正式路径。
         if interactive
-            && let Some(fast) = self.try_interactive_fit_candidate(source, bytes, &plan, cancel)?
+            && let Some(fast) =
+                self.try_interactive_fit_candidate(source, bytes, &plan, cancel, fast_display)?
         {
             return Ok(fast);
         }
-        // V4-05：100% 交互候选按源区域求值——同一配方与算子，只算视口覆盖区域；
-        // 普通图从 0 EV 底图取区域后施加曝光与点算子，RAW 由缩放/区域显影适配器只出
-        // 该区域（像素与整幅显影裁同块逐位一致）。确认帧与导出仍走完整正式路径。
-        if interactive
-            && let Some(fast) =
-                self.try_interactive_region_candidate(source, bytes, &plan, cancel)?
+        // V4-05/V4-5.5：100% 与自定倍率按源区域求值——同一配方与算子，只算视口覆盖区域；
+        // 普通图从底图取区域、RAW 由区域显影适配器只出该区域；含扩展步骤时由 GPU 链在
+        // 源坐标附近邻域（含 halo）求值，结果与完整正式路径一致（浮点/显示舍入级），
+        // 因此确认帧也复用此路径。导出仍走完整正式路径。
+        if let Some(fast) =
+            self.try_interactive_region_candidate(source, bytes, &plan, cancel, fast_display)?
         {
             return Ok(fast);
+        }
+        // V4-5.5/2.3：正式适窗帧（非手势）也复用 GPU 全分辨率链 + 面积缩放，避免松手补清
+        // 回退 CPU 整幅求值（重邻域下可达秒级）。
+        if !interactive
+            && let Some(full) = self.try_formal_fit_gpu(source, bytes, &plan, fast_display)?
+        {
+            return Ok(full);
         }
         // V3-01 诊断：把工作图派生/解码从成像执行分开计时（默认关闭零开销）。
         let working_ctx = TraceContext::source(session_label(source));
@@ -2757,6 +2783,7 @@ impl EditorService {
                     stages.as_ref(),
                 )?,
                 _lease: None,
+                fast: None,
             });
         }
         // V3-03/2.1：Scaled 目标的块网格域是物理输出格，warp 的分块足迹按 O 格假设，
@@ -2780,6 +2807,7 @@ impl EditorService {
                     stages.as_ref(),
                 )?,
                 _lease: None,
+                fast: None,
             });
         }
         if plan.recipe().has_effective_warp() {
@@ -2815,6 +2843,7 @@ impl EditorService {
                 stages.as_ref(),
             )?,
             _lease: None,
+            fast: None,
         })
     }
 
@@ -2967,6 +2996,7 @@ impl EditorService {
         Ok(RenderedWork {
             image,
             _lease: Some(lease),
+            fast: None,
         })
     }
 
@@ -3280,6 +3310,7 @@ impl EditorService {
         Ok(Some(RenderedWork {
             image: out,
             _lease: assemble_lease,
+            fast: None,
         }))
     }
 
@@ -3532,7 +3563,166 @@ impl EditorService {
         Ok(Some(RenderedWork {
             image: out.image,
             _lease: Some(lease),
+            fast: None,
         }))
+    }
+
+    /// V4-5.5/2.3：正式适窗帧（确认/松手补清）在完整源分辨率上执行 GPU 颜色链/邻域后面积缩放到适窗尺寸。
+    ///
+    /// 与 CPU 正式路径同一语义（邻域/颜色/局部均在源坐标全尺寸求值，再按面积权重缩放，
+    /// 不对适窗小图近似）；只对可由颜色链完整表达、非 HDR 且源像素有界的计划启用，
+    /// 超出阈值或含其他效果仍回退 CPU 完整求值。
+    #[allow(
+        clippy::too_many_lines,
+        clippy::collapsible_if,
+        clippy::cast_precision_loss,
+        reason = "普通图与 RAW 两条正式适窗 GPU 分支共用同一目标/预算校验；源坐标远小于 2^24；快/慢输出选择显式分层"
+    )]
+    fn try_formal_fit_gpu(
+        &self,
+        source: &SourceRef,
+        bytes: &VerifiedBytes,
+        plan: &lumicraft_core::RenderPlan,
+        fast_display: bool,
+    ) -> Result<Option<RenderedWork>, ServiceError> {
+        const FULL_GPU_MAX_PIXELS: u64 = 24_000_000;
+        let lumicraft_core::RenderTarget::Fit { width, height } = plan.target else {
+            return Ok(None);
+        };
+        if width == 0 || height == 0 || source.is_hdr() {
+            return Ok(None);
+        }
+        if plan.has_lens()
+            || plan.has_film()
+            || plan.placed_photo()
+            || plan.has_generative()
+            || plan.has_photo_blur()
+        {
+            return Ok(None);
+        }
+        let Some(chain) = plan.color_chain() else {
+            return Ok(None);
+        };
+        let (ew, eh) = source.effective_size;
+        let pixels = u64::from(ew) * u64::from(eh);
+        if pixels == 0 || pixels > FULL_GPU_MAX_PIXELS {
+            return Ok(None);
+        }
+        let (out_w, out_h) = lumicraft_core::exec::fit_extent((ew, eh), width, height);
+        if out_w == 0 || out_h == 0 {
+            return Ok(None);
+        }
+        let out_needed = ResourceBudget::estimate_work_bytes(out_w, out_h)?;
+        let Ok(out_lease) = self.budget.try_acquire(BudgetKind::Work, out_needed) else {
+            return Ok(None);
+        };
+        match source.source_kind() {
+            lumicraft_core::SourceKind::Ordinary => {
+                let base_key = plan.snapshot.base_develop_key();
+                let Some(base) = self.ensure_ordinary_base(source, bytes, &base_key)? else {
+                    return Ok(None);
+                };
+                let window = (0, 0, base.image.width(), base.image.height());
+                if fast_display {
+                    if let Some(fast) = self.preview_gpu.preview_on_region_scaled(
+                        &base_key,
+                        &base.image,
+                        window,
+                        window,
+                        out_w,
+                        out_h,
+                        &chain,
+                    ) {
+                        if let Some(work) = fast_rendered_work(fast, Some(out_lease)) {
+                            return Ok(Some(work));
+                        }
+                    }
+                } else if let Some(image) = self.preview_gpu.chain_on_region_scaled(
+                    &base_key,
+                    &base.image,
+                    window,
+                    window,
+                    out_w,
+                    out_h,
+                    &chain,
+                ) {
+                    return Ok(Some(RenderedWork {
+                        image,
+                        _lease: Some(out_lease),
+                        fast: None,
+                    }));
+                }
+                Ok(None)
+            }
+            lumicraft_core::SourceKind::Raw => {
+                let ev = plan.develop_inputs();
+                let settings = RawSettings {
+                    exposure_ev: ev.exposure_ev,
+                    temperature_offset: ev.temperature,
+                    tint_offset: ev.tint,
+                    develop: plan.snapshot.raw_develop.as_ref().map(|seg| {
+                        lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective())
+                    }),
+                };
+                settings.validate()?;
+                if settings
+                    .develop
+                    .is_some_and(lumicraft_io::raw::RawDevelopSpec::needs_full_frame_postprocess)
+                {
+                    return Ok(None);
+                }
+                let exif_orientation = match source.orientation {
+                    OrientationState::Missing => None,
+                    OrientationState::Declared(o) => Some(o.exif_value()),
+                    OrientationState::Illegal(_) => return Ok(None),
+                };
+                let Some(uti) = source.container.ciraw_uti() else {
+                    return Ok(None);
+                };
+                let filter_key = format!("{}:{uti}", source.identity.as_hex());
+                let request = preview_metal::RawDevelopRequest {
+                    settings,
+                    scale: 1.0,
+                    region: None,
+                    exif_orientation,
+                };
+                let window = (0, 0, ew, eh);
+                if fast_display {
+                    if let Some(fast) = self.preview_gpu.preview_on_raw_scaled(
+                        &filter_key,
+                        bytes.bytes(),
+                        uti,
+                        &request,
+                        &chain,
+                        (0.0, 0.0),
+                        window,
+                        out_w,
+                        out_h,
+                    ) {
+                        if let Some(work) = fast_rendered_work(fast, Some(out_lease)) {
+                            return Ok(Some(work));
+                        }
+                    }
+                } else if let Some(image) = self.preview_gpu.chain_on_raw_scaled(
+                    &filter_key,
+                    bytes.bytes(),
+                    uti,
+                    &request,
+                    &chain,
+                    (0.0, 0.0),
+                    window,
+                    out_w,
+                    out_h,
+                ) {
+                    return Ok(Some(RenderedWork {
+                        image,
+                        _lease: Some(out_lease),
+                        fast: None,
+                    }));
+                }
+                Ok(None)
+            }
+        }
     }
 
     /// V4-5.5/2.2：RAW 适窗候选在 GPU 上直接缩放显影到纹理并执行完整颜色链。
@@ -3543,7 +3733,8 @@ impl EditorService {
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_precision_loss,
-        reason = "尺度换算与 CIRAWFilter 对齐；有界尺寸结果必在 u32 范围"
+        clippy::too_many_lines,
+        reason = "尺度换算与 CIRAWFilter 对齐；有界尺寸结果必在 u32 范围；快/慢输出分支共用前置校验"
     )]
     fn gpu_raw_fit_chain(
         &self,
@@ -3551,6 +3742,7 @@ impl EditorService {
         bytes: &VerifiedBytes,
         plan: &lumicraft_core::RenderPlan,
         chain: &lumicraft_core::ColorChain,
+        fast_display: bool,
     ) -> Result<Option<RenderedWork>, ServiceError> {
         const GPU_MIN_PIXELS: u64 = 300_000;
         const BASE_CACHE_MIN_PIXELS: u64 = 1_000_000;
@@ -3611,30 +3803,53 @@ impl EditorService {
             region: None,
             exif_orientation,
         };
-        let Some(image) = self.preview_gpu.chain_on_raw(
-            &filter_key,
-            bytes.bytes(),
-            uti,
-            &request,
-            chain,
-            (0.0, 0.0),
-        ) else {
-            return Ok(None);
-        };
-        let actual = ResourceBudget::estimate_work_bytes(image.width(), image.height())?;
-        if actual > needed {
-            drop(lease);
-            let Ok(lease) = self.budget.try_acquire(BudgetKind::Work, actual) else {
+        let (image_w, image_h, fast, image) = if fast_display {
+            let Some(fast) = self.preview_gpu.preview_on_raw(
+                &filter_key,
+                bytes.bytes(),
+                uti,
+                &request,
+                chain,
+                (0.0, 0.0),
+                None,
+            ) else {
                 return Ok(None);
             };
-            return Ok(Some(RenderedWork {
-                image,
-                _lease: Some(lease),
-            }));
+            (fast.width, fast.height, Some(fast), None)
+        } else {
+            let Some(image) = self.preview_gpu.chain_on_raw(
+                &filter_key,
+                bytes.bytes(),
+                uti,
+                &request,
+                chain,
+                (0.0, 0.0),
+            ) else {
+                return Ok(None);
+            };
+            let (w, h) = (image.width(), image.height());
+            (w, h, None, Some(image))
+        };
+        let actual = ResourceBudget::estimate_work_bytes(image_w, image_h)?;
+        let lease = if actual > needed {
+            drop(lease);
+            match self.budget.try_acquire(BudgetKind::Work, actual) {
+                Ok(lease) => lease,
+                Err(_) => return Ok(None),
+            }
+        } else {
+            lease
+        };
+        if let Some(fast) = fast {
+            return Ok(fast_rendered_work(fast, Some(lease)));
         }
+        let Some(image) = image else {
+            return Ok(None);
+        };
         Ok(Some(RenderedWork {
             image,
             _lease: Some(lease),
+            fast: None,
         }))
     }
 
@@ -3652,7 +3867,8 @@ impl EditorService {
     /// 松手后的确认帧不再带手势范围，回到完整正式求值，100% 保持真实细节。
     #[allow(
         clippy::too_many_lines,
-        reason = "两类源（RAW 缩放显影 / 普通图适窗底图）共用同一白名单与预算退回分支"
+        clippy::collapsible_if,
+        reason = "两类源（RAW 缩放显影 / 普通图适窗底图）共用同一白名单与预算退回分支；快/慢输出选择显式分层"
     )]
     fn try_interactive_fit_candidate(
         &self,
@@ -3660,6 +3876,7 @@ impl EditorService {
         bytes: &VerifiedBytes,
         plan: &lumicraft_core::RenderPlan,
         cancel: Option<&dyn Fn() -> bool>,
+        fast_display: bool,
     ) -> Result<Option<RenderedWork>, ServiceError> {
         use lumicraft_core::PlanStep;
         // V4-05：全局逐像素链在 GPU 上按同一配方求值（仅够大的适窗画面与可完整表达的链）；
@@ -3718,7 +3935,8 @@ impl EditorService {
         match source.source_kind() {
             lumicraft_core::SourceKind::Raw => {
                 if let Some(chain) = chain_gpu
-                    && let Some(fast) = self.gpu_raw_fit_chain(source, bytes, plan, chain)?
+                    && let Some(fast) =
+                        self.gpu_raw_fit_chain(source, bytes, plan, chain, fast_display)?
                 {
                     return Ok(Some(fast));
                 }
@@ -3740,6 +3958,7 @@ impl EditorService {
                     return Ok(Some(RenderedWork {
                         image,
                         _lease: Some(out_lease),
+                        fast: None,
                     }));
                 }
                 let Ok(out_lease) = self.budget.try_acquire(BudgetKind::Work, needed) else {
@@ -3760,6 +3979,7 @@ impl EditorService {
                 Ok(Some(RenderedWork {
                     image,
                     _lease: Some(out_lease),
+                    fast: None,
                 }))
             }
             lumicraft_core::SourceKind::Ordinary => {
@@ -3829,14 +4049,27 @@ impl EditorService {
                         BudgetKind::Work,
                         ResourceBudget::estimate_work_bytes(fw.max(1), fh.max(1))?,
                     )
-                    && let Some(image) =
+                {
+                    if fast_display {
+                        if let Some(fast) = self.preview_gpu.preview_on_image(
+                            Some(&fit_key),
+                            &fit_base.image,
+                            chain,
+                        ) {
+                            if let Some(work) = fast_rendered_work(fast, Some(out_lease)) {
+                                return Ok(Some(work));
+                            }
+                        }
+                    } else if let Some(image) =
                         self.preview_gpu
                             .chain_on_image(Some(&fit_key), &fit_base.image, chain)
-                {
-                    return Ok(Some(RenderedWork {
-                        image,
-                        _lease: Some(out_lease),
-                    }));
+                    {
+                        return Ok(Some(RenderedWork {
+                            image,
+                            _lease: Some(out_lease),
+                            fast: None,
+                        }));
+                    }
                 }
                 if u64::from(fw) * u64::from(fh) >= GPU_MIN_PIXELS
                     && let Some(chain) = gpu_chain
@@ -3854,6 +4087,7 @@ impl EditorService {
                     return Ok(Some(RenderedWork {
                         image,
                         _lease: Some(out_lease),
+                        fast: None,
                     }));
                 }
                 if !pointwise {
@@ -3881,6 +4115,7 @@ impl EditorService {
                 Ok(Some(RenderedWork {
                     image: out,
                     _lease: Some(out_lease),
+                    fast: None,
                 }))
             }
         }
@@ -3899,8 +4134,9 @@ impl EditorService {
     /// 只省掉视口以外的全尺寸工作图派生/显影与逐像素计算，不改任何像素值。
     #[allow(
         clippy::too_many_lines,
+        clippy::collapsible_if,
         clippy::cast_precision_loss,
-        reason = "普通图与 RAW 两条区域求值分支共用同一白名单/区域校验/预算口径；源坐标远小于 2^24"
+        reason = "普通图与 RAW 两条区域求值分支共用同一白名单/区域校验/预算口径；源坐标远小于 2^24；快/慢输出选择显式分层"
     )]
     fn try_interactive_region_candidate(
         &self,
@@ -3908,6 +4144,7 @@ impl EditorService {
         bytes: &VerifiedBytes,
         plan: &lumicraft_core::RenderPlan,
         cancel: Option<&dyn Fn() -> bool>,
+        fast_display: bool,
     ) -> Result<Option<RenderedWork>, ServiceError> {
         use lumicraft_core::RenderTarget;
         let direct_region = matches!(plan.target, RenderTarget::Region(_));
@@ -3998,7 +4235,25 @@ impl EditorService {
                 if let Some(chain) = chain_gpu
                     && let Ok(out_lease) = self.budget.try_acquire(BudgetKind::Work, out_needed)
                 {
-                    if direct_region {
+                    let visible = (nb_halo > 0).then_some((
+                        region.x - expanded.0,
+                        region.y - expanded.1,
+                        rw,
+                        rh,
+                    ));
+                    if direct_region && fast_display {
+                        if let Some(fast) = self.preview_gpu.preview_on_region(
+                            &base_key,
+                            &base.image,
+                            expanded,
+                            chain,
+                            visible,
+                        ) {
+                            if let Some(work) = fast_rendered_work(fast, Some(out_lease)) {
+                                return Ok(Some(work));
+                            }
+                        }
+                    } else if direct_region {
                         if let Some(image) = self.preview_gpu.chain_on_region(
                             &base_key,
                             &base.image,
@@ -4020,7 +4275,22 @@ impl EditorService {
                                 return Ok(Some(RenderedWork {
                                     image,
                                     _lease: Some(out_lease),
+                                    fast: None,
                                 }));
+                            }
+                        }
+                    } else if fast_display {
+                        if let Some(fast) = self.preview_gpu.preview_on_region_scaled(
+                            &base_key,
+                            &base.image,
+                            expanded,
+                            (region.x - expanded.0, region.y - expanded.1, rw, rh),
+                            out_w,
+                            out_h,
+                            chain,
+                        ) {
+                            if let Some(work) = fast_rendered_work(fast, Some(out_lease)) {
+                                return Ok(Some(work));
                             }
                         }
                     } else if let Some(image) = self.preview_gpu.chain_on_region_scaled(
@@ -4035,6 +4305,7 @@ impl EditorService {
                         return Ok(Some(RenderedWork {
                             image,
                             _lease: Some(out_lease),
+                            fast: None,
                         }));
                     }
                 }
@@ -4080,6 +4351,7 @@ impl EditorService {
                 Ok(Some(RenderedWork {
                     image,
                     _lease: Some(out_lease),
+                    fast: None,
                 }))
             }
             lumicraft_core::SourceKind::Raw => {
@@ -4115,7 +4387,27 @@ impl EditorService {
                     else {
                         return Ok(None);
                     };
-                    if direct_region {
+                    let visible = (nb_halo > 0).then_some((
+                        region.x - expanded.0,
+                        region.y - expanded.1,
+                        rw,
+                        rh,
+                    ));
+                    if direct_region && fast_display {
+                        if let Some(fast) = self.preview_gpu.preview_on_raw(
+                            &filter_key,
+                            bytes.bytes(),
+                            uti,
+                            &request,
+                            chain,
+                            (expanded.0 as f32, expanded.1 as f32),
+                            visible,
+                        ) {
+                            if let Some(work) = fast_rendered_work(fast, Some(out_lease)) {
+                                return Ok(Some(work));
+                            }
+                        }
+                    } else if direct_region {
                         if let Some(image) = self.preview_gpu.chain_on_raw(
                             &filter_key,
                             bytes.bytes(),
@@ -4139,7 +4431,24 @@ impl EditorService {
                                 return Ok(Some(RenderedWork {
                                     image,
                                     _lease: Some(out_lease),
+                                    fast: None,
                                 }));
+                            }
+                        }
+                    } else if fast_display {
+                        if let Some(fast) = self.preview_gpu.preview_on_raw_scaled(
+                            &filter_key,
+                            bytes.bytes(),
+                            uti,
+                            &request,
+                            chain,
+                            (expanded.0 as f32, expanded.1 as f32),
+                            (region.x - expanded.0, region.y - expanded.1, rw, rh),
+                            out_w,
+                            out_h,
+                        ) {
+                            if let Some(work) = fast_rendered_work(fast, Some(out_lease)) {
+                                return Ok(Some(work));
                             }
                         }
                     } else if let Some(image) = self.preview_gpu.chain_on_raw_scaled(
@@ -4156,6 +4465,7 @@ impl EditorService {
                         return Ok(Some(RenderedWork {
                             image,
                             _lease: Some(out_lease),
+                            fast: None,
                         }));
                     }
                 }
@@ -4197,6 +4507,7 @@ impl EditorService {
                 Ok(Some(RenderedWork {
                     image,
                     _lease: Some(out_lease),
+                    fast: None,
                 }))
             }
         }
@@ -4274,6 +4585,7 @@ impl EditorService {
         Ok(Some(RenderedWork {
             image,
             _lease: Some(lease),
+            fast: None,
         }))
     }
 

@@ -218,6 +218,7 @@ impl EditorService {
             lens.as_ref(),
             &ranges,
             false,
+            false,
         )?;
         Ok((rendered, snapshot.hdr.is_some(), permit))
     }
@@ -940,26 +941,32 @@ impl EditorService {
                 task.lens.as_ref(),
                 &task.ranges,
                 task.identity.gesture.is_some(),
+                task.display_target == crate::frame::DisplayTarget::Srgb
+                    && task.snapshot.hdr.is_none(),
             )
         });
         let mut delivered = delivered?;
+        let fast = delivered.fast.take();
+        let frame_w = fast
+            .as_ref()
+            .map_or(delivered.image.width(), |fast| fast.width);
+        let frame_h = fast
+            .as_ref()
+            .map_or(delivered.image.height(), |fast| fast.height);
         let lens_receipt = trace.map(|trace| {
             trace.finish(
                 self.trace(),
                 task.lens
                     .as_ref()
                     .is_some_and(|lens| lens.ops.is_effective()),
-                (delivered.image.width(), delivered.image.height()),
+                (frame_w, frame_h),
                 core,
             )
         });
-        // V3-08：在送显变换与释放浮点工作图之前累计直方图（有界采样，辅助数据）。
-        // 统计失败不影响主帧交付；透明视口返回无有效样本由前端按 has_samples 判定。
-        let histogram = Some(lumicraft_core::accumulate_histogram(&delivered.image));
         // 先在**分配之前**按实际交付尺寸申请帧租约，再转 sRGB8；
         // 租约放进帧里，随最后一个持有者释放。
-        let expected = u64::from(delivered.image.width())
-            .checked_mul(u64::from(delivered.image.height()))
+        let expected = u64::from(frame_w)
+            .checked_mul(u64::from(frame_h))
             .and_then(|pixels| pixels.checked_mul(4))
             .ok_or(ServiceError::Fault("frame_size_overflow"))?;
         let lease = self
@@ -970,25 +977,47 @@ impl EditorService {
         // encode_rgba8 路径，只是 RGB 目标不同。sRGB 仍是默认/回退目标。
         let encode_ctx = TraceContext::source(task.identity.source_id.clone()).with_seq(task.seq);
         let encode_span = self.trace().timed("to_display", encode_ctx);
-        let edr_pixels = if task.snapshot.hdr.is_some() {
-            headroom.and_then(|headroom| self.edr_pixels(&delivered.image, headroom))
+        // V4-5.5/2.3：交互候选走 GPU 快路时，sRGB RGBA8 与直方图已由设备侧交付，
+        // 不再回读整幅 f32 或重做 CPU 显示编码/采样统计。
+        let (pixels, histogram, edr_pixels) = if let Some(fast) = fast {
+            (
+                lumicraft_io::Srgb8 {
+                    width: fast.width,
+                    height: fast.height,
+                    rgba: fast.rgba,
+                    opaque: fast.opaque,
+                },
+                Some(fast.histogram),
+                None,
+            )
         } else {
-            None
-        };
-        if task.snapshot.hdr.is_some() {
-            let color = match task.display_target {
-                crate::frame::DisplayTarget::DisplayP3 => lumicraft_io::OutputColor::DisplayP3,
-                crate::frame::DisplayTarget::Srgb => lumicraft_io::OutputColor::Srgb,
+            // V3-08：在送显变换与释放浮点工作图之前累计直方图（有界采样，辅助数据）。
+            // 统计失败不影响主帧交付；透明视口返回无有效样本由前端按 has_samples 判定。
+            let histogram = Some(lumicraft_core::accumulate_histogram(&delivered.image));
+            let edr_pixels = if task.snapshot.hdr.is_some() {
+                headroom.and_then(|headroom| self.edr_pixels(&delivered.image, headroom))
+            } else {
+                None
             };
-            lumicraft_io::map_hdr_output(&mut delivered.image, lumicraft_io::HdrOutput::Sdr(color));
-        }
-        let pixels = match task.display_target {
-            crate::frame::DisplayTarget::DisplayP3 => {
-                to_display_p3_8(&delivered.image, lumicraft_io::AlphaHandling::Keep)
+            if task.snapshot.hdr.is_some() {
+                let color = match task.display_target {
+                    crate::frame::DisplayTarget::DisplayP3 => lumicraft_io::OutputColor::DisplayP3,
+                    crate::frame::DisplayTarget::Srgb => lumicraft_io::OutputColor::Srgb,
+                };
+                lumicraft_io::map_hdr_output(
+                    &mut delivered.image,
+                    lumicraft_io::HdrOutput::Sdr(color),
+                );
             }
-            crate::frame::DisplayTarget::Srgb => {
-                to_srgb8(&delivered.image, lumicraft_io::AlphaHandling::Keep)
-            }
+            let pixels = match task.display_target {
+                crate::frame::DisplayTarget::DisplayP3 => {
+                    to_display_p3_8(&delivered.image, lumicraft_io::AlphaHandling::Keep)
+                }
+                crate::frame::DisplayTarget::Srgb => {
+                    to_srgb8(&delivered.image, lumicraft_io::AlphaHandling::Keep)
+                }
+            };
+            (pixels, histogram, edr_pixels)
         };
         drop(encode_span);
         drop(delivered);

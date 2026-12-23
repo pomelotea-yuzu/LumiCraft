@@ -1183,3 +1183,120 @@ fn lut_chain_gpu_matches_core_cube() {
         eprintln!("lut {interpretation}: max_abs={max_abs:.6}");
     }
 }
+
+#[test]
+fn fast_preview_matches_working_image_display_and_histogram() {
+    if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let width = 192;
+    let height = 144;
+    let src = sample_image(width, height);
+    let mut fx = fixture(false);
+    fx.chain.neighborhood = Some(NeighborhoodOps {
+        dehaze: 0.3,
+        clarity: 0.4,
+        texture: 0.2,
+        denoise: 0.5,
+        sharpen: 0.35,
+    });
+    let gpu = PreviewGpu::new();
+    let image = gpu
+        .chain_on_image(None, &src, &fx.chain)
+        .expect("working image chain");
+    let fast = gpu
+        .preview_on_image(None, &src, &fx.chain)
+        .expect("fast preview chain");
+    assert_eq!((fast.width, fast.height), (width, height));
+    let cpu8 = lumicraft_io::to_srgb8(&image, lumicraft_io::AlphaHandling::Keep);
+    let mut max = 0u32;
+    let mut mismatches = 0u64;
+    for (a, b) in fast.rgba.iter().zip(cpu8.rgba.iter()) {
+        let d = u32::from(*a).abs_diff(u32::from(*b));
+        if d > 0 {
+            mismatches += 1;
+            max = max.max(d);
+        }
+    }
+    eprintln!(
+        "fast display: mismatches={mismatches}/{} max={max} opaque={} cpu_opaque={}",
+        fast.rgba.len(),
+        fast.opaque,
+        cpu8.opaque
+    );
+    assert!(
+        max <= 1,
+        "GPU 显示编码与 CPU to_srgb8 仅允许舍入级差异（max={max}）"
+    );
+    assert!(mismatches * 100 <= fast.rgba.len() as u64);
+    assert_eq!(fast.opaque, cpu8.opaque);
+    let cpu_hist = lumicraft_core::accumulate_histogram(&image);
+    assert_eq!(fast.histogram.sampled, cpu_hist.sampled);
+    assert!((fast.histogram.sample_weight - cpu_hist.sample_weight).abs() < 1e-9);
+    assert!((fast.histogram.clipped_white - cpu_hist.clipped_white).abs() < 1e-9);
+    assert!((fast.histogram.clipped_black - cpu_hist.clipped_black).abs() < 1e-9);
+    for (fg, cg) in [
+        (&fast.histogram.luma, &cpu_hist.luma),
+        (&fast.histogram.red, &cpu_hist.red),
+        (&fast.histogram.green, &cpu_hist.green),
+        (&fast.histogram.blue, &cpu_hist.blue),
+    ] {
+        assert!((fg.below - cg.below).abs() < 1e-9);
+        assert!((fg.above - cg.above).abs() < 1e-9);
+        for (a, b) in fg.bins.iter().zip(cg.bins.iter()) {
+            assert!((a - b).abs() < 1e-9, "bin differs {a} vs {b}");
+        }
+    }
+}
+
+#[test]
+fn preview_gpu_cache_respects_work_budget_and_releases() {
+    if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let width = 192;
+    let height = 144;
+    let src = sample_image(width, height);
+    let fx = fixture(false);
+    let texture_bytes = u64::from(width) * u64::from(height) * 16;
+
+    // 预算不足：不强行超租，也不阻塞 GPU 候选（租约为尽力而为，缓存仍可用）。
+    let tight = Arc::new(lumicraft_service::budget::ResourceBudget::new(
+        lumicraft_service::budget::BudgetConfig {
+            max_work_bytes: texture_bytes / 2,
+            ..lumicraft_service::budget::BudgetConfig::default()
+        },
+    ));
+    let gpu = PreviewGpu::with_budget(Arc::clone(&tight));
+    assert!(
+        gpu.preview_on_image(Some("budget-key"), &src, &fx.chain)
+            .is_some(),
+        "预算不足时 GPU 候选仍可运行"
+    );
+    assert_eq!(tight.snapshot().work, 0, "预算不足时不留下超租记录");
+    drop(gpu);
+
+    // 预算足够：首帧持租，重复命中缓存不重复计费，释放 GPU 会话后归还。
+    let budget = Arc::new(lumicraft_service::budget::ResourceBudget::new(
+        lumicraft_service::budget::BudgetConfig {
+            max_work_bytes: texture_bytes * 4,
+            ..lumicraft_service::budget::BudgetConfig::default()
+        },
+    ));
+    let gpu = PreviewGpu::with_budget(Arc::clone(&budget));
+    let first = gpu
+        .preview_on_image(Some("budget-key"), &src, &fx.chain)
+        .expect("预算足够时应成功");
+    assert_eq!((first.width, first.height), (width, height));
+    assert!(budget.snapshot().work >= texture_bytes);
+    let held = budget.snapshot().work;
+    let second = gpu
+        .preview_on_image(Some("budget-key"), &src, &fx.chain)
+        .expect("缓存命中应成功");
+    assert_eq!((second.width, second.height), (width, height));
+    assert_eq!(budget.snapshot().work, held, "缓存命中不重复申请租约");
+    drop(gpu);
+    assert_eq!(budget.snapshot().work, 0, "会话释放后归还 GPU 纹理租约");
+}

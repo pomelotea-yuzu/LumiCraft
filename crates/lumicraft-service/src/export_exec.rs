@@ -1007,6 +1007,7 @@ impl EditorService {
                             source_stages.as_ref(),
                         )?,
                         _lease: None,
+                        fast: None,
                     }
                 };
                 if output.is_some() {

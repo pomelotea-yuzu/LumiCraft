@@ -166,6 +166,15 @@ typedef struct {
 } LcrScaleParams;
 
 typedef struct {
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t slots;
+} LcrSampleParams;
+
+typedef struct {
     uint32_t width;
     uint32_t height;
     uint32_t mode; // 0 去雾，1 清晰度，2 纹理
@@ -1011,6 +1020,96 @@ int lc_preview_area_scale(void *session_handle, void *src_tex_handle, const LcrS
         box.height = params->dst_h;
         box.isFloat = YES;
         *out_tex_handle = (__bridge_retained void *)box;
+        return LC_PM_OK;
+    }
+}
+
+static const char *kSampleKernelSource =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct LcrSampleParams { uint x; uint y; uint width; uint height; uint stride; uint slots; };\n"
+    "kernel void lc_preview_sample(texture2d<float, access::read> src [[texture(0)]],\n"
+    "                              device float4 *out [[buffer(0)]],\n"
+    "                              constant LcrSampleParams &p [[buffer(1)]],\n"
+    "                              uint2 gid [[thread_position_in_grid]]) {\n"
+    "    if (gid.x >= p.width || gid.y >= p.height) return;\n"
+    "    uint idx = gid.y * p.width + gid.x;\n"
+    "    if (idx % p.stride != 0u) return;\n"
+    "    uint slot = idx / p.stride;\n"
+    "    if (slot >= p.slots) return;\n"
+    "    out[slot] = src.read(uint2(p.x + gid.x, p.y + gid.y));\n"
+    "}\n";
+
+static id<MTLComputePipelineState> LCGetSamplePipeline(LCPreviewSession *session) {
+    static void *assocKey = &assocKey;
+    id<MTLComputePipelineState> pipe = objc_getAssociatedObject(session, assocKey);
+    if (pipe != nil) return pipe;
+    NSError *err = nil;
+    NSString *src = [NSString stringWithUTF8String:kSampleKernelSource];
+    id<MTLLibrary> lib = [session.device newLibraryWithSource:src options:nil error:&err];
+    if (lib == nil) {
+        if (err != nil) fprintf(stderr, "lc_sample lib: %s\\n", [[err localizedDescription] UTF8String]);
+        return nil;
+    }
+    id<MTLFunction> fn = [lib newFunctionWithName:@"lc_preview_sample"];
+    if (fn == nil) return nil;
+    pipe = [session.device newComputePipelineStateWithFunction:fn error:&err];
+    if (pipe == nil) {
+        if (err != nil) fprintf(stderr, "lc_sample pipe: %s\\n", [[err localizedDescription] UTF8String]);
+        return nil;
+    }
+    objc_setAssociatedObject(session, assocKey, pipe, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return pipe;
+}
+
+/// 按与 core `accumulate_with_limit` 相同的步长抽出有界像素样本（每 4 个 f32 一个样本）。
+int lc_preview_sample_pixels(void *session_handle, void *tex_handle, uint32_t rx, uint32_t ry,
+                             uint32_t rw, uint32_t rh, uint32_t limit,
+                             float *out, uint32_t out_len, uint32_t *out_slots) {
+    if (session_handle == NULL || tex_handle == NULL || out == NULL || out_slots == NULL || limit == 0) {
+        return LC_PM_BAD_ARG;
+    }
+    @autoreleasepool {
+        LCPreviewSession *session = (__bridge LCPreviewSession *)session_handle;
+        LCPreviewTextureBox *box = (__bridge LCPreviewTextureBox *)tex_handle;
+        id<MTLTexture> tex = box.texture;
+        if (tex == nil) return LC_PM_BAD_ARG;
+        if (rw == 0 || rh == 0 || (uint64_t)rx + rw > box.width || (uint64_t)ry + rh > box.height) {
+            return LC_PM_BAD_ARG;
+        }
+        uint32_t w = rw;
+        uint32_t h = rh;
+        uint64_t pixels = (uint64_t)w * (uint64_t)h;
+        uint64_t stride = pixels / (uint64_t)limit + 1u;
+        if (stride < 1u) stride = 1u;
+        uint64_t slots64 = (pixels + stride - 1u) / stride;
+        if (slots64 == 0 || slots64 > 0xffffffffu) return LC_PM_BAD_ARG;
+        uint32_t slots = (uint32_t)slots64;
+        *out_slots = slots;
+        if ((uint64_t)out_len < (uint64_t)slots * 4u) return LC_PM_BAD_ARG;
+        id<MTLComputePipelineState> pipe = LCGetSamplePipeline(session);
+        if (pipe == nil) return LC_PM_PIPELINE_FAIL;
+        size_t bytes = (size_t)slots * sizeof(float) * 4u;
+        id<MTLBuffer> buf = [session.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (buf == nil) return LC_PM_TEXTURE_FAIL;
+        id<MTLCommandBuffer> cb = [session.queue commandBuffer];
+        if (cb == nil) return LC_PM_RENDER_FAIL;
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) return LC_PM_RENDER_FAIL;
+        LcrSampleParams params = {rx, ry, w, h, (uint32_t)stride, slots};
+        [enc setComputePipelineState:pipe];
+        [enc setTexture:tex atIndex:0];
+        [enc setBuffer:buf offset:0 atIndex:0];
+        [enc setBytes:&params length:sizeof(params) atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            if (cb.error != nil) fprintf(stderr, "lc_sample cb: %s\\n", [[cb.error localizedDescription] UTF8String]);
+            return LC_PM_RENDER_FAIL;
+        }
+        memcpy(out, buf.contents, bytes);
         return LC_PM_OK;
     }
 }

@@ -174,6 +174,58 @@ pub fn accumulate_with_limit(image: &WorkingImage, limit: u64) -> HistogramStats
     stats
 }
 
+/// 从按固定步长压缩的像素样本累计直方图；与 `accumulate_with_limit` 同口径、同累加顺序。
+///
+/// `samples` 每 4 个 f32（r,g,b,a）依次对应原图线性索引 `k*stride` 处的像素；样本不足时
+/// 跳过对应项，行为与逐像素采样一致。供 GPU 侧按需采样后回传小结果使用。
+#[must_use]
+pub fn accumulate_compacted(
+    width: u32,
+    height: u32,
+    limit: u64,
+    samples: &[f32],
+) -> HistogramStats {
+    let mut stats = HistogramStats::default();
+    if width == 0 || height == 0 {
+        return stats;
+    }
+    let stride = stride_for(width, height, limit);
+    let mut index = 0u64;
+    let mut slot = 0usize;
+    for _y in 0..height {
+        for _x in 0..width {
+            if !index.is_multiple_of(stride) {
+                index += 1;
+                continue;
+            }
+            index += 1;
+            let base = slot * 4;
+            slot += 1;
+            let Some(px) = samples.get(base..base + 4) else {
+                continue;
+            };
+            let alpha = px[3];
+            if alpha <= 0.0 || alpha.is_nan() || !alpha.is_finite() {
+                continue;
+            }
+            let weight = f64::from(alpha);
+            stats.sample_weight += weight;
+            stats.sampled += 1;
+            let linear_y = 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2];
+            stats.luma.add(srgb_encode(linear_y), weight);
+            stats.red.add(srgb_encode(px[0]), weight);
+            stats.green.add(srgb_encode(px[1]), weight);
+            stats.blue.add(srgb_encode(px[2]), weight);
+            if linear_y >= 1.0 {
+                stats.clipped_white += weight;
+            } else if linear_y <= 0.0 {
+                stats.clipped_black += weight;
+            }
+        }
+    }
+    stats
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(

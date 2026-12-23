@@ -14,12 +14,13 @@
     reason = "Metal/Core Image FFI 接缝与有界尺寸换算集中在本模块"
 )]
 
+use crate::budget::{BudgetKind, BudgetLease, ResourceBudget};
 use lumicraft_core::{ColorChain, ColorChainLocalShape, WorkingImage};
 use lumicraft_io::{RawSettings, neutral_targets};
 
 use std::ffi::CString;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 static COLOR_CHAIN_RUNS: AtomicU64 = AtomicU64::new(0);
 static NEIGHBORHOOD_RUNS: AtomicU64 = AtomicU64::new(0);
@@ -137,6 +138,22 @@ unsafe extern "C" {
         src_tex: *mut core::ffi::c_void,
         params: *const ScaleParams,
         out_tex: *mut *mut core::ffi::c_void,
+    ) -> i32;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "纹理子区与有界采样参数一次传入桥接"
+    )]
+    fn lc_preview_sample_pixels(
+        session: *mut core::ffi::c_void,
+        tex: *mut core::ffi::c_void,
+        rx: u32,
+        ry: u32,
+        rw: u32,
+        rh: u32,
+        limit: u32,
+        out: *mut f32,
+        out_len: u32,
+        out_slots: *mut u32,
     ) -> i32;
 }
 
@@ -582,10 +599,32 @@ fn build_chain_buffers(
     })
 }
 
+/// GPU 已完成 sRGB 显示编码与有界直方图采样的小结果（不回读整幅线性 f32）。
+#[derive(Debug, Clone)]
+pub struct FastPreview {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA8 sRGB（Keep alpha，与 `lumicraft_io::to_srgb8` 同口径）。
+    pub rgba: Vec<u8>,
+    pub opaque: bool,
+    pub histogram: lumicraft_core::HistogramStats,
+}
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "两条输出路径互斥，返回前立即拆包；不为对齐尺寸额外装箱"
+)]
+enum PreviewOutput {
+    Image(WorkingImage),
+    Fast(FastPreview),
+}
+
 /// 跨帧复用的预览 GPU 会话（设备/队列/CIContext 共享）。内部串行。
 pub struct PreviewGpu {
     #[cfg(target_os = "macos")]
     inner: Mutex<Option<Session>>,
+    /// 服务资源预算；缓存底图与临时上载纹理按 `Work` 分项持租，不足时回退 CPU 路径。
+    budget: Option<Arc<ResourceBudget>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -593,8 +632,9 @@ struct Session {
     handle: *mut core::ffi::c_void,
     /// RAW 滤镜缓存（按内容身份键定；保留至多两个）。
     raw_filters: Vec<(String, RawFilter)>,
-    /// 上传底图纹理缓存（按底图键定；总字节超限或超过三条时先淘汰最旧）。
-    textures: Vec<(String, GpuTexture)>,
+    /// 上传底图纹理缓存（按底图键定；总字节超限或超过三条时先淘汰最旧），每条携带 GPU 内存租约。
+    textures: Vec<(String, GpuTexture, Option<BudgetLease>)>,
+    budget: Option<Arc<ResourceBudget>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -720,6 +760,17 @@ impl PreviewGpu {
         Self {
             #[cfg(target_os = "macos")]
             inner: Mutex::new(None),
+            budget: None,
+        }
+    }
+
+    /// 绑定服务资源预算（常驻纹理与临时上载持有 `Work` 租约，服务释放时归还）。
+    #[must_use]
+    pub fn with_budget(budget: Arc<ResourceBudget>) -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            inner: Mutex::new(None),
+            budget: Some(budget),
         }
     }
 
@@ -736,6 +787,7 @@ impl PreviewGpu {
                 handle,
                 raw_filters: Vec::new(),
                 textures: Vec::new(),
+                budget: self.budget.clone(),
             });
         }
         let session = guard.as_mut()?;
@@ -821,59 +873,37 @@ impl PreviewGpu {
         }
         #[cfg(target_os = "macos")]
         {
-            let buffers =
-                build_chain_buffers(chain, src.width(), src.height(), 0, 0, false, 0.0, 0.0)?;
             self.with_session(|session| {
-                let session_handle = session.handle;
-                let mut temp: Option<GpuTexture> = None;
-                let src_handle = if let Some(key) = cache_key {
-                    let existing = session
-                        .textures
-                        .iter()
-                        .position(|(k, t)| {
-                            k == key && t.width() == src.width() && t.height() == src.height()
-                        })
-                        .map(|pos| session.textures[pos].1.handle);
-                    if let Some(handle) = existing {
-                        handle
-                    } else {
-                        let tex = upload_texture(session_handle, src)?;
-                        let bytes = u64::from(tex.width()) * u64::from(tex.height()) * 16;
-                        let mut total: u64 = session
-                            .textures
-                            .iter()
-                            .map(|(_, t)| u64::from(t.width()) * u64::from(t.height()) * 16)
-                            .sum();
-                        while (!session.textures.is_empty())
-                            && (total.saturating_add(bytes) > MAX_TEXTURE_CACHE_BYTES
-                                || session.textures.len() >= 3)
-                        {
-                            if let Some((_, old)) = session.textures.first() {
-                                total = total.saturating_sub(
-                                    u64::from(old.width()) * u64::from(old.height()) * 16,
-                                );
-                            }
-                            session.textures.remove(0);
-                        }
-                        session.textures.push((key.to_string(), tex));
-                        session.textures.last()?.1.handle
-                    }
-                } else {
-                    let tex = upload_texture(session_handle, src)?;
-                    let handle = tex.handle;
-                    temp = Some(tex);
-                    handle
-                };
-                let out = run_chain_staged(
-                    session_handle,
-                    src_handle,
-                    &buffers,
-                    chain,
-                    src.width(),
-                    src.height(),
-                );
-                drop(temp);
-                out
+                let tex = final_texture_image(session, cache_key, src, chain)?;
+                match finish_output(session.handle, tex, false, None)? {
+                    PreviewOutput::Image(image) => Some(image),
+                    PreviewOutput::Fast(_) => None,
+                }
+            })?
+        }
+    }
+
+    /// 同 [`Self::chain_on_image`]，但只在 GPU 上完成 sRGB RGBA8 编码与有界直方图采样。
+    #[must_use]
+    pub fn preview_on_image(
+        &self,
+        cache_key: Option<&str>,
+        src: &WorkingImage,
+        chain: &ColorChain,
+    ) -> Option<FastPreview> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (cache_key, src, chain);
+            None
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.with_session(|session| {
+                let tex = final_texture_image(session, cache_key, src, chain)?;
+                match finish_output(session.handle, tex, true, None)? {
+                    PreviewOutput::Fast(fast) => Some(fast),
+                    PreviewOutput::Image(_) => None,
+                }
             })?
         }
     }
@@ -896,49 +926,39 @@ impl PreviewGpu {
         }
         #[cfg(target_os = "macos")]
         {
-            let (rx, ry, rw, rh) = region;
-            if rw == 0
-                || rh == 0
-                || u64::from(rx) + u64::from(rw) > u64::from(base.width())
-                || u64::from(ry) + u64::from(rh) > u64::from(base.height())
-            {
-                return None;
-            }
-            let buffers = build_chain_buffers(chain, rw, rh, rx, ry, false, rx as f32, ry as f32)?;
             self.with_session(|session| {
-                let session_handle = session.handle;
-                let existing = session
-                    .textures
-                    .iter()
-                    .position(|(k, t)| {
-                        k == base_key && t.width() == base.width() && t.height() == base.height()
-                    })
-                    .map(|pos| session.textures[pos].1.handle);
-                let src_handle = if let Some(handle) = existing {
-                    handle
-                } else {
-                    let tex = upload_texture(session_handle, base)?;
-                    let bytes = u64::from(tex.width()) * u64::from(tex.height()) * 16;
-                    let mut total: u64 = session
-                        .textures
-                        .iter()
-                        .map(|(_, t)| u64::from(t.width()) * u64::from(t.height()) * 16)
-                        .sum();
-                    while (!session.textures.is_empty())
-                        && (total.saturating_add(bytes) > MAX_TEXTURE_CACHE_BYTES
-                            || session.textures.len() >= 3)
-                    {
-                        if let Some((_, old)) = session.textures.first() {
-                            total = total.saturating_sub(
-                                u64::from(old.width()) * u64::from(old.height()) * 16,
-                            );
-                        }
-                        session.textures.remove(0);
-                    }
-                    session.textures.push((base_key.to_string(), tex));
-                    session.textures.last()?.1.handle
-                };
-                run_chain_staged(session_handle, src_handle, &buffers, chain, rw, rh)
+                let tex = final_texture_region(session, base_key, base, region, chain)?;
+                match finish_output(session.handle, tex, false, None)? {
+                    PreviewOutput::Image(image) => Some(image),
+                    PreviewOutput::Fast(_) => None,
+                }
+            })?
+        }
+    }
+
+    /// 同 [`Self::chain_on_region`]，但返回 GPU 完成的 sRGB RGBA8 与直方图小结果。
+    #[must_use]
+    pub fn preview_on_region(
+        &self,
+        base_key: &str,
+        base: &WorkingImage,
+        region: (u32, u32, u32, u32),
+        chain: &ColorChain,
+        visible: Option<(u32, u32, u32, u32)>,
+    ) -> Option<FastPreview> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (base_key, base, region, chain, visible);
+            None
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.with_session(|session| {
+                let tex = final_texture_region(session, base_key, base, region, chain)?;
+                match finish_output(session.handle, tex, true, visible)? {
+                    PreviewOutput::Fast(fast) => Some(fast),
+                    PreviewOutput::Image(_) => None,
+                }
             })?
         }
     }
@@ -964,37 +984,68 @@ impl PreviewGpu {
         #[cfg(target_os = "macos")]
         {
             self.with_session(|session| {
-                let session_handle = session.handle;
-                let filter_pos = session
-                    .raw_filters
-                    .iter()
-                    .position(|(k, _)| k == filter_key);
-                let (filter_handle, native_temperature, native_tint) = if let Some(pos) = filter_pos
-                {
-                    let filter = &session.raw_filters[pos].1;
-                    (filter.handle, filter.native_temperature, filter.native_tint)
-                } else {
-                    let filter = RawFilter::create(bytes, uti)?;
-                    let info = (filter.handle, filter.native_temperature, filter.native_tint);
-                    if session.raw_filters.len() >= 2 {
-                        session.raw_filters.remove(0);
-                    }
-                    session.raw_filters.push((filter_key.to_string(), filter));
-                    info
-                };
-                let developed = develop_texture_with(
-                    session_handle,
-                    filter_handle,
-                    native_temperature,
-                    native_tint,
+                let tex = final_texture_raw(
+                    session,
+                    filter_key,
+                    bytes,
+                    uti,
                     request,
+                    chain,
+                    coord_offset,
                 )?;
-                let (w, h) = (developed.width(), developed.height());
-                let buffers =
-                    build_chain_buffers(chain, w, h, 0, 0, true, coord_offset.0, coord_offset.1)?;
-                let out = run_chain_staged(session_handle, developed.handle, &buffers, chain, w, h);
-                drop(developed);
-                out
+                match finish_output(session.handle, tex, false, None)? {
+                    PreviewOutput::Image(image) => Some(image),
+                    PreviewOutput::Fast(_) => None,
+                }
+            })?
+        }
+    }
+
+    /// 同 [`Self::chain_on_raw`]，但返回 GPU 完成的 sRGB RGBA8 与直方图小结果。
+    #[must_use]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "RAW 显影请求/链/偏移/可见子区一次传入"
+    )]
+    pub fn preview_on_raw(
+        &self,
+        filter_key: &str,
+        bytes: &[u8],
+        uti: &str,
+        request: &RawDevelopRequest,
+        chain: &ColorChain,
+        coord_offset: (f32, f32),
+        visible: Option<(u32, u32, u32, u32)>,
+    ) -> Option<FastPreview> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (
+                filter_key,
+                bytes,
+                uti,
+                request,
+                chain,
+                coord_offset,
+                visible,
+            );
+            None
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.with_session(|session| {
+                let tex = final_texture_raw(
+                    session,
+                    filter_key,
+                    bytes,
+                    uti,
+                    request,
+                    chain,
+                    coord_offset,
+                )?;
+                match finish_output(session.handle, tex, true, visible)? {
+                    PreviewOutput::Fast(fast) => Some(fast),
+                    PreviewOutput::Image(_) => None,
+                }
             })?
         }
     }
@@ -1023,64 +1074,49 @@ impl PreviewGpu {
         }
         #[cfg(target_os = "macos")]
         {
-            let (ex, ey, ew, eh) = expanded;
-            if ew == 0
-                || eh == 0
-                || out_w == 0
-                || out_h == 0
-                || u64::from(ex) + u64::from(ew) > u64::from(base.width())
-                || u64::from(ey) + u64::from(eh) > u64::from(base.height())
-            {
-                return None;
-            }
-            let buffers = build_chain_buffers(chain, ew, eh, ex, ey, false, ex as f32, ey as f32)?;
             self.with_session(|session| {
-                let session_handle = session.handle;
-                let existing = session
-                    .textures
-                    .iter()
-                    .position(|(k, t)| {
-                        k == base_key && t.width() == base.width() && t.height() == base.height()
-                    })
-                    .map(|pos| session.textures[pos].1.handle);
-                let src_handle = if let Some(handle) = existing {
-                    handle
-                } else {
-                    let tex = upload_texture(session_handle, base)?;
-                    let bytes = u64::from(tex.width()) * u64::from(tex.height()) * 16;
-                    let mut total: u64 = session
-                        .textures
-                        .iter()
-                        .map(|(_, t)| u64::from(t.width()) * u64::from(t.height()) * 16)
-                        .sum();
-                    while (!session.textures.is_empty())
-                        && (total.saturating_add(bytes) > MAX_TEXTURE_CACHE_BYTES
-                            || session.textures.len() >= 3)
-                    {
-                        if let Some((_, old)) = session.textures.first() {
-                            total = total.saturating_sub(
-                                u64::from(old.width()) * u64::from(old.height()) * 16,
-                            );
-                        }
-                        session.textures.remove(0);
-                    }
-                    session.textures.push((base_key.to_string(), tex));
-                    session.textures.last()?.1.handle
-                };
-                let staged =
-                    run_chain_staged_texture(session_handle, src_handle, &buffers, chain, ew, eh)?;
-                let scaled = area_scale_texture(
-                    session_handle,
-                    &staged,
-                    window.0,
-                    window.1,
-                    window.2,
-                    window.3,
-                    out_w,
-                    out_h,
-                );
-                drop(staged);
-                read_texture_to_image(scaled?)
+                let tex = final_texture_region_scaled(
+                    session, base_key, base, expanded, window, out_w, out_h, chain,
+                )?;
+                match finish_output(session.handle, tex, false, None)? {
+                    PreviewOutput::Image(image) => Some(image),
+                    PreviewOutput::Fast(_) => None,
+                }
+            })?
+        }
+    }
+
+    /// 同 [`Self::chain_on_region_scaled`]，但返回 GPU 完成的 sRGB RGBA8 与直方图小结果。
+    #[must_use]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "源/窗口/输出/链上下文一次传入，避免中间结构漂移"
+    )]
+    pub fn preview_on_region_scaled(
+        &self,
+        base_key: &str,
+        base: &WorkingImage,
+        expanded: (u32, u32, u32, u32),
+        window: (u32, u32, u32, u32),
+        out_w: u32,
+        out_h: u32,
+        chain: &ColorChain,
+    ) -> Option<FastPreview> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (base_key, base, expanded, window, out_w, out_h, chain);
+            None
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.with_session(|session| {
+                let tex = final_texture_region_scaled(
+                    session, base_key, base, expanded, window, out_w, out_h, chain,
+                )?;
+                match finish_output(session.handle, tex, true, None)? {
+                    PreviewOutput::Fast(fast) => Some(fast),
+                    PreviewOutput::Image(_) => None,
+                }
             })?
         }
     }
@@ -1121,59 +1157,401 @@ impl PreviewGpu {
         #[cfg(target_os = "macos")]
         {
             self.with_session(|session| {
-                let session_handle = session.handle;
-                let filter_pos = session
-                    .raw_filters
-                    .iter()
-                    .position(|(k, _)| k == filter_key);
-                let (filter_handle, native_temperature, native_tint) = if let Some(pos) = filter_pos
-                {
-                    let filter = &session.raw_filters[pos].1;
-                    (filter.handle, filter.native_temperature, filter.native_tint)
-                } else {
-                    let filter = RawFilter::create(bytes, uti)?;
-                    let info = (filter.handle, filter.native_temperature, filter.native_tint);
-                    if session.raw_filters.len() >= 2 {
-                        session.raw_filters.remove(0);
-                    }
-                    session.raw_filters.push((filter_key.to_string(), filter));
-                    info
-                };
-                let developed = develop_texture_with(
-                    session_handle,
-                    filter_handle,
-                    native_temperature,
-                    native_tint,
+                let tex = final_texture_raw_scaled(
+                    session,
+                    filter_key,
+                    bytes,
+                    uti,
                     request,
-                )?;
-                let (w, h) = (developed.width(), developed.height());
-                let buffers =
-                    build_chain_buffers(chain, w, h, 0, 0, true, coord_offset.0, coord_offset.1)?;
-                let staged = run_chain_staged_texture(
-                    session_handle,
-                    developed.handle,
-                    &buffers,
                     chain,
-                    w,
-                    h,
-                );
-                drop(developed);
-                let staged = staged?;
-                let scaled = area_scale_texture(
-                    session_handle,
-                    &staged,
-                    window.0,
-                    window.1,
-                    window.2,
-                    window.3,
+                    coord_offset,
+                    window,
                     out_w,
                     out_h,
-                );
-                drop(staged);
-                read_texture_to_image(scaled?)
+                )?;
+                match finish_output(session.handle, tex, false, None)? {
+                    PreviewOutput::Image(image) => Some(image),
+                    PreviewOutput::Fast(_) => None,
+                }
             })?
         }
     }
+
+    /// 同 [`Self::chain_on_raw_scaled`]，但返回 GPU 完成的 sRGB RGBA8 与直方图小结果。
+    #[must_use]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "RAW 显影请求/窗口/输出/链上下文一次传入"
+    )]
+    pub fn preview_on_raw_scaled(
+        &self,
+        filter_key: &str,
+        bytes: &[u8],
+        uti: &str,
+        request: &RawDevelopRequest,
+        chain: &ColorChain,
+        coord_offset: (f32, f32),
+        window: (u32, u32, u32, u32),
+        out_w: u32,
+        out_h: u32,
+    ) -> Option<FastPreview> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (
+                filter_key,
+                bytes,
+                uti,
+                request,
+                chain,
+                coord_offset,
+                window,
+                out_w,
+                out_h,
+            );
+            None
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.with_session(|session| {
+                let tex = final_texture_raw_scaled(
+                    session,
+                    filter_key,
+                    bytes,
+                    uti,
+                    request,
+                    chain,
+                    coord_offset,
+                    window,
+                    out_w,
+                    out_h,
+                )?;
+                match finish_output(session.handle, tex, true, None)? {
+                    PreviewOutput::Fast(fast) => Some(fast),
+                    PreviewOutput::Image(_) => None,
+                }
+            })?
+        }
+    }
+}
+
+/// 尽力为 GPU 缓存/临时纹理申请 `Work` 租约（预算不足时不强占，也不阻塞候选降级）。
+#[cfg(target_os = "macos")]
+fn reserve_gpu_bytes(session: &Session, bytes: u64) -> Option<BudgetLease> {
+    session
+        .budget
+        .as_ref()
+        .and_then(|budget| budget.try_acquire(BudgetKind::Work, bytes).ok())
+}
+
+#[cfg(target_os = "macos")]
+fn acquire_cached_texture(
+    session: &mut Session,
+    key: &str,
+    image: &WorkingImage,
+) -> Option<*mut core::ffi::c_void> {
+    if let Some(pos) = session.textures.iter().position(|(k, t, _)| {
+        k == key && t.width() == image.width() && t.height() == image.height()
+    }) {
+        return Some(session.textures[pos].1.handle);
+    }
+    let bytes = u64::from(image.width()) * u64::from(image.height()) * 16;
+    let lease = reserve_gpu_bytes(session, bytes);
+    let tex = upload_texture(session.handle, image)?;
+    let mut total: u64 = session
+        .textures
+        .iter()
+        .map(|(_, t, _)| u64::from(t.width()) * u64::from(t.height()) * 16)
+        .sum();
+    while (!session.textures.is_empty())
+        && (total.saturating_add(bytes) > MAX_TEXTURE_CACHE_BYTES || session.textures.len() >= 3)
+    {
+        if let Some((_, old, _)) = session.textures.first() {
+            total = total.saturating_sub(u64::from(old.width()) * u64::from(old.height()) * 16);
+        }
+        session.textures.remove(0);
+    }
+    session.textures.push((key.to_string(), tex, lease));
+    session.textures.last().map(|(_, t, _)| t.handle)
+}
+
+#[cfg(target_os = "macos")]
+fn acquire_raw_filter(
+    session: &mut Session,
+    key: &str,
+    bytes: &[u8],
+    uti: &str,
+) -> Option<(*mut core::ffi::c_void, f32, f32)> {
+    if let Some(pos) = session.raw_filters.iter().position(|(k, _)| k == key) {
+        let filter = &session.raw_filters[pos].1;
+        return Some((filter.handle, filter.native_temperature, filter.native_tint));
+    }
+    let filter = RawFilter::create(bytes, uti)?;
+    let info = (filter.handle, filter.native_temperature, filter.native_tint);
+    if session.raw_filters.len() >= 2 {
+        session.raw_filters.remove(0);
+    }
+    session.raw_filters.push((key.to_string(), filter));
+    Some(info)
+}
+
+#[cfg(target_os = "macos")]
+fn finalize_fast(
+    session_handle: *mut core::ffi::c_void,
+    texture: &GpuTexture,
+    crop: Option<(u32, u32, u32, u32)>,
+) -> Option<FastPreview> {
+    let (tw, th) = (texture.width, texture.height);
+    let (cx, cy, cw, ch) = crop.unwrap_or((0, 0, tw, th));
+    if cw == 0
+        || ch == 0
+        || u64::from(cx) + u64::from(cw) > u64::from(tw)
+        || u64::from(cy) + u64::from(ch) > u64::from(th)
+    {
+        return None;
+    }
+    let full_count = usize::try_from(u64::from(tw) * u64::from(th) * 4).ok()?;
+    let mut full = vec![0u8; full_count];
+    let rc =
+        unsafe { lc_preview_texture_to_srgb8(session_handle, texture.handle, full.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    let rgba = if crop.is_none() {
+        full
+    } else {
+        let row = usize::try_from(u64::from(cw) * 4).ok()?;
+        let mut out = Vec::with_capacity(row.checked_mul(usize::try_from(ch).ok()?)?);
+        for y in 0..ch {
+            let start = ((usize::try_from(cy + y).ok()? * usize::try_from(tw).ok()?)
+                + usize::try_from(cx).ok()?)
+                * 4;
+            out.extend_from_slice(full.get(start..start + row)?);
+        }
+        out
+    };
+    let opaque = rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
+    let limit = lumicraft_core::histogram::DEFAULT_SAMPLE_LIMIT;
+    let limit_u32 = u32::try_from(limit).ok()?;
+    let pixels = u64::from(cw) * u64::from(ch);
+    let stride = (pixels / limit.max(1) + 1).max(1);
+    let slots = pixels.div_ceil(stride);
+    let slots_usize = usize::try_from(slots).ok()?;
+    let mut samples = vec![0f32; slots_usize.checked_mul(4)?];
+    let out_len = u32::try_from(samples.len()).ok()?;
+    let mut out_slots = 0u32;
+    let rc = unsafe {
+        lc_preview_sample_pixels(
+            session_handle,
+            texture.handle,
+            cx,
+            cy,
+            cw,
+            ch,
+            limit_u32,
+            samples.as_mut_ptr(),
+            out_len,
+            &raw mut out_slots,
+        )
+    };
+    if rc != 0 || usize::try_from(out_slots).ok()? != slots_usize {
+        return None;
+    }
+    let histogram = lumicraft_core::histogram::accumulate_compacted(cw, ch, limit, &samples);
+    Some(FastPreview {
+        width: cw,
+        height: ch,
+        rgba,
+        opaque,
+        histogram,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn finish_output(
+    session_handle: *mut core::ffi::c_void,
+    texture: GpuTexture,
+    fast: bool,
+    crop: Option<(u32, u32, u32, u32)>,
+) -> Option<PreviewOutput> {
+    if fast {
+        let out = finalize_fast(session_handle, &texture, crop)?;
+        drop(texture);
+        Some(PreviewOutput::Fast(out))
+    } else {
+        Some(PreviewOutput::Image(read_texture_to_image(texture)?))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn final_texture_image(
+    session: &mut Session,
+    cache_key: Option<&str>,
+    src: &WorkingImage,
+    chain: &ColorChain,
+) -> Option<GpuTexture> {
+    let buffers = build_chain_buffers(chain, src.width(), src.height(), 0, 0, false, 0.0, 0.0)?;
+    let session_handle = session.handle;
+    if let Some(key) = cache_key {
+        let handle = acquire_cached_texture(session, key, src)?;
+        run_chain_staged_texture(
+            session_handle,
+            handle,
+            &buffers,
+            chain,
+            src.width(),
+            src.height(),
+        )
+    } else {
+        let temp_bytes = u64::from(src.width()) * u64::from(src.height()) * 16;
+        let temp_lease = reserve_gpu_bytes(session, temp_bytes);
+        let temp = upload_texture(session_handle, src)?;
+        let out = run_chain_staged_texture(
+            session_handle,
+            temp.handle,
+            &buffers,
+            chain,
+            src.width(),
+            src.height(),
+        );
+        drop(temp);
+        drop(temp_lease);
+        out
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn final_texture_region(
+    session: &mut Session,
+    base_key: &str,
+    base: &WorkingImage,
+    region: (u32, u32, u32, u32),
+    chain: &ColorChain,
+) -> Option<GpuTexture> {
+    let (rx, ry, rw, rh) = region;
+    if rw == 0
+        || rh == 0
+        || u64::from(rx) + u64::from(rw) > u64::from(base.width())
+        || u64::from(ry) + u64::from(rh) > u64::from(base.height())
+    {
+        return None;
+    }
+    let buffers = build_chain_buffers(chain, rw, rh, rx, ry, false, rx as f32, ry as f32)?;
+    let session_handle = session.handle;
+    let handle = acquire_cached_texture(session, base_key, base)?;
+    run_chain_staged_texture(session_handle, handle, &buffers, chain, rw, rh)
+}
+
+#[cfg(target_os = "macos")]
+fn final_texture_raw(
+    session: &mut Session,
+    filter_key: &str,
+    bytes: &[u8],
+    uti: &str,
+    request: &RawDevelopRequest,
+    chain: &ColorChain,
+    coord_offset: (f32, f32),
+) -> Option<GpuTexture> {
+    let session_handle = session.handle;
+    let (filter_handle, native_temperature, native_tint) =
+        acquire_raw_filter(session, filter_key, bytes, uti)?;
+    let developed = develop_texture_with(
+        session_handle,
+        filter_handle,
+        native_temperature,
+        native_tint,
+        request,
+    )?;
+    let (w, h) = (developed.width(), developed.height());
+    let buffers = build_chain_buffers(chain, w, h, 0, 0, true, coord_offset.0, coord_offset.1)?;
+    let out = run_chain_staged_texture(session_handle, developed.handle, &buffers, chain, w, h);
+    drop(developed);
+    out
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments, reason = "源/窗口/输出/链上下文一次传入")]
+fn final_texture_region_scaled(
+    session: &mut Session,
+    base_key: &str,
+    base: &WorkingImage,
+    expanded: (u32, u32, u32, u32),
+    window: (u32, u32, u32, u32),
+    out_w: u32,
+    out_h: u32,
+    chain: &ColorChain,
+) -> Option<GpuTexture> {
+    let (ex, ey, ew, eh) = expanded;
+    if ew == 0
+        || eh == 0
+        || out_w == 0
+        || out_h == 0
+        || u64::from(ex) + u64::from(ew) > u64::from(base.width())
+        || u64::from(ey) + u64::from(eh) > u64::from(base.height())
+    {
+        return None;
+    }
+    let buffers = build_chain_buffers(chain, ew, eh, ex, ey, false, ex as f32, ey as f32)?;
+    let session_handle = session.handle;
+    let src_handle = acquire_cached_texture(session, base_key, base)?;
+    let staged = run_chain_staged_texture(session_handle, src_handle, &buffers, chain, ew, eh)?;
+    let scaled = area_scale_texture(
+        session_handle,
+        &staged,
+        window.0,
+        window.1,
+        window.2,
+        window.3,
+        out_w,
+        out_h,
+    );
+    drop(staged);
+    scaled
+}
+
+#[cfg(target_os = "macos")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "RAW 显影请求/窗口/输出/链上下文一次传入"
+)]
+fn final_texture_raw_scaled(
+    session: &mut Session,
+    filter_key: &str,
+    bytes: &[u8],
+    uti: &str,
+    request: &RawDevelopRequest,
+    chain: &ColorChain,
+    coord_offset: (f32, f32),
+    window: (u32, u32, u32, u32),
+    out_w: u32,
+    out_h: u32,
+) -> Option<GpuTexture> {
+    let session_handle = session.handle;
+    let (filter_handle, native_temperature, native_tint) =
+        acquire_raw_filter(session, filter_key, bytes, uti)?;
+    let developed = develop_texture_with(
+        session_handle,
+        filter_handle,
+        native_temperature,
+        native_tint,
+        request,
+    )?;
+    let (w, h) = (developed.width(), developed.height());
+    let buffers = build_chain_buffers(chain, w, h, 0, 0, true, coord_offset.0, coord_offset.1)?;
+    let staged = run_chain_staged_texture(session_handle, developed.handle, &buffers, chain, w, h);
+    drop(developed);
+    let staged = staged?;
+    let scaled = area_scale_texture(
+        session_handle,
+        &staged,
+        window.0,
+        window.1,
+        window.2,
+        window.3,
+        out_w,
+        out_h,
+    );
+    drop(staged);
+    scaled
 }
 
 #[cfg(target_os = "macos")]
@@ -1340,25 +1718,6 @@ fn run_chain_staged_texture(
     );
     drop(nb_tex);
     final_tex
-}
-
-#[cfg(target_os = "macos")]
-fn run_chain_staged(
-    session_handle: *mut core::ffi::c_void,
-    src_handle: *mut core::ffi::c_void,
-    buffers: &ChainBuffers,
-    chain: &ColorChain,
-    dst_w: u32,
-    dst_h: u32,
-) -> Option<WorkingImage> {
-    read_texture_to_image(run_chain_staged_texture(
-        session_handle,
-        src_handle,
-        buffers,
-        chain,
-        dst_w,
-        dst_h,
-    )?)
 }
 
 #[cfg(target_os = "macos")]

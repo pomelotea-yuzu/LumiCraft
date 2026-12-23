@@ -225,6 +225,7 @@ pub use hdr::{
 };
 pub use histogram::{
     BINS as HISTOGRAM_BINS, ChannelStats, HistogramStats, accumulate as accumulate_histogram,
+    accumulate_compacted as accumulate_histogram_compacted,
     accumulate_with_limit as accumulate_histogram_with_limit,
 };
 pub use lens_blur::{
