@@ -37,3 +37,15 @@ Git 只跟踪这份目录说明，其余文件都是本机产物。不要强制�
 体积由 **3.9G 降至 3.5G**（约 399M）。仅清测试重跑即可生成的输出，不触碰输入夹具、实测成片与索引：`c03-probe/full-rgba.raw` 等探针中间件（79M，保留 `sample-register.txt`）、`v3-18-verification/real`（220M，`#[ignore]` 走查输出，源在 `datasets/proto-photos`，保留 `follow-up/`）、`c05-verification` 的 `t29`/`t31`/`t28-shots`/`c04-baseline` 与 `t20-*`/`t25-*`/`lumicraft-r*.png`（约 100M，保留 `t31-photos`、`tools` 与验收日志）。
 
 剩余 3.5G 基本为硬约束：`release-evidence` 1.6G、V4 走查 205M、测试输入夹具与模型原件来源、当前工程文档引用；进一步清理需舍弃混合负载 4 轮成片中的 3 轮或 `release-evidence` 旧候选并改索引。
+
+## 2026-12-23 本机清理记录（V4）
+
+按用户确认清理重复构建与重复输入拷贝，`artifacts/` 体积由 **8.3G 降至 5.6G**（释放约 2.7G）：
+
+- `v4-01-verification/builds/` 15 个构建中的 14 个仅含 `stage/` 的中间/失败构建；保留被归档 tasks、`HANDOFF.md` 与 `isolated-run.json` 引用的 `20261223-120737-e19be51`。
+- `v4-03-verification/builds/20261223-151746-036c3dd`（仅 stage、无引用）；`v4-04-verification/builds/` 全部 4 个未引用重复构建（保留 `installed/LumiCraft.app`、`gui/` 与日志）；`v4-05-verification/builds/20261223-183830-1bed531e`（无引用）。保留 `v4-02` 的 `86bf886`、`v4-05` 的 `39fd2369`（section4-summary/归档）与 `d915ead9`（V4-5.5 baseline/coverage）以及 v4-5.5 的 `f7cd825b`、`7aa1f613`（当前任务引用）。
+- 所有保留候选构建内的重复 `stage/` 与 `app-icon.iconset/`；DMG、`app/`、`build-identity.json`、`tauri.candidate.json` 保留。
+- 重复原片/夹具拷贝：`v4-05-verification` 的 `first-package/fixture`、`section4/fixture`、`section4-gpu/fixture`、两处 GUI walkthrough `fixture`（5×42.9M）；`v4-5.5-verification/probes/input-display/{off,c12,diag,all}/fixture` 与 `probes/native-layer/fixture`（5×22.4M）。权威输入副本保留在 `artifacts/v4-05-verification/fixtures/`。
+- 清理空目录 145 个。
+
+**引用影响**：被删路径当前文档与脚本无引用；历史重跑脚本需从 `artifacts/v4-05-verification/fixtures/` 重新复制输入；`release-evidence/`、`datasets/`、各走查导出成片、结果 JSON 与 `v4-5.5-verification` 摘要/探针结果保持完整。
