@@ -353,6 +353,16 @@ export function createCanvasPreview({
         ctx.fillStyle = doc.defaultView.getComputedStyle(doc.body).getPropertyValue("--canvas-bg").trim();
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.putImageData(imageData, Math.round((canvas.width - meta.width) / 2), Math.round((canvas.height - meta.height) / 2));
+        // V4-01/3.2：画面端点与面板端点独立记录，按操作 ID 与照片/激活/请求配对。
+        if (state.switchDiagnostics?.enabled && state.switchOpId) {
+          state.switchDiagnostics.markCanvasDrawn(state.switchOpId, {
+            photoId: state.sourceId,
+            activation: requestedActivation,
+            requestId: String(seq),
+          });
+          state.switchDiagnostics.finish(state.switchOpId, "ok");
+        }
+        state.switchExpectCanvas = false;
         if (edrHeadroom && nativeHeadroom?.() === edrHeadroom) {
           const rect = canvas.getBoundingClientRect();
           const scale = rect.width / canvas.width;

@@ -602,6 +602,8 @@ pub fn prod_boot_hint() -> serde_json::Value {
         // 只注入路径字符串，核对/验源/条件写仍走同一 prod_folder_reconnect_plan/relink。
         "relinkRoot": std::env::var("LUMICRAFT_RELINK_ROOT").unwrap_or_default(),
         "dev": std::env::var("LUMICRAFT_DEV").as_deref() == Ok("1"),
+        // V4-01/3.2：切换诊断仅在本次运行显式启用时写入本机日志。
+        "diagnostics": std::env::var("LUMICRAFT_DIAGNOSTICS").as_deref() == Ok("1"),
         "c12Trace": c12_trace_enabled(),
         // C29 T11：真 GUI 主串预置路径，绕过自动化不可达的原生文件面板；仍走同一服务命令。
         "c29BackupSave": std::env::var("LUMICRAFT_C29_BACKUP_SAVE").unwrap_or_default(),

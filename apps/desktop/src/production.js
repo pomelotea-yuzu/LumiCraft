@@ -245,7 +245,12 @@ import {
   createCropDraft,
   draftChanged as cropDraftChanged,
 } from "./develop/crop_controller.js";
+// V4-01/3.1 · 右栏实例作用域与重建代次协调
+import { createPanelRebuild } from "./shell/panel_lifecycle.js";
+// V4-01/3.2 · 面板可操作与正确照片绘制两个独立端点
+import { createSwitchDiagnostics, diagnosticsEnabled } from "./shared/switch_metrics.js";
 
+const panelRebuild = createPanelRebuild();
 const canvas = document.getElementById("view-canvas");
 // 启动期错误直写状态区：Release 无 devtools，真 GUI 冒烟时 AX 能读到失败原因
 window.addEventListener("error", (event) => {
@@ -465,6 +470,9 @@ function setBlank(on) {
   }
   fileNameEl.hidden = on;
   if (on) {
+    // V4-01/3.1：关闭照片或回到空态走与重建替换相同的可重复清理路径。
+    panelRebuild.close();
+    panelEl.hidden = true;
     fileTitleEl.textContent = "";
     document.title = "LumiCraft";
     workspaceBarEl.hidden = true;
@@ -600,7 +608,27 @@ const state = {
   // 离页意图：none / switch / close。Rust 侧 CloseRequested 是关闭的权威判据，
   // 这里只负责把"被拦下"呈现出来并驱动重试／放弃后的下一步。
   // FIX07 D4：默认关闭的本机帧取证配置；只有环境门打开时才非 null。
+  // V4-01/3.2：切换测量仅由本次运行显式启用，默认不记录、不写入。
+  switchDiagnostics: null,
+  switchOpId: null,
+  switchExpectCanvas: false,
 };
+const createDiagnostics = (enabled) => createSwitchDiagnostics({
+  enabled,
+  maxRecords: 500,
+  // 仅显式启用时写有界本机记录；端点计时完成后异步上报，不阻塞交互。
+  sink: (record) => {
+    void invoke("report_samples", {
+      line: JSON.stringify({ event: "switch-diagnostics", ...record }),
+    }).catch(() => {});
+  },
+});
+state.switchDiagnostics = createDiagnostics(
+  diagnosticsEnabled({ search: window.location?.search, host: window }),
+);
+if (state.switchDiagnostics.enabled) {
+  window.__LUMICRAFT_DIAGNOSTICS_SNAPSHOT__ = () => state.switchDiagnostics.snapshot();
+}
 
 // UI04：保存区的只读投影与就地派单只走这一个入口；离页／导出回执不得直接写它。
 const leaveRequests = createLeaveRequests(invoke);
@@ -2721,6 +2749,11 @@ function framingOf(doc) {
     切换是新的编辑上下文：先作废在途手势与迟到回执，再让服务推进上下文（C07 D4）。 */
 async function setTool(tool) {
   if (state.tool === tool) return;
+  const opId = state.switchDiagnostics.beginOperation({
+    kind: "tool-switch", photoId: state.sourceId, activation: state.activationId,
+    sessionId: state.sessionToken, timeoutMs: 5000,
+  });
+  state.switchOpId = opId;
   const previous = state.tool;
   const active = document.activeElement;
   if (styleController.isOpen) await styleController.closeStyleBrowser();
@@ -2759,7 +2792,13 @@ async function setTool(tool) {
     btn.disabled = tool === "crop";
   }
   syncControlsFrom(current());
-  await requestPreview();
+  state.switchDiagnostics.markPanelReady(opId);
+  try {
+    await requestPreview();
+  } catch (error) {
+    state.switchDiagnostics.finish(opId, "failed");
+    throw error;
+  }
 }
 
 /** 视图切换：画布边缘适窗/100%。同值点击也刷新——工具视图（如裁剪的棋盘格示意）
@@ -5974,7 +6013,10 @@ function bindSlider(el, patchOf, outEl, format = (v) => Number(v).toFixed(2)) {
   el.addEventListener("pointerup", () => { settle(gesture.pointerUp()); });
   el.addEventListener("pointercancel", () => { settle(gesture.pointerCancel()); });
   el.addEventListener("blur", () => { settle(gesture.elementBlur()); });
-  window.addEventListener("blur", () => { settle(gesture.windowBlur()); });
+  const onWindowBlur = () => { settle(gesture.windowBlur()); };
+  window.addEventListener("blur", onWindowBlur);
+  // V4-01/3.1：返回窗口级监听的清理函数，由右栏实例（或一次性复用控件）持有。
+  return () => window.removeEventListener("blur", onWindowBlur);
 }
 
 /** 右栏完全由 Rust 规格生成；没有会话就保持隐藏。 */
@@ -6133,11 +6175,24 @@ window.addEventListener("resize", () => {
 });
 
 async function refreshPanel() {
+  // V4-01/3.1：候选在确认激活、照片身份与重建代次前只持有本地资源。
+  // 旧栏在候选被接纳并挂载之后才释放；过期候选与失败候选均只清理自身。
+  const identity = { activation: state.activationId, sourceId: state.sourceId };
+  const expectCanvas = state.switchExpectCanvas;
+  const opId = state.switchDiagnostics.beginOperation({
+    kind: expectCanvas ? "photo-switch" : "panel-rebuild",
+    photoId: state.sourceId,
+    activation: state.activationId,
+    sessionId: state.sessionToken,
+    timeoutMs: expectCanvas ? 5000 : 0,
+  });
+  state.switchOpId = opId;
+  const candidate = panelRebuild.begin(identity);
+  const scope = candidate.scope;
   try {
     const spec = await invoke("prod_panel_specs");
     const model = panelModel(spec);
-    state.panelModel = model;
-    state.panel = createPanel(document, model, {
+    const nextPanel = createPanel(document, model, {
       onBind: (input, item, output) => {
         bindSlider(
           input,
@@ -6156,7 +6211,8 @@ async function refreshPanel() {
       },
       onInvalid: (key, message) => status(message),
     });
-    state.curveEditor = createCurveEditor(document, {
+    scope.add(() => nextPanel.dispose?.());
+    const nextCurveEditor = createCurveEditor(document, {
       onChange: (points, { commit }) => {
         const channel = state.curveEditor?.channel() ?? "rgb";
         applyCurves([curvePatch(channel, points)], { commit }).catch((error) =>
@@ -6185,11 +6241,11 @@ async function refreshPanel() {
         );
       },
     });
-    state.colorMixPanel = createColorMixPanel(document, {
+    const nextColorMixPanel = createColorMixPanel(document, {
       onBind: (input, axis, output) => {
         bindSlider(
           input,
-          (v) => mixPatch(state.colorMixPanel?.band() ?? BANDS[0].id, axis, v),
+          (v) => mixPatch(nextColorMixPanel?.band() ?? BANDS[0].id, axis, v),
           output,
           (v) => String(Math.round(v)),
         );
@@ -6211,8 +6267,9 @@ async function refreshPanel() {
         );
       },
     });
+    scope.add(() => nextColorMixPanel.dispose?.());
     // V3-08：分级/分色/黑白控件，改动走统一光色段补丁。
-    state.lightColorControls = createLightColorControls(document, {
+    const nextLightColorControls = createLightColorControls(document, {
       onGrading: (zone, axis, value) =>
         patchLightColor((doc) => withGradingAxis(doc, zone, axis, value)),
       onGradingField: (field, value) =>
@@ -6232,7 +6289,7 @@ async function refreshPanel() {
       onGestureEnd: () => finishGesture().catch((error) => fail(error?.message || String(error))),
     });
     // V3-19：HDR 高光控件——只提交高光意图，冻结解释由服务层继承。
-    state.hdrControls = createHdrControls(document, {
+    const nextHdrControls = createHdrControls(document, {
       onHighlight: (ev) => {
         applyPatches([highlightPatch(ev)]).catch((error) => fail(error?.message || String(error)));
       },
@@ -6246,31 +6303,67 @@ async function refreshPanel() {
       onGestureEnd: () => finishGesture().catch((error) => fail(error?.message || String(error))),
       onGestureCancel: () => cancelGesture().catch((error) => fail(error?.message || String(error))),
     });
-    // 挂载点固定：全图滑块进 adjust-slot，曲线与颜色混合在各自的折叠组里
-    // （D2：初次默认收起；折起的控件不接收焦点）。重新开图只替换内容，不重建折叠结构。
-    buildLocalParams();
-    buildMaskParams();
-    adjustSlot.replaceChildren(state.panel.root);
-    curveSlot.replaceChildren(state.curveEditor.root);
-    mixSlot.replaceChildren(state.colorMixPanel.root);
-    lightColorSlot.replaceChildren(state.lightColorControls.root);
-    if (hdrSlot) hdrSlot.replaceChildren(state.hdrControls.root);
-    curveFold.open = false;
-    mixFold.open = false;
-    lightColorFold.open = false;
-    // V3-19：HDR 高光是 HDR 版本的核心操作，默认展开便于直接调节（SDR 源仍隐藏）。
-    if (hdrFold) hdrFold.open = Boolean(state.doc?.hdr);
-    panelEl.hidden = false;
-    syncControlsFrom(current());
+    scope.add(() => nextHdrControls.dispose?.());
+
+    const committed = panelRebuild.commit(candidate, {
+      identity: { activation: state.activationId, sourceId: state.sourceId },
+      mount() {
+        state.panelModel = model;
+        state.panel = nextPanel;
+        state.curveEditor = nextCurveEditor;
+        state.colorMixPanel = nextColorMixPanel;
+        state.lightColorControls = nextLightColorControls;
+        state.hdrControls = nextHdrControls;
+        // 挂载点固定：全图滑块进 adjust-slot，曲线与颜色混合在各自的折叠组里
+        // （D2：初次默认收起；折起的控件不接收焦点）。重新开图只替换内容，不重建折叠结构。
+        buildLocalParams();
+        buildMaskParams();
+        adjustSlot.replaceChildren(state.panel.root);
+        curveSlot.replaceChildren(state.curveEditor.root);
+        mixSlot.replaceChildren(state.colorMixPanel.root);
+        lightColorSlot.replaceChildren(state.lightColorControls.root);
+        if (hdrSlot) hdrSlot.replaceChildren(state.hdrControls.root);
+        curveFold.open = false;
+        mixFold.open = false;
+        lightColorFold.open = false;
+        // V3-19：HDR 高光是 HDR 版本的核心操作，默认展开便于直接调节（SDR 源仍隐藏）。
+        if (hdrFold) hdrFold.open = Boolean(state.doc?.hdr);
+        panelEl.hidden = false;
+        syncControlsFrom(current());
+        state.switchDiagnostics.markPanelReady(opId);
+        if (!expectCanvas) {
+          state.switchDiagnostics.markNoCanvasUpdate(opId);
+          state.switchDiagnostics.finish(opId, "ok");
+        }
+      },
+    });
+    if (!committed) {
+      state.switchDiagnostics.finish(opId, "superseded");
+      return;
+    }
   } catch (error) {
-    panelEl.hidden = true;
-    state.panel = null;
-    state.panelModel = null;
-    state.curveEditor = null;
-    state.colorMixPanel = null;
-    state.lightColorControls = null;
-    state.hdrControls = null;
-    if (hdrFold) hdrFold.hidden = true;
+    const verdict = panelRebuild.fail(candidate, {
+      identity: { activation: state.activationId, sourceId: state.sourceId },
+      hide: () => {
+        panelEl.hidden = true;
+        if (hdrFold) hdrFold.hidden = true;
+      },
+    });
+    // 过期候选的成功与失败均只释放自身，不触碰当前面板与提示。
+    if (verdict === "stale") {
+      state.switchDiagnostics.finish(opId, "superseded");
+      return;
+    }
+    state.switchDiagnostics.finish(opId, "failed");
+    if (verdict === "hide") {
+      state.panel = null;
+      state.panelModel = null;
+      state.curveEditor = null;
+      state.colorMixPanel = null;
+      state.lightColorControls = null;
+      state.hdrControls = null;
+    }
+    // 同一激活下保留仍有效的面板并提示重试；已换片时停用旧栏等待当前照片重建。
     fail(error?.message || String(error));
   }
 }
@@ -6806,6 +6899,7 @@ async function adoptOpenInfo(info, path) {
     state.developInfo = info.developInfo ?? null;
     rawDevelopController?.syncFromContext();
     closeColorInfo();
+    state.switchExpectCanvas = true;
     await refreshPanel();
     await versions.refreshVariantBar();
     // V3-02：换图/切版后作废旧历史回包，关掉上一张图的历史浮层。
@@ -7718,6 +7812,10 @@ await refreshBootGate();
 // 流程（不绕过任何校验）。系统文件面板对 CGEvent 键盘不可达，自动化不能靠它选图。
 const boot = await invoke("prod_boot_hint").catch(() => ({}));
 if (boot?.dev) document.body.dataset.dev = "1";
+if (boot?.diagnostics && !state.switchDiagnostics.enabled) {
+  state.switchDiagnostics = createDiagnostics(true);
+  window.__LUMICRAFT_DIAGNOSTICS_SNAPSHOT__ = () => state.switchDiagnostics.snapshot();
+}
 if (boot?.autoOpen) await openPath(boot.autoOpen);
 if (boot?.autoWorkspace) {
   await openWorkspacePaths(String(boot.autoWorkspace).split(":").filter(Boolean));
