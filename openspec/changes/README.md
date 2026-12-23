@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V4-03 · 保存、备份与发布失败可恢复](2026-12-23-recover-save-backup-and-publish-failures/proposal.md) · 区分编辑保存、日常自动副本、完整迁移包和成片发布，处理清单暂存、跨卷创建及发布回执补记。
+（暂无）
 
 ## 已归档
+
+- [V4-03 · 保存、备份与发布失败可恢复](archive/2026-12-23-recover-save-backup-and-publish-failures/proposal.md) · 区分编辑保存、日常自动副本、完整迁移包和成片发布：修图页显示最近保存时间与档库位置；维护许可区分无变更拒绝与未落盘写入；清单只交付摘要并由暂存所有权登记在退出/重开时回收；自动副本改为携带受管资源的目录包并保留旧封装恢复，创建前核对目标卷、空间估算与缺件，目标同卷暂存并无覆盖发布，持久创建记录支持重开补回执；发布写出与只读核对分离，成片已写出但回执未落盘时标记待补回执，账本坏记录不吞健康项。全量 `./scripts/check.sh` 绿（710 项 node 测试与全部 Rust 门禁）；隔离候选 `.app` 正式入口走查 18 步通过（保存详情、自动副本、清单暂存回收、创建预检与发布回读）。能力增量合入[编辑存档保护](../specs/edit-archive-protection/spec.md)与[可继续的导出队列](../specs/resumable-export-queue/spec.md)；DMG 制作、物理外接盘、真实故障注入与出片结果区 GUI 逐项受限见[任务](archive/2026-12-23-recover-save-backup-and-publish-failures/tasks.md)。
 
 - [V4-02 · 恢复后保护档库与输出目录](archive/2026-12-23-protect-restored-library-and-output/proposal.md) · 整库恢复前展示替换影响与保存位置绑定；服务端持锁完成恢复裁决、升级与接库，提交／回退／归属未明三态可重新检查；打包与恢复候选排除外部服务启用状态；档库 v16 持久迁移状态与授权（含 V3-27 旁文件导入），照片与排版统一只读核对、冻结输入核对、另存与新目标计划确认，目录句柄无覆盖出片；日常导出记住本机上次确认目录；桌面备份恢复展示预检与启动受阻信息，任务面板接通迁移队列。全量 `./scripts/check.sh` 绿（710 项 node 测试与全部 Rust 门禁）；隔离候选安装版恢复含照片与排版任务的完整备份走查 87 项通过，确认前后旧目录只读与新目标同名避让成片回读均已核对。能力增量合入[编辑存档保护](../specs/edit-archive-protection/spec.md)与[可继续的导出队列](../specs/resumable-export-queue/spec.md)；仍受限场景见[任务](archive/2026-12-23-protect-restored-library-and-output/tasks.md)。
 
