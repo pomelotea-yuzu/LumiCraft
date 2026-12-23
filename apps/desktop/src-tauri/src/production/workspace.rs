@@ -201,15 +201,19 @@ pub fn prod_workspace_activate(
 }
 
 /// C09：浏览小图。二进制 PNG；RAW 或缺图返回稳定码，前端改用文件名占位。
+/// V4-04/3.4：读片、解码与 PNG 编码在后台阻塞任务执行，不挡住窗口滚动与换来源。
 #[tauri::command]
-pub fn prod_workspace_thumbnail(
+pub async fn prod_workspace_thumbnail(
     state: State<'_, ProdState>,
     workspace_id: String,
     photo_id: String,
-) -> Result<Response, String> {
-    let (bytes, _lease) = state
-        .service
-        .workspace_thumbnail(&workspace_id, &photo_id)
-        .map_err(|e| state.fail(e))?;
-    Ok(Response::new(bytes))
+) -> Result<tauri::ipc::Response, String> {
+    let service = Arc::clone(&state.service);
+    let (bytes, _lease) = tauri::async_runtime::spawn_blocking(move || {
+        service.workspace_thumbnail(&workspace_id, &photo_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| state.fail(e))?;
+    Ok(tauri::ipc::Response::new(bytes))
 }

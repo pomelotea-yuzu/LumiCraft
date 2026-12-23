@@ -100,6 +100,96 @@ fn binding_from_row(row: &rusqlite::Row<'_>, raw: bool) -> rusqlite::Result<Sour
 }
 
 impl Archive {
+    /// 任一路径是否已是某条已确认配对的一侧（候选建议据此让位，单侧在场同样优先）。
+    ///
+    /// # Errors
+    ///
+    /// 档库连接或查询失败时返回错误。
+    pub fn pair_confirmed_for_paths(
+        &self,
+        raw_path: &std::path::Path,
+        jpeg_path: &std::path::Path,
+    ) -> Result<bool, ArchiveError> {
+        use std::os::unix::ffi::OsStrExt;
+        let conn = self.connection()?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pair_group
+                  WHERE raw_path = ?1 OR jpeg_path = ?1 OR raw_path = ?2 OR jpeg_path = ?2",
+                rusqlite::params![
+                    raw_path.as_os_str().as_bytes(),
+                    jpeg_path.as_os_str().as_bytes()
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("pair_confirmed_paths"))?;
+        Ok(count > 0)
+    }
+
+    /// 是否已有解除配对排除记录（有才需要为候选计算摘要核对）。
+    ///
+    /// # Errors
+    ///
+    /// 档库连接或查询失败时返回错误。
+    pub fn has_pair_exclusions(&self) -> Result<bool, ArchiveError> {
+        let conn = self.connection()?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pair_exclusion", [], |row| row.get(0))
+            .map_err(|_| ArchiveError::Write("pair_exclusions_count"))?;
+        Ok(count > 0)
+    }
+
+    /// 记录配对的续修侧（raw/jpeg），不推进配对修订：换侧保留共享标记及其撤回资格。
+    ///
+    /// # Errors
+    ///
+    /// 档库连接或更新失败时返回错误；非法侧名返回拒绝。
+    pub fn record_pair_edit_source(
+        &self,
+        pair_id: &str,
+        edit_source: &str,
+    ) -> Result<bool, ArchiveError> {
+        if edit_source != "raw" && edit_source != "jpeg" {
+            return Err(ArchiveError::Rejected);
+        }
+        let conn = self.connection()?;
+        let changed = conn
+            .execute(
+                "UPDATE pair_group SET edit_source = ?2 WHERE pair_id = ?1",
+                rusqlite::params![pair_id, edit_source],
+            )
+            .map_err(|_| ArchiveError::Write("pair_edit_source"))?;
+        Ok(changed == 1)
+    }
+
+    /// 按配对 ID 读回一条持久化配对（标记提交核对绑定与修订用）。
+    ///
+    /// # Errors
+    ///
+    /// 档库连接或查询失败时返回错误。
+    pub fn load_pair_by_id(&self, pair_id: &str) -> Result<Option<PairGroupRecord>, ArchiveError> {
+        let conn = self.connection()?;
+        conn.query_row(
+            "SELECT pair_id, raw_path, raw_sha256, jpeg_path, jpeg_sha256,
+                    shared_flag, edit_source, revision, created_at
+               FROM pair_group WHERE pair_id = ?1",
+            [pair_id],
+            |row| {
+                Ok(PairGroupRecord {
+                    pair_id: row.get(0)?,
+                    raw: binding_from_row(row, true)?,
+                    jpeg: binding_from_row(row, false)?,
+                    shared_flag: SharedFlag::from_i64(row.get::<_, i64>(5)?),
+                    edit_source: row.get(6)?,
+                    revision: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(u64::MAX),
+                    created_at: row.get(8)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| ArchiveError::Write("pair_load_by_id"))
+    }
+
     /// 按任一侧摘要找配对（用于配对续修与共享标记）。未找到返回 `None`。
     ///
     /// # Errors

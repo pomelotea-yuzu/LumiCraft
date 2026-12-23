@@ -94,13 +94,20 @@ pub enum MarkEntity {
     Pair {
         pair_id: String,
         expected_revision: u64,
+        /// 当前工作区成员解析出的配对两侧预期绑定（仅在场侧给出）；
+        /// 档案核对配对仍关联这些绑定，重连/换源后不符整笔退回。
+        expected_raw: Option<SourceBinding>,
+        expected_jpeg: Option<SourceBinding>,
     },
     /// 首次对建议配对改标时一并确认关系：同事务建 `pair_group` 并写入共享标记。
-    /// 任一侧已属于别的配对或已解除时整批退回。
+    /// 任一侧已属于别的配对或已解除时整批退回；核对两侧独立标记的预期修订；
+    /// 不写普通改标撤回记录（保留此前撤回资格）。
     ConfirmPair {
         pair_id: String,
         raw: SourceBinding,
         jpeg: SourceBinding,
+        expected_raw_revision: u64,
+        expected_jpeg_revision: u64,
     },
 }
 
@@ -134,6 +141,16 @@ struct UndoEntry {
     key: String,
     old_flag: i64,
     committed_revision: i64,
+    /// Pair 撤回时核对配对仍指向提交时那对绑定；旧记录缺省为空则只按修订。
+    #[serde(default)]
+    raw_sha256: String,
+    #[serde(default)]
+    jpeg_sha256: String,
+}
+
+fn binding_matches_bytes(expected: &SourceBinding, stored_path: &[u8], stored_sha: &str) -> bool {
+    path_bytes(&expected.canonical_path) == stored_path
+        && expected.sha256.eq_ignore_ascii_case(stored_sha)
 }
 
 impl Archive {
@@ -209,18 +226,33 @@ impl Archive {
 
     /// 一次事务写入一批标记（普通文件 + 配对共享标记），并为 `scope` 记录 undo。
     /// 每条按调用方读到的修订条件更新；任一不符整笔退回，不产生半状态。
-    pub fn apply_marks(&self, scope: &str, items: &[MarkItem]) -> Result<(), ArchiveError> {
+    /// 同值提交不改写、不推进修订，也不覆盖已有撤回记录；返回实际变更条数。
+    pub fn apply_marks(&self, scope: &str, items: &[MarkItem]) -> Result<usize, ArchiveError> {
         let mut conn = self.connection()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| ArchiveError::Write("mark_apply_begin"))?;
         let mut undo: Vec<UndoEntry> = Vec::with_capacity(items.len());
+        let mut mutated = 0usize;
         for item in items {
             match &item.entity {
                 MarkEntity::File {
                     binding,
                     expected_revision,
                 } => {
+                    // 形态核对：已配对的成员改由共享标记承载，旧独立写入必须退回。
+                    let paired: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM pair_group
+                              WHERE (raw_path = ?1 AND raw_sha256 = ?2)
+                                 OR (jpeg_path = ?1 AND jpeg_sha256 = ?2)",
+                            params![path_bytes(&binding.canonical_path), binding.sha256],
+                            |row| row.get(0),
+                        )
+                        .map_err(|_| ArchiveError::Write("mark_apply_file_form"))?;
+                    if paired > 0 {
+                        return Err(ArchiveError::Rejected);
+                    }
                     let path = path_bytes(&binding.canonical_path);
                     let row: Option<(i64, i64)> = tx
                         .query_row(
@@ -234,6 +266,9 @@ impl Archive {
                     let (old_flag, current_revision) = row.unwrap_or((0, 0));
                     if (current_revision as u64) != *expected_revision {
                         return Err(ArchiveError::Rejected);
+                    }
+                    if old_flag == item.flag as i64 {
+                        continue;
                     }
                     let next = (current_revision as u64).saturating_add(1);
                     if current_revision == 0 {
@@ -264,31 +299,63 @@ impl Archive {
                         )
                         .map_err(|_| ArchiveError::Write("mark_apply_update"))?;
                     }
+                    mutated += 1;
                     undo.push(UndoEntry {
                         kind: UndoKind::File,
                         path: path.to_vec(),
                         key: binding.sha256.clone(),
                         old_flag,
                         committed_revision: next as i64,
+                        raw_sha256: String::new(),
+                        jpeg_sha256: String::new(),
                     });
                 }
                 MarkEntity::Pair {
                     pair_id,
                     expected_revision,
+                    expected_raw,
+                    expected_jpeg,
                 } => {
-                    let row: Option<(i64, i64)> = tx
+                    let row: Option<(i64, i64, Vec<u8>, String, Vec<u8>, String)> = tx
                         .query_row(
-                            "SELECT shared_flag, revision FROM pair_group WHERE pair_id = ?1",
+                            "SELECT shared_flag, revision, raw_path, raw_sha256,
+                                    jpeg_path, jpeg_sha256
+                               FROM pair_group WHERE pair_id = ?1",
                             params![pair_id],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
+                            |row| {
+                                Ok((
+                                    row.get(0)?,
+                                    row.get(1)?,
+                                    row.get(2)?,
+                                    row.get(3)?,
+                                    row.get(4)?,
+                                    row.get(5)?,
+                                ))
+                            },
                         )
                         .optional()
                         .map_err(|_| ArchiveError::Write("mark_apply_pair_probe"))?;
-                    let Some((old_flag, current_revision)) = row else {
+                    let Some((old_flag, current_revision, raw_path, raw_sha, jpeg_path, jpeg_sha)) =
+                        row
+                    else {
                         return Err(ArchiveError::Rejected);
                     };
                     if (current_revision as u64) != *expected_revision {
                         return Err(ArchiveError::Rejected);
+                    }
+                    // 配对目标仍须关联预期绑定：任一侧绑定变化（换源/重连未同步）整笔退回。
+                    if let Some(expected) = expected_raw
+                        && !binding_matches_bytes(expected, &raw_path, &raw_sha)
+                    {
+                        return Err(ArchiveError::Rejected);
+                    }
+                    if let Some(expected) = expected_jpeg
+                        && !binding_matches_bytes(expected, &jpeg_path, &jpeg_sha)
+                    {
+                        return Err(ArchiveError::Rejected);
+                    }
+                    if old_flag == item.flag as i64 {
+                        continue;
                     }
                     let next = (current_revision as u64).saturating_add(1);
                     tx.execute(
@@ -296,16 +363,28 @@ impl Archive {
                         params![pair_id, item.flag as i64, next as i64],
                     )
                     .map_err(|_| ArchiveError::Write("mark_apply_pair_update"))?;
+                    mutated += 1;
                     undo.push(UndoEntry {
                         kind: UndoKind::Pair,
                         path: Vec::new(),
                         key: pair_id.clone(),
                         old_flag,
                         committed_revision: next as i64,
+                        raw_sha256: raw_sha,
+                        jpeg_sha256: jpeg_sha,
                     });
                 }
-                MarkEntity::ConfirmPair { pair_id, raw, jpeg } => {
+                MarkEntity::ConfirmPair {
+                    pair_id,
+                    raw,
+                    jpeg,
+                    expected_raw_revision,
+                    expected_jpeg_revision,
+                } => {
                     // 两侧任一方已被配对或已解除 → 整批退回，不产生半关系。
+                    if raw.sha256 == jpeg.sha256 || raw.canonical_path == jpeg.canonical_path {
+                        return Err(ArchiveError::Rejected);
+                    }
                     let occupied: i64 = tx
                         .query_row(
                             "SELECT COUNT(*) FROM pair_group
@@ -327,6 +406,25 @@ impl Archive {
                     if occupied > 0 || excluded > 0 {
                         return Err(ArchiveError::Rejected);
                     }
+                    // 核对两侧独立标记的当前修订，晚到确认按冲突退回。
+                    for (binding, expected) in [
+                        (raw, *expected_raw_revision),
+                        (jpeg, *expected_jpeg_revision),
+                    ] {
+                        let current: Option<i64> = tx
+                            .query_row(
+                                "SELECT revision FROM photo_mark
+                                  WHERE path_bytes = ?1 AND source_sha256 = ?2",
+                                params![path_bytes(&binding.canonical_path), binding.sha256],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(|_| ArchiveError::Write("mark_confirm_pair_rev"))?;
+                        let current = current.map_or(0, |v| u64::try_from(v).unwrap_or(u64::MAX));
+                        if current != expected {
+                            return Err(ArchiveError::Rejected);
+                        }
+                    }
                     tx.execute(
                         "INSERT INTO pair_group
                              (pair_id, raw_path, raw_sha256, jpeg_path, jpeg_sha256,
@@ -343,31 +441,29 @@ impl Archive {
                         ],
                     )
                     .map_err(|_| ArchiveError::Write("mark_confirm_pair_insert"))?;
-                    // 撤回只恢复共享标记（回到未标记），已确认的配对关系保留。
-                    undo.push(UndoEntry {
-                        kind: UndoKind::Pair,
-                        path: Vec::new(),
-                        key: pair_id.clone(),
-                        old_flag: SharedFlag::None as i64,
-                        committed_revision: 1,
-                    });
+                    // 关系确认独立于普通改标：不进入也不覆盖普通改标撤回记录。
+                    mutated += 1;
                 }
             }
         }
-        let payload =
-            serde_json::to_string(&undo).map_err(|_| ArchiveError::Write("mark_undo_enc"))?;
-        tx.execute(
-            "INSERT INTO mark_undo (scope, payload, created_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(scope) DO UPDATE SET payload = excluded.payload, created_at = excluded.created_at",
-            params![scope, payload, super::now_seconds()],
-        )
-        .map_err(|_| ArchiveError::Write("mark_undo_write"))?;
+        // 无实际变更（含仅确认关系）的提交保留此前的撤回资格。
+        if !undo.is_empty() {
+            let payload =
+                serde_json::to_string(&undo).map_err(|_| ArchiveError::Write("mark_undo_enc"))?;
+            tx.execute(
+                "INSERT INTO mark_undo (scope, payload, created_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(scope) DO UPDATE SET payload = excluded.payload, created_at = excluded.created_at",
+                params![scope, payload, super::now_seconds()],
+            )
+            .map_err(|_| ArchiveError::Write("mark_undo_write"))?;
+        }
         tx.commit()
-            .map_err(|_| ArchiveError::Write("mark_apply_commit"))
+            .map_err(|_| ArchiveError::Write("mark_apply_commit"))?;
+        Ok(mutated)
     }
 
     /// 撤回 `scope` 最近一次成功改标：按提交后的修订整批恢复旧标记，不改配对关系。
-    /// 任一目标已被新提交改动则整笔保留现状并返回 `false`（调用方提示冲突）。无记录返回 `false`。
+    /// 任一目标已被新提交改动、独立文件已配对或旧配对已解除则整笔保留现状并返回拒绝。
     pub fn undo_marks(&self, scope: &str) -> Result<bool, ArchiveError> {
         let mut conn = self.connection()?;
         let tx = conn
@@ -389,6 +485,19 @@ impl Archive {
         for entry in &undo {
             match entry.kind {
                 UndoKind::File => {
+                    // 旧独立标记所属文件若已配对，恢复独立值会和共享状态冲突。
+                    let paired: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM pair_group
+                              WHERE (raw_path = ?1 AND raw_sha256 = ?2)
+                                 OR (jpeg_path = ?1 AND jpeg_sha256 = ?2)",
+                            params![entry.path, entry.key],
+                            |row| row.get(0),
+                        )
+                        .map_err(|_| ArchiveError::Write("mark_undo_file_form"))?;
+                    if paired > 0 {
+                        return Err(ArchiveError::Rejected);
+                    }
                     let changed = tx
                         .execute(
                             "UPDATE photo_mark SET flag = ?3, revision = revision + 1, updated_at = ?4
@@ -407,13 +516,27 @@ impl Archive {
                     }
                 }
                 UndoKind::Pair => {
-                    let changed = tx
-                        .execute(
+                    let changed = if entry.raw_sha256.is_empty() || entry.jpeg_sha256.is_empty() {
+                        tx.execute(
                             "UPDATE pair_group SET shared_flag = ?2, revision = revision + 1
                               WHERE pair_id = ?1 AND revision = ?3",
                             params![entry.key, entry.old_flag, entry.committed_revision],
                         )
-                        .map_err(|_| ArchiveError::Write("mark_undo_pair"))?;
+                    } else {
+                        tx.execute(
+                            "UPDATE pair_group SET shared_flag = ?2, revision = revision + 1
+                              WHERE pair_id = ?1 AND revision = ?3
+                                AND raw_sha256 = ?4 AND jpeg_sha256 = ?5",
+                            params![
+                                entry.key,
+                                entry.old_flag,
+                                entry.committed_revision,
+                                entry.raw_sha256,
+                                entry.jpeg_sha256,
+                            ],
+                        )
+                    }
+                    .map_err(|_| ArchiveError::Write("mark_undo_pair"))?;
                     if changed != 1 {
                         return Err(ArchiveError::Rejected);
                     }
@@ -838,22 +961,39 @@ mod tests {
     }
 
     #[test]
-    fn confirm_pair_in_mark_batch_is_atomic_and_undo_keeps_relation() {
+    fn confirm_pair_in_mark_batch_is_atomic_and_keeps_prior_undo() {
         let a = archive();
         let raw = bind("r.NEF", "sha-raw");
         let jpeg = bind("r.JPG", "sha-jpg");
+        let solo = bind("solo.JPG", "sha-solo");
+        // 先留一条普通改标的撤回记录，供确认配对后核对仍有效。
         a.apply_marks(
             "src-pair",
             &[MarkItem {
-                entity: MarkEntity::ConfirmPair {
-                    pair_id: "pair-1".into(),
-                    raw: raw.clone(),
-                    jpeg: jpeg.clone(),
+                entity: MarkEntity::File {
+                    binding: solo.clone(),
+                    expected_revision: 0,
                 },
-                flag: SharedFlag::Selected,
+                flag: SharedFlag::Picked,
             }],
         )
         .unwrap();
+        let confirmed = a
+            .apply_marks(
+                "src-pair",
+                &[MarkItem {
+                    entity: MarkEntity::ConfirmPair {
+                        pair_id: "pair-1".into(),
+                        raw: raw.clone(),
+                        jpeg: jpeg.clone(),
+                        expected_raw_revision: 0,
+                        expected_jpeg_revision: 0,
+                    },
+                    flag: SharedFlag::Selected,
+                }],
+            )
+            .unwrap();
+        assert_eq!(confirmed, 1);
         let pair = a.load_pair_by_sha("sha-raw").unwrap().unwrap();
         assert_eq!(pair.shared_flag, SharedFlag::Selected);
         // 再确认同一对：被占用，整批拒绝。
@@ -864,16 +1004,230 @@ mod tests {
                     pair_id: "pair-2".into(),
                     raw: raw.clone(),
                     jpeg: jpeg.clone(),
+                    expected_raw_revision: 0,
+                    expected_jpeg_revision: 0,
                 },
                 flag: SharedFlag::Picked,
             }],
         );
         assert!(matches!(dup, Err(ArchiveError::Rejected)));
-        // 撤回：共享标记回未标记，配对关系仍在。
+        // 确认不覆盖普通改标撤回记录：撤回恢复先前那份独立标记，配对关系与共享值保留。
         assert!(a.undo_marks("src-pair").unwrap());
+        assert_eq!(a.load_mark(&solo).unwrap().unwrap().flag, SharedFlag::None);
         let pair = a.load_pair_by_sha("sha-raw").unwrap().unwrap();
-        assert_eq!(pair.shared_flag, SharedFlag::None);
+        assert_eq!(
+            pair.shared_flag,
+            SharedFlag::Selected,
+            "确认关系不在普通改标撤回中"
+        );
         assert_eq!(pair.pair_id, "pair-1");
+
+        // 仅确认关系、没有先前的普通改标：无撤回记录。
+        let raw2 = bind("r2.NEF", "sha-raw-2");
+        let jpeg2 = bind("r2.JPG", "sha-jpg-2");
+        a.apply_marks(
+            "src-pair-only",
+            &[MarkItem {
+                entity: MarkEntity::ConfirmPair {
+                    pair_id: "pair-3".into(),
+                    raw: raw2,
+                    jpeg: jpeg2,
+                    expected_raw_revision: 0,
+                    expected_jpeg_revision: 0,
+                },
+                flag: SharedFlag::Picked,
+            }],
+        )
+        .unwrap();
+        assert!(!a.undo_marks("src-pair-only").unwrap());
+        assert_eq!(
+            a.load_pair_by_sha("sha-raw-2")
+                .unwrap()
+                .unwrap()
+                .shared_flag,
+            SharedFlag::Picked
+        );
+    }
+
+    #[test]
+    fn confirm_pair_checks_side_revisions_and_keeps_shared_data_on_conflict() {
+        let a = archive();
+        let raw = bind("c.NEF", "sha-craw");
+        let jpeg = bind("c.JPG", "sha-cjpg");
+        a.apply_marks(
+            "src-c",
+            &[MarkItem {
+                entity: MarkEntity::File {
+                    binding: jpeg.clone(),
+                    expected_revision: 0,
+                },
+                flag: SharedFlag::Picked,
+            }],
+        )
+        .unwrap();
+        // JPEG 修订已推进到 1：拿旧修订 0 确认整笔退回。
+        let stale = a.apply_marks(
+            "src-c",
+            &[MarkItem {
+                entity: MarkEntity::ConfirmPair {
+                    pair_id: "pair-c".into(),
+                    raw: raw.clone(),
+                    jpeg: jpeg.clone(),
+                    expected_raw_revision: 0,
+                    expected_jpeg_revision: 0,
+                },
+                flag: SharedFlag::Picked,
+            }],
+        );
+        assert!(matches!(stale, Err(ArchiveError::Rejected)));
+        assert!(a.load_pair_by_sha("sha-craw").unwrap().is_none());
+        // 携带最新两侧修订：成功。
+        a.apply_marks(
+            "src-c",
+            &[MarkItem {
+                entity: MarkEntity::ConfirmPair {
+                    pair_id: "pair-c".into(),
+                    raw,
+                    jpeg,
+                    expected_raw_revision: 0,
+                    expected_jpeg_revision: 1,
+                },
+                flag: SharedFlag::Picked,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            a.load_pair_by_sha("sha-craw").unwrap().unwrap().pair_id,
+            "pair-c"
+        );
+    }
+
+    #[test]
+    fn mark_form_checks_reject_stale_file_pair_and_undo_conflicts() {
+        let a = archive();
+        let raw = bind("f.NEF", "sha-fraw");
+        let jpeg = bind("f.JPG", "sha-fjpg");
+        let other = bind("g.JPG", "sha-gjpg");
+        // 先给独立文件写标记并留下撤回记录。
+        a.apply_marks(
+            "src-f",
+            &[MarkItem {
+                entity: MarkEntity::File {
+                    binding: jpeg.clone(),
+                    expected_revision: 0,
+                },
+                flag: SharedFlag::Picked,
+            }],
+        )
+        .unwrap();
+        // 文件后来成为配对成员：再按独立文件写整笔退回（连同批内另一文件也不落盘）。
+        a.apply_marks(
+            "src-f",
+            &[MarkItem {
+                entity: MarkEntity::ConfirmPair {
+                    pair_id: "pair-f".into(),
+                    raw: raw.clone(),
+                    jpeg: jpeg.clone(),
+                    expected_raw_revision: 0,
+                    expected_jpeg_revision: 1,
+                },
+                flag: SharedFlag::Picked,
+            }],
+        )
+        .unwrap();
+        let stale = a.apply_marks(
+            "src-f",
+            &[
+                MarkItem {
+                    entity: MarkEntity::File {
+                        binding: other.clone(),
+                        expected_revision: 0,
+                    },
+                    flag: SharedFlag::Selected,
+                },
+                MarkItem {
+                    entity: MarkEntity::File {
+                        binding: jpeg.clone(),
+                        expected_revision: 1,
+                    },
+                    flag: SharedFlag::Selected,
+                },
+            ],
+        );
+        assert!(matches!(stale, Err(ArchiveError::Rejected)));
+        assert!(
+            a.load_mark(&other).unwrap().is_none(),
+            "整批退回不产生半状态"
+        );
+        assert_eq!(
+            a.load_mark(&jpeg).unwrap().unwrap().flag,
+            SharedFlag::Picked
+        );
+
+        // 撤回先前独立标记：文件已配对，返回冲突并保留共享值。
+        assert!(matches!(a.undo_marks("src-f"), Err(ArchiveError::Rejected)));
+        assert_eq!(
+            a.load_pair_by_sha("sha-fraw").unwrap().unwrap().shared_flag,
+            SharedFlag::Picked
+        );
+
+        // 配对目标：预期绑定不符 / 修订过期整笔退回。
+        let wrong_binding = SourceBinding::new(raw.canonical_path.clone(), "sha-other");
+        let stale_pair = a.apply_marks(
+            "src-f2",
+            &[MarkItem {
+                entity: MarkEntity::Pair {
+                    pair_id: "pair-f".into(),
+                    expected_revision: 1,
+                    expected_raw: Some(wrong_binding),
+                    expected_jpeg: None,
+                },
+                flag: SharedFlag::Selected,
+            }],
+        );
+        assert!(matches!(stale_pair, Err(ArchiveError::Rejected)));
+        let observed = a
+            .apply_marks(
+                "src-f2",
+                &[MarkItem {
+                    entity: MarkEntity::Pair {
+                        pair_id: "pair-f".into(),
+                        expected_revision: 1,
+                        expected_raw: Some(raw.clone()),
+                        expected_jpeg: Some(jpeg.clone()),
+                    },
+                    flag: SharedFlag::Selected,
+                }],
+            )
+            .unwrap();
+        assert_eq!(observed, 1);
+        // 同值提交不改写、不推进修订，也不覆盖撤回记录。
+        let same = a
+            .apply_marks(
+                "src-f2",
+                &[MarkItem {
+                    entity: MarkEntity::Pair {
+                        pair_id: "pair-f".into(),
+                        expected_revision: 2,
+                        expected_raw: Some(raw),
+                        expected_jpeg: Some(jpeg),
+                    },
+                    flag: SharedFlag::Selected,
+                }],
+            )
+            .unwrap();
+        assert_eq!(same, 0);
+        assert_eq!(a.load_pair_by_sha("sha-fraw").unwrap().unwrap().revision, 2);
+
+        // 配对后来被解除：撤回旧共享标记整笔退回，不凭过期撤回强写。
+        assert_eq!(
+            a.update_pair("pair-f", 2, None, None, true, 111).unwrap(),
+            super::super::pairing::PairWrite::Ok { revision: 3 }
+        );
+        assert!(matches!(
+            a.undo_marks("src-f2"),
+            Err(ArchiveError::Rejected)
+        ));
     }
 
     #[test]

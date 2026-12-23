@@ -61,6 +61,8 @@ fn flag_code(flag: SharedFlag) -> u8 {
 pub struct MarkRequest {
     /// undo 分组：通常为来源 id（工作区 id 或组图 id）。
     pub scope: String,
+    /// 冻结时的绑定代次：重连/换目录后旧申请按过期退回。
+    pub binding_generation: u64,
     pub items: Vec<MarkRequestItem>,
 }
 
@@ -79,10 +81,38 @@ pub enum MarkRequestItem {
         expected_revision: u64,
         flag: SharedFlag,
     },
-    /// 首次对建议配对改标：按两侧 photo_id 解析绑定并同事务确认关系。
+    /// 显式确认共享标记：按两侧 photo_id 解析绑定并核对两侧独立标记修订。
     ConfirmPair {
         raw_id: String,
         jpeg_id: String,
+        expected_raw_revision: u64,
+        expected_jpeg_revision: u64,
+        flag: SharedFlag,
+    },
+}
+
+/// 补验绑定后、进入短提交区前的内部目标（已解析成源绑定）。
+enum ResolvedTarget {
+    File {
+        photo_id: String,
+        binding: SourceBinding,
+        expected_revision: u64,
+        flag: SharedFlag,
+    },
+    Pair {
+        pair_id: String,
+        expected_revision: u64,
+        expected_raw: Option<SourceBinding>,
+        expected_jpeg: Option<SourceBinding>,
+        flag: SharedFlag,
+    },
+    ConfirmPair {
+        raw_id: String,
+        jpeg_id: String,
+        raw: SourceBinding,
+        jpeg: SourceBinding,
+        expected_raw_revision: u64,
+        expected_jpeg_revision: u64,
         flag: SharedFlag,
     },
 }
@@ -106,7 +136,7 @@ impl EditorService {
                 .ok_or(ServiceError::Fault("workspace.none"))?;
             let entry = ws
                 .find(photo_id)
-                .ok_or(ServiceError::Fault("curation.photo"))?;
+                .ok_or(ServiceError::Stale("curation.photo"))?;
             (
                 entry.path.clone(),
                 ws.root_path.clone(),
@@ -185,6 +215,7 @@ impl EditorService {
         let mut flags = BTreeMap::new();
         let mut revisions = BTreeMap::new();
         let mut pairs = Vec::new();
+        let mut seen_pairs = std::collections::BTreeSet::new();
         let ids_by_binding: BTreeMap<_, _> = entries
             .iter()
             .filter_map(|(id, b)| {
@@ -205,12 +236,23 @@ impl EditorService {
                 let code = flag_code(pair.shared_flag);
                 flags.insert(photo_id.clone(), code);
                 revisions.insert(photo_id.clone(), pair.revision);
-                if &pair.raw == binding {
+                // 仅一侧在当前清单时也返回共享目标，另一侧为 null。
+                if seen_pairs.insert(pair.pair_id.clone()) {
+                    let raw_id = ids_by_binding
+                        .get(&(pair.raw.canonical_path.as_path(), pair.raw.sha256.as_str()))
+                        .copied();
+                    let jpeg_id = ids_by_binding
+                        .get(&(
+                            pair.jpeg.canonical_path.as_path(),
+                            pair.jpeg.sha256.as_str(),
+                        ))
+                        .copied();
                     pairs.push(serde_json::json!({
                         "pairId": pair.pair_id,
-                        "rawId": photo_id,
-                        "jpegId": ids_by_binding.get(&(pair.jpeg.canonical_path.as_path(), pair.jpeg.sha256.as_str())),
+                        "rawId": raw_id,
+                        "jpegId": jpeg_id,
                         "sharedFlag": code,
+                        "editSource": pair.edit_source,
                         "revision": pair.revision,
                     }));
                 }
@@ -338,7 +380,7 @@ impl EditorService {
     }
 
     /// # Errors
-    /// 复核后来源内容被替换时拒绝改标。
+    /// 复核后来源内容被替换、来源已切换或修订冲突时拒绝改标。
     pub fn curation_apply_marks_seen(
         &self,
         req: &MarkRequest,
@@ -347,21 +389,22 @@ impl EditorService {
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("curation.archive"))?;
+        let scoped = self
+            .workspace_snapshot()
+            .ok_or(ServiceError::Fault("workspace.none"))?;
+        if scoped.id != req.scope || scoped.binding_generation != req.binding_generation {
+            return Err(ServiceError::Stale("workspace"));
+        }
+        // 工作区锁外补验：比较格看到的原片内容摘要与各目标的源绑定。
         if let Some((id, sha)) = seen {
-            let workspace = self
-                .workspace_snapshot()
-                .ok_or(ServiceError::Fault("workspace.none"))?;
-            if workspace.id != req.scope {
-                return Err(ServiceError::Stale("workspace"));
-            }
-            let entry = workspace
+            let entry = scoped
                 .find(id)
                 .ok_or(ServiceError::Stale("curation.photo"))?;
             let expected = SourceBinding::new(entry.path.clone(), sha);
             if !matches!(
                 crate::verify::verify_source(
                     &entry.path,
-                    workspace.root_path.as_deref(),
+                    scoped.root_path.as_deref(),
                     Some(&expected),
                     self.budget.config().max_source_bytes,
                     &|| true
@@ -374,13 +417,11 @@ impl EditorService {
             let current = state
                 .workspace
                 .as_mut()
-                .filter(|w| {
-                    w.id == workspace.id && w.binding_generation == workspace.binding_generation
-                })
+                .filter(|w| w.id == scoped.id && w.binding_generation == scoped.binding_generation)
                 .ok_or(ServiceError::Stale("workspace"))?;
             current.record_verified_binding(id, expected);
         }
-        let mut items = Vec::with_capacity(req.items.len());
+        let mut resolved = Vec::with_capacity(req.items.len());
         for item in &req.items {
             match item {
                 MarkRequestItem::File {
@@ -390,11 +431,10 @@ impl EditorService {
                 } => {
                     // V3-13/R2：纯浏览成员现场补验绑定，未在比较格看过原片的也能改标。
                     let binding = self.ensure_binding_for_photo(photo_id)?;
-                    items.push(MarkItem {
-                        entity: MarkEntity::File {
-                            binding,
-                            expected_revision: *expected_revision,
-                        },
+                    resolved.push(ResolvedTarget::File {
+                        photo_id: photo_id.clone(),
+                        binding,
+                        expected_revision: *expected_revision,
                         flag: *flag,
                     });
                 }
@@ -402,48 +442,285 @@ impl EditorService {
                     pair_id,
                     expected_revision,
                     flag,
-                } => items.push(MarkItem {
-                    entity: MarkEntity::Pair {
+                } => {
+                    let pair = archive
+                        .load_pair_by_id(pair_id)
+                        .map_err(ServiceError::Archive)?
+                        .ok_or(ServiceError::Stale("curation.pair"))?;
+                    // 配对两侧只有属于当前清单的成员才解析预期绑定；单侧在场仍可共享改标。
+                    let mut expected_raw = None;
+                    let mut expected_jpeg = None;
+                    if let Some(entry) = scoped.find_by_path(&pair.raw.canonical_path) {
+                        let binding = self.ensure_binding_for_photo(&entry.photo_id)?;
+                        if binding != pair.raw {
+                            return Err(ServiceError::Stale("source.mismatch"));
+                        }
+                        expected_raw = Some(binding);
+                    }
+                    if let Some(entry) = scoped.find_by_path(&pair.jpeg.canonical_path) {
+                        let binding = self.ensure_binding_for_photo(&entry.photo_id)?;
+                        if binding != pair.jpeg {
+                            return Err(ServiceError::Stale("source.mismatch"));
+                        }
+                        expected_jpeg = Some(binding);
+                    }
+                    if expected_raw.is_none() && expected_jpeg.is_none() {
+                        return Err(ServiceError::Stale("workspace"));
+                    }
+                    resolved.push(ResolvedTarget::Pair {
                         pair_id: pair_id.clone(),
                         expected_revision: *expected_revision,
-                    },
-                    flag: *flag,
-                }),
+                        expected_raw,
+                        expected_jpeg,
+                        flag: *flag,
+                    });
+                }
                 MarkRequestItem::ConfirmPair {
                     raw_id,
                     jpeg_id,
+                    expected_raw_revision,
+                    expected_jpeg_revision,
                     flag,
                 } => {
                     let raw = self.ensure_binding_for_photo(raw_id)?;
                     let jpeg = self.ensure_binding_for_photo(jpeg_id)?;
-                    items.push(MarkItem {
-                        entity: MarkEntity::ConfirmPair {
-                            pair_id: new_pair_id(),
-                            raw,
-                            jpeg,
-                        },
+                    resolved.push(ResolvedTarget::ConfirmPair {
+                        raw_id: raw_id.clone(),
+                        jpeg_id: jpeg_id.clone(),
+                        raw,
+                        jpeg,
+                        expected_raw_revision: *expected_raw_revision,
+                        expected_jpeg_revision: *expected_jpeg_revision,
                         flag: *flag,
                     });
                 }
             }
         }
-        archive
+        // 短提交区：与工作区替换和重连互斥，复核来源、绑定代次与成员归属直至整批事务结束。
+        let gate = lock(&self.curation_commit)?;
+        {
+            let state = lock(&self.state)?;
+            let ws = state
+                .workspace
+                .as_ref()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            if ws.id != req.scope || ws.binding_generation != req.binding_generation {
+                return Err(ServiceError::Stale("workspace"));
+            }
+            for target in &resolved {
+                match target {
+                    ResolvedTarget::File {
+                        photo_id, binding, ..
+                    } => {
+                        let entry = ws
+                            .find(photo_id)
+                            .ok_or(ServiceError::Stale("curation.photo"))?;
+                        if let Some(current) = entry
+                            .verified_binding
+                            .as_ref()
+                            .or(entry.expected_binding.as_ref())
+                            && current != binding
+                        {
+                            return Err(ServiceError::Stale("source.mismatch"));
+                        }
+                    }
+                    ResolvedTarget::Pair {
+                        expected_raw,
+                        expected_jpeg,
+                        ..
+                    } => {
+                        for expected in [expected_raw, expected_jpeg].into_iter().flatten() {
+                            let present = ws.entries.iter().any(|entry| {
+                                entry.verified_binding.as_ref() == Some(expected)
+                                    || entry.expected_binding.as_ref() == Some(expected)
+                            });
+                            if !present {
+                                return Err(ServiceError::Stale("source.mismatch"));
+                            }
+                        }
+                    }
+                    ResolvedTarget::ConfirmPair {
+                        raw_id,
+                        jpeg_id,
+                        raw,
+                        jpeg,
+                        ..
+                    } => {
+                        for (photo_id, binding) in [(raw_id, raw), (jpeg_id, jpeg)] {
+                            let entry = ws
+                                .find(photo_id)
+                                .ok_or(ServiceError::Stale("curation.photo"))?;
+                            if let Some(current) = entry
+                                .verified_binding
+                                .as_ref()
+                                .or(entry.expected_binding.as_ref())
+                                && current != binding
+                            {
+                                return Err(ServiceError::Stale("source.mismatch"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut items = Vec::with_capacity(resolved.len());
+        for target in resolved {
+            match target {
+                ResolvedTarget::File {
+                    binding,
+                    expected_revision,
+                    flag,
+                    ..
+                } => items.push(MarkItem {
+                    entity: MarkEntity::File {
+                        binding,
+                        expected_revision,
+                    },
+                    flag,
+                }),
+                ResolvedTarget::Pair {
+                    pair_id,
+                    expected_revision,
+                    expected_raw,
+                    expected_jpeg,
+                    flag,
+                } => items.push(MarkItem {
+                    entity: MarkEntity::Pair {
+                        pair_id,
+                        expected_revision,
+                        expected_raw,
+                        expected_jpeg,
+                    },
+                    flag,
+                }),
+                ResolvedTarget::ConfirmPair {
+                    raw,
+                    jpeg,
+                    expected_raw_revision,
+                    expected_jpeg_revision,
+                    flag,
+                    ..
+                } => items.push(MarkItem {
+                    entity: MarkEntity::ConfirmPair {
+                        pair_id: new_pair_id(),
+                        raw,
+                        jpeg,
+                        expected_raw_revision,
+                        expected_jpeg_revision,
+                    },
+                    flag,
+                }),
+            }
+        }
+        let applied = archive
             .apply_marks(&req.scope, &items)
             .map_err(ServiceError::Archive)?;
-        Ok(serde_json::json!({ "applied": items.len() }))
+        drop(gate);
+        Ok(serde_json::json!({ "applied": applied }))
     }
 
-    /// 撤回某来源最近一次成功改标；已发生新提交或配对变化时保留新数据并返回冲突。
+    /// 撤回某来源最近一次成功改标；已发生新提交、配对变化、重连或换源时保留新数据并区分结果。
     ///
     /// # Errors
     ///
-    /// 无存档或事务冲突时返回稳定错误码。
-    pub fn curation_undo_marks(&self, scope: &str) -> Result<serde_json::Value, ServiceError> {
+    /// 无存档或事务失败时返回稳定错误码；冲突与无记录走回执 `outcome`。
+    pub fn curation_undo_marks(
+        &self,
+        scope: &str,
+        binding_generation: Option<u64>,
+    ) -> Result<serde_json::Value, ServiceError> {
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("curation.archive"))?;
-        let undone = archive.undo_marks(scope).map_err(ServiceError::Archive)?;
-        Ok(serde_json::json!({ "undone": undone }))
+        // 撤回走与改标提交同一裁决边界。
+        let gate = lock(&self.curation_commit)?;
+        {
+            let state = lock(&self.state)?;
+            let ws = state
+                .workspace
+                .as_ref()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            if ws.id != scope {
+                return Err(ServiceError::Stale("workspace"));
+            }
+            if let Some(generation) = binding_generation
+                && ws.binding_generation != generation
+            {
+                return Err(ServiceError::Stale("workspace"));
+            }
+        }
+        let outcome = match archive.undo_marks(scope) {
+            Ok(true) => serde_json::json!({ "undone": true, "outcome": "undone" }),
+            Ok(false) => serde_json::json!({ "undone": false, "outcome": "none" }),
+            Err(crate::archive::ArchiveError::Rejected) => {
+                serde_json::json!({ "undone": false, "outcome": "conflict" })
+            }
+            Err(error) => return Err(ServiceError::Archive(error)),
+        };
+        drop(gate);
+        Ok(outcome)
+    }
+
+    /// V4-04/3.2：记录已确认配对的续修侧（raw/jpeg）。单独记录续修侧，
+    /// 不推进共享标记修订，换侧保留原共享标记及其撤回资格。
+    ///
+    /// # Errors
+    ///
+    /// 无存档、来源变化、成员缺失或核验失败时返回稳定错误码。
+    pub fn curation_record_edit_source(
+        &self,
+        workspace_id: &str,
+        photo_id: &str,
+    ) -> Result<serde_json::Value, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("curation.archive"))?;
+        let scoped = self
+            .workspace_snapshot()
+            .ok_or(ServiceError::Fault("workspace.none"))?;
+        if scoped.id != workspace_id {
+            return Err(ServiceError::Stale("workspace"));
+        }
+        let binding = self.ensure_binding_for_photo(photo_id)?;
+        let gate = lock(&self.curation_commit)?;
+        {
+            let state = lock(&self.state)?;
+            let ws = state
+                .workspace
+                .as_ref()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            if ws.id != workspace_id {
+                return Err(ServiceError::Stale("workspace"));
+            }
+            let entry = ws
+                .find(photo_id)
+                .ok_or(ServiceError::Stale("curation.photo"))?;
+            if let Some(current) = entry
+                .verified_binding
+                .as_ref()
+                .or(entry.expected_binding.as_ref())
+                && current != &binding
+            {
+                return Err(ServiceError::Stale("source.mismatch"));
+            }
+        }
+        let pair = archive
+            .load_pair_by_sha(&binding.sha256)
+            .map_err(ServiceError::Archive)?
+            .filter(|pair| pair.raw == binding || pair.jpeg == binding);
+        let Some(pair) = pair else {
+            return Ok(serde_json::json!({ "recorded": false }));
+        };
+        let side = if pair.raw == binding { "raw" } else { "jpeg" };
+        let recorded = archive
+            .record_pair_edit_source(&pair.pair_id, side)
+            .map_err(ServiceError::Archive)?;
+        drop(gate);
+        Ok(serde_json::json!({
+            "recorded": recorded,
+            "pairId": pair.pair_id,
+            "editSource": side,
+        }))
     }
 
     // ---- 命名组图 ----

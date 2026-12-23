@@ -650,6 +650,7 @@ pub fn run() {
             production::curation::prod_curation_metadata,
             production::curation::prod_curation_apply_marks,
             production::curation::prod_curation_undo_marks,
+            production::curation::prod_curation_record_edit_source,
             production::curation::prod_photo_set_create,
             production::curation::prod_photo_set_list,
             production::curation::prod_photo_set_detail,

@@ -1,5 +1,6 @@
 import { defaultCompareSides, resolveCompareSides, swapCompareSides } from "../shared/compare_sides.js";
 import { directJpegFor } from "../culling/pairing_view.js";
+import { classifyCullingKey } from "../culling/culling_keys.js";
 import { withFrameAck } from "../shared/frame_ack.js";
 import {
   canUseBefore,
@@ -14,6 +15,7 @@ export function createComparisonController({
   document, window, invoke, openTopLayer, closeTopLayer, readContext, readHistory,
   displayReqFields, activateGroupPhoto, adoptVariantReceipt, returnFromCompare,
   onViewChange, status, fail, clearError, fix02,
+  readMarkLabel, onMarkPhoto, onUndoMarks,
 }) {
   const variantPair = document.getElementById("variant-pair");
   let variantSession = null;
@@ -186,6 +188,7 @@ export function createComparisonController({
       document.getElementById("variant-left-name").textContent = open.left.name || "方案";
       document.getElementById("variant-right-name").textContent = open.right.name || "方案";
       variantPair.dataset.open = "1";
+      clearPhotoCompareSideUi();
       openTopLayer(variantPair, document.getElementById("compare-close"),
         () => document.getElementById("compare-close").click());
       document.getElementById("variant-compare").setAttribute("aria-pressed", "true");
@@ -218,6 +221,75 @@ export function createComparisonController({
   }
 
   // ---- C22 D2/D3：同组两张不同照片的并排比较 ----
+  // V4-04/2.2：从选片页进入时增加可点击/聚焦的当前侧与同一改标入口；
+  // 从修图页「查看直出」或修图版本对照进入时沿用各自键盘职责。
+  function photoCompareSideSection(side) {
+    return document.getElementById(side === 0 ? "variant-left-side" : "variant-right-side");
+  }
+
+  function refreshPhotoCompareMarks() {
+    const pc = photoCompare;
+    if (!pc) return;
+    for (const side of [0, 1]) {
+      const info = side === 0 ? pc.left : pc.right;
+      const photoId = side === 0 ? pc.leftId : pc.rightId;
+      const markEl = document.getElementById(side === 0 ? "variant-left-mark" : "variant-right-mark");
+      if (!markEl) continue;
+      const show = Boolean(pc.selectionMode) && !info.reason;
+      markEl.hidden = !show;
+      markEl.textContent = show ? `选片：${readMarkLabel?.(photoId) ?? "未标记"}` : "";
+    }
+  }
+
+  function syncPhotoCompareSides() {
+    const pc = photoCompare;
+    if (!pc) return;
+    variantPair.dataset.select = pc.selectionMode ? "1" : "0";
+    for (const side of [0, 1]) {
+      const section = photoCompareSideSection(side);
+      if (!section) continue;
+      const info = side === 0 ? pc.left : pc.right;
+      const name = info.fileName || (side === 0 ? "左侧" : "右侧");
+      const active = Boolean(pc.selectionMode) && pc.activeSide === side;
+      if (active) section.dataset.active = "1";
+      else delete section.dataset.active;
+      section.tabIndex = pc.selectionMode && !info.reason ? 0 : -1;
+      section.setAttribute(
+        "aria-label",
+        `${side === 0 ? "左侧" : "右侧"}照片：${name}${info.reason ? "（不可用）" : ""}${active ? "（当前侧）" : ""}`,
+      );
+    }
+    refreshPhotoCompareMarks();
+  }
+
+  function clearPhotoCompareSideUi() {
+    variantPair.dataset.select = "0";
+    for (const side of [0, 1]) {
+      const section = photoCompareSideSection(side);
+      if (!section) continue;
+      delete section.dataset.active;
+      section.tabIndex = -1;
+    }
+    for (const id of ["variant-left-mark", "variant-right-mark"]) {
+      const markEl = document.getElementById(id);
+      if (!markEl) continue;
+      markEl.hidden = true;
+      markEl.textContent = "";
+    }
+  }
+
+  function setPhotoCompareSide(side) {
+    const pc = photoCompare;
+    if (!pc || !pc.selectionMode) return;
+    const info = side === 0 ? pc.left : pc.right;
+    if (info.reason) return;
+    if (pc.activeSide === side) return;
+    pc.activeSide = side;
+    syncPhotoCompareSides();
+    const photoId = side === 0 ? pc.leftId : pc.rightId;
+    status(`当前侧：${info.fileName || photoId} · 选片：${readMarkLabel?.(photoId) ?? "未标记"}`);
+  }
+
   /** 双照片取帧：复用比较帧协议与收包 ACK，左右独立意图，逐侧核会话/侧别/意图。 */
   async function refreshPhotoCompareFrames() {
     const pc = photoCompare;
@@ -261,6 +333,7 @@ export function createComparisonController({
     if (!ws?.workspaceId) return;
     if (variantSession) await closeVariantCompare();
     await closePhotoCompare();
+    const selectionMode = Boolean(readContext().gridOpen);
     try {
       const open = await invoke("prod_photo_compare_open", {
         workspaceId: ws.workspaceId, leftPhotoId: leftId, rightPhotoId: rightId,
@@ -276,6 +349,9 @@ export function createComparisonController({
         leftId, rightId,
         view: "fit",
         origin: [{ x: 0, y: 0 }, { x: 0, y: 0 }],
+        selectionMode,
+        directView: false,
+        activeSide: open.left.reason ? 1 : 0,
       };
       compareIntent = [0, 0];
       document.getElementById("variant-left-name").textContent =
@@ -283,9 +359,17 @@ export function createComparisonController({
       document.getElementById("variant-right-name").textContent =
         `${open.right.fileName || "右"}${open.right.reason ? `（${open.right.reason}）` : ""}`;
       variantPair.dataset.open = "1";
+      syncPhotoCompareSides();
       // C22 R03：比较查看层先退掉网格的最上层占用，再独占键盘；Esc 只退比较这一层。
-      openTopLayer(variantPair, document.getElementById("compare-close"),
+      // V4-04/2.2：选片双图打开时聚焦第一张可用照片（当前侧）；修图页沿用聚焦关闭按钮。
+      const initial = selectionMode
+        ? photoCompareSideSection(photoCompare.activeSide)
+        : document.getElementById("compare-close");
+      openTopLayer(variantPair, initial,
         () => document.getElementById("compare-close").click());
+      if (selectionMode) {
+        status("选片双图：点击或聚焦左右侧切换当前侧；1 初选 / 2 精选 / X 淘汰 / D 清除，⌘Z 撤回，Esc 退出");
+      }
       await refreshPhotoCompareFrames();
     } catch (error) {
       fail(error?.message || String(error));
@@ -298,6 +382,7 @@ export function createComparisonController({
     await invoke("prod_variant_compare_close", { sessionId: pc.sessionId }).catch(() => false);
     photoCompare = null;
     variantPair.dataset.open = "0";
+    clearPhotoCompareSideUi();
     // 直出查看禁用过「续修」按钮，退出后恢复默认可用态（下一次比较会重设）。
     const chooseRight = document.getElementById("variant-choose-right");
     if (chooseRight) {
@@ -324,6 +409,9 @@ export function createComparisonController({
     await openPhotoCompare(rawId, jpegId);
     if (!photoCompare) return;
     photoCompare.directView = true;
+    // 查看直出沿用修图域键盘职责：不启用选片改标与当前侧。
+    photoCompare.selectionMode = false;
+    syncPhotoCompareSides();
     const rightName = document.getElementById("variant-right-name");
     if (rightName) rightName.textContent = `${rightName.textContent}（相机直出 · 未修改）`;
     // 直出侧禁止续修：查看只换画面，不把编辑文件切到 JPEG。
@@ -579,6 +667,53 @@ export function createComparisonController({
     if (photoCompare) continuePhotoCompare(1).catch((e) => fail(e?.message || String(e)));
     else continueVariantCompare(1).catch((e) => fail(e?.message || String(e)));
   });
+  // V4-04/2.2：选片双图的当前侧可点击/聚焦切换；浮层内共用 1/2/X/D 与 ⌘Z。
+  for (const side of [0, 1]) {
+    const section = photoCompareSideSection(side);
+    if (!section) continue;
+    section.addEventListener("click", () => setPhotoCompareSide(side));
+    section.addEventListener("focusin", () => setPhotoCompareSide(side));
+  }
+  variantPair.addEventListener("keydown", (event) => {
+    const pc = photoCompare;
+    if (!pc || !pc.selectionMode) return;
+    if (event.key === "Escape") return; // 顶层 dismiss 处理
+    const intent = classifyCullingKey(event);
+    if (!intent) return;
+    if (intent.kind === "focus") {
+      if (intent.direction !== "left" && intent.direction !== "right") return;
+      const next = intent.direction === "left" ? 0 : 1;
+      const info = next === 0 ? pc.left : pc.right;
+      if (info.reason) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setPhotoCompareSide(next);
+      photoCompareSideSection(next)?.focus?.({ preventScroll: true });
+      return;
+    }
+    const info = pc.activeSide === 0 ? pc.left : pc.right;
+    const photoId = pc.activeSide === 0 ? pc.leftId : pc.rightId;
+    if (info.reason || !photoId) return;
+    if (intent.kind === "mark") {
+      event.preventDefault();
+      event.stopPropagation();
+      Promise.resolve(onMarkPhoto?.(photoId, intent.flag)).then((outcome) => {
+        if (photoCompare !== pc) return;
+        refreshPhotoCompareMarks();
+        if (!outcome || outcome.kind === "applied") {
+          status(`当前侧：${info.fileName || photoId} · 选片：${readMarkLabel?.(photoId) ?? "未标记"}`);
+        }
+      }).catch(() => {});
+      return;
+    }
+    if (intent.kind === "undo") {
+      event.preventDefault();
+      event.stopPropagation();
+      Promise.resolve(onUndoMarks?.()).then(() => {
+        if (photoCompare === pc) refreshPhotoCompareMarks();
+      }).catch(() => {});
+    }
+  });
   document.getElementById("compare-left").addEventListener("change", (e) => {
     compareLeft = e.target.value;
     if (variantSession && !photoCompare) {
@@ -614,6 +749,7 @@ export function createComparisonController({
     splitEl.hidden = true;
     splitEl.dataset.open = "0";
     variantPair.dataset.open = "0";
+    clearPhotoCompareSideUi();
     document.getElementById("variant-compare").setAttribute("aria-pressed", "false");
     document.getElementById("split-compare-open").setAttribute("aria-pressed", "false");
     closeTopLayer(variantPair);

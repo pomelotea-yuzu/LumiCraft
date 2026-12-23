@@ -289,6 +289,7 @@ fn v313_one_to_one_review_and_mark_reject_a_replaced_source() {
             .curation_apply_marks_seen(
                 &MarkRequest {
                     scope: group.id.clone(),
+                    binding_generation: group.binding_generation,
                     items: vec![MarkRequestItem::File {
                         photo_id: id.clone(),
                         expected_revision: 0,

@@ -146,8 +146,8 @@
         <button id="compare-view-mode" title="切换适窗/100%">适窗</button>
         <button id="compare-close" title="关闭比较（Esc）">关闭</button>
       </div>
-      <section><header><strong id="variant-left-name">—</strong><button id="variant-choose-left">用这侧续修</button></header><canvas id="variant-left-canvas"></canvas></section>
-      <section><header><strong id="variant-right-name">—</strong><button id="variant-choose-right">用这侧续修</button></header><canvas id="variant-right-canvas"></canvas></section>
+      <section id="variant-left-side" data-side="0" tabindex="-1"><header><strong id="variant-left-name">—</strong><span id="variant-left-mark" class="compare-mark-state" hidden></span><button id="variant-choose-left">用这侧续修</button></header><canvas id="variant-left-canvas"></canvas></section>
+      <section id="variant-right-side" data-side="1" tabindex="-1"><header><strong id="variant-right-name">—</strong><span id="variant-right-mark" class="compare-mark-state" hidden></span><button id="variant-choose-right">用这侧续修</button></header><canvas id="variant-right-canvas"></canvas></section>
     </section>
     <section id="stage-wrap" data-tool="view">
       <div id="stage-header">
@@ -290,8 +290,11 @@
       <!-- C09 组图工作区：照片条与网格共用同一组卡片状态 -->
       <div id="workspace-bar" hidden>
         <button id="photo-prev" aria-label="上一张" title="上一张" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m10 3-5 5 5 5"/></svg></button>
-        <div id="strip-slot" role="list" aria-label="星标照片栏"></div>
+        <span id="strip-note" class="strip-note" hidden></span>
+        <div id="strip-slot" role="list" aria-label="精选照片带"></div>
         <button id="photo-next" aria-label="下一张" title="下一张" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3 5 5-5 5"/></svg></button>
+        <button id="strip-retry" type="button" hidden>重试读取</button>
+        <button id="strip-expand-folder" type="button" hidden title="以所在文件夹扩展选片范围">浏览所在文件夹</button>
         <span id="selected-count">已选 0 张</span>
         <button id="sync-open" title="把当前照片的所选调整同步到勾选照片">同步…</button>
         <button id="sync-stop" hidden>停止剩余</button>
@@ -306,7 +309,10 @@
             <button id="curation-toggle" aria-controls="curation-bar" aria-expanded="false">来源与筛选</button>
             <div class="grid-action-group" role="group" aria-label="网格显示">
               <button id="grid-filter" aria-pressed="false">只看星标</button>
-              <button id="grid-density" aria-label="网格密度">9 张/屏</button>
+              <label class="grid-thumb-size" title="调整缩略图大小">
+                <span>缩略图大小</span>
+                <input id="grid-thumb-size" type="range" min="120" max="320" step="20" value="180" aria-label="缩略图大小" />
+              </label>
             </div>
             <div class="grid-action-group" role="group" aria-label="照片比较">
               <button id="grid-compare" aria-pressed="false">双图比较</button>
@@ -314,6 +320,8 @@
             </div>
             <button id="culling-open" aria-pressed="false" title="按当前组图给出可忽略的选片建议">辅助选片</button>
             <button id="grid-sync-open" type="button">同步所选…</button>
+            <button id="grid-view-large" type="button" title="以只读大图复核当前焦点照片">查看大图</button>
+            <button id="grid-enter-edit" type="button" title="打开当前焦点照片的编辑">进入修图</button>
             <button id="grid-back">返回大图</button>
           </div>
         </div>
@@ -358,6 +366,9 @@
           <button class="mark-batch" data-flag="2">标精选</button>
           <button class="mark-batch" data-flag="3">标淘汰</button>
           <button id="mark-undo" disabled>撤回上次改标</button>
+          <button id="mark-retry" hidden>重试读取</button>
+          <label class="mark-auto-advance" title="单张改标成功后自动移到下一张"><input id="auto-advance" type="checkbox" checked /> 自动前进</label>
+          <span id="mark-keys-hint">快捷键：1 初选 · 2 精选 · X 淘汰（保留原片）· D 清除 · ⌘Z 撤回</span>
         </div>
         <!-- V3-06/2.1：多图比较面板 -->
         <section id="multi-compare-view" aria-label="照片复核" hidden>
@@ -1714,6 +1725,16 @@
         <button id="photo-set-delete">删除组图</button>
         <button id="photo-set-edit-close">返回</button>
       </div>
+    </div>
+  </div>
+  <!-- V4-04/1.3：待确认候选的显式共享标记确认 -->
+  <div id="pair-confirm-dialog" class="dialog-shell" hidden>
+    <div class="dlg-card" role="dialog" aria-modal="true" aria-labelledby="pair-confirm-title">
+      <p class="dlg-title" id="pair-confirm-title">确认共享标记</p>
+      <p class="dlg-note" id="pair-confirm-summary" role="status"></p>
+      <div id="pair-confirm-sides" aria-label="两份文件与当前标记"></div>
+      <p class="dlg-note" id="pair-confirm-note"></p>
+      <div class="dlg-actions" id="pair-confirm-actions"></div>
     </div>
   </div>
   <div id="project-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="本机项目" hidden>

@@ -3,10 +3,25 @@
 // 提交前冻结目标与来源签名；回执按 scope 与修订接纳，迟到回执不覆盖新状态。
 // V4-01/1.5：以严格模式 TypeScript 建模正式选片投影、冻结目标与回执；
 // 稳定状态码与现有 IPC 载荷不改名，未补齐的现场字段按可缺省处理。
+// V4-04/1.1：契约移入 contracts.ts；文件与配对目标分键域。
+
+import type {
+  BatchPlan,
+  BatchPlanInput,
+  BatchPlanReason,
+  ConfirmedPairWire,
+  CurationProjectionEntry,
+  FlagCode,
+  MarkApplyReceipt,
+  MarkBatchRequestWire,
+  MarkCommandItem,
+  PlannedBatchTarget,
+} from "./contracts.js";
+import { matchedMembers } from "./curation_query.js";
 
 /** 四态标记的稳定码，与后端 SharedFlag 一致。 */
 export const MARK = { none: 0, picked: 1, selected: 2, rejected: 3 } as const;
-export type MarkFlag = (typeof MARK)[keyof typeof MARK];
+export type MarkFlag = FlagCode;
 
 export const MARK_LABEL: Record<number, string> = {
   0: "未标记",
@@ -36,52 +51,21 @@ export interface MarkState {
   nextIntent: number;
   lastUndone: boolean;
   canUndo?: boolean;
-  confirmedPairs?: Array<{ pairId: string; rawId: string; jpegId: string; revision?: number }>;
+  /** 已确认配对（服务回执）：仅一侧在清单时另一侧为 null。 */
+  confirmedPairs?: ConfirmedPairWire[];
 }
 
 export interface MarkStateInit {
   flags?: FlagMap;
   revisions?: RevisionMap;
   canUndo?: boolean;
-  confirmedPairs?: MarkState["confirmedPairs"];
+  confirmedPairs?: ConfirmedPairWire[];
 }
 
-/** 冻结目标：兼容正式三种 IPC 载荷（pair/confirmPair/file）与单测中的 sha/entity 描述。 */
-export interface BatchTarget {
-  kind?: "pair" | "confirmPair" | "file";
-  photoId?: string;
-  sha?: string;
-  pairId?: string | null;
-  rawId?: string;
-  jpegId?: string;
-  entity?: "pair" | "file";
-  flag?: MarkFlag;
-  expectedRevision?: number;
-}
+/** 冻结目标：正式三种 IPC 载荷（pair / confirmPair / file）。 */
+export type BatchTarget = MarkCommandItem;
 
-/** 正式选片投影（curationEntriesProjection）中 collectBatchTargets 实际读取的字段。
- *  sha 当前在正式投影中缺省，V4-04 将补齐照片身份；此处按可缺省建模。 */
-export interface CurationEntry {
-  photoId: string;
-  sha?: string;
-  pairId?: string | null;
-  pairRawId?: string | null;
-  pairJpegId?: string | null;
-  revision?: number;
-}
-
-export interface BatchTargetDescriptor {
-  photoId: string;
-  sha?: string;
-  pairId: string | null;
-  entity: "pair" | "file";
-  expectedRevision: number;
-}
-
-export interface BatchReceipt {
-  applied?: number;
-  [key: string]: unknown;
-}
+export type BatchReceipt = MarkApplyReceipt;
 
 export interface AdoptOptions {
   signature?: string;
@@ -102,9 +86,9 @@ export function createMarkState(init: MarkStateInit = {}): MarkState {
   };
 }
 
-/** 某条目的当前标记（未知按未标记）。 */
-export function flagOf(state: Pick<MarkState, "flags">, sha: string): MarkFlag {
-  return state.flags?.[sha] ?? MARK.none;
+/** 某条目的当前标记（未知按未标记）。键为工作区 photoId。 */
+export function flagOf(state: Pick<MarkState, "flags">, key: string): MarkFlag {
+  return state.flags?.[key] ?? MARK.none;
 }
 
 /** 点按循环到下一态。 */
@@ -126,6 +110,7 @@ export function sourceSignature({ sourceId, queryKey, focusId }: SourceIdentity)
 
 export interface FreezeBatchOptions {
   scope: string;
+  bindingGeneration?: number;
   targets: BatchTarget[];
   signature: string;
   advanceTo?: string | null;
@@ -133,15 +118,15 @@ export interface FreezeBatchOptions {
 
 export interface FrozenBatch {
   state: MarkState;
-  request: { scope: string; items: BatchTarget[] };
+  request: MarkBatchRequestWire;
   intent: number;
 }
 
 /**
  * 冻结一次批量提交。targets 为正式 IPC 载荷；scope 通常为来源 id。
- * 返回带 intent 的新状态与待发请求描述。
+ * 携带来源与绑定代次，服务据此在短提交区复核并裁决迟到申请。
  */
-export function freezeBatch(state: MarkState, { scope, targets, signature, advanceTo = null }: FreezeBatchOptions): FrozenBatch {
+export function freezeBatch(state: MarkState, { scope, bindingGeneration, targets, signature, advanceTo = null }: FreezeBatchOptions): FrozenBatch {
   const intent = state.nextIntent;
   return {
     state: {
@@ -149,7 +134,11 @@ export function freezeBatch(state: MarkState, { scope, targets, signature, advan
       nextIntent: intent + 1,
       pending: { intent, scope, signature, advanceTo, targetCount: targets.length },
     },
-    request: { scope, items: targets },
+    request: {
+      scope,
+      ...(bindingGeneration === undefined ? {} : { bindingGeneration }),
+      items: targets,
+    },
     intent,
   };
 }
@@ -160,18 +149,16 @@ export interface AdoptResult {
 }
 
 /**
- * 接纳批量回执。只有意图仍为在途且来源签名未变才更新 flags/revisions。
- * advanceTo 仅在"单项目标 + 用户焦点未变 + 成功"时给出自动前进目标；否则为 null。
+ * 接纳批量回执。意图仍在途时合入权威标记与修订；查询或焦点已切换仍刷新同一来源的标记，
+ * 但只在来源签名未变、单项目标且成功时给出自动前进目标。
  */
 export function adoptBatch(state: MarkState, intent: number, _receipt: BatchReceipt, { signature, flags, revisions }: AdoptOptions = {}): AdoptResult {
   const pending = state.pending;
   if (!pending || pending.intent !== intent) return { state, advanceTo: null };
-  if (signature !== pending.signature) {
-    return { state: { ...state, pending: null }, advanceTo: null };
-  }
   const nextFlags: FlagMap = { ...state.flags, ...(flags ?? {}) };
   const nextRevisions: RevisionMap = { ...state.revisions, ...(revisions ?? {}) };
-  const advanceTo = pending.targetCount === 1 ? pending.advanceTo : null;
+  const sameIntent = signature !== undefined && signature === pending.signature;
+  const advanceTo = sameIntent && pending.targetCount === 1 ? pending.advanceTo : null;
   return {
     state: { ...state, flags: nextFlags, revisions: nextRevisions, pending: null },
     advanceTo,
@@ -196,63 +183,136 @@ export function adoptUndo(state: MarkState, undone: boolean, oldFlags?: FlagMap)
 }
 
 /**
- * 批量目标去重：同一已配对照片的两个文件只算一个标记目标（按 pairId 或共享 sha）。
- * checked 为勾选 photoId 集合；entries 提供 photoId → {sha, pairId}。
- * onlyInResult 为当前查询结果 photoId 集合：视口外仍在结果中的勾选计入，筛选隐藏的保留但单列。
- * 注意：正式投影当前不提供 sha，两张独立 JPEG 的 key 均为 undefined 导致漏标；
- * 保持既有行为不在此修复，由 V4-04 确定照片身份规则后补齐断言。
+ * 按实际结果成员计算本批目标并冻结可写范围。
+ * - 结果内但滚出视口的勾选继续计入（visibleEntryIds 是查询结果，不看视口）；
+ * - 合并卡片按整组勾选，任一成员命中即计入；
+ * - 明确勾选的文件按该文件自身是否命中判定，收起卡片也保留其身份；
+ * - 隐藏勾选若是已纳入批次的已确认配对另一侧，单列为「随配对共享标记」；
+ * - 给出 flag 时排除已是目标状态的成员，没有可写目标时给出原因。
  */
-export function collectBatchTargets(
-  checked: Iterable<string> | null | undefined,
-  entries: Iterable<CurationEntry> | null | undefined,
-  onlyInResult: Iterable<string> | null | undefined,
-): { targets: BatchTargetDescriptor[]; hidden: string[] } {
-  const byId = new Map<string, CurationEntry>([...(entries ?? [])].map((e) => [e.photoId, e]));
-  const result = new Set<string>(onlyInResult ?? []);
-  const seenPairs = new Set<string | undefined>();
-  const targets: BatchTargetDescriptor[] = [];
-  const hidden: string[] = [];
-  for (const photoId of checked ?? []) {
-    const entry = byId.get(photoId);
-    if (!entry) continue;
-    if (!result.has(photoId)) {
-      hidden.push(photoId);
-      continue; // 筛选隐藏的勾选保留，但本批不改标
+export function planBatchMark({
+  selection,
+  entries,
+  query,
+  visibleEntryIds,
+  flag,
+}: BatchPlanInput): BatchPlan {
+  const entryByMember = new Map<string, CurationProjectionEntry>();
+  const matchedByEntry = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    entryByMember.set(entry.photoId, entry);
+    for (const member of entry.members) entryByMember.set(member.photoId, entry);
+    matchedByEntry.set(
+      entry.photoId,
+      new Set(matchedMembers(entry, query).map((member) => member.photoId)),
+    );
+  }
+  const visible = new Set<string>(visibleEntryIds);
+  const targets = new Map<string, PlannedBatchTarget>();
+  const hiddenChecks = new Set<string>();
+  const addTarget = (entry: CurationProjectionEntry, checkedId: string) => {
+    if (entry.pair) {
+      // 配对目标按服务 pairId 去重：一次拍摄共享只计一次、只写一次。
+      const key = `pair:${entry.pair.pairId}`;
+      if (!targets.has(key)) {
+        targets.set(key, {
+          target: { kind: "pair", pairId: entry.pair.pairId, expectedRevision: entry.pair.revision },
+          entryPhotoId: entry.photoId,
+          photoIds: entry.members.map((member) => member.photoId),
+        });
+      }
+      return;
     }
-    const key = entry.pairId ?? entry.sha;
-    if (seenPairs.has(key)) continue;
-    seenPairs.add(key);
-    targets.push({
-      photoId,
-      sha: entry.sha,
-      pairId: entry.pairId ?? null,
-      entity: entry.pairId ? "pair" : "file",
-      expectedRevision: entry.revision ?? 0,
-    });
+    // 文件目标按各自身份去重：缺摘要或同内容文件仍各自独立。
+    const key = `file:${checkedId}`;
+    if (!targets.has(key)) {
+      targets.set(key, {
+        target: { kind: "file", photoId: checkedId, expectedRevision: entry.revision ?? 0 },
+        entryPhotoId: entry.photoId,
+        photoIds: [checkedId],
+      });
+    }
+  };
+
+  for (const anchorId of selection.pairCards ?? []) {
+    const entry = entryByMember.get(anchorId);
+    if (!entry) continue;
+    if (!entry.pair) {
+      // 非配对卡片（旧状态残留）按独立文件勾选处理。
+      if (matchedByEntry.get(entry.photoId)?.has(entry.photoId)) addTarget(entry, entry.photoId);
+      else hiddenChecks.add(entry.photoId);
+      continue;
+    }
+    if (visible.has(entry.photoId)) addTarget(entry, entry.photoId);
+    else hiddenChecks.add(entry.photoId);
   }
-  return { targets, hidden };
+  for (const photoId of selection.files ?? []) {
+    const entry = entryByMember.get(photoId);
+    if (!entry) continue;
+    if (matchedByEntry.get(entry.photoId)?.has(photoId)) addTarget(entry, photoId);
+    else hiddenChecks.add(photoId);
+  }
+
+  const hidden: string[] = [];
+  const hiddenShared: string[] = [];
+  for (const photoId of hiddenChecks) {
+    const entry = entryByMember.get(photoId);
+    const pairKey = entry?.pair ? `pair:${entry.pair.pairId}` : null;
+    if (pairKey && targets.has(pairKey)) hiddenShared.push(photoId);
+    else hidden.push(photoId);
+  }
+  const allTargets = [...targets.values()];
+  let writable = allTargets;
+  const alreadyTarget: string[] = [];
+  if (flag !== undefined) {
+    writable = [];
+    for (const planned of allTargets) {
+      const entry = entryByMember.get(planned.entryPhotoId);
+      const currentFlag: FlagCode = planned.target.kind === "pair"
+        ? (entry?.pair?.sharedFlag ?? 0)
+        : (entry?.flag ?? 0);
+      if (currentFlag === flag) alreadyTarget.push(...planned.photoIds);
+      else writable.push(planned);
+    }
+  }
+  const writablePhotoIds = [...new Set(writable.flatMap((planned) => planned.photoIds))];
+  let reason: BatchPlanReason | null = null;
+  if (flag !== undefined && writable.length === 0) {
+    if (allTargets.length > 0) reason = "already-target";
+    else if (hidden.length + hiddenShared.length > 0) reason = "all-hidden";
+    else reason = "none-checked";
+  }
+  return {
+    targetCount: allTargets.length,
+    targets: allTargets,
+    hidden,
+    hiddenShared,
+    alreadyTarget,
+    writable,
+    writablePhotoIds,
+    reason,
+  };
 }
 
-/** 批量操作的影响说明文案（含隐藏勾选的单列数量）。 */
-export function batchNotice(flag: MarkFlag, targets: readonly unknown[], hiddenCount: number): string {
+/** 批量操作提交前的说明文案（会改的张数、已是目标状态与隐藏勾选）。 */
+export function batchPlanNotice(flag: FlagCode, plan: BatchPlan): string {
   const label = MARK_LABEL[flag] ?? "标记";
-  const base = `将把 ${targets.length} 张照片标为「${label}」`;
-  return hiddenCount > 0 ? `${base}；另有 ${hiddenCount} 张已勾选但不在当前结果中，保持不变` : base;
+  const parts = [`将把 ${plan.writable.length} 个目标标为「${label}」`];
+  if (plan.alreadyTarget.length > 0) parts.push(`${plan.alreadyTarget.length} 张已是目标状态已排除`);
+  if (plan.hidden.length > 0) parts.push(`${plan.hidden.length} 张隐藏勾选不变`);
+  if (plan.hiddenShared.length > 0) parts.push(`${plan.hiddenShared.length} 张随配对共享标记`);
+  return parts.join("；");
 }
 
-export interface PairMarkPair {
-  rawSha: string;
-  jpegSha: string;
-}
-
-export type PairMarkDecision = { confirm: true; flag: MarkFlag } | { confirm: false; reason: string };
-
-/** 建议配对两侧标记相容，可在首次改标时确认：返回 confirmPair 或冲突原因。 */
-export function pairMarkDecision(pair: PairMarkPair, flags?: FlagMap | null): PairMarkDecision {
-  const raw = flags?.[pair.rawSha] ?? MARK.none;
-  const jpeg = flags?.[pair.jpegSha] ?? MARK.none;
-  if (raw === MARK.none || jpeg === MARK.none || raw === jpeg) {
-    return { confirm: true, flag: (raw !== MARK.none ? raw : jpeg) as MarkFlag };
+/** 没有可写目标时的原因说明。 */
+export function batchPlanBlockedReason(plan: BatchPlan, flag?: FlagCode): string {
+  if (plan.reason === "already-target") {
+    const label = flag === undefined ? "目标状态" : `「${MARK_LABEL[flag] ?? "目标"}」`;
+    return `所选目标已是${label}，没有需要改标的成员`;
   }
-  return { confirm: false, reason: "两侧标记冲突，请先用配对确认入口选定共享值" };
+  if (plan.reason === "all-hidden") {
+    return "勾选的照片都被当前筛选隐藏，本批未改标；可清除筛选或重新勾选";
+  }
+  if (plan.reason === "none-checked") return "请先在当前结果中勾选照片";
+  return "当前结果内没有可改目标";
 }

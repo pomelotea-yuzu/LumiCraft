@@ -498,9 +498,13 @@ impl EditorService {
         if relocations.is_empty() {
             return Err(ServiceError::Fault("relocate.empty"));
         }
-        let generation = archive.relocate_bindings(project_id, Some(&root), &relocations)?;
-        self.note_binding_invalidation(&relocations);
-        self.refresh_workspace_after_relocation(project_id, &root, &relocations, generation)?;
+        let generation = {
+            let _curation_gate = lock(&self.curation_commit)?;
+            let generation = archive.relocate_bindings(project_id, Some(&root), &relocations)?;
+            self.note_binding_invalidation(&relocations);
+            self.refresh_workspace_after_relocation(project_id, &root, &relocations, generation)?;
+            generation
+        };
         Ok(serde_json::json!({
             "projectId": project_id,
             "moved": relocations.len(),
@@ -540,10 +544,14 @@ impl EditorService {
             source_id,
             new_binding,
         }];
-        let generation = archive.relocate_bindings(project_id, None, &relocations)?;
-        self.note_binding_invalidation(&relocations);
-        let root = record.root_path.clone().unwrap_or_default();
-        self.refresh_workspace_after_relocation(project_id, &root, &relocations, generation)?;
+        let generation = {
+            let _curation_gate = lock(&self.curation_commit)?;
+            let generation = archive.relocate_bindings(project_id, None, &relocations)?;
+            self.note_binding_invalidation(&relocations);
+            let root = record.root_path.clone().unwrap_or_default();
+            self.refresh_workspace_after_relocation(project_id, &root, &relocations, generation)?;
+            generation
+        };
         Ok(serde_json::json!({
             "projectId": project_id,
             "memberId": member_id,
@@ -580,6 +588,7 @@ impl EditorService {
             source_id,
             new_binding: new_binding.clone(),
         }];
+        let _curation_gate = lock(&self.curation_commit)?;
         archive.relocate_bindings("", None, &relocations)?;
         self.note_binding_invalidation(&relocations);
         Ok(serde_json::json!({

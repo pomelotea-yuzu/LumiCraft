@@ -144,6 +144,12 @@ impl Workspace {
         self.entries.iter().find(|e| e.photo_id == photo_id)
     }
 
+    /// 按规范路径定位成员（配对共享目标按绑定归属当前清单时使用）。
+    #[must_use]
+    pub fn find_by_path(&self, path: &Path) -> Option<&WorkspaceEntry> {
+        self.entries.iter().find(|e| e.path == path)
+    }
+
     /// 本次星标初始化：入组条目去重且有序。只由成功开组建组时调用。
     #[must_use]
     pub fn with_initial_stars(mut self, ids: impl IntoIterator<Item = String>) -> Self {

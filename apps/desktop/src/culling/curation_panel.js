@@ -13,6 +13,8 @@ export function createCurationPanel({
   onQueryChange,
   onMarkBatch,
   onUndoMarks,
+  onRetryMarks,
+  onAutoAdvanceChange,
   onEnterCompare,
   onExitCompare,
   onCompareFraming,
@@ -29,6 +31,8 @@ export function createCurationPanel({
     markNotice: doc.getElementById("mark-notice"),
     markBatch: Array.from(doc.querySelectorAll(".mark-batch")),
     undo: doc.getElementById("mark-undo"),
+    retry: doc.getElementById("mark-retry"),
+    autoAdvance: doc.getElementById("auto-advance"),
     multiBtn: doc.getElementById("multi-compare"),
     multiView: doc.getElementById("multi-compare-view"),
     multiUndo: doc.getElementById("multi-compare-undo"),
@@ -100,19 +104,65 @@ export function createCurationPanel({
     });
   }
   el.undo?.addEventListener("click", () => onUndoMarks?.());
+  el.retry?.addEventListener("click", () => onRetryMarks?.());
+  el.autoAdvance?.addEventListener("change", () => onAutoAdvanceChange?.(Boolean(el.autoAdvance.checked)));
   el.multiUndo?.addEventListener("click", () => onUndoMarks?.());
 
-  /** 标记条可见性与计数说明。 */
-  function renderMarkBar({ selectedCount, resultCount, hiddenCount, canUndo }) {
+  /** 同步「打标后自动前进」本机开关的显示。 */
+  function setAutoAdvance(on) {
+    if (el.autoAdvance) el.autoAdvance.checked = Boolean(on);
+  }
+
+  /** 标记条可见性与计数说明（读取/在途状态、提交前目标数、隐藏勾选与随配对共享）。 */
+  function renderMarkBar({
+    selectedCount,
+    resultCount,
+    targetCount = selectedCount,
+    hiddenCount = 0,
+    hiddenSharedCount = 0,
+    canUndo,
+    busy = null,
+    readState = "ready",
+    notice = null,
+  }) {
     if (!el.markBar) return;
     el.markBar.hidden = !readGridOpen?.() && !resultCount;
-    const parts = [`勾选 ${selectedCount} 张，当前结果 ${resultCount} 张`];
-    if (hiddenCount) parts.push(`${hiddenCount} 张隐藏勾选不变`);
-    if (el.markNotice) el.markNotice.textContent = parts.join(" · ");
-    const any = selectedCount > 0;
-    for (const b of el.markBatch) b.disabled = !any;
-    if (el.undo) el.undo.disabled = !canUndo;
-    if (el.multiUndo) el.multiUndo.disabled = !canUndo;
+    const retryable = readState === "failed" || readState === "stale";
+    if (el.retry) el.retry.hidden = !retryable;
+    let text;
+    if (busy) {
+      const label = busy === "saving" ? "正在保存标记" : "正在撤回";
+      text = notice ? `${notice} · ${label}` : label;
+    } else if (readState === "loading" || readState === "idle") {
+      text = "正在读取标记…";
+    } else if (readState === "failed") {
+      text = "标记暂不可读取，可重试读取；浏览不受影响";
+    } else if (readState === "stale") {
+      text = "已提交；标记刷新失败，等待刷新";
+    } else if (selectedCount === 0) {
+      text = "勾选照片后批量标记";
+    } else if (targetCount === 0) {
+      const hiddenTotal = hiddenCount + hiddenSharedCount;
+      text = hiddenTotal > 0
+        ? `当前结果内没有可改目标；勾选的 ${hiddenTotal} 张已被筛选隐藏，保持不变`
+        : "当前结果内没有可改目标";
+    } else {
+      const parts = [`勾选 ${selectedCount} 张，当前结果 ${resultCount} 张`, `本批目标 ${targetCount} 张`];
+      if (hiddenCount) parts.push(`${hiddenCount} 张隐藏勾选不变`);
+      if (hiddenSharedCount) parts.push(`${hiddenSharedCount} 张随配对共享标记`);
+      text = parts.join(" · ");
+    }
+    setNotice(text);
+    const writable = selectedCount > 0 && !busy && readState === "ready";
+    for (const b of el.markBatch) b.disabled = !writable;
+    const undoable = Boolean(canUndo) && !busy && readState === "ready";
+    if (el.undo) el.undo.disabled = !undoable;
+    if (el.multiUndo) el.multiUndo.disabled = !undoable;
+  }
+
+  /** 立即更新标记条提示（提交前说明与无目标原因）。 */
+  function setNotice(text) {
+    if (el.markNotice) el.markNotice.textContent = text;
   }
 
   // ---- 多图比较 ----
@@ -264,6 +314,8 @@ export function createCurationPanel({
     el,
     renderConditions,
     renderMarkBar,
+    setNotice,
+    setAutoAdvance,
     setCompareVisible,
     renderCompare,
     condLabel,

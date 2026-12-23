@@ -780,6 +780,8 @@ pub struct EditorService {
     workspace_seq: AtomicU64,
     /// 一次只运行一个激活事务：排队中的重复切图在入口被拒。
     switching: AtomicBool,
+    /// V4-04：选片标记提交与撤回的短提交区，与工作区替换和重连互斥。
+    curation_commit: Mutex<()>,
     /// C10 同步批次：与激活门共用接纳边界，占用目标直到事务终态。
     sync: Mutex<Option<ActiveSync>>,
     /// 最近一批终态：让前端在占用释放后仍能读到真实结果。
@@ -977,6 +979,7 @@ impl EditorService {
             activation_seq: AtomicU64::new(1),
             workspace_seq: AtomicU64::new(1),
             switching: AtomicBool::new(false),
+            curation_commit: Mutex::default(),
             sync: Mutex::new(None),
             last_sync: Mutex::new(None),
             last_sync_job: Mutex::new(None),

@@ -18,6 +18,10 @@ pub struct MarkItemReq {
     jpeg_id: String,
     #[serde(default)]
     expected_revision: u64,
+    #[serde(default)]
+    expected_raw_revision: u64,
+    #[serde(default)]
+    expected_jpeg_revision: u64,
     flag: u8,
 }
 
@@ -25,6 +29,8 @@ pub struct MarkItemReq {
 #[serde(rename_all = "camelCase")]
 pub struct MarkBatchReq {
     scope: String,
+    #[serde(default)]
+    binding_generation: u64,
     items: Vec<MarkItemReq>,
     seen: Option<(String, String)>,
 }
@@ -75,6 +81,8 @@ pub async fn prod_curation_apply_marks(
             "confirmPair" => MarkRequestItem::ConfirmPair {
                 raw_id: item.raw_id.clone(),
                 jpeg_id: item.jpeg_id.clone(),
+                expected_raw_revision: item.expected_raw_revision,
+                expected_jpeg_revision: item.expected_jpeg_revision,
                 flag,
             },
             _ => return Err("unknown mark kind".into()),
@@ -83,11 +91,13 @@ pub async fn prod_curation_apply_marks(
     }
     let service = Arc::clone(&state.service);
     let seen = req.seen;
+    let binding_generation = req.binding_generation;
     tauri::async_runtime::spawn_blocking(move || {
         let seen = seen.as_ref().map(|(id, sha)| (id.as_str(), sha.as_str()));
         service.curation_apply_marks_seen(
             &MarkRequest {
                 scope: req.scope,
+                binding_generation,
                 items,
             },
             seen,
@@ -103,10 +113,24 @@ pub async fn prod_curation_apply_marks(
 pub fn prod_curation_undo_marks(
     state: State<'_, ProdState>,
     scope: String,
+    binding_generation: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     state
         .service
-        .curation_undo_marks(&scope)
+        .curation_undo_marks(&scope, binding_generation)
+        .map_err(|e| state.fail(e))
+}
+
+/// V4-04/3.2：记录已确认配对的续修侧（raw/jpeg），不推进共享标记修订。
+#[tauri::command]
+pub fn prod_curation_record_edit_source(
+    state: State<'_, ProdState>,
+    workspace_id: String,
+    photo_id: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .curation_record_edit_source(&workspace_id, &photo_id)
         .map_err(|e| state.fail(e))
 }
 

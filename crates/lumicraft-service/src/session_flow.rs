@@ -231,6 +231,10 @@ impl EditorService {
     }
 
     /// 接纳已准备的候选：只有这里改会话、存档绑定与激活代次。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "接纳流程须在同一短提交区内完成会话、绑定与选片代次切换"
+    )]
     pub(crate) fn accept(
         &self,
         prepared: PreparedOpen,
@@ -283,6 +287,8 @@ impl EditorService {
         if self.queue.is_dirty(None) {
             let _settled = self.queue.settle(REOPEN_DRAIN_TIMEOUT);
         }
+        // 与选片标记提交互斥：换源/换图落地前等短提交区结束。
+        let curation_gate = lock(&self.curation_commit)?;
         let mut state = lock(&self.state)?;
         // V3-13/R1：激活前就判断来源是否变化。同一来源进修图不丢检查，只收起展示；
         // 换组/重连（身份或绑定代次变化）才整体失效旧轮。必须在 move workspace 之前算。
@@ -310,6 +316,7 @@ impl EditorService {
         self.analysis_invalidate_locked(&mut state);
         let persisted = state_persisted(&note);
         drop(state);
+        drop(curation_gate);
         // V3-13/R1：同一来源进修图再返回仍可查看原检查；换组/重连才整体失效旧轮。
         // 同来源仅关闭投影门，等待返回时重新复验。
         if let Ok(mut runtime) = self.culling.lock() {
@@ -484,9 +491,11 @@ impl EditorService {
         let wire = group.wire();
         let scan_generation = group.binding_generation;
         let photo_count = group.entries.iter().filter(|e| e.failure.is_none()).count();
-        let mut state = lock(&self.state)?;
-        state.workspace = Some(group);
-        drop(state);
+        {
+            let _curation_gate = lock(&self.curation_commit)?;
+            let mut state = lock(&self.state)?;
+            state.workspace = Some(group);
+        }
         // 换清单使旧检查失效（原工作区的视图与结果不跨组）。
         if let Ok(mut runtime) = self.culling.lock() {
             runtime.reset_workspace();
@@ -610,7 +619,8 @@ impl EditorService {
             });
         }
         let suggestions = crate::pairing::suggest_pairs(&candidates);
-        let pairs: Vec<serde_json::Value> = suggestions
+        let pairs: Vec<serde_json::Value> = self
+            .filter_browse_pair_suggestions(&group, suggestions)
             .into_iter()
             .map(|s| {
                 serde_json::json!({
@@ -620,6 +630,64 @@ impl EditorService {
             })
             .collect();
         Ok(serde_json::json!({ "pairs": pairs }))
+    }
+
+    /// V4-04：候选建议让位给已确认关系与解除排除。任一侧已是既有配对成员时不再建议
+    ///（即使另一端不在当前清单），有解除记录时按核验摘要排除。
+    fn filter_browse_pair_suggestions(
+        &self,
+        group: &Workspace,
+        suggestions: Vec<crate::pairing::PairSuggestion>,
+    ) -> Vec<crate::pairing::PairSuggestion> {
+        let Some(archive) = self.archive_handle() else {
+            return suggestions;
+        };
+        let has_exclusions = archive.has_pair_exclusions().unwrap_or(false);
+        let max_bytes = self.budget.config().max_source_bytes;
+        let mut kept = Vec::new();
+        for suggestion in suggestions {
+            let (Some(raw_entry), Some(jpeg_entry)) = (
+                group
+                    .entries
+                    .iter()
+                    .find(|e| e.photo_id == suggestion.raw_id),
+                group
+                    .entries
+                    .iter()
+                    .find(|e| e.photo_id == suggestion.jpeg_id),
+            ) else {
+                continue;
+            };
+            if matches!(
+                archive.pair_confirmed_for_paths(&raw_entry.path, &jpeg_entry.path),
+                Ok(true)
+            ) {
+                continue;
+            }
+            if has_exclusions {
+                let still_current = || true;
+                let sha = |path: &Path| match verify::verify_source(
+                    path,
+                    group.root_path.as_deref(),
+                    None,
+                    max_bytes,
+                    &still_current,
+                ) {
+                    verify::Verification::Verified(b) | verify::Verification::Unverified(b) => {
+                        Some(b.sha256)
+                    }
+                    _ => None,
+                };
+                if let (Some(raw_sha), Some(jpeg_sha)) =
+                    (sha(&raw_entry.path), sha(&jpeg_entry.path))
+                    && matches!(archive.is_pair_excluded(&raw_sha, &jpeg_sha), Ok(true))
+                {
+                    continue;
+                }
+            }
+            kept.push(suggestion);
+        }
+        kept
     }
 
     /// 切到同组另一张：失败不改变当前照片，可重试错误不标成坏文件。
@@ -970,5 +1038,114 @@ fn state_persisted(note: &ArchiveNote) -> Option<u64> {
     match note {
         ArchiveNote::Restored { revision } => Some(*revision),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::{NewPairGroup, PairWrite};
+    use crate::pairing::PairSuggestion;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "lumicraft-v404-pairs-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn binding_of(path: &Path) -> SourceBinding {
+        match verify::verify_source(path, None, None, 1 << 20, &|| true) {
+            verify::Verification::Verified(b) | verify::Verification::Unverified(b) => b,
+            other => panic!("fixture should verify: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn suggestions_yield_to_confirmed_pairs_and_exclusions() {
+        let root = temp_dir("precedence");
+        std::fs::write(root.join("shot.NEF"), b"raw-bytes").unwrap();
+        std::fs::write(root.join("shot.JPG"), b"jpeg-bytes").unwrap();
+        let found = workspace::discover(std::slice::from_ref(&root), "w1-").unwrap();
+        let group = Workspace::temporary("w1".into(), found.entries, None);
+        let raw_id = group
+            .entries
+            .iter()
+            .find(|e| e.name == "shot.NEF")
+            .unwrap()
+            .photo_id
+            .clone();
+        let jpeg_id = group
+            .entries
+            .iter()
+            .find(|e| e.name == "shot.JPG")
+            .unwrap()
+            .photo_id
+            .clone();
+        let suggestion = || {
+            vec![PairSuggestion {
+                raw_id: raw_id.clone(),
+                jpeg_id: jpeg_id.clone(),
+            }]
+        };
+
+        let service = EditorService::new();
+        service.attach_archive(&root.join("data")).unwrap();
+        assert_eq!(
+            service
+                .filter_browse_pair_suggestions(&group, suggestion())
+                .len(),
+            1,
+            "无记录时保留建议"
+        );
+
+        // 已确认关系：建议让位（路径匹配任一既有配对成员即排除）。
+        let archive = service.archive_handle().unwrap();
+        let raw_b = binding_of(&root.join("shot.NEF"));
+        let jpeg_b = binding_of(&root.join("shot.JPG"));
+        assert_eq!(
+            archive
+                .create_pair(
+                    &NewPairGroup {
+                        pair_id: "pair-1".into(),
+                        raw: raw_b,
+                        jpeg: jpeg_b,
+                        shared_flag: crate::archive::SharedFlag::default(),
+                    },
+                    1,
+                )
+                .unwrap(),
+            PairWrite::Ok { revision: 1 }
+        );
+        assert!(
+            service
+                .filter_browse_pair_suggestions(&group, suggestion())
+                .is_empty(),
+            "已确认配对优先于候选建议"
+        );
+
+        // 解除后写入排除：同样按摘要排除。
+        assert_eq!(
+            archive
+                .update_pair("pair-1", 1, None, None, true, 2)
+                .unwrap(),
+            PairWrite::Ok { revision: 2 }
+        );
+        assert!(
+            service
+                .filter_browse_pair_suggestions(&group, suggestion())
+                .is_empty(),
+            "解除排除优先于候选建议"
+        );
+        drop(archive);
+        service.close_archive().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

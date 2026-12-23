@@ -240,6 +240,12 @@
     #variant-pair[data-open="1"] ~ :is(#stage-wrap, #grid-view, #panel),
     main:has(#variant-pair[data-open="1"]) #history-panel { display: none; }
     #variant-pair section { display: grid; min-width: 0; min-height: 0; grid-template-rows: auto minmax(0, 1fr); }
+    #variant-pair section[data-side] { outline: none; }
+    #variant-pair[data-select="1"] section[data-side] { cursor: pointer; }
+    #variant-pair section[data-active="1"] { box-shadow: inset 0 0 0 2px var(--gold-text); }
+    #variant-pair section[data-active="1"] header strong { color: var(--gold-text); }
+    .compare-mark-state { color: var(--muted); font-size: 11px; white-space: nowrap; }
+    .compare-mark-state[hidden] { display: none; }
     #variant-pair canvas { width: 100%; height: 100%; background: var(--canvas-bg); }
     #variant-pair header {
       display: flex; gap: 8px; align-items: center; justify-content: space-between;
@@ -531,6 +537,25 @@
     }
     #workspace-bar[hidden], #grid-view[hidden] { display: none; }
     #strip-slot { flex: 1; min-width: 0; display: flex; gap: 6px; overflow-x: auto; height: 100%; }
+    /* V4-04/3.3：照片带卡片在 66px 栏内按实宽显示文件名并保留完整扩展名。 */
+    #strip-slot .photo-card {
+      width: 118px; height: 100%; min-height: 0; padding: 3px; gap: 2px;
+      display: grid; grid-template-columns: 46px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr);
+      align-items: stretch; font-size: 11px;
+    }
+    #strip-slot .photo-card-media { grid-column: 1; grid-row: 1; }
+    #strip-slot .photo-card-media .photo-open { width: 100%; height: 100%; }
+    #strip-slot .photo-card .thumb-box { height: 34px; border-radius: 4px; }
+    #strip-slot .photo-card-info { grid-column: 2; grid-row: 1; flex-direction: column; align-items: stretch; flex-wrap: nowrap; gap: 1px; padding: 0 1px; min-width: 0; }
+    #strip-slot .photo-name { flex: none; width: 100%; line-height: 1.25; }
+    #strip-slot .photo-mark-state { font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #strip-slot .photo-card-actions { grid-column: 1 / -1; grid-row: 2; min-height: 0; gap: 3px; }
+    #strip-slot .photo-card-actions button { height: 16px; padding: 0 4px; font-size: 9px; }
+    #strip-slot .pair-suggest, #strip-slot .pair-flag { display: none; }
+    #strip-slot .photo-star, #strip-slot .photo-select { width: 15px; height: 15px; top: 1px; }
+    #strip-slot .photo-star { left: 1px; }
+    #strip-slot .photo-select { right: 1px; }
+    #strip-slot .card-current-badge { left: 2px; bottom: 2px; padding: 0 3px; font-size: 8px; }
     #workspace-bar button, .grid-head button { height: 24px; padding: 0 8px; }
     #selected-count, #grid-count { color: var(--muted); font-size: 11px; white-space: nowrap; }
     .photo-card {
@@ -599,17 +624,39 @@
         width: min(240px, calc(100% - 20px)); box-shadow: var(--shadow-lg);
       }
     }
-    /* C22：9/16 两档一屏密度，按内容区可用宽度均分，超出部分仍可滚动。 */
-    #grid-slot { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; overflow: auto; align-content: start; }
-    #grid-slot[data-density="16"] { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-    #grid-slot .photo-card { width: auto; height: auto; min-height: 92px; }
-    #grid-slot[data-density="16"] .photo-card { min-height: 68px; }
-    #grid-slot .photo-card .thumb-box { height: 58px; }
-    #grid-slot[data-density="16"] .photo-card .thumb-box { height: 40px; }
+    /* V4-04：缩略图大小替代「几张/屏」，按窗口宽度自行排列；超出部分仍可滚动。 */
+    #grid-slot { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--thumb-size, 180px)), 1fr)); gap: 8px; overflow: auto; align-content: start; }
+    #grid-slot .photo-card { width: auto; height: auto; min-height: 0; }
+    #grid-slot .photo-card .thumb-box { height: auto; aspect-ratio: 4 / 3; }
+    /* V4-04/2.1：卡片分区与独立状态样式（当前/焦点/收藏/选片标记/勾选）。 */
+    .photo-card-media { position: relative; display: flex; }
+    .photo-card-info { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 5px; min-width: 0; padding: 0 3px; }
+    .photo-name { flex: 1 1 60%; min-width: 0; display: flex; overflow: hidden; white-space: nowrap; }
+    .photo-name-main { min-width: 0; overflow: hidden; white-space: nowrap; }
+    .photo-name-ext { flex: none; white-space: nowrap; }
+    .photo-mark-state { flex: none; font-size: 10px; color: var(--muted); }
+    .photo-card[data-flag="1"] .photo-mark-state { color: #7a8b6f; }
+    .photo-card[data-flag="2"] .photo-mark-state { color: var(--gold-text); font-weight: 600; }
+    .photo-card[data-flag="3"] .photo-mark-state { color: var(--danger); }
+    .photo-card[data-focus="1"] { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .card-current-badge {
+      position: absolute; left: 6px; bottom: 6px; padding: 1px 5px; border-radius: 999px;
+      background: var(--gold-text); color: #1c1a14; font-size: 10px; font-weight: 600;
+    }
+    .card-current-badge[hidden] { display: none; }
+    .grid-thumb-size { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); white-space: nowrap; }
+    .grid-thumb-size input { width: 84px; margin: 0; }
+    .photo-card-actions button[hidden] { display: none; }
+    #mark-keys-hint { margin-left: auto; color: var(--muted); font-size: 10px; white-space: nowrap; }
+    .mark-auto-advance { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); white-space: nowrap; }
+    .mark-auto-advance input { margin: 0; width: 13px; height: 13px; }
+    .photo-mark-state[hidden], .pair-flag[hidden], .pair-suggest[hidden] { display: none; }
     /* 星标控件：左上角，和勾选框（右上角）分开；文字+aria 可辨，不只靠颜色。 */
     .photo-star { position: absolute; left: 3px; top: 2px; width: 15px; height: 15px; margin: 0; padding: 0; line-height: 1; cursor: pointer; }
     .photo-card[data-starred="1"] .photo-star { color: var(--gold-text); }
     #strip-slot .strip-empty { display: grid; place-items: center; font-size: 11px; color: var(--muted); white-space: nowrap; padding: 0 6px; }
+    .strip-note { flex: none; max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted); }
+    .strip-note[hidden] { display: none; }
     /* C22 D2：双图选取模式——左右按点选顺序，文字与 aria 可辨，不只靠颜色。 */
     #grid-compare-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12px; }
     #grid-compare-bar[hidden] { display: none; }
@@ -1055,23 +1102,23 @@
   grid-auto-rows: max-content;
 }
 #grid-slot .photo-card { padding: 6px; font-size: 12px; border-radius: 8px; }
-#grid-slot { container-type: inline-size; }
+#grid-slot .photo-card-media { width: 100%; }
 #grid-slot .photo-card .photo-open {
   display: flex; flex-direction: column; align-items: stretch; align-self: stretch;
-  width: 100%; height: auto; flex: none;
+  width: 100%; height: auto; flex: none; position: relative;
 }
 #grid-slot .photo-card .thumb-box {
   position: relative; display: block; align-self: stretch; flex-shrink: 0;
-  width: 100%; min-width: 100%; height: clamp(112px, 18cqw, 210px);
+  width: 100%; min-width: 100%; height: auto; aspect-ratio: 4 / 3;
   border-radius: 5px; background: transparent;
 }
-#grid-slot[data-density="16"] .photo-card .thumb-box { height: clamp(96px, 14cqw, 168px); }
 #grid-slot .photo-card img { position: absolute; inset: 0; display: block; object-fit: contain; }
 #grid-slot .thumb-placeholder {
   position: absolute; inset: 0; display: grid; place-items: center;
   border: 1px dashed var(--line); border-radius: inherit; background: var(--gallery-placeholder);
 }
-#grid-slot .photo-name { margin: 5px 2px 3px; text-align: center; line-height: 1.35; }
+#grid-slot .photo-card-info { margin: 5px 0 3px; padding-inline: 3px; }
+#grid-slot .photo-name { text-align: start; line-height: 1.35; }
 #curation-search, #model-search {
   appearance: none; height: 27px; padding: 0 9px; border: 1px solid var(--line);
   border-radius: 6px; color: var(--text); background: var(--raised);
@@ -1085,8 +1132,6 @@
 #grid-slot .pair-choose-jpeg { width: auto; margin: 0; }
 #culling-empty { color: var(--muted); padding: 16px 0; }
 @media (max-width: 750px) {
-  #grid-slot, #grid-slot[data-density="16"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  #grid-slot .photo-card .thumb-box { height: clamp(90px, 24cqw, 180px); }
   .compare-toolbar { justify-content: end; }
 }
 #culling-bar .culling-header, #model-dialog .model-header {
@@ -1207,11 +1252,16 @@
     #grid-slot .photo-card[data-current="1"] { border-color: var(--gold-text); }
     #grid-slot .photo-card[data-selected="1"] { box-shadow: inset 0 0 0 1px var(--gold-text); }
     #grid-slot .photo-card[data-failed="1"] { border-color: var(--line); box-shadow: none; }
-    #grid-slot .photo-card .photo-name { text-align: start; padding-inline: 3px; }
-    #grid-slot .photo-meta { display: flex; align-items: baseline; gap: 5px; min-width: 0; padding-right: 3px; }
-    #grid-slot .photo-meta .photo-name { flex: 1; min-width: 0; }
-    #grid-slot .photo-meta .pair-flag { flex: none; margin: 0; color: var(--muted); font-size: 10px; }
+    #grid-slot .photo-card .photo-name { text-align: start; }
+    #grid-slot .photo-card-info { padding-right: 3px; }
+    #grid-slot .photo-card-info .pair-flag { flex: none; margin: 0; color: var(--muted); font-size: 10px; }
+    #grid-slot .photo-card-info .pair-suggest { flex: 1 1 100%; order: 3; min-width: 0; color: var(--muted); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     #grid-slot .photo-card-actions { min-height: 25px; }
+    #grid-slot .pair-confirm { width: auto; margin: 0; }
+    #pair-confirm-dialog .dlg-card { width: min(480px, calc(100vw - 24px)); }
+    .pair-confirm-side { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; padding: 6px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--raised); font-size: 12px; }
+    .pair-confirm-side strong { min-width: 0; overflow-wrap: anywhere; }
+    #pair-confirm-sides { display: flex; flex-direction: column; gap: 6px; }
     @media (hover: hover) {
       #grid-slot .photo-card:not(:hover, :focus-within, [data-current="1"], [data-selected="1"]) :is(.pair-choose-jpeg, .pair-toggle, .photo-mark[data-flag="0"]) {
         opacity: 0; pointer-events: none;
@@ -1500,3 +1550,8 @@
   .layout-body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr) auto; }
 }
 body[data-layout="1"] :is(#stage-wrap, #grid-view, #panel, #history-panel, #workspace-bar) { display: none; }
+
+/* V4-04/3.2：照片带合并项换侧按钮与隐藏编辑域不需要的改标按钮 */
+#strip-slot .photo-mark { display: none; }
+#strip-slot .photo-side-switch { height: 16px; padding: 0 4px; font-size: 9px; }
+.photo-card-actions .photo-side-switch[hidden] { display: none; }

@@ -191,6 +191,8 @@ import { bindMigrationPanel } from "./shell/migration_panel.js";
 import { createOverlayRenderer } from "./shared/overlay_renderer.js";
 import { createWorkspaceView } from "./culling/workspace_view.js";
 import { createPairView, resolveEditTarget } from "./culling/pairing_view.js";
+import { projectStrip } from "./culling/strip_projection.js";
+import { createNavigationQueue } from "./culling/navigation_queue.js";
 // V3-06 · 筛选、标记、比较、组图
 import { createCurationWorkspace } from "./culling/curation_workspace.js";
 // V3-23 · 排版工作区
@@ -422,6 +424,7 @@ function closeTopLayer(...args) {
 
 const workspaceView = createWorkspaceView({
   document,
+  window,
   invoke,
   photoControls,
   readWorkspace: () => state.workspaceState,
@@ -433,6 +436,26 @@ const workspaceView = createWorkspaceView({
   readCardSelection: (id) => curation.hasSelection(id),
   onCardSelection: (id, checked) => curation.select(id, checked),
   onPairToggle: (id, open) => curation.expandPair(id, open),
+  onPairConfirm: (rawId, jpegId) => curation.openPairConfirm(rawId, jpegId),
+  onMark: (id) => curation.markPhoto(id),
+  readFlag: (id) => curation.flagFor(id),
+  readStrip: () => {
+    const group = state.workspaceState;
+    if (!group?.workspaceId) return null;
+    const mv = curation.markView();
+    return projectStrip({
+      workspace: group,
+      marksState: mv.marksState,
+      flags: mv.flags,
+      confirmedPairs: mv.confirmedPairs,
+      meta: mv.meta,
+      sort: curation.sortView(),
+      currentId: state.currentPhotoId || group.currentId || null,
+      editSides: state.editSides ?? {},
+    });
+  },
+  onRetryStrip: () => { void curation.loadMarks(); },
+  onExpandFolder: () => { void expandCurrentFolder(); },
   onClearSelection: () => curation.clearSelection(),
   onGridFilter: (starredOnly) => curation.filterStarred(starredOnly),
   onWorkspaceChange: (next) => {
@@ -443,6 +466,7 @@ const workspaceView = createWorkspaceView({
   },
   onGridChange: (on) => setGridOpen(on),
   onActivate: (id) => activateGroupPhoto(id),
+  onViewLarge: (id) => curation.openSingleReview(id),
   // V3-05/3.3：明确指定 JPEG 单独进修图（走同一离页守门的激活路径）。
   onChooseJpeg: (id) => activateGroupPhoto(id),
   onStar: (id, starred) => { void toggleWorkspaceStar(id, starred); },
@@ -506,6 +530,8 @@ const state = {
   browseScanGeneration: 0,
   // V3-05/3.1：浏览清单的配对合并视图（只读投影，不改清单/勾选/编辑来源）。
   browsePairs: createPairView({ pairs: [] }, []),
+  // V4-04：显式切侧后记住的续修侧（pairId → "raw" | "jpeg"），单独记录不影响共享标记。
+  editSides: {},
   // UI03 D3：当前接管键盘的最上层（网格／同步窗／导出窗）；为空时背景照常。
   // 原片所在目录：另存为面板的默认落点
   sourceDir: null,
@@ -630,6 +656,8 @@ state.switchDiagnostics = createDiagnostics(
 );
 if (state.switchDiagnostics.enabled) {
   window.__LUMICRAFT_DIAGNOSTICS_SNAPSHOT__ = () => state.switchDiagnostics.snapshot();
+  // V4-04/3.4：缩略图请求、并发、驻留与释放观察值（诊断开启时只读暴露）。
+  window.__LUMICRAFT_THUMB_SNAPSHOT__ = () => workspaceView.thumbStats();
 }
 
 // UI04：保存区的只读投影与就地派单只走这一个入口；离页／导出回执不得直接写它。
@@ -4654,6 +4682,8 @@ const settleGuard = createSettleGuard();
 // V3-04/1.3（R1）：单张打开的回执序号。快速连续打开时只有最后一次能接替会话，
 // 先发出的慢回执即使晚到也不得把路径／激活代次改回旧图。
 const openSequence = createOpenSequence();
+// V4-04/3.2：来源代次——换目录/换来源后旧激活与排队导航不得接管新来源。
+let browseEpoch = 0;
 
 /** 最多一个在途补丁、一个可替换的待办目标；松手优先冲刷最新目标再确认。 */
 /**
@@ -4711,6 +4741,8 @@ async function commitGesture() {
   syncControlsFrom(state.doc);
   await refreshStatus();
   clearError();
+  // V4-04/3.2：确认保存配对文件上的编辑后记下实际续修侧。
+  void recordEditSideForPhoto(state.currentPhotoId);
   await requestPreviewFinal();
 }
 
@@ -6961,6 +6993,9 @@ async function adoptOpenInfo(info, path) {
       || next.bindingGeneration !== state.workspaceState.bindingGeneration) {
       curation.reset();
       state.browsePairs = createPairView({ pairs: [] }, next.entries);
+      state.editSides = {};
+      browseEpoch += 1;
+      activationQueue.clear();
     }
     state.workspaceState = next;
     syncProjectSaveButton();
@@ -6972,6 +7007,8 @@ async function adoptOpenInfo(info, path) {
       workspaceView.reset();
     }
     workspaceView.render();
+    // V4-04/3.1：进入修图即按当前工作区接续标记投影（照片带精选不依赖窗口是否仍在纯浏览态）。
+    curation.ensureMarksLoaded();
     await requestPreview();
     void workspaceView.refreshThumbs();
     comparison.syncViewDirectButton();
@@ -7156,6 +7193,20 @@ async function relinkRecentFolder(entry) {
   }
 }
 
+/** V4-04/3.1：明确打开单片时以「浏览所在文件夹」扩展选片范围（切到目录选片网格）。 */
+async function expandCurrentFolder() {
+  const path = state.sourcePath;
+  if (!path) return;
+  const idx = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  if (idx <= 0) return;
+  const dir = path.slice(0, idx);
+  try {
+    await openBrowse([dir], "directory");
+  } catch (error) {
+    fail(`${error?.message || error}：无法展开所在文件夹`);
+  }
+}
+
 /**
  * V3-05/2.1：接纳浏览清单进入选片，不激活首张、不建编辑会话。
  * 显示覆盖在空白画布上的选片网格；点某张卡片才正式进修图。
@@ -7165,6 +7216,9 @@ async function openBrowse(paths, source) {
   const info = await invoke("prod_browse_open", { paths, source });
   if (!openSequence.isCurrent(seq)) return;
   state.browseMode = true;
+  state.editSides = {};
+  browseEpoch += 1;
+  activationQueue.clear();
   state.browseScanGeneration = info.scanGeneration ?? 0;
   state.workspaceState = createWorkspaceState(info.workspace);
   curation.reset();
@@ -7197,7 +7251,8 @@ async function openBrowse(paths, source) {
   const gridSource = document.getElementById("grid-source");
   gridSource.textContent = sourceName;
   gridSource.title = sourceName;
-  document.getElementById("ws-cull").focus();
+  // V4-04/2.2：进入选片后焦点落在第一个可浏览的结果。
+  workspaceView.focusFirstResult();
   void curation.refreshSets();
   status(`选片：${info.fileCount ?? info.workspace?.entries?.length ?? 0} 张照片`);
   comparison.syncViewDirectButton();
@@ -7254,29 +7309,67 @@ async function openWorkspacePaths(paths, source = "directory") {
 
 /** UI03 D1/R11：真正执行一次组内激活；离页守门通过后由 mayLeave 的续接或直接调用。 */
 async function performGroupActivation(photoId) {
+  const requestWorkspace = state.workspaceState?.workspaceId ?? null;
+  const requestEpoch = browseEpoch;
   const info = await invoke("prod_workspace_activate", { photoId });
+  // V4-04/3.2：旧来源的激活反馈不得接管新来源。
+  if ((state.workspaceState?.workspaceId ?? null) !== requestWorkspace || browseEpoch !== requestEpoch) {
+    return false;
+  }
   const sourcePath = info.sourceDir && info.fileName
     ? `${info.sourceDir}/${info.fileName}`
     : (info.sourceDir ? `${info.sourceDir}/${photoId}` : photoId);
   state.sourcePath = sourcePath;
   await adoptOpenInfo(info, sourcePath);
   if (state.gridOpen) setGridOpen(false);
-  // C22 R02：从网格开图成功后，优先聚焦当前图在星标照片条的可见卡片，
-  // 不在照片条（未打星）则回退到可见的「展开选图」。
+  // C22 R02：从网格开图成功后，优先聚焦当前图在照片条（精选照片带）的可见卡片，
+  // 不在照片带则回退到可见的「展开选图」。
   const stripCard = document.querySelector(
     `#strip-slot [data-photo-card="${photoId}"] [data-open-photo]`,
   );
   (stripCard ?? document.getElementById("grid-open"))?.focus?.();
   status("已切换照片");
+  // V4-04/3.2：显式切侧成功后沿用续修语义记下实际侧（单独记录，不影响共享标记与撤回资格）。
+  void recordEditSideForPhoto(photoId);
   // C27 T05：显式切图才写项目上次位置；自动回退不写。
   void persistProjectState(photoId).catch((error) => fail(`${error?.message || error}：项目位置未保存`));
+  return true;
 }
 
-/** 组内切图：失败保持当前图与勾选，坏项反馈落在对应卡片。 */
-async function activateGroupPhoto(photoId) {
+/** V4-04/3.2：记录已确认配对当前实际修图侧；失败静默，不挡切图或保存。 */
+async function recordEditSideForPhoto(photoId) {
+  const wsId = state.workspaceState?.workspaceId;
+  if (!wsId || !photoId) return;
+  let pair = null;
+  try {
+    pair = (curation.markView().confirmedPairs ?? [])
+      .find((item) => item.rawId === photoId || item.jpegId === photoId) ?? null;
+  } catch { pair = null; }
+  if (pair) {
+    state.editSides = { ...(state.editSides ?? {}), [pair.pairId]: pair.rawId === photoId ? "raw" : "jpeg" };
+  }
+  try {
+    const out = await invoke("prod_curation_record_edit_source", { workspaceId: wsId, photoId });
+    if (out?.pairId && out?.editSource && state.workspaceState?.workspaceId === wsId) {
+      state.editSides = { ...(state.editSides ?? {}), [out.pairId]: out.editSource };
+    }
+  } catch {
+    // 续修侧记录失败不影响切图或保存。
+  }
+}
+
+/**
+ * 组内切图入口：经在途队列合并尚未开始的导航（缩略图、前后按钮与方向键共用）。
+ * 离页处理与已开始的激活按原流程完成；守门取消或打不开时留在当前编辑。
+ */
+function activateGroupPhoto(photoId) {
+  return activationQueue.request(photoId);
+}
+
+async function activateGroupPhotoNow(photoId) {
   if (photoId === state.workspaceState.currentId) {
     setGridOpen(false);
-    return;
+    return "done";
   }
   const targetId = photoId;
   // UI03 R11：组内离页意图固定原组、发起时的激活与目标；续接只激活该组目标，
@@ -7285,9 +7378,10 @@ async function activateGroupPhoto(photoId) {
   try {
     if (!(await leaveController.mayLeave("switch", resume))) {
       status("已留在当前照片：请先处理未保存的编辑");
-      return;
+      return "stay";
     }
-    await performGroupActivation(targetId);
+    const switched = await performGroupActivation(targetId);
+    return switched === false ? "stay" : "done";
   } catch (error) {
     const code = error?.message || String(error);
     // 只有打不开的目标才标坏；离页、代次或取消失败不算坏文件。
@@ -7300,8 +7394,10 @@ async function activateGroupPhoto(photoId) {
     fail(message);
     status(message);
     await keepCurrentSession();
+    return "stay";
   }
 }
+const activationQueue = createNavigationQueue((photoId) => activateGroupPhotoNow(photoId));
 
 /**
  * 换图没走成（取消选择／开图失败）：解除离页冻结，原会话继续可编辑。
@@ -7436,8 +7532,12 @@ const comparison = createComparisonController({
   readContext: () => ({
     view: state.view, region: state.region, variant: state.variant, workspace: state.workspaceState,
     pairs: state.browsePairs, photoId: state.currentPhotoId, sourceId: state.sourceId,
+    gridOpen: state.gridOpen, browseMode: state.browseMode,
   }),
   readHistory: versions.readHistory,
+  readMarkLabel: (id) => curation.flagLabel(id),
+  onMarkPhoto: (id, flag) => curation.markPhotoFlag(id, flag),
+  onUndoMarks: () => curation.undoMarks(),
   returnFromCompare: () => { if (state.gridOpen) workspaceView.returnFromCompareView(); },
   onViewChange: () => {
     void syncHdrViewPresentation();
@@ -7798,7 +7898,6 @@ const curation = createCurationWorkspace({
   readWorkspace: () => state.workspaceState,
   readPairs: () => state.browsePairs,
   readGridOpen: () => state.gridOpen,
-  readBrowseMode: () => state.browseMode,
   readActivation: () => state.activationId,
   view: () => workspaceView,
   tasks: () => taskController,
@@ -7811,6 +7910,19 @@ const curation = createCurationWorkspace({
     await adoptOpenInfo(info, path);
   },
   adoptVariantReceipt,
+  refreshPairs: async () => {
+    const wsId = state.workspaceState?.workspaceId;
+    if (!wsId) return;
+    try {
+      const pairInfo = await invoke("prod_browse_pairs", { workspaceId: wsId });
+      if (state.workspaceState?.workspaceId !== wsId) return;
+      state.browsePairs = createPairView(pairInfo, state.workspaceState.entries);
+    } catch {
+      if (state.workspaceState?.workspaceId === wsId) {
+        state.browsePairs = createPairView({ pairs: [] }, state.workspaceState.entries);
+      }
+    }
+  },
 });
 
 // V3-27：启动门槛。启动裁决或档库升级受阻时，启动页显示稳定原因与重试入口；
@@ -7852,6 +7964,8 @@ if (boot?.dev) document.body.dataset.dev = "1";
 if (boot?.diagnostics && !state.switchDiagnostics.enabled) {
   state.switchDiagnostics = createDiagnostics(true);
   window.__LUMICRAFT_DIAGNOSTICS_SNAPSHOT__ = () => state.switchDiagnostics.snapshot();
+  // V4-04/3.4：缩略图请求、并发、驻留与释放观察值（诊断开启时只读暴露）。
+  window.__LUMICRAFT_THUMB_SNAPSHOT__ = () => workspaceView.thumbStats();
 }
 if (boot?.autoOpen) await openPath(boot.autoOpen);
 if (boot?.autoWorkspace) {
