@@ -53,6 +53,7 @@ mod session {
     use super::{
         CIContext, IoError, IoErrorCode, Limits, Opened, RawDevelopOutput, RawRequest, RawSettings,
         Retained, Stage, new_context, render_opened_with_context,
+        render_region_opened_with_context,
     };
     use crate::input::{ContentIdentity, ReadOnlyInput};
     use crate::probe::Container;
@@ -83,6 +84,8 @@ mod session {
         container: Container,
         settings: RawSettings,
         scale: f32,
+        /// V4-05：全尺寸源网格区域 `(x, y, width, height)`；`Some` 时走区域显影。
+        region: Option<(u32, u32, u32, u32)>,
         limits: Limits,
         exif_orientation: Option<u16>,
         reply: Sender<Result<RawDevelopOutput, IoError>>,
@@ -165,14 +168,25 @@ mod session {
                     vacant.insert(opened);
                 }
                 let opened = state.opened.get(&job.identity).expect("刚确保过缓存存在");
-                render_opened_with_context(
-                    opened,
-                    &job.settings,
-                    job.exif_orientation,
-                    &job.limits,
-                    job.scale,
-                    &state.context,
-                )
+                if let Some(region) = job.region {
+                    render_region_opened_with_context(
+                        opened,
+                        &job.settings,
+                        job.exif_orientation,
+                        &job.limits,
+                        region,
+                        &state.context,
+                    )
+                } else {
+                    render_opened_with_context(
+                        opened,
+                        &job.settings,
+                        job.exif_orientation,
+                        &job.limits,
+                        job.scale,
+                        &state.context,
+                    )
+                }
             });
             let _ = job.reply.send(result);
         }
@@ -198,6 +212,59 @@ mod session {
                 "显影尺度必须在 (0, 1]",
             ));
         }
+        submit(
+            identity,
+            bytes,
+            container,
+            settings,
+            scale,
+            None,
+            limits,
+            exif_orientation,
+        )
+    }
+
+    /// V4-05：按全尺寸源网格区域显影（100% 交互预览）。与 `develop` 共用同一常驻
+    /// worker、滤镜与上下文；区域裁剪在输出 `CIImage` 上完成，像素与整幅显影后裁同块
+    /// 逐位一致。
+    pub(super) fn develop_region(
+        identity: ContentIdentity,
+        bytes: &[u8],
+        container: Container,
+        settings: RawSettings,
+        limits: Limits,
+        exif_orientation: Option<u16>,
+        region: (u32, u32, u32, u32),
+    ) -> Result<RawDevelopOutput, IoError> {
+        if region.2 == 0 || region.3 == 0 {
+            return Err(IoError::new(Stage::Geometry, IoErrorCode::InvalidRegion));
+        }
+        submit(
+            identity,
+            bytes,
+            container,
+            settings,
+            1.0,
+            Some(region),
+            limits,
+            exif_orientation,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "预览显影提交字段与 worker Job 一一对应"
+    )]
+    fn submit(
+        identity: ContentIdentity,
+        bytes: &[u8],
+        container: Container,
+        settings: RawSettings,
+        scale: f32,
+        region: Option<(u32, u32, u32, u32)>,
+        limits: Limits,
+        exif_orientation: Option<u16>,
+    ) -> Result<RawDevelopOutput, IoError> {
         settings.validate()?;
 
         // 字节池单槽：命中同一 identity 时 clone Arc（指针级，不复制字节）；
@@ -223,6 +290,7 @@ mod session {
                 container,
                 settings,
                 scale,
+                region,
                 limits,
                 exif_orientation,
                 reply: tx,
@@ -271,6 +339,22 @@ impl RawDeveloper for AppleRawDeveloper {
             scale,
             *req.limits,
             req.exif_orientation,
+        )
+    }
+
+    fn develop_region(
+        &self,
+        req: &RawRequest<'_>,
+        region: (u32, u32, u32, u32),
+    ) -> Result<RawDevelopOutput, IoError> {
+        session::develop_region(
+            req.bytes.identity(),
+            req.bytes.bytes(),
+            req.container,
+            req.settings,
+            *req.limits,
+            req.exif_orientation,
+            region,
         )
     }
 }
@@ -334,6 +418,34 @@ fn apply_develop_knobs(opened: &Opened, develop: super::RawDevelopSpec) {
     }
 }
 
+/// 把一份显影设置写到已打开的滤镜并回读实际生效值（全尺寸/缩放/区域共用）。
+#[expect(unsafe_code, reason = "对 CIRAWFilter 的设置与回读只在 Apple 适配器内")]
+fn apply_preview_settings(
+    opened: &Opened,
+    settings: &RawSettings,
+) -> Result<(f32, RawNeutral), IoError> {
+    // 映射版本 1（选型 §4）：曝光直进滤镜；两轴都从**刚建好时读到的中性基准**出发换算，
+    // 所以单轴归零必然回到基准，不会连带改掉另一轴。
+    unsafe { opened.filter.setExposure(settings.exposure_ev) };
+    let (target_temperature, target_tint) = neutral_targets(opened.neutral, settings)?;
+    unsafe {
+        opened.filter.setNeutralTemperature(target_temperature);
+        opened.filter.setNeutralTint(target_tint);
+    }
+    // 回读实际生效值：请求值与滤镜值不等必须能被看见（V09 的单轴复位判据依赖它）
+    // V3-04：基础显影旋钮。只在 develop 给出时施加；可用性由后端逐项核对，
+    // 不支持的项不写（避免用无效设置污染滤镜），其余项照常生效。
+    if let Some(develop) = settings.develop {
+        apply_develop_knobs(opened, develop);
+    }
+    let exposure_applied = unsafe { opened.filter.exposure() };
+    let neutral_applied = RawNeutral {
+        temperature: unsafe { opened.filter.neutralTemperature() },
+        tint: unsafe { opened.filter.neutralTint() },
+    };
+    Ok((exposure_applied, neutral_applied))
+}
+
 /// 与 `render_opened` 同一份渲染语义，但复用调用方传入的 `CIContext`，且只接收
 /// 渲染真正需要的参数（不碰 `VerifiedBytes`——字节已随滤镜进入 `Opened`）。
 /// 供串行复用 worker 与\"复用收益\"诊断共用。
@@ -351,31 +463,12 @@ fn render_opened_with_context(
     context: &CIContext,
 ) -> Result<RawDevelopOutput, IoError> {
     {
-        // 映射版本 1（选型 §4）：曝光直进滤镜；两轴都从**刚建好时读到的中性基准**出发换算，
-        // 所以单轴归零必然回到基准，不会连带改掉另一轴。
-        unsafe { opened.filter.setExposure(settings.exposure_ev) };
-        let (target_temperature, target_tint) = neutral_targets(opened.neutral, settings)?;
-        unsafe {
-            opened.filter.setNeutralTemperature(target_temperature);
-            opened.filter.setNeutralTint(target_tint);
-        }
-        // 回读实际生效值：请求值与滤镜值不等必须能被看见（V09 的单轴复位判据依赖它）
-        // V3-04：基础显影旋钮。只在 develop 给出时施加；可用性由后端逐项核对，
-        // 不支持的项不写（避免用无效设置污染滤镜），其余项照常生效。
-        if let Some(develop) = settings.develop {
-            apply_develop_knobs(opened, develop);
-        }
-        let exposure_applied = unsafe { opened.filter.exposure() };
-        let neutral_applied = RawNeutral {
-            temperature: unsafe { opened.filter.neutralTemperature() },
-            tint: unsafe { opened.filter.neutralTint() },
-        };
+        let (exposure_applied, neutral_applied) = apply_preview_settings(opened, settings)?;
 
-        // V3-01：缩放只改取样尺度，不改曝光／白平衡配方；scale=1 时是 no-op。
-        // 必须在 outputImage 之前设，滤镜按此尺度生成 CIImage。
-        if scale != 1.0 {
-            unsafe { opened.filter.setScaleFactor(scale) };
-        }
+        // V3-01：缩放只改取样尺度，不改曝光／白平衡配方。必须在 outputImage 之前设，
+        // 滤镜按此尺度生成 CIImage；复用滤镜可能在缩放出图后再次按整幅/区域出图，
+        // 故每次都显式写入当前尺度（scale=1 时把旧缩放复位）。
+        unsafe { opened.filter.setScaleFactor(scale) };
 
         let output: Option<Retained<CIImage>> = unsafe { msg_send![&opened.filter, outputImage] };
         let output = output.ok_or_else(|| raw_failed("outputImage 为 nil"))?;
@@ -453,6 +546,91 @@ fn render_opened_with_context(
             applied_by: AppliedBy::Adapter,
         })
     }
+}
+
+/// V4-05：按全尺寸源网格区域显影。与 `render_opened_with_context` 同一份设置与同一
+/// 全尺寸输出管线，只在输出 `CIImage` 上裁出 `region` 再渲染：像素与整幅显影后裁同块
+/// 逐位一致，但 GPU 只处理该区域（实测 5568×3712 整幅 137ms → 1820×1084 区域 15ms）。
+///
+/// `region` 为 `(x, y, width, height)`，坐标在方向校正后的 `opened.expected` 网格上，
+/// 原点在左上角；CIImage 坐标原点在左下角，故 y 轴换算。
+#[expect(unsafe_code, reason = "Apple 框架与裸缓冲的唯一接缝")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "与整幅渲染共用同一套设置/几何/输出缓冲校验，单独拆开会重复账目"
+)]
+fn render_region_opened_with_context(
+    opened: &Opened,
+    settings: &RawSettings,
+    _exif_orientation: Option<u16>,
+    limits: &Limits,
+    region: (u32, u32, u32, u32),
+    context: &CIContext,
+) -> Result<RawDevelopOutput, IoError> {
+    let (exposure_applied, neutral_applied) = apply_preview_settings(opened, settings)?;
+    // 区域显影固定在完整显影尺度：复用滤镜若上次按缩放出图，必须显式复位。
+    unsafe { opened.filter.setScaleFactor(1.0) };
+    let output: Option<Retained<CIImage>> = unsafe { msg_send![&opened.filter, outputImage] };
+    let output = output.ok_or_else(|| raw_failed("outputImage 为 nil"))?;
+    let extent = unsafe { output.extent() };
+    let (w, h) = integral_extent(&extent)?;
+    if (w, h) != opened.expected {
+        return Err(IoError::with_note(
+            Stage::Decode,
+            IoErrorCode::RawDecodeFailed,
+            "显影尺寸与按方向/尺度换算的预期不符",
+        ));
+    }
+    let (rx, ry, rw, rh) = region;
+    let in_bounds = rx.checked_add(rw).is_some_and(|right| right <= w)
+        && ry.checked_add(rh).is_some_and(|bottom| bottom <= h);
+    if rw == 0 || rh == 0 || !in_bounds {
+        return Err(IoError::new(Stage::Geometry, IoErrorCode::InvalidRegion));
+    }
+    let crop = CGRect::new(
+        CGPoint::new(f64::from(rx), f64::from(h - ry - rh)),
+        CGSize::new(f64::from(rw), f64::from(rh)),
+    );
+    let cropped = unsafe { output.imageByCroppingToRect(crop) };
+
+    let row = row_samples(rw)?;
+    let total = row
+        .checked_mul(usize::try_from(rh).map_err(|_| overflow())?)
+        .ok_or_else(overflow)?;
+    check_develop_dims(rw, rh, limits)?;
+    let mut buffer = vec![0f32; total];
+    // SAFETY: 该 extern 常量由 CoreGraphics 提供，指向有效的 CFString。
+    let space_name: &CFString = unsafe { kCGColorSpaceExtendedLinearSRGB };
+    let space = CGColorSpace::with_name(Some(space_name))
+        .ok_or_else(|| raw_failed("extendedLinearSRGB 配置空间不可用"))?;
+    let row_bytes = isize::try_from(
+        row.checked_mul(core::mem::size_of::<f32>())
+            .ok_or_else(overflow)?,
+    )
+    .map_err(|_| overflow())?;
+    // SAFETY: `buffer` 至少 `row * rh` 个 f32；`bounds` 为裁剪区域且落在输出范围内；
+    // RGBAf 与行跨距一致；同步返回后不再写 `buffer`。
+    unsafe {
+        context.render_toBitmap_rowBytes_bounds_format_colorSpace(
+            &cropped,
+            NonNull::new(buffer.as_mut_ptr().cast::<core::ffi::c_void>())
+                .ok_or_else(|| raw_failed("缓冲指针为空"))?,
+            row_bytes,
+            crop,
+            kCIFormatRGBAf,
+            Some(&space),
+        );
+    }
+    let image = WorkingImage::from_samples(rw, rh, row, buffer).map_err(|e| map_work_error(&e))?;
+    let mut info = opened.info();
+    info.rendered_size = (rw, rh);
+    Ok(RawDevelopOutput {
+        image,
+        info,
+        exposure_applied,
+        neutral_applied,
+        applied_by: AppliedBy::Adapter,
+    })
 }
 
 /// 已建好、且确认解码器真的在工作的滤镜。
@@ -845,6 +1023,71 @@ mod tests {
             IoErrorCode::InvalidRegion
         );
         assert!(check_develop_dims(6000, 4000, &Limits::default()).is_ok());
+    }
+
+    /// V4-05：区域显影必须与整幅显影后裁同一块逐像素一致；先按缩放显影过的复用
+    /// 滤镜切回区域显影时也不得被旧 scaleFactor 污染。
+    #[test]
+    #[ignore = "需要本机 RAW 样片（不入库）"]
+    fn region_render_matches_full_develop_crop() {
+        let limits = Limits::default();
+        let bytes = real_nef();
+        let rq = request(&bytes, &limits);
+        let settings = RawSettings {
+            exposure_ev: 0.4,
+            temperature_offset: 0.25,
+            tint_offset: -0.1,
+            develop: None,
+        };
+        let context = new_context();
+        let opened = Opened::open(&rq).expect("open");
+        // 先按缩放出图，模拟“适窗 → 100%”复用同一滤镜。
+        render_opened_with_context(
+            &opened,
+            &settings,
+            rq.exif_orientation,
+            rq.limits,
+            0.3,
+            &context,
+        )
+        .expect("scaled render");
+        let full = render_opened_with_context(
+            &opened,
+            &settings,
+            rq.exif_orientation,
+            rq.limits,
+            1.0,
+            &context,
+        )
+        .expect("full render");
+        let (rx, ry, rw, rh) = (946u32, 900u32, 1820u32, 1084u32);
+        let region = render_region_opened_with_context(
+            &opened,
+            &settings,
+            rq.exif_orientation,
+            rq.limits,
+            (rx, ry, rw, rh),
+            &context,
+        )
+        .expect("region render");
+        assert_eq!((region.image.width(), region.image.height()), (rw, rh));
+        let full_slice = full.image.as_slice();
+        let full_stride = full.image.stride();
+        let region_slice = region.image.as_slice();
+        let region_stride = region.image.stride();
+        for y in 0..rh as usize {
+            let frow = (ry as usize + y) * full_stride + rx as usize * 4;
+            let rrow = y * region_stride;
+            for x in 0..rw as usize * 4 {
+                assert_eq!(
+                    full_slice[frow + x],
+                    region_slice[rrow + x],
+                    "region 像素({},{}) 与整幅不一致",
+                    x / 4,
+                    y
+                );
+            }
+        }
     }
 
     /// V3-01：复用同一 `CIRAWFilter` 改 EV 的输出，必须与每次新建 filter 逐字节一致。

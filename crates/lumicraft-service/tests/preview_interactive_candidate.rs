@@ -154,6 +154,87 @@ fn fit_candidate_uses_same_recipe_with_bounded_resample_order_difference() {
 }
 
 #[test]
+fn scaled_candidate_matches_formal_exactly() {
+    let dir = workdir("scaled");
+    let service = open(&dir);
+    let token = service.begin_gesture_intent(9).unwrap();
+    service
+        .draft_apply_intent(
+            token,
+            9,
+            1,
+            &[
+                param("exposure.ev", 0.4),
+                param("color.temperature", 0.25),
+                param("tone.contrast", 0.3),
+            ],
+        )
+        .unwrap();
+    let target = RenderTarget::Scaled {
+        region: PixelRegion {
+            x: 6,
+            y: 5,
+            width: 40,
+            height: 30,
+        },
+        width: 20,
+        height: 15,
+    };
+    let candidate = request(&service, target, Some(9));
+    let candidate_frame = render_frame(&service, &candidate).expect("自定倍率候选被接纳");
+    let formal = request(&service, target, None);
+    let formal_frame = render_frame(&service, &formal).expect("自定倍率正式帧");
+    assert_eq!(
+        candidate_frame.pixels.rgba, formal_frame.pixels.rgba,
+        "自定倍率手势候选必须与正式求值逐字节一致"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn large_fit_candidate_chain_stays_bounded_against_formal() {
+    let dir = workdir("large");
+    let shot = dir.join("ramp-large.png");
+    std::fs::write(&shot, ramp::ramp_png(800, 600, 255)).unwrap();
+    let service = EditorService::new();
+    service.open(&shot).unwrap();
+    let token = service.begin_gesture_intent(7).unwrap();
+    service
+        .draft_apply_intent(
+            token,
+            7,
+            1,
+            &[
+                param("exposure.ev", 0.45),
+                param("color.temperature", 0.35),
+                param("color.tint", -0.15),
+                param("tone.highlights", -0.45),
+                param("tone.shadows", 0.5),
+                param("tone.contrast", 0.35),
+                param("color.vibrance", 0.3),
+                param("color.saturation", -0.2),
+            ],
+        )
+        .unwrap();
+    let target = RenderTarget::Fit {
+        width: 800,
+        height: 600,
+    };
+    let candidate = request(&service, target, Some(7));
+    let candidate_frame = render_frame(&service, &candidate).expect("大适窗候选被接纳");
+    let formal_task = request(&service, target, None);
+    let formal_frame = render_frame(&service, &formal_task).expect("正式帧被接纳");
+    let (max, mean) = diff(&candidate_frame, &formal_frame);
+    assert!(
+        mean < 250 && max < 40,
+        "逐像素链候选与正式路径差异应有界（mean≈{}.{:02}, max={max}）",
+        mean / 100,
+        mean % 100
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn region_and_composed_candidates_keep_formal_evaluation() {
     let dir = workdir("exact");
     let service = open(&dir);

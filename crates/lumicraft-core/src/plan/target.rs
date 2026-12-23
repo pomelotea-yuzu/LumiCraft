@@ -468,6 +468,91 @@ impl RenderPlan {
         &self.recipe
     }
 
+    /// 全局逐像素链的线性表示；仅当计划的所有生效步骤都在同一组逐像素算子内、
+    /// 且配方不含曲线／混色／局部／邻域／构图等额外算子时返回 `Some`。
+    ///
+    /// 供交互预览的 GPU 执行后端按与 CPU `SampleStage` 完全相同的顺序求值；
+    /// 无法由这条链完整表达时返回 `None`，调用方回退 CPU 执行。
+    #[must_use]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "逐项核对配方里的非逐像素算子与绑定，集中在一处避免漏判"
+    )]
+    pub fn pointwise_chain(&self) -> Option<super::PointwiseChain> {
+        let supported_steps = self.steps.iter().all(|step| {
+            matches!(
+                step,
+                PlanStep::NormalizeInput
+                    | PlanStep::DevelopRaw { .. }
+                    | PlanStep::WorkingLinearGain { .. }
+                    | PlanStep::OrdinaryWhiteBalance { .. }
+                    | PlanStep::LightAdjustments(_)
+                    | PlanStep::ContrastAdjustment(_)
+                    | PlanStep::VibranceAdjustment(_)
+                    | PlanStep::SaturationAdjustment(_)
+            )
+        });
+        if !supported_steps {
+            return None;
+        }
+        let recipe = &self.recipe;
+        let has_extra = recipe.hdr_highlight.is_some()
+            || recipe.neighborhood.is_some()
+            || recipe.curves.is_some()
+            || recipe.mix.is_some()
+            || recipe.manual_masks.is_some()
+            || recipe.luma_curve.is_some()
+            || recipe.split.is_some()
+            || recipe.grading.is_some()
+            || recipe.mono.is_some()
+            || !recipe.external.is_empty()
+            || !recipe.framing.is_neutral()
+            || recipe.crop.is_some()
+            || recipe.frame_extras.is_some()
+            || !recipe.local_regions.is_empty()
+            || !recipe.repair_spots.is_empty()
+            || recipe.sampled_repairs.is_some()
+            || recipe.analysis.is_some()
+            || recipe.person.is_some()
+            || recipe.composite.is_some()
+            || recipe.local_lut.is_some()
+            || recipe.skin.is_some()
+            || recipe.warp.is_some()
+            || recipe.makeup.is_some()
+            || recipe.portrait.is_some()
+            || recipe.features.is_some()
+            || recipe.refine.is_some()
+            || !recipe.auto_masks.is_empty()
+            || !recipe.range_bindings.is_empty()
+            || recipe.skin_protection.is_some()
+            || recipe.composition.is_some()
+            || recipe.layer_tree.is_some()
+            || recipe.generative.is_some()
+            || recipe.film.is_some()
+            || recipe.color_ops.is_some()
+            || recipe.effect_ops.is_some()
+            || recipe.lens.is_some()
+            || recipe.photo_blur.is_some()
+            || recipe.photo_blur_depth.is_some();
+        if has_extra {
+            return None;
+        }
+        let exposure_gain = match self.snapshot.source_kind {
+            crate::SourceKind::Ordinary => {
+                crate::exposure::gain_for(self.develop_inputs().exposure_ev)
+            }
+            crate::SourceKind::Raw => 1.0,
+        };
+        Some(super::PointwiseChain {
+            exposure_gain,
+            white_balance: recipe.white_balance,
+            light: recipe.light,
+            contrast: recipe.contrast,
+            vibrance: recipe.vibrance,
+            saturation: recipe.saturation,
+        })
+    }
+
     /// 仅测试：经正常编译入口注入合成色彩步骤，验证扩展接缝。
     #[cfg(test)]
     pub(crate) fn compile_with_probe(

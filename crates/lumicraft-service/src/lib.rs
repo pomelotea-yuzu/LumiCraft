@@ -133,6 +133,8 @@ pub mod patch;
 pub mod person;
 pub mod person_parts;
 pub mod photo_blur;
+/// V4-05 · 交互适窗候选的全局逐像素链 Metal 执行后端。
+pub mod pointwise_metal;
 pub mod portrait;
 pub mod portrait_features;
 pub mod preset;
@@ -728,6 +730,8 @@ pub struct EditorService {
     /// 一次增益，跳过对全尺寸工作图的 f64 面积累加（那是 119ms 的真正大头）。
     /// 只服务普通图纯曝光 Fit；其余路径原样执行。与其余缓存共用 Work 预算。
     fit_base_cache: Mutex<WorkCache>,
+    /// V4-05：交互适窗候选的 GPU 逐像素链上下文（单会话复用一个尺寸的输入缓冲）。
+    pointwise_gpu: pointwise_metal::PointwiseGpu,
     /// C31 目标块／前缀块复用缓存：与显影缓存分工，共用 Work 分项预算。
     /// 初始驻留上限取 `max_work_bytes` 的 1/8（D1），锁定实测配置后再定是否调整。
     block_cache: Mutex<block_cache::BlockCache>,
@@ -949,6 +953,7 @@ impl EditorService {
             cache: Mutex::new(WorkCache::new(&budget, cache_bytes)),
             base_cache: Mutex::new(WorkCache::new(&budget, base_cache_bytes)),
             fit_base_cache: Mutex::new(WorkCache::new(&budget, cache_bytes)),
+            pointwise_gpu: pointwise_metal::PointwiseGpu::new(),
             block_cache: Mutex::new(block_cache::BlockCache::new(&budget, block_cache_bytes)),
             scheduler: Arc::new(Scheduler::new(Arc::clone(&budget))),
             ledger,
@@ -2698,6 +2703,15 @@ impl EditorService {
         {
             return Ok(fast);
         }
+        // V4-05：100% 交互候选按源区域求值——同一配方与算子，只算视口覆盖区域；
+        // 普通图从 0 EV 底图取区域后施加曝光与点算子，RAW 由缩放/区域显影适配器只出
+        // 该区域（像素与整幅显影裁同块逐位一致）。确认帧与导出仍走完整正式路径。
+        if interactive
+            && let Some(fast) =
+                self.try_interactive_region_candidate(source, bytes, &plan, cancel)?
+        {
+            return Ok(fast);
+        }
         // V3-01 诊断：把工作图派生/解码从成像执行分开计时（默认关闭零开销）。
         let working_ctx = TraceContext::source(session_label(source));
         let working_span = self.trace.timed("working", working_ctx);
@@ -3538,6 +3552,9 @@ impl EditorService {
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<Option<RenderedWork>, ServiceError> {
         use lumicraft_core::PlanStep;
+        // V4-05：全局逐像素链在 GPU 上按同一配方求值（仅够大的适窗画面与可完整表达的链）；
+        // 无法表达、设备不可用或预算不足时返回 None 走下方 CPU 候选，语义与输出仍正确。
+        const GPU_MIN_PIXELS: u64 = 300_000;
         let lumicraft_core::RenderTarget::Fit { width, height } = plan.target else {
             return Ok(None);
         };
@@ -3581,6 +3598,7 @@ impl EditorService {
             &plan.snapshot,
             lumicraft_core::RenderTarget::Full,
         )?;
+        let gpu_chain = small_plan.pointwise_chain();
         match source.source_kind() {
             lumicraft_core::SourceKind::Raw => {
                 let Some(scaled) = self.raw_scaled_develop_work(source, bytes, plan)? else {
@@ -3588,6 +3606,18 @@ impl EditorService {
                 };
                 let (sw, sh) = (scaled.image.width(), scaled.image.height());
                 let needed = ResourceBudget::estimate_work_bytes(sw.max(1), sh.max(1))?;
+                if u64::from(sw) * u64::from(sh) >= GPU_MIN_PIXELS
+                    && let Some(chain) = gpu_chain
+                    && let Ok(out_lease) = self.budget.try_acquire(BudgetKind::Work, needed)
+                    && let Some(image) =
+                        self.pointwise_gpu
+                            .execute(&chain, &scaled.image, None, Some(&self.budget))
+                {
+                    return Ok(Some(RenderedWork {
+                        image,
+                        _lease: Some(out_lease),
+                    }));
+                }
                 let Ok(out_lease) = self.budget.try_acquire(BudgetKind::Work, needed) else {
                     return Ok(None);
                 };
@@ -3668,6 +3698,25 @@ impl EditorService {
                 let Some(fit_base) = lock(&self.fit_base_cache)?.get(&fit_key) else {
                     return Ok(None);
                 };
+                let (fw, fh) = (fit_base.image.width(), fit_base.image.height());
+                if u64::from(fw) * u64::from(fh) >= GPU_MIN_PIXELS
+                    && let Some(chain) = gpu_chain
+                    && let Ok(out_lease) = self.budget.try_acquire(
+                        BudgetKind::Work,
+                        ResourceBudget::estimate_work_bytes(fw.max(1), fh.max(1))?,
+                    )
+                    && let Some(image) = self.pointwise_gpu.execute(
+                        &chain,
+                        &fit_base.image,
+                        Some(&fit_key),
+                        Some(&self.budget),
+                    )
+                {
+                    return Ok(Some(RenderedWork {
+                        image,
+                        _lease: Some(out_lease),
+                    }));
+                }
                 let mut image = fit_base.image.clone();
                 let ev = plan.develop_inputs().exposure_ev;
                 let exposure = exposure_plan(source, ev)?;
@@ -3689,6 +3738,193 @@ impl EditorService {
                 )?;
                 Ok(Some(RenderedWork {
                     image: out,
+                    _lease: Some(out_lease),
+                }))
+            }
+        }
+    }
+
+    /// V4-05：100% 与自定倍率交互候选的区域求值（3.4 补充）。
+    ///
+    /// 仅当目标为 `Region` 或 `Scaled`、观察为 after（由调用方 `interactive` 与计划白名单
+    /// 约束）、源非 HDR、且整条成像链可由 `PointwiseChain` 完整表达时启用；否则返回
+    /// `None` 回退完整正式路径。与正式路径逐像素一致（同一配方、同一算子顺序、同一浮点
+    /// 运算；点算子均与源坐标无关，区域坐标系平移不改变结果）：
+    /// - 普通图：0 EV 全尺寸底图（已缓存）取区域 → 同一曝光增益 → 同一点算子；
+    /// - RAW：区域显影（同一滤镜设置与全尺寸输出，只裁出该区域，像素与整幅一致）→
+    ///   同一点算子。
+    ///
+    /// 只省掉视口以外的全尺寸工作图派生/显影与逐像素计算，不改任何像素值。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "普通图与 RAW 两条区域求值分支共用同一白名单/区域校验/预算口径"
+    )]
+    fn try_interactive_region_candidate(
+        &self,
+        source: &SourceRef,
+        bytes: &VerifiedBytes,
+        plan: &lumicraft_core::RenderPlan,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<RenderedWork>, ServiceError> {
+        use lumicraft_core::RenderTarget;
+        let (region, output_target, out_w, out_h) = match plan.target {
+            RenderTarget::Region(region) => {
+                (region, RenderTarget::Full, region.width, region.height)
+            }
+            RenderTarget::Scaled {
+                region,
+                width,
+                height,
+            } => {
+                if width == 0 || height == 0 {
+                    return Ok(None);
+                }
+                (
+                    region,
+                    RenderTarget::Scaled {
+                        region: lumicraft_core::PixelRegion {
+                            x: 0,
+                            y: 0,
+                            width: region.width,
+                            height: region.height,
+                        },
+                        width,
+                        height,
+                    },
+                    width,
+                    height,
+                )
+            }
+            _ => return Ok(None),
+        };
+        if region.width == 0 || region.height == 0 || source.is_hdr() {
+            return Ok(None);
+        }
+        if plan.pointwise_chain().is_none() {
+            return Ok(None);
+        }
+        let (rw, rh) = (region.width, region.height);
+        let in_bounds = region
+            .x
+            .checked_add(rw)
+            .is_some_and(|right| right <= source.effective_size.0)
+            && region
+                .y
+                .checked_add(rh)
+                .is_some_and(|bottom| bottom <= source.effective_size.1);
+        if !in_bounds {
+            return Ok(None);
+        }
+        let small_plan = lumicraft_core::RenderPlan::for_target(
+            plan.recipe().clone(),
+            &plan.snapshot,
+            output_target,
+        )?;
+        let max_pixels = self.budget.config().max_pixels;
+        let needed = ResourceBudget::estimate_work_bytes(rw, rh)?;
+        let out_needed = ResourceBudget::estimate_work_bytes(out_w, out_h)?;
+        let row_samples = usize::try_from(u64::from(rw) * 4)
+            .map_err(|_| ServiceError::Budget("work_overflow"))?;
+        let roi_len = row_samples
+            .checked_mul(usize::try_from(rh).map_err(|_| ServiceError::Budget("work_overflow"))?)
+            .ok_or(ServiceError::Budget("work_overflow"))?;
+        match source.source_kind() {
+            lumicraft_core::SourceKind::Ordinary => {
+                let base_key = plan.snapshot.base_develop_key();
+                let Some(base) = self.ensure_ordinary_base(source, bytes, &base_key)? else {
+                    return Ok(None);
+                };
+                let Ok(roi_lease) = self.budget.try_acquire(BudgetKind::Work, needed) else {
+                    return Ok(None);
+                };
+                let base_slice = base.image.as_slice();
+                let base_stride = base.image.stride();
+                let mut data = vec![0f32; roi_len];
+                for row in 0..rh as usize {
+                    let src_start = (region.y as usize + row) * base_stride + region.x as usize * 4;
+                    let src_end = src_start + row_samples;
+                    if src_end > base_slice.len() {
+                        return Ok(None);
+                    }
+                    data[row * row_samples..(row + 1) * row_samples]
+                        .copy_from_slice(&base_slice[src_start..src_end]);
+                }
+                let Ok(mut roi) =
+                    lumicraft_core::WorkingImage::from_samples(rw, rh, row_samples, data)
+                else {
+                    return Ok(None);
+                };
+                // 与正式路径同一曝光步骤：0 EV 底图 + 一次线性增益。
+                let exposure = exposure_plan(source, plan.develop_inputs().exposure_ev)?;
+                exposure.apply_working(&mut roi);
+                let Ok(out_lease) = self.budget.try_acquire(BudgetKind::Work, out_needed) else {
+                    return Ok(None);
+                };
+                let Ok(image) = lumicraft_core::exec::execute_plan_with_cancel(
+                    &small_plan,
+                    &roi,
+                    max_pixels,
+                    None,
+                    cancel,
+                ) else {
+                    return Ok(None);
+                };
+                drop(roi_lease);
+                Ok(Some(RenderedWork {
+                    image,
+                    _lease: Some(out_lease),
+                }))
+            }
+            lumicraft_core::SourceKind::Raw => {
+                let ev = plan.develop_inputs();
+                let settings = RawSettings {
+                    exposure_ev: ev.exposure_ev,
+                    temperature_offset: ev.temperature,
+                    tint_offset: ev.tint,
+                    develop: plan.snapshot.raw_develop.as_ref().map(|seg| {
+                        lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective())
+                    }),
+                };
+                settings.validate()?;
+                let exif_orientation = match source.orientation {
+                    OrientationState::Missing => None,
+                    OrientationState::Declared(o) => Some(o.exif_value()),
+                    OrientationState::Illegal(_) => return Ok(None),
+                };
+                let limits = limits_from(self.budget.config());
+                let req = RawRequest {
+                    bytes,
+                    container: source.container,
+                    settings,
+                    limits: &limits,
+                    exif_orientation,
+                };
+                let Ok(roi_lease) = self.budget.try_acquire(BudgetKind::Work, needed) else {
+                    return Ok(None);
+                };
+                let Ok(developed) =
+                    platform_developer().develop_region(&req, (region.x, region.y, rw, rh))
+                else {
+                    return Ok(None);
+                };
+                if developed.image.width() != rw || developed.image.height() != rh {
+                    return Ok(None);
+                }
+                let Ok(out_lease) = self.budget.try_acquire(BudgetKind::Work, out_needed) else {
+                    return Ok(None);
+                };
+                let Ok(image) = lumicraft_core::exec::execute_plan_with_cancel(
+                    &small_plan,
+                    &developed.image,
+                    max_pixels,
+                    None,
+                    cancel,
+                ) else {
+                    return Ok(None);
+                };
+                drop(roi_lease);
+                Ok(Some(RenderedWork {
+                    image,
                     _lease: Some(out_lease),
                 }))
             }

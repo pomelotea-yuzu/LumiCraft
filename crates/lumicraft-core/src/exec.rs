@@ -2194,6 +2194,10 @@ fn require_budget(size: (u32, u32), max_pixels: u64) -> Result<(), ExecError> {
 }
 
 /// 1:1 取片：逐样本照搬（可选点算子、曲线、颜色混合与按源坐标的局部增益），行跨距尾部的填充不参与。
+#[allow(
+    clippy::too_many_lines,
+    reason = "行带并行与串行逐像素共用同一份前置校验与输出布局"
+)]
 fn take_window(
     input: &WorkingImage,
     region: PixelRegion,
@@ -2204,6 +2208,87 @@ fn take_window(
         WorkingImage::zeros(region.width, region.height).map_err(|_| ExecError::Overflow)?;
     let stride = output.stride();
     let out = output.as_slice_mut();
+    let parallel_eligible = local.is_empty()
+        && !local.has_manual_masks()
+        && stage.skin_protection.is_none()
+        && !stage.is_empty()
+        && u64::from(region.width) * u64::from(region.height) >= 150_000;
+    if parallel_eligible {
+        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let rows_total = region.height as usize;
+        if threads > 1 && rows_total > 1 {
+            let rows_per = rows_total.div_ceil(threads).max(1);
+            let src_slice = input.as_slice();
+            let input_stride = input.stride();
+            let bounds = (input.width(), input.height());
+            let rx = region.x as usize;
+            let ry = region.y as usize;
+            let parallel = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                let mut rest = out;
+                let mut row_start = 0usize;
+                while row_start < rows_total {
+                    let batch_rows = rows_per.min(rows_total - row_start);
+                    let (seg, tail) = rest.split_at_mut(batch_rows * stride);
+                    rest = tail;
+                    handles.push(scope.spawn(move || -> Result<(), ExecError> {
+                        for (local_row, dst_row) in seg.chunks_exact_mut(stride).enumerate() {
+                            let row = row_start + local_row;
+                            let sy = ry + row;
+                            let src_start = input_stride * sy + rx * SAMPLES_PER_PIXEL;
+                            let src_end = src_start + stride;
+                            if src_end > src_slice.len() {
+                                return Err(ExecError::RegionOutside { region, bounds });
+                            }
+                            let src = &src_slice[src_start..src_end];
+                            for (col, dst) in dst_row
+                                .as_chunks_mut::<SAMPLES_PER_PIXEL>()
+                                .0
+                                .iter_mut()
+                                .enumerate()
+                            {
+                                let sx = rx + col;
+                                let s = &src[col * SAMPLES_PER_PIXEL
+                                    ..col * SAMPLES_PER_PIXEL + SAMPLES_PER_PIXEL];
+                                let mut rgb = [s[0], s[1], s[2]];
+                                let (coord_x, coord_y) = (
+                                    u32::try_from(sx).unwrap_or(u32::MAX),
+                                    u32::try_from(sy).unwrap_or(u32::MAX),
+                                );
+                                stage.apply_point_protected(&mut rgb, coord_x, coord_y);
+                                stage.apply_color(&mut rgb, coord_x, coord_y)?;
+                                dst[0] = rgb[0];
+                                dst[1] = rgb[1];
+                                dst[2] = rgb[2];
+                                dst[3] = s[3];
+                            }
+                        }
+                        Ok(())
+                    }));
+                    row_start += batch_rows;
+                }
+                let mut first_error = None;
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                        Err(_) => {
+                            if first_error.is_none() {
+                                first_error = Some(ExecError::Overflow);
+                            }
+                        }
+                    }
+                }
+                first_error.map_or(Ok(()), Err)
+            });
+            parallel?;
+            return Ok(output);
+        }
+    }
     for row in 0..region.height as usize {
         // 行号要从区域的 y 起点算起，否则会取到从第 0 行开始的错位切片
         let src_start =

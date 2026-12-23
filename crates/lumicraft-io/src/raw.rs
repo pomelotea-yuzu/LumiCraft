@@ -353,6 +353,24 @@ pub trait RawDeveloper {
         let _ = scale;
         self.develop(req)
     }
+
+    /// 按方向校正后的全尺寸源网格区域显影（V4-05 100% 交互预览）。
+    ///
+    /// `region` 为 `(x, y, width, height)`，单位是 `develop` 输出的全尺寸像素；
+    /// 产物与 `develop` 同一配方、同一像素值（只是只渲染该区域），不供导出使用。
+    /// 默认实现不支持区域显影，调用方回退完整显影。
+    ///
+    /// # Errors
+    ///
+    /// 区域越界、非法或后端不支持。
+    fn develop_region(
+        &self,
+        req: &RawRequest<'_>,
+        region: (u32, u32, u32, u32),
+    ) -> Result<RawDevelopOutput, IoError> {
+        let _ = (req, region);
+        Err(IoError::new(Stage::Decode, IoErrorCode::UnsupportedFormat))
+    }
 }
 
 /// 无后端平台的占位实现。在 macOS 上也可用于断言"缺后端"这条错误路径。

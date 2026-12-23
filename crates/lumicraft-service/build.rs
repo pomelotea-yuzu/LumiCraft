@@ -11,10 +11,13 @@ fn main() {
     println!("cargo:rerun-if-changed=sky_coreml_bridge.m");
     println!("cargo:rerun-if-changed=depth_coreml_bridge.m");
     println!("cargo:rerun-if-changed=lens_metal_bridge.m");
+    println!("cargo:rerun-if-changed=pointwise_metal_bridge.m");
     println!("cargo:rerun-if-changed=edr_view_bridge.m");
     println!("cargo:rerun-if-changed=shaders/lc_lens_blur.metal");
+    println!("cargo:rerun-if-changed=shaders/lc_pointwise.metal");
     // 自定义 cfg 必须对所有目标声明，否则非 macOS 上 rustc 报 unexpected cfg。
     println!("cargo:rustc-check-cfg=cfg(lumicraft_has_metallib)");
+    println!("cargo:rustc-check-cfg=cfg(lumicraft_has_pointwise_metallib)");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
@@ -29,6 +32,7 @@ fn main() {
         "sky_coreml_bridge.m",
         "depth_coreml_bridge.m",
         "lens_metal_bridge.m",
+        "pointwise_metal_bridge.m",
         "edr_view_bridge.m",
     ] {
         let object = std::path::Path::new(&out_dir).join(source.replace(".m", ".o"));
@@ -77,32 +81,42 @@ fn main() {
         .output()
         .is_ok_and(|output| output.status.success());
     let mut has_metallib = false;
+    let mut has_pointwise_metallib = false;
     if metal_available {
-        let air = std::path::Path::new(&out_dir).join("lc_lens_blur.air");
-        let metallib = std::path::Path::new(&out_dir).join("lc_lens_blur.metallib");
-        let compiled = std::process::Command::new("xcrun")
-            .args([
-                "-sdk",
-                "macosx",
-                "metal",
-                "-mmacosx-version-min=13.0",
-                "-c",
-                "shaders/lc_lens_blur.metal",
-                "-o",
-            ])
-            .arg(&air)
-            .status()
-            .is_ok_and(|status| status.success());
-        has_metallib = compiled
-            && std::process::Command::new("xcrun")
-                .args(["-sdk", "macosx", "metallib"])
-                .arg(&air)
-                .arg("-o")
-                .arg(&metallib)
-                .status()
-                .is_ok_and(|status| status.success());
+        has_metallib = compile_metallib("lc_lens_blur", std::path::Path::new(&out_dir));
+        has_pointwise_metallib = compile_metallib("lc_pointwise", std::path::Path::new(&out_dir));
     }
     if has_metallib {
         println!("cargo:rustc-cfg=lumicraft_has_metallib");
     }
+    if has_pointwise_metallib {
+        println!("cargo:rustc-cfg=lumicraft_has_pointwise_metallib");
+    }
+}
+
+/// 把 `shaders/<name>.metal` 预编译为 `<OUT_DIR>/<name>.metallib`；缺工具链返回 false。
+fn compile_metallib(name: &str, out_dir: &std::path::Path) -> bool {
+    let air = out_dir.join(format!("{name}.air"));
+    let metallib = out_dir.join(format!("{name}.metallib"));
+    let compiled = std::process::Command::new("xcrun")
+        .args([
+            "-sdk",
+            "macosx",
+            "metal",
+            "-mmacosx-version-min=13.0",
+            "-c",
+            &format!("shaders/{name}.metal"),
+            "-o",
+        ])
+        .arg(&air)
+        .status()
+        .is_ok_and(|status| status.success());
+    compiled
+        && std::process::Command::new("xcrun")
+            .args(["-sdk", "macosx", "metallib"])
+            .arg(&air)
+            .arg("-o")
+            .arg(&metallib)
+            .status()
+            .is_ok_and(|status| status.success())
 }

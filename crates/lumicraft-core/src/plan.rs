@@ -1779,6 +1779,40 @@ pub fn ordinary_white_balance_gains(temperature: f32, tint: f32) -> [f32; 3] {
     ]
 }
 
+/// 同一配方全局逐像素链的线性表示：曝光增益 → 白平衡 → 光调 → 对比度 → 自然饱和度 → 饱和度。
+///
+/// 参数与 CPU `SampleStage` 同源（同一份配方解释结果）；GPU 后端只是按顺序执行
+/// 这份链的另一条执行计划，不重新解释快照、不改算子语义。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointwiseChain {
+    /// 普通图曝光线性增益 `2^EV`；RAW 为 `1.0`（曝光已在缩放显影里生效一次）。
+    pub exposure_gain: f32,
+    /// 普通图白平衡三通道增益。
+    pub white_balance: Option<[f32; 3]>,
+    /// 五光调；`None` 表示中性。
+    pub light: Option<LightAdjustments>,
+    /// 中灰反差；`None` 表示中性。
+    pub contrast: Option<ContrastAdjustment>,
+    /// 自然饱和度；`None` 表示中性。
+    pub vibrance: Option<VibranceAdjustment>,
+    /// 统一饱和度；`None` 表示中性。
+    pub saturation: Option<SaturationAdjustment>,
+}
+
+impl PointwiseChain {
+    /// 是否不改变任何像素。
+    #[must_use]
+    #[allow(clippy::float_cmp, reason = "1.0 是曝光零增益哨兵值")]
+    pub fn is_identity(&self) -> bool {
+        self.exposure_gain == 1.0
+            && self.white_balance.is_none()
+            && self.light.is_none()
+            && self.contrast.is_none()
+            && self.vibrance.is_none()
+            && self.saturation.is_none()
+    }
+}
+
 /// 目标无关的成像配方（C30 D1）。
 ///
 /// 一次解释经核验的快照与绑定，得到不可变的有序带值步骤、源解释、语义版本、构图、
