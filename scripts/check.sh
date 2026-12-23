@@ -102,6 +102,44 @@ EOF
   echo "hygiene: ok"
 }
 
+prepare_frontend() {
+  local desktop="$PWD/apps/desktop"
+  local missing=()
+  command -v node >/dev/null 2>&1 || missing+=("node")
+  command -v npm >/dev/null 2>&1 || missing+=("npm")
+  [ -f "$desktop/package-lock.json" ] || missing+=("apps/desktop/package-lock.json")
+  [ -f "$desktop/node_modules/typescript/package.json" ] || missing+=("apps/desktop/node_modules/typescript（缺失锁定依赖）")
+  if [ "${#missing[@]}" -ne 0 ]; then
+    fail "前端构建先决条件缺失：${missing[*]}；生成命令：cd apps/desktop && npm ci && npm run build:frontend -- --out build/check --mode release"
+  fi
+  ( cd "$desktop" && npm run build:frontend -- --out build/check --mode release && node scripts/write-tauri-config.mjs build/check tauri.check.json ) \
+    || fail "正式前端构建失败；生成命令：cd apps/desktop && npm run build:frontend -- --out build/check --mode release"
+  # 全量 Cargo 检查使用本轮成功输出的绝对路径，缺模型分支（build.rs）只改 bundle.resources。
+  export TAURI_CONFIG="{\"build\":{\"frontendDist\":\"$desktop/build/check/frontend\"}}"
+}
+
+rust_gates() {
+  cargo fmt --all -- --check || fail "cargo fmt"
+  local desktop_exclude=""
+  if [ "$(uname -s)" != "Darwin" ]; then
+    desktop_exclude="--exclude lumicraft-desktop-proto"
+    printf 'skip: lumicraft-desktop-proto（仅 macOS；当前门禁只跑可移植 crates）\n'
+  fi
+  cargo clippy --workspace $desktop_exclude --all-targets -- -D warnings || fail "cargo clippy"
+  cargo test --workspace $desktop_exclude || fail "cargo test"
+}
+
+run_node_tests() {
+  local tests_dir="${NODE_TESTS_DIR:-$PWD/apps/desktop/build/check/tests}"
+  local node_tests=()
+  while IFS= read -r f; do
+    node_tests+=("$f")
+  done < <(find "$tests_dir" -type f -name '*.test.js' | sort)
+  [ "${#node_tests[@]}" -gt 0 ] || fail "零前端测试发现：$tests_dir"
+  node --test "${node_tests[@]}" || fail "node tests"
+  echo "node tests: ok (${#node_tests[@]} 份)"
+}
+
 case "$MODE" in
   --hygiene)
     hygiene
@@ -111,23 +149,22 @@ case "$MODE" in
     cargo fmt --all -- --check || fail "cargo fmt"
     echo "fmt: ok"
     ;;
+  --rust)
+    # 暂不需要桌面前端输出的 Rust 单项检查入口；不准备前端、不设置 TAURI_CONFIG。
+    hygiene
+    rust_gates
+    echo "rust gates: ok"
+    ;;
+  --node-tests)
+    # 仅准备正式前端并自动发现、执行前端测试（与全量共用同一入口）。
+    prepare_frontend
+    run_node_tests
+    ;;
   all)
     hygiene
-    cargo fmt --all -- --check || fail "cargo fmt"
-    # 桌面原型依赖 Tauri/GTK，仅 macOS 构建；非 Darwin 环境只跑可移植 crates。
-    desktop_exclude=""
-    if [ "$(uname -s)" != "Darwin" ]; then
-      desktop_exclude="--exclude lumicraft-desktop-proto"
-      printf 'skip: lumicraft-desktop-proto（仅 macOS；当前门禁只跑可移植 crates）\n'
-    fi
-    cargo clippy --workspace $desktop_exclude --all-targets -- -D warnings || fail "cargo clippy"
-    cargo test --workspace $desktop_exclude || fail "cargo test"
-    if command -v node >/dev/null 2>&1; then
-      node --test apps/desktop/src/generative_prefs.test.js apps/desktop/src/generative_confirm.test.js apps/desktop/src/generative_status.test.js apps/desktop/src/region.test.js apps/desktop/src/panel.test.js apps/desktop/src/patch_queue.test.js apps/desktop/src/frame_gate.test.js apps/desktop/src/frame_delivery.test.js apps/desktop/src/color_info_panel.test.js apps/desktop/src/frame_ack.test.js apps/desktop/src/slider_gesture.test.js apps/desktop/src/geometry.test.js apps/desktop/src/curve_editor.test.js apps/desktop/src/color_mix_panel.test.js apps/desktop/src/local_tools.test.js apps/desktop/src/manual_mask_tools.test.js apps/desktop/src/manual_mask_controller.test.js apps/desktop/src/manual_mask_panel.test.js apps/desktop/src/mask_draw.test.js apps/desktop/src/mask_overlay_view.test.js apps/desktop/src/auto_mask_controller.test.js apps/desktop/src/depth_band_controller.test.js apps/desktop/src/depth_band_ui.test.js apps/desktop/src/mask_compare_controller.test.js apps/desktop/src/mask_compare_view.test.js apps/desktop/src/repair_tool.test.js apps/desktop/src/sampled_repair_tools.test.js apps/desktop/src/sampled_repair_queue.test.js apps/desktop/src/skin_controller.test.js apps/desktop/src/portrait_controller.test.js apps/desktop/src/portrait_features_controller.test.js apps/desktop/src/blemish_candidates.test.js apps/desktop/src/makeup_controller.test.js apps/desktop/src/film_controller.test.js apps/desktop/src/creative_style_model.test.js apps/desktop/src/creative_style_controller.test.js apps/desktop/src/reference_view.test.js apps/desktop/src/match_panel.test.js apps/desktop/src/gradient_stops.test.js apps/desktop/src/effect_handles.test.js apps/desktop/src/lens_controller.test.js apps/desktop/src/photo_blur_controller.test.js apps/desktop/src/warp_controller.test.js apps/desktop/src/warp_projection.test.js apps/desktop/src/refine_tools.test.js apps/desktop/src/workspace_ui.test.js apps/desktop/src/c10_ui.test.js apps/desktop/src/focus_scope.test.js apps/desktop/src/sync_confirm.test.js apps/desktop/src/task_panel.test.js apps/desktop/src/style_browser.test.js apps/desktop/src/export_ui.test.js apps/desktop/src/trial_ack.test.js apps/desktop/src/export_controller.test.js apps/desktop/src/save_status.test.js apps/desktop/src/leave_controller.test.js apps/desktop/src/task_controller.test.js apps/desktop/src/layers_controller.test.js apps/desktop/src/layer_transform.test.js apps/desktop/src/layer_tree_controller.test.js apps/desktop/src/layer_tree_transform.test.js apps/desktop/src/layer_tree_mask.test.js apps/desktop/src/project_controller.test.js apps/desktop/src/culling_controller.test.js apps/desktop/src/backup_controller.test.js apps/desktop/src/bundle_controller.test.js apps/desktop/src/share_controller.test.js apps/desktop/src/history_controller.test.js apps/desktop/src/compare_sides.test.js apps/desktop/src/display_mode.test.js apps/desktop/src/hdr_view.test.js apps/desktop/src/edr_controller.test.js apps/desktop/src/hdr_panel.test.js apps/desktop/src/hdr_controls.test.js apps/desktop/src/zoom_view.test.js apps/desktop/src/focus_layout.test.js apps/desktop/src/tool_catalog.test.js apps/desktop/src/open_formats.test.js apps/desktop/src/raw_develop_panel.test.js apps/desktop/src/raw_develop_controller.test.js apps/desktop/src/develop_number.test.js apps/desktop/src/session_open.test.js apps/desktop/src/archive_note.test.js apps/desktop/src/numeric_input.test.js apps/desktop/src/panel_number.test.js apps/desktop/src/curation_query.test.js apps/desktop/src/mark_controller.test.js apps/desktop/src/curation_compare.test.js apps/desktop/src/curation_set.test.js apps/desktop/src/light_color_panel.test.js apps/desktop/src/histogram_view.test.js apps/desktop/src/sampling.test.js apps/desktop/src/tool_prefs.test.js apps/desktop/src/layout_workspace.test.js apps/desktop/src/layout_panel.test.js apps/desktop/src/layout_canvas.test.js apps/desktop/src/layout_canvas_gesture.test.js apps/desktop/src/layout_canvas_view.test.js apps/desktop/src/layout_preview.test.js apps/desktop/src/layout_batch_ui.test.js || fail "node region/panel/interleave/frame/slider-gesture/geometry/curve/color-mix/local-tools/workspace/c10/ui02/c11/fix04/c19/c27/c28/c29/v3-02-controllers/display-mode/zoom-view/focus-layout/tool-catalog/numeric-input/panel-number/v3-23-layout test"
-      echo "node tests: ok"
-    else
-      echo "skip: node 未安装，跳过前端 region 回归"
-    fi
+    prepare_frontend
+    rust_gates
+    run_node_tests
     echo "all gates: ok"
     ;;
   *)

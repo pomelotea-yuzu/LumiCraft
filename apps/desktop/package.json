@@ -4,16 +4,19 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "vendor": "node scripts/vendor.mjs",
+    "build:frontend": "node scripts/build-frontend.mjs",
+    "prepare:dev": "npm run build:frontend -- --out build/dev --mode dev && node scripts/write-tauri-config.mjs build/dev tauri.dev.json",
+    "prepare:release": "npm run build:frontend -- --out build/release --mode release && node scripts/write-tauri-config.mjs build/release tauri.release.json",
     "rawdev": "mkdir -p bin && swiftc scripts/rawdev.swift -o bin/rawdev",
     "glyphs": "mkdir -p bin && swiftc scripts/glyphs.swift -o bin/glyphs",
     "tauri": "tauri",
-    "dev": "tauri dev",
-    "build:release": "tauri build --no-bundle",
+    "dev": "npm run prepare:dev && tauri dev --no-dev-server --config build/dev/tauri.dev.json",
+    "build:release": "npm run prepare:release && tauri build --no-bundle --config build/release/tauri.release.json",
     "build:candidate": "bash scripts/build-candidate.sh"
   },
   "devDependencies": {
     "@tauri-apps/api": "^2",
-    "@tauri-apps/cli": "^2"
+    "@tauri-apps/cli": "^2",
+    "typescript": "6.0.3"
   }
 }

@@ -1,12 +1,12 @@
 // C03 生产服务验证页 + C04 单张非破坏编辑工作区。
 // 前端只做选图、输入与画布：不重算像素、不自己判坐标语义，一切换算走 region.js 的纯函数。
-import { invoke } from "./vendor/@tauri-apps/api/core.js";
-import { listen } from "./vendor/@tauri-apps/api/event.js";
-import { createLeaveRequests, createSaveStatus } from "./save_status.js";
-import { bindBackupDialogs } from "./backup_dialog_controller.js";
-import { bindBundleDialogs } from "./bundle_dialog_controller.js";
-import { createVersionWorkspace } from "./version_workspace.js";
-import { createComparisonController } from "./comparison_controller.js";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { createLeaveRequests, createSaveStatus } from "./shared/save_status.js";
+import { bindBackupDialogs } from "./shell/backup_dialog_controller.js";
+import { bindBundleDialogs } from "./shell/bundle_dialog_controller.js";
+import { createVersionWorkspace } from "./shell/version_workspace.js";
+import { createComparisonController } from "./develop/comparison_controller.js";
 import {
   clampRegion,
   composedSize,
@@ -16,21 +16,21 @@ import {
   pointerToComposed,
   savePending,
   historyEnabled,
-} from "./region.js";
-import { createPanel, formatValue, panelModel } from "./panel.js";
-import { CHANNELS, createCurveEditor, isIdentity } from "./curve_editor.js";
-import { createLightColorControls } from "./light_color_controls.js";
-import { createHdrControls } from "./hdr_controls.js";
-import { highlightCentiEv, highlightPatch, resetPatch } from "./hdr_panel.js";
-import { createHdrView, VIEW_HDR, VIEW_SDR, VIEW_SIMULATED } from "./hdr_view.js";
-import { drawHistogram as drawHistogramView, endpointText } from "./histogram_view.js";
+} from "./shared/region.js";
+import { createPanel, formatValue, panelModel } from "./shared/panel.js";
+import { CHANNELS, createCurveEditor, isIdentity } from "./develop/curve_editor.js";
+import { createLightColorControls } from "./develop/light_color_controls.js";
+import { createHdrControls } from "./develop/hdr_controls.js";
+import { highlightCentiEv, highlightPatch, resetPatch } from "./develop/hdr_panel.js";
+import { createHdrView, VIEW_HDR, VIEW_SDR, VIEW_SIMULATED } from "./develop/hdr_view.js";
+import { drawHistogram as drawHistogramView, endpointText } from "./develop/histogram_view.js";
 import {
   curveTick,
   hueOf,
   isSampleable,
   createSampleGuard,
   splitCandidate,
-} from "./sampling.js";
+} from "./shared/sampling.js";
 
 import {
   withGradingAxis,
@@ -41,13 +41,13 @@ import {
   withMonoEnabled,
   withMonoWeight,
   resetGroup,
-} from "./light_color_panel.js";
+} from "./develop/light_color_panel.js";
 import {
   BANDS,
   adjustWithAxis,
   createColorMixPanel,
   isNeutral,
-} from "./color_mix_panel.js";
+} from "./develop/color_mix_panel.js";
 import {
   allocateRegionId,
   clampSourcePoint,
@@ -60,7 +60,7 @@ import {
   strokePointCount,
   withRegionParam,
   regionPointCount,
-} from "./local_tools.js";
+} from "./develop/local_tools.js";
 import {
   DEFAULT_REPAIR_RADIUS,
   allocateSpotId,
@@ -72,7 +72,7 @@ import {
   spotLabel,
   spotPatch,
   spotRemovePatch,
-} from "./repair_tool.js";
+} from "./develop/repair_tool.js";
 import {
   TOOL_KINDS,
   TOOL_LABELS,
@@ -91,35 +91,35 @@ import {
   segmentPatch,
   singlePointStroke,
   toggleItem,
-} from "./sampled_repair_tools.js";
-import { createPatchQueue } from "./patch_queue.js";
-import { createSampledRepairQueue } from "./sampled_repair_queue.js";
-import { createSettleGuard } from "./gesture_settle.js";
-import { createSliderGesture } from "./slider_gesture.js";
-import { createCanvasPreview } from "./canvas_preview.js";
+} from "./develop/sampled_repair_tools.js";
+import { createPatchQueue } from "./shared/patch_queue.js";
+import { createSampledRepairQueue } from "./develop/sampled_repair_queue.js";
+import { createSettleGuard } from "./shared/gesture_settle.js";
+import { createSliderGesture } from "./shared/slider_gesture.js";
+import { createCanvasPreview } from "./develop/canvas_preview.js";
 import {
   fitZoom as computeFitZoom,
   panAfterZoom,
   pointerAnchor,
   clampZoom,
-} from "./zoom_view.js";
+} from "./shared/zoom_view.js";
 import {
   initialLayout, enterFocus, exitFocus, togglePanel, toggleStrip, applyNarrowRules,
   NARROW_WIDTH, VERY_NARROW_WIDTH,
-} from "./focus_layout.js";
-import { createToolFinder } from "./tool_finder.js";
+} from "./shared/focus_layout.js";
+import { createToolFinder } from "./shared/tool_finder.js";
 import {
   SRGB as DISPLAY_SRGB,
   createDisplayMode,
-} from "./display_mode.js";
-import { createDialogLayers } from "./dialog_layers.js";
-import { bindDesktopShell } from "./desktop_shell.js";
-import { createToolNavigation } from "./tool_navigation.js";
-import { createAdjustmentActions } from "./adjustment_actions.js";
-import { acceptsResult, projectBatch, projectSync } from "./task_panel.js";
-import { photoDialogFilter } from "./open_formats.js";
-import { sourcePathAfterOpen, createOpenSequence } from "./session_open.js";
-import { archiveNoteText } from "./archive_note.js";
+} from "./shared/display_mode.js";
+import { createDialogLayers } from "./shared/dialog_layers.js";
+import { bindDesktopShell } from "./shell/desktop_shell.js";
+import { createToolNavigation } from "./shared/tool_navigation.js";
+import { createAdjustmentActions } from "./develop/adjustment_actions.js";
+import { acceptsResult, projectBatch, projectSync } from "./shell/task_panel.js";
+import { photoDialogFilter } from "./shared/open_formats.js";
+import { sourcePathAfterOpen, createOpenSequence } from "./shared/session_open.js";
+import { archiveNoteText } from "./shell/archive_note.js";
 import {
   adoptActivation,
   adoptStarReceipt,
@@ -131,45 +131,45 @@ import {
   setView as setWorkspaceView,
   stepPhotoId,
   clearSelection,
-} from "./workspace_ui.js";
-import { createExportController } from "./export_controller.js";
-import { createLutPanel } from "./lut_panel.js";
-import { createStyleController } from "./style_controller.js";
-import { createSharedIntent } from "./style_intent.js";
-import { createFilmController } from "./film_controller.js";
-import { createCreativeStyleController } from "./creative_style_controller.js";
-import { createReferenceView } from "./reference_view.js";
-import { matchRows, selectionOf, anyAvailable } from "./match_panel.js";
-import { createRawDevelopController } from "./raw_develop_controller.js";
-import { createLensController } from "./lens_controller.js";
-import { createPhotoBlurController } from "./photo_blur_controller.js";
+} from "./culling/workspace_ui.js";
+import { createExportController } from "./export/export_controller.js";
+import { createLutPanel } from "./develop/lut_panel.js";
+import { createStyleController } from "./develop/style_controller.js";
+import { createSharedIntent } from "./shared/style_intent.js";
+import { createFilmController } from "./develop/film_controller.js";
+import { createCreativeStyleController } from "./develop/creative_style_controller.js";
+import { createReferenceView } from "./develop/reference_view.js";
+import { matchRows, selectionOf, anyAvailable } from "./develop/match_panel.js";
+import { createRawDevelopController } from "./develop/raw_develop_controller.js";
+import { createLensController } from "./develop/lens_controller.js";
+import { createPhotoBlurController } from "./develop/photo_blur_controller.js";
 import {
   createLayersController,
   contentKind,
   stackFromWire,
   stackToWire,
-} from "./layers_controller.js";
+} from "./develop/layers_controller.js";
 import {
   createLayerTreeController,
   treeFromWire,
   treeToWire,
   nodeKind,
   flatRows,
-} from "./layer_tree_controller.js";
-import { maskWhite, maskBlack, setEdge } from "./layer_tree_mask.js";
-import { createManualMaskPanel } from "./manual_mask_panel.js";
-import { setMaskParam, maskParam, addRefineStroke, automaticComponent, createMask, allocateMaskId, attachAutoMask } from "./manual_mask_tools.js";
-import { createDepthBandController } from "./depth_band_controller.js";
-import { depthBandUsable, depthRangeRequest } from "./depth_band_ui.js";
-import { createMaskCompareController } from "./mask_compare_controller.js";
+} from "./develop/layer_tree_controller.js";
+import { maskWhite, maskBlack, setEdge } from "./develop/layer_tree_mask.js";
+import { createManualMaskPanel } from "./develop/manual_mask_panel.js";
+import { setMaskParam, maskParam, addRefineStroke, automaticComponent, createMask, allocateMaskId, attachAutoMask } from "./develop/manual_mask_tools.js";
+import { createDepthBandController } from "./develop/depth_band_controller.js";
+import { depthBandUsable, depthRangeRequest } from "./develop/depth_band_ui.js";
+import { createMaskCompareController } from "./develop/mask_compare_controller.js";
 import {
   regionViewFromComponent,
   findComponent,
   applyRegionToSegment,
   maskPatch,
-} from "./mask_draw.js";
-import { drawMaskOverlay, imageDataFromOverlay } from "./mask_overlay_view.js";
-import { acceptsEdgeStroke, strokeFrameFromPaint } from "./layer_transform.js";
+} from "./develop/mask_draw.js";
+import { drawMaskOverlay, imageDataFromOverlay } from "./develop/mask_overlay_view.js";
+import { acceptsEdgeStroke, strokeFrameFromPaint } from "./develop/layer_transform.js";
 
 // FIX08/R03：修边落笔守卫。只有已绘制、未叠层变换、同激活同修订的 c18-tool 帧可接源落点。
 function edgeStrokeAllowed() {
@@ -178,50 +178,50 @@ function edgeStrokeAllowed() {
   const identity = { activation: state.activationId, revision: state.revision };
   return acceptsEdgeStroke(frame, identity);
 }
-import { createLeaveController } from "./leave_controller.js";
-import { bindProjectDialogs } from "./project_dialogs.js";
+import { createLeaveController } from "./shared/leave_controller.js";
+import { bindProjectDialogs } from "./shell/project_dialogs.js";
 import {
   adoptExitIntent,
   canChoose,
   createExitState,
   exitPrompt,
-} from "./exit_controller.js";
-import { createTaskController } from "./task_controller.js";
-import { createOverlayRenderer } from "./overlay_renderer.js";
-import { createWorkspaceView } from "./workspace_view.js";
-import { createPairView, resolveEditTarget } from "./pairing_view.js";
+} from "./shell/exit_controller.js";
+import { createTaskController } from "./shell/task_controller.js";
+import { createOverlayRenderer } from "./shared/overlay_renderer.js";
+import { createWorkspaceView } from "./culling/workspace_view.js";
+import { createPairView, resolveEditTarget } from "./culling/pairing_view.js";
 // V3-06 · 筛选、标记、比较、组图
-import { createCurationWorkspace } from "./curation_workspace.js";
+import { createCurationWorkspace } from "./culling/curation_workspace.js";
 // V3-23 · 排版工作区
-import { createLayoutPanel } from "./layout_panel.js";
-import { serializeView } from "./layout_workspace.js";
+import { createLayoutPanel } from "./layout/layout_panel.js";
+import { serializeView } from "./layout/layout_workspace.js";
 // V3-24 · 自由拼贴画布手势与视图
-import { reorderFrames as reorderLayoutFrames } from "./layout_canvas_gesture.js";
-import { renderCanvas } from "./layout_canvas_view.js";
-import { createModelDialogController } from "./model_dialog_controller.js";
-import { createGenerativePrefsController } from "./generative_prefs_controller.js";
-import { createGenerativeConfirmController } from "./generative_confirm_controller.js";
+import { reorderFrames as reorderLayoutFrames } from "./layout/layout_canvas_gesture.js";
+import { renderCanvas } from "./layout/layout_canvas_view.js";
+import { createModelDialogController } from "./develop/model_dialog_controller.js";
+import { createGenerativePrefsController } from "./develop/generative_prefs_controller.js";
+import { createGenerativeConfirmController } from "./develop/generative_confirm_controller.js";
 import {
   createFrameProbe,
-} from "./frame_delivery.js";
+} from "./shared/frame_delivery.js";
 import {
   canChooseInputProfile,
   colorInfoRows,
   inputProfilePatch,
-} from "./color_info_panel.js";
+} from "./develop/color_info_panel.js";
 import {
   autoStroke,
   createAutoMaskController,
   isAutoKind,
   paintCandidatePreview,
-} from "./auto_mask_controller.js";
-import { createSkinController } from "./skin_controller.js";
-import { createPortraitController } from "./portrait_controller.js";
-import { createPortraitFeaturesController } from "./portrait_features_controller.js";
-import { createMakeupController } from "./makeup_controller.js";
-import { createWarpController } from "./warp_controller.js";
-import { createRefineController } from "./refine_controller.js";
-import { createWarpProjector, warpActive } from "./warp_projection.js";
+} from "./develop/auto_mask_controller.js";
+import { createSkinController } from "./develop/skin_controller.js";
+import { createPortraitController } from "./develop/portrait_controller.js";
+import { createPortraitFeaturesController } from "./develop/portrait_features_controller.js";
+import { createMakeupController } from "./develop/makeup_controller.js";
+import { createWarpController } from "./develop/warp_controller.js";
+import { createRefineController } from "./develop/refine_controller.js";
+import { createWarpProjector, warpActive } from "./develop/warp_projection.js";
 
 // C16-02 · 当帧形变投影器：落点经 toSource 锚到 S，标记经 toWarp 投回画面 W。
 // 投影由核心查询，缓存键含 activation/revision，改档或冷开自动 miss。
@@ -236,7 +236,7 @@ import {
   sourceToVisible as geometrySourceToVisible,
   visibleGrid,
   visibleToSource,
-} from "./geometry.js";
+} from "./shared/geometry.js";
 // V3-07 构图草稿：进工具取基线，所有操作更新同一份候选，完成一次提交、取消恢复基线。
 import {
   applyComposeResult,
@@ -244,7 +244,7 @@ import {
   composeRequest as cropComposeRequest,
   createCropDraft,
   draftChanged as cropDraftChanged,
-} from "./crop_controller.js";
+} from "./develop/crop_controller.js";
 
 const canvas = document.getElementById("view-canvas");
 // 启动期错误直写状态区：Release 无 devtools，真 GUI 冒烟时 AX 能读到失败原因

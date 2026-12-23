@@ -29,11 +29,20 @@ jobs:
           toolchain: '1.99.1'
           components: rustfmt, clippy
 
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Prepare locked frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
       - name: Cache
         uses: Swatinem/rust-cache@v2
 
       - name: Report versions
-        run: cargo --version && rustc --version
+        run: cargo --version && rustc --version && node --version
 
       - name: Gates
         run: ./scripts/check.sh

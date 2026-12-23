@@ -35,7 +35,7 @@ for res in SkySegSmall.mlmodelc DepthSmall.mlmodelc; do
     [ -s "$RES_SRC/$res/$member" ] || INPUT_MISSING+=("随包资源 $RES_SRC/$res/$member")
   done
 done
-for file in scripts/vendor-core.js scripts/vendor-event.js package-lock.json; do
+for file in scripts/build-frontend.mjs scripts/write-tauri-config.mjs tsconfig.json package.json package-lock.json; do
   [ -f "$HERE/$file" ] || INPUT_MISSING+=("前端输入 $HERE/$file")
 done
 [ "${#INPUT_MISSING[@]}" -eq 0 ] || die "打包输入缺失：${INPUT_MISSING[*]}"
@@ -87,17 +87,18 @@ chmod +x "$STAGE/resources/glyphs"
   || die "随包 Core Text 辅助程序无法运行：$STAGE/resources/glyphs"
 
 npm ci --ignore-scripts --no-audit --no-fund
-# 前端只用 invoke/listen 两个 Tauri v2 入口。自带最小实现，避免候选构建
-# 依赖读取 node_modules 内部文件；IPC 仍走 WebView 注入的同一条正式通道。
-VENDOR="src/vendor/@tauri-apps/api"
-rm -rf "$VENDOR"
-mkdir -p "$VENDOR"
-cp "$HERE/scripts/vendor-core.js" "$VENDOR/core.js"
-cp "$HERE/scripts/vendor-event.js" "$VENDOR/event.js"
+# 与开发、检查、无 bundle Release 使用同一构建入口；输出只落在忽略的构建目录，
+# 候选通过绝对路径 frontendDist 消费本轮正式产物，不改写源码目录。
+FRONTEND_BUILD="$HERE/build/candidate"
+npm run build:frontend -- --out "$FRONTEND_BUILD" --mode release || die "正式前端构建失败"
+node scripts/write-tauri-config.mjs "$FRONTEND_BUILD" tauri.candidate.json || die "Tauri 前端配置生成失败"
 
-# 打包期配置覆写：从输出区引用图标与资源，源码树里的图标与资源输入保持原样。
+# 打包期配置覆写：图标、随包资源与本轮正式前端输出均来自输出区。
 cat >"$OUT/tauri.candidate.json" <<JSON
 {
+  "build": {
+    "frontendDist": "$FRONTEND_BUILD/frontend"
+  },
   "bundle": {
     "icon": ["$STAGE/icons/icon.png", "$STAGE/icons/icon.icns"],
     "resources": {
@@ -110,6 +111,17 @@ cat >"$OUT/tauri.candidate.json" <<JSON
 }
 JSON
 
+# 候选共用 Cargo target 时，清理、打包与复制 DMG 必须串行，避免互相删除 bundle。
+mkdir -p "$BUILD_TARGET"
+LOCK_DIR="$BUILD_TARGET/.v401-candidate-lock"
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+  die "目标目录正被另一候选构建使用：$BUILD_TARGET（稍后重试，或设 LUMICRAFT_CANDIDATE_TARGET_DIR 指定独立 target）"
+fi
+release_lock() {
+  rmdir "$LOCK_DIR" 2>/dev/null || true
+}
+trap release_lock EXIT
+
 export CARGO_TARGET_DIR="$BUILD_TARGET"
 BUNDLE="$BUILD_TARGET/aarch64-apple-darwin/release/bundle"
 rm -rf "$BUNDLE/dmg"
@@ -121,6 +133,14 @@ DMG_COUNT="$(find "$BUNDLE/dmg" -maxdepth 1 -name '*.dmg' | wc -l | tr -d ' ')"
 [ "$DMG_COUNT" = "1" ] || die "候选 DMG 不唯一：$DMG_COUNT"
 DMG="$(find "$BUNDLE/dmg" -maxdepth 1 -name '*.dmg' -print -quit)"
 cp "$DMG" "$OUT/"
+# 通过 Tauri 嵌入资产枚举逐项核对路径与内容 SHA；与 macOS bundle 资源各自核对。
+TAURI_CONFIG="{\"build\":{\"frontendDist\":\"$FRONTEND_BUILD/frontend\"}}" \
+LUMICRAFT_FRONTEND_MANIFEST="$FRONTEND_BUILD/manifest.json" \
+CARGO_TARGET_DIR="$BUILD_TARGET" \
+  cargo test -p lumicraft-desktop-proto --test embedded_assets -- --exact \
+  || die "候选包内嵌入资产与本轮清单不符"
+release_lock
+trap - EXIT
 
 # 从实物检查生成的 DMG 与包内 App：身份、架构、签名、图标、资源与随包辅助程序。
 MOUNT="$(mktemp -d /tmp/lumicraft-dmg-XXXXXX)"
@@ -164,7 +184,7 @@ done
 ARCHS="$(lipo -archs "$APP/Contents/MacOS/lumicraft-desktop-proto")"
 [ "$ARCHS" = "arm64" ] || die "包内主程序架构不是单一 arm64：$ARCHS"
 
-python3 - "$OUT" "$APP" "$BUNDLED_HELPER" "$HELPER_OUT" "$SIGNATURE" "$CODESIGN_STATUS" "$MASTER_SHA" "$COMMIT" "$ROOT" <<'PY'
+python3 - "$OUT" "$APP" "$BUNDLED_HELPER" "$HELPER_OUT" "$SIGNATURE" "$CODESIGN_STATUS" "$MASTER_SHA" "$COMMIT" "$ROOT" "$FRONTEND_BUILD" <<'PY'
 import hashlib
 import json
 import plistlib
@@ -174,7 +194,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-out, app, helper, helper_out, signature, codesign_status, master_sha, commit, repo = sys.argv[1:]
+out, app, helper, helper_out, signature, codesign_status, master_sha, commit, repo, frontend_build = sys.argv[1:]
 out = Path(out)
 app = Path(app)
 
@@ -224,6 +244,29 @@ for entry in sorted(resources_root.iterdir()):
             "sha256": sha256(entry),
         })
 
+manifest = json.loads((Path(frontend_build) / "manifest.json").read_text(encoding="utf-8"))
+embedded_strings = subprocess.check_output(["strings", "-a", str(exe)], text=True, errors="replace")
+frontend_assets = []
+for entry in manifest["outputs"]:
+    rel = entry["path"].removeprefix("frontend/")
+    frontend_assets.append({
+        "path": rel,
+        "sha256": entry["sha256"],
+        "embedded": rel in embedded_strings,
+    })
+missing_assets = [a["path"] for a in frontend_assets if not a["embedded"]]
+if missing_assets:
+    raise SystemExit("包内前端嵌入资产缺失: " + ", ".join(missing_assets))
+
+bundle_resources = [
+    "resources/SkySegSmall.mlmodelc",
+    "resources/DepthSmall.mlmodelc",
+    "resources/glyphs",
+]
+missing_bundle = [r for r in bundle_resources if not (resources_root / r).exists()]
+if missing_bundle:
+    raise SystemExit("macOS bundle 资源缺失: " + ", ".join(missing_bundle))
+
 helper_probe_raw = json.loads(helper_out)
 helper_probe = {
     "binary": Path(helper).relative_to(app).as_posix(),
@@ -266,6 +309,14 @@ identity = {
         name: sha256(Path(repo) / "apps" / "desktop" / "src" / name)
         for name in ("production.html", "production.js")
     },
+    "frontendManifest": {
+        "mode": manifest["mode"],
+        "versions": manifest["versions"],
+        "inputCount": len(manifest["inputs"]),
+        "embeddedAssetCount": len(frontend_assets),
+        "assets": frontend_assets,
+    },
+    "bundleResources": bundle_resources,
 }
 (out / "build-identity.json").write_text(json.dumps(identity, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 print(json.dumps(identity, indent=2, sort_keys=True))

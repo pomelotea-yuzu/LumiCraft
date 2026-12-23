@@ -10,6 +10,15 @@ authors.workspace = true
 [lints]
 workspace = true
 
+# 两类崩溃子进程只在测试范围存在（保留真实进程退出的中断点），不进产品路径。
+[[bin]]
+name = "archive_child"
+path = "tests/support/archive_child.rs"
+
+[[bin]]
+name = "backup_child"
+path = "tests/support/backup_child.rs"
+
 [dependencies]
 base64 = "0.23"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

@@ -63,7 +63,8 @@ Thumbs.db
 *.swp
 *~
 
-# 原型前端 vendored 依赖与 tauri 生成物
+# 统一前端构建产物与旧原型 vendored 依赖、tauri 生成物
+apps/desktop/build/
 apps/desktop/src/vendor/
 apps/desktop/src-tauri/gen/
 

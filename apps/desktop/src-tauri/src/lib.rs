@@ -519,6 +519,21 @@ pub fn run() {
             let data_dir = app.path().app_data_dir().map_err(|e| {
                 std::io::Error::other(format!("app data directory unavailable: {e}"))
             })?;
+            // V4-01/2.6：隔离自动化在启动裁决和创建日志之前核对 Tauri 实际解析的
+            // app_data_dir；不在本次声明的测试专用数据根内即退出（EX_CONFIG=78），
+            // 不触碰档库、日志或导出目录。普通运行不设此变量，行为不变。
+            if let Ok(root) = std::env::var("LUMICRAFT_TEST_DATA_ROOT") {
+                let root = std::path::PathBuf::from(root);
+                if !data_dir.starts_with(&root) {
+                    eprintln!(
+                        "LUMICRAFT_TEST_DATA_ROOT mismatch: app_data_dir={} expected_under={}",
+                        data_dir.display(),
+                        root.display()
+                    );
+                    std::process::exit(78);
+                }
+                println!("LUMICRAFT_TEST_DATA_ROOT verified: {}", data_dir.display());
+            }
             let log_dir = data_dir.join("logs");
             let export_dir = data_dir.join("exports");
             for dir in [&log_dir, &export_dir] {

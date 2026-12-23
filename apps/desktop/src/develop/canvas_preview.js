@@ -1,0 +1,446 @@
+import { frameRejection } from "../shared/frame_gate.js";
+import { SRGB as DISPLAY_SRGB, chooseDisplayTarget, probeDisplayP3 } from "../shared/display_mode.js";
+import { contentKind } from "./layers_controller.js";
+import { isAutoKind } from "./auto_mask_controller.js";
+import { withFrameAck, withPreviewDeadline } from "../shared/frame_ack.js";
+import { regionForZoom } from "../shared/zoom_view.js";
+import { compareTarget, frameMapping, previewTarget } from "../shared/region.js";
+import { clampOutputRegion, outputSize, visibleGrid } from "../shared/geometry.js";
+import {
+  decodeFrame as decodeFrameBuffer, frameDigest as digestFrame,
+  recordFrontend as recordFrontendEvent, resizeSurfaces as resizeFrameSurfaces,
+} from "../shared/frame_delivery.js";
+
+export function createCanvasPreview({
+  document: doc, canvas, overlay, state, invoke, frameProbe, showHistogram, syncFitZoom,
+  drawOverlay, scheduleViewportRefresh, fix02, fail, clearError, nativeHeadroom, presentNative,
+}) {
+  let ctx = canvas.getContext("2d", { alpha: false, colorSpace: DISPLAY_SRGB });
+
+  function resizeSurfaces() {
+    return resizeFrameSurfaces(canvas, overlay, doc.defaultView.devicePixelRatio || 1);
+  }
+
+  function decodeFrame(buf) {
+    return decodeFrameBuffer(buf, canvas);
+  }
+
+  /** V3-03/3.4：发起取帧时固定的送显目标与显示代次（主画布与比较帧共用）。 */
+  function displayReqFields() {
+    const snap = state.displayMode.snapshot();
+    return { displayTarget: snap.target, displayGeneration: snap.generation };
+  }
+
+  /**
+   * V3-03/3.4：窗口环境变化时用可控事件补测显示链路。
+   * 像素比例变化（换到不同缩放的屏幕 / 系统改分辨率）视作环境变化，强制推进代次；
+   * 仅窗口尺寸变化不推进代次（那只是取景变化，交给正常的重新取帧）。
+   * 无广色域屏时 probe 判不可用 → 回退 sRGB，画面与旧行为一致。
+   */
+  let lastDevicePixelRatio = doc.defaultView.devicePixelRatio || 1;
+  function refreshDisplayEnvironment() {
+    const dpr = doc.defaultView.devicePixelRatio || 1;
+    const scaleChanged = dpr !== lastDevicePixelRatio;
+    const probe = probeDisplayP3(() => doc.createElement("canvas"));
+    const target = chooseDisplayTarget(probe);
+    const changed = state.displayMode.onEnvironmentChange(target, scaleChanged);
+    lastDevicePixelRatio = dpr;
+    if (!changed) return;
+    // 环境代次推进后旧帧一律作废，按新目标/代次重取主图与各比较视图。
+    ensureCanvasColorSpace(state.displayMode.target);
+    scheduleViewportRefresh();
+  }
+
+  /** 按送显目标确保主画布上下文色域匹配；返回是否重建过。 */
+  function ensureCanvasColorSpace(target) {
+    const wanted = target === "display-p3" ? "display-p3" : DISPLAY_SRGB;
+    if (ctx && ctx.canvas === canvas && ctx.getContextAttributes?.().colorSpace === wanted) {
+      return false;
+    }
+    ctx = canvas.getContext("2d", { alpha: false, colorSpace: wanted });
+    return true;
+  }
+
+  function frameDigest() {
+    return digestFrame(canvas, ctx);
+  }
+
+  async function recordFrontend(event, sourceId, seq, micros, detail) {
+    await recordFrontendEvent(invoke, event, sourceId, seq, micros, detail);
+  }
+
+  /** 当前视图的目标模式与网格：适窗／100%／看「前」／整图工具视图。 */
+  function currentViewport() {
+    const vp = resizeSurfaces();
+    return {
+      width: vp.width,
+      height: vp.height,
+      dprMilli: vp.dprMilli,
+      panX: Math.round(state.pan.x),
+      panY: Math.round(state.pan.y),
+    };
+  }
+
+  function viewportKey(viewport) {
+    return [
+      viewport.width,
+      viewport.height,
+      viewport.dprMilli,
+      viewport.panX,
+      viewport.panY,
+      state.view,
+      state.tool,
+    ].join("|");
+  }
+
+  /** 先发布视口，再允许预览取票；只有最新意图的回执会写进状态。 */
+  async function publishViewport() {
+    const intent = ++state.viewIntent;
+    const activation = state.activationId;
+    const viewport = currentViewport();
+    const ack = await invoke("prod_viewport_publish", { req: { intent, viewport, activation } });
+    if (activation !== state.activationId || intent !== state.viewIntent) return state.publishedView;
+    state.publishedView = ack;
+    state.viewGeneration = ack.generation;
+    return ack;
+  }
+
+  async function ensurePublishedView() {
+    const viewport = currentViewport();
+    if (state.publishedView && viewportKey(state.publishedView.viewport) === viewportKey(viewport)) {
+      return state.publishedView;
+    }
+    return publishViewport();
+  }
+
+  // FIX08/R03：确认栈的照片层是否叠了非中性变换。是则合成帧的坐标不是源坐标，
+  // 修边落笔必须用未叠层变换的 edge-tool 帧（否则旧合成帧不接笔）。
+  function photoLayerTransformed() {
+    const stack = state.doc?.composition;
+    if (!stack?.enabled) return false;
+    const photo = (stack.layers ?? []).find((layer) => contentKind(layer) === "photo");
+    const t = photo?.transform;
+    if (!t) return false;
+    return t.center_x_permille !== 500 || t.center_y_permille !== 500 || t.scale_percent !== 100;
+  }
+
+  function targetPlan(vp, report) {
+    // 三种观察配方各自的几何由服务算好：构图工具看 G，其余看成片 O。
+    // V3-07「检查成片」在草稿的裁后画面上用适窗/100%，返回继续改框。
+    const inCropView = state.tool === "crop" && !state.compare && !state.checkingFinal;
+    const composition = inCropView
+      ? report.cropView
+      : state.compare
+        ? report.before
+        : report.after;
+    const output = outputSize(composition);
+    if (state.compare) {
+      // 「前」只是观察配方，取景仍按已确认视图（compareTarget）：100% 继续用同一块
+      // 裁片与平移；整图工具视图是未确认构图，切「前」退回成片 Fit。
+      if (compareTarget({ tool: state.tool, view: state.view }) === "fit") {
+        return { mode: "fit", observe: "before", composition, grid: output, origin: { x: 0, y: 0 } };
+      }
+      const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);
+      return {
+        mode: "full100",
+        observe: "before",
+        composition,
+        grid: { width: region.width, height: region.height },
+        origin: { x: region.x, y: region.y },
+      };
+    }
+    // V3-16 · 五官/头发/妆容三组前后对照：沿当前视图几何，observe 换成 features 旁路配方。
+    if (state.featureCompare) {
+      const observe = `features:${state.featureCompare}`;
+      if (state.view === "full100") {
+        const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);
+        return { mode: "full100", observe, composition, grid: { width: region.width, height: region.height }, origin: { x: region.x, y: region.y } };
+      }
+      return { mode: "fit", observe, composition, grid: output, origin: { x: 0, y: 0 } };
+    }
+    // V3-15 补齐 · 人像单项/整人前后对照：沿用当前视图几何，只把 observe 换成
+    // 临时旁路配方；composition 仍取 after（人像以外的全局/局部/调色照常）。
+    if (state.portraitCompare) {
+      const observe = `portrait:${state.portraitCompare}`;
+      if (state.view === "full100") {
+        const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);
+        return {
+          mode: "full100", observe, composition,
+          grid: { width: region.width, height: region.height },
+          origin: { x: region.x, y: region.y },
+        };
+      }
+      return { mode: "fit", observe, composition, grid: output, origin: { x: 0, y: 0 } };
+    }
+    if (state.tool === "crop" && !state.checkingFinal) {
+      // 整图工具视图：显示当前全局与局部效果，但不应用裁剪；可见网格就是 G
+      return { mode: "cropview", observe: "after", composition, grid: visibleGrid(composition, "cropview"), origin: { x: 0, y: 0 } };
+    }
+    const refineCompare = state.tool === "gradient"
+      && ["bodyShape", "refineLiquify"].includes(state.localTool) && state.refineCompare;
+    const observe = refineCompare ? `refine:${refineCompare}` : "after";
+    if (state.view === "full100") {
+      const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);
+      return {
+        mode: "full100",
+        observe,
+        composition,
+        grid: { width: region.width, height: region.height },
+        origin: { x: region.x, y: region.y },
+      };
+    }
+    if (state.view === "custom") {
+      // V3-03/2.1：成片坐标的可见矩形按倍率取样，缩放到画布物理尺寸。
+      // pan 是成片左上角；region 是取样矩形，grid 是输出物理尺寸（预览目标）。
+      const region = regionForZoom(output, vp, state.pan, state.zoom);
+      state.pan.x = region.x;
+      state.pan.y = region.y;
+      return {
+        mode: "scaled",
+        observe,
+        composition,
+        // grid 用成片取样矩形：frameMapping 的 scale=画布物理/成片=倍率，命中测试才对齐。
+        grid: { width: region.width, height: region.height },
+        origin: { x: region.x, y: region.y },
+        region: { width: region.width, height: region.height },
+      };
+    }
+    // FIX08/R03：从变换过的合成层返回修边时，取未叠层变换的工具帧，落笔才落在正确 S 坐标。
+    const edgeTool = state.tool === "gradient"
+      && (state.localTool === "brush" || isAutoKind(state.localTool))
+      && photoLayerTransformed();
+    if (edgeTool) {
+      return { mode: "fit", observe: "edge-tool", composition, grid: output, origin: { x: 0, y: 0 } };
+    }
+    return { mode: "fit", observe, composition, grid: output, origin: { x: 0, y: 0 } };
+  }
+
+  // FIX02：一在途一待办的槽由前端持有。在途记成 Promise，确认帧才能等它收尾后再取新票。
+  let previewInFlight = null;
+  let previewQueued = false;
+
+  async function requestPreview() {
+    if (!state.sourceId || !canvas.clientWidth || !canvas.clientHeight) return;
+    // 一次只让一帧在飞：拖动时后到的请求只替换待办，不在指针事件里等待
+    if (previewInFlight) {
+      previewQueued = true;
+      return;
+    }
+    previewInFlight = (async () => {
+      try {
+        do {
+          previewQueued = false;
+          await withPreviewDeadline(once, () => {
+            // V3-01 / R2：超时不再直接隔离实例。后台排队／慢计算时帧包还没交给
+            // 传输层，服务端 probe 只对已登记且确已到期的帧仲裁；普通慢帧可重试恢复。
+            void invoke("prod_frame_probe", {}).catch(() => {});
+          });
+        } while (previewQueued);
+      } finally {
+        previewInFlight = null;
+      }
+    })();
+    return previewInFlight;
+
+    async function once(deadline) {
+      if (!state.sourceId || !canvas.clientWidth || !canvas.clientHeight) return;
+      const activation = state.activationId;
+      const published = await ensurePublishedView();
+      if (deadline.expired || !published || activation !== state.activationId || !canvas.clientWidth || !canvas.clientHeight) return;
+      const seq = ++state.seq;
+      const requestedSource = state.sourceId;
+      const requestedActivation = state.activationId;
+      const requestedContext = state.editContext;
+      const requestedRevision = state.revision;
+      const requestedTool = state.tool;
+      const requestedLocalTool = state.localTool;
+      const requestedView = published.generation;
+      const vp = published.viewport;
+      // 先有同代尺寸再取片：这份回执既是 100% 钳制与覆盖层映射的依据，
+      // 也是帧是否属于"这次规划"的判据（旧回执直接被服务拒绝）。
+      const report = await invoke("prod_geometry", { activation: requestedActivation });
+      if (deadline.expired || requestedActivation !== state.activationId) {
+        if (state.sourceId) previewQueued = true;
+        return;
+      }
+      if (!report.after) throw new Error("构图回执缺失");
+      state.geometryReport = report;
+      state.editGeneration = report.editGeneration ?? state.editGeneration;
+      const plan = targetPlan(vp, report);
+      const edrHeadroom = !state.compare && plan.observe === "after" ? nativeHeadroom?.() : null;
+      const req = {
+        seq,
+        viewGeneration: published.generation,
+        viewport: published.viewport,
+        compositionId: plan.composition.compositionId,
+        editGeneration: report.editGeneration,
+        activation: state.activationId,
+        mode: plan.mode,
+        observe: plan.observe,
+        x: plan.origin.x,
+        y: plan.origin.y,
+        // Fit／观察配方的目标尺寸是画布设备像素，不是源尺寸：把 grid 当目标送过去，
+        // 大图会按原始分辨率出帧，回来又被"帧比画布大"拒掉，画面永远空白（2026-12-03 真 GUI 复跑发现）。
+        ...previewTarget(plan.mode, plan.grid, vp),
+        // V3-03/2.1：scaled 档额外带成片取样矩形尺寸（width/height 已是输出物理像素）。
+        ...(plan.region
+          ? { regionWidth: plan.region.width, regionHeight: plan.region.height }
+          : {}),
+        ...displayReqFields(),
+        edrHeadroom,
+      };
+      const requestedDisplay = { ...displayReqFields() };
+      const tSent = performance.now();
+      fix02("preview", {
+        intent: state.gesture?.intent ?? 0, seq, phase: "sent",
+        generation: report.editGeneration, mode: plan.mode,
+      });
+      try {
+        // 外层截止不终止原始 invoke；晚来的响应仍按原 key ACK，但不进入绘制。
+        const key = `preview:${req.seq}`;
+        deadline.trackFrame(key);
+        frameProbe.freeze(key, req, plan, {
+          sourceId: state.sourceId,
+          photoId: state.currentPhotoId,
+          activationId: state.activationId,
+          variantId: state.variant?.variantId ?? null,
+          revisionToken: state.variant?.revisionToken ?? null,
+          revision: state.revision,
+          imagingId: state.imagingId,
+          nonDraft: !state.draft,
+        });
+        const buf = await withFrameAck(
+          invoke("prod_preview", { req }),
+          (ackKey) => invoke("prod_frame_ack", { key: ackKey }),
+          key,
+        );
+        if (deadline.expired) return;
+        if (requestedActivation !== state.activationId) throw new Error("帧属于旧激活");
+        const tBytes = performance.now();
+        const width = Math.round(canvas.clientWidth * (doc.defaultView.devicePixelRatio || 1));
+        const height = Math.round(canvas.clientHeight * (doc.defaultView.devicePixelRatio || 1));
+        if (width !== vp.width || height !== vp.height) {
+          scheduleViewportRefresh();
+          return;
+        }
+        const { meta, imageData } = decodeFrame(buf);
+        const rejection = frameRejection(
+          meta,
+          {
+            sourceId: state.sourceId,
+            viewGeneration: state.viewGeneration,
+            editGeneration: state.editGeneration,
+            compositionId: plan.composition.compositionId,
+            displayGeneration: requestedDisplay.displayGeneration,
+            colorSpace: requestedDisplay.displayTarget,
+          },
+          state.lastFrameSeq,
+        );
+        if (rejection === "stale_display") throw new Error("帧来自旧显示环境（换屏/色域已变）");
+        if (rejection === "wrong_color_space") throw new Error("帧色域与发起目标不符");
+        if (rejection === "not_accepted") throw new Error("帧被服务状态机丢弃");
+        if (rejection === "wrong_source") throw new Error("帧属于另一张照片");
+        if (rejection === "stale_view") throw new Error("帧来自过期视图");
+        if (rejection === "stale_edit") throw new Error("帧来自过期快照");
+        if (rejection === "stale_seq") throw new Error("帧序号倒退");
+        if (rejection === "stale_composition") throw new Error("帧来自旧构图（尺寸与映射已作废）");
+        if (rejection === "unsupported_version") throw new Error("帧协议版本不受支持");
+        if (rejection === "missing_composition") throw new Error("帧缺少构图回执");
+
+        // V3-03/3.4：按接纳帧的色域确保画布上下文匹配，再绘制。P3 帧落 display-p3 上下文，
+        // 由系统做最后一次屏幕适配；sRGB 回退落 sRGB 上下文。覆盖层坐标系不变。
+        ensureCanvasColorSpace(meta.colorSpace);
+        ctx.fillStyle = doc.defaultView.getComputedStyle(doc.body).getPropertyValue("--canvas-bg").trim();
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.putImageData(imageData, Math.round((canvas.width - meta.width) / 2), Math.round((canvas.height - meta.height) / 2));
+        if (edrHeadroom && nativeHeadroom?.() === edrHeadroom) {
+          const rect = canvas.getBoundingClientRect();
+          const scale = rect.width / canvas.width;
+          await presentNative?.(key, {
+            x: rect.left + Math.round((canvas.width - meta.width) / 2) * scale,
+            y: rect.top + Math.round((canvas.height - meta.height) / 2) * scale,
+            width: meta.width * scale,
+            height: meta.height * scale,
+          }, edrHeadroom);
+        }
+        state.frame = { width: meta.width, height: meta.height };
+        if (plan.mode === "fit" && state.view === "fit") syncFitZoom(plan.grid, vp);
+        state.composition = plan.composition;
+        state.compositionMode = plan.mode;
+        state.mapping = frameMapping({
+          canvas: { width: canvas.width, height: canvas.height },
+          frame: state.frame,
+          grid: plan.grid,
+          origin: plan.origin,
+          backing: vp.width / (canvas.clientWidth || 1),
+        });
+        state.paintedEdit = {
+          activation: requestedActivation, context: requestedContext, revision: requestedRevision,
+          tool: requestedTool, localTool: requestedLocalTool, view: requestedView,
+          generation: meta.editGeneration ?? report.editGeneration, mode: plan.mode,
+          observe: plan.observe, mapping: state.mapping, composition: state.composition,
+          grid: plan.grid, origin: plan.origin, width: canvas.width, height: canvas.height,
+          // FIX08/R03：帧自证身份，修边落笔据此守卫（kind/层变换以帧为准，不用-plan 推断）。
+          frameKind: meta.kind, frameActivation: meta.activation, frameRevision: meta.revision,
+          hasLayerTransform: meta.hasLayerTransform, drawn: true,
+        };
+        drawOverlay();
+        const tDrawn = performance.now();
+        state.lastFrameSeq = meta.seq;
+        // V3-08：直方图随帧到达，按双开关与对照状态绘制。
+        state.lastHistogram = meta.histogram ?? null;
+        showHistogram(meta);
+        await frameProbe.capture(key, meta, imageData);
+        fix02("draw", {
+          intent: state.gesture?.intent ?? 0, seq: meta.seq,
+          phase: state.gesture ? "candidate" : "confirmed",
+          generation: meta.editGeneration ?? report.editGeneration,
+          planId: meta.planId, revision: requestedRevision, viewGeneration: meta.viewGeneration,
+          digest: frameDigest(), bytesMs: Math.round(tBytes - tSent), paintMs: Math.round(tDrawn - tBytes),
+        });
+        clearError();
+        // 帧尺寸、序号与耗时只写 production.jsonl（ipc/draw 行），不占用户状态区
+        // 请求形状与帧尺寸写进同一条 ipc 行：100% 切「前」是否仍取同一块裁片，
+        // 只有落盘的取景＋观察＋尺寸＋原点说得住，事后截图说不清（B04）。
+        await recordFrontend(
+          "ipc",
+          state.sourceId,
+          seq,
+          Math.round(tBytes - tSent),
+          `bytes ${req.mode}+${req.observe} ${req.width}x${req.height}@${req.x},${req.y} frame ${meta.width}x${meta.height}`,
+        );
+        await recordFrontend("draw", state.sourceId, seq, Math.round(tDrawn - tBytes), "putImageData");
+      } catch (error) {
+        if (deadline.expired) return;
+        fix02("preview", {
+          intent: state.gesture?.intent ?? 0, seq, phase: "error",
+          generation: state.editGeneration, reason: String(error?.message || error).slice(0, 80),
+        });
+        // 迟到错误不得覆盖当前正常画面
+        if (
+          requestedSource === state.sourceId &&
+          requestedView === state.viewGeneration &&
+          req.editGeneration === state.editGeneration &&
+          seq > state.lastFrameSeq
+        ) {
+          fail(error?.message || String(error));
+        }
+      }
+    }
+  }
+
+  /**
+   * 确认／取消后的终帧：先等旧在途收尾，再发一张新票。
+   * 否则终帧请求会被 previewQueued 合并进旧帧，旧帧回来时身份已过期，画面停在候选上。
+   */
+  async function requestPreviewFinal() {
+    if (!state.sourceId) return;
+    while (previewInFlight) await previewInFlight.catch(() => {});
+    await requestPreview();
+  }
+
+  return {
+    requestPreview, requestPreviewFinal, publishViewport, resizeSurfaces, displayReqFields,
+    refreshDisplayEnvironment, frameDigest, photoLayerTransformed,
+  };
+}
