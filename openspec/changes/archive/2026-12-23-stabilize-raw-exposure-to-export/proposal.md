@@ -14,4 +14,4 @@
 
 本次先统一曝光相关控件的反馈和历史行为。曲线界面、直方图布局和右栏重做由 V4-08 接续，RAW 细节与色彩检查由 V4-12 接续，V4-13–18 用同一方法扩展相应效果组合，V4-25 在交付包复测完整场景。第一阶段的联测使用包含 V4-01–05 的同一候选包。
 
-规划依据见 [V4-05 的范围与验收](../../../docs/engineering/v4-change-plan.md#v4-05-raw-曝光到实际成片)、[需求 11](../../../docs/product/v4-positioning.md#修图工作区)、[随记 30、37、43、47](../../../docs/engineering/v4-issues-and-requirements.md)和[叠加效果与响应速度](../../../docs/engineering/v4-change-plan.md#叠加效果与响应速度)。
+规划依据见 [V4-05 的范围与验收](../../../../docs/engineering/v4-change-plan.md#v4-05-raw-曝光到实际成片)、[需求 11](../../../../docs/product/v4-positioning.md#修图工作区)、[随记 30、37、43、47](../../../../docs/engineering/v4-issues-and-requirements.md)和[叠加效果与响应速度](../../../../docs/engineering/v4-change-plan.md#叠加效果与响应速度)。
