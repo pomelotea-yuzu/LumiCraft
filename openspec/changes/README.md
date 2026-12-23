@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V4-02 · 恢复后保护档库与输出目录](2026-12-23-protect-restored-library-and-output/proposal.md) · 整库恢复前核对替换影响，恢复后保护档库和旧输出目录，并按逐行核对结果确认新目标。
+（当前无活动提案）
 
 ## 已归档
+
+- [V4-02 · 恢复后保护档库与输出目录](archive/2026-12-23-protect-restored-library-and-output/proposal.md) · 整库恢复前展示替换影响与保存位置绑定；服务端持锁完成恢复裁决、升级与接库，提交／回退／归属未明三态可重新检查；打包与恢复候选排除外部服务启用状态；档库 v16 持久迁移状态与授权（含 V3-27 旁文件导入），照片与排版统一只读核对、冻结输入核对、另存与新目标计划确认，目录句柄无覆盖出片；日常导出记住本机上次确认目录；桌面备份恢复展示预检与启动受阻信息，任务面板接通迁移队列。全量 `./scripts/check.sh` 绿（710 项 node 测试与全部 Rust 门禁）；隔离候选安装版恢复含照片与排版任务的完整备份走查 87 项通过，确认前后旧目录只读与新目标同名避让成片回读均已核对。能力增量合入[编辑存档保护](../specs/edit-archive-protection/spec.md)与[可继续的导出队列](../specs/resumable-export-queue/spec.md)；仍受限场景见[任务](archive/2026-12-23-protect-restored-library-and-output/tasks.md)。
 
 - [V4-01 · 统一桌面构建和测试](archive/2026-12-23-unify-desktop-build-and-tests/proposal.md) · 开发、检查、无 bundle Release 与候选 DMG 统一到锁定依赖与同一正式前端构建入口，官方 Tauri SDK 进入构建输出；126 个正式模块按功能归位，Node 自动发现 105 份前端测试并由本机与 macOS CI 共用；`mark_controller` 迁为严格 TS；右栏重建释放旧实例并建立面板可操作与正确照片绘制两个独立端点。全量 `./scripts/check.sh` 绿（698 项 node + Rust + clippy + fmt + hygiene），最终候选隔离实机断网开图与正常关窗退出通过。合入 [桌面构建与验证](../specs/desktop-build-verification/spec.md)；测量边界与未覆盖项见[交接](archive/2026-12-23-unify-desktop-build-and-tests/HANDOFF.md)。
 
