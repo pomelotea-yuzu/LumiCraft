@@ -85,7 +85,7 @@ pub enum SwitchOutcome {
 }
 
 /// 启动裁决结论。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootPhase {
     /// 没有进行中的切换，正常接库。
     None,
@@ -515,6 +515,51 @@ pub fn settled_op_id(workspace_dir: &Path) -> Option<String> {
         .find(|path| path.exists())?;
     let rec: IdRecord = serde_json::from_slice(&std::fs::read(record_path).ok()?).ok()?;
     Some(rec.op_id)
+}
+
+/// V4-02 · 从落盘准备记录重建回退／交接计划（调用方持有工作区锁）。
+/// 记录缺失或损坏返回 `None`，由启动裁决按不可判定处理。
+#[must_use]
+pub fn plan_from_prepare(workspace_dir: &Path) -> Option<SwitchPlan> {
+    let dir = workspace_dir.join(RESTORE_DIR);
+    let rec: PrepareRecord =
+        serde_json::from_slice(&std::fs::read(dir.join(PREPARE_FILE)).ok()?).ok()?;
+    Some(SwitchPlan {
+        op_id: rec.op_id,
+        workspace_dir: workspace_dir.to_path_buf(),
+        staged_snapshot: dir.join(CANDIDATE_FILE),
+        candidate_sha: rec.candidate_sha,
+        had_original: rec.had_original,
+        original_sha: rec.had_original.then_some(rec.original_sha),
+        checkpoint_verified: true,
+    })
+}
+
+/// V4-02 · 仅在尚未尝试安装时撤走本次准备与回退件：核对准备记录归属，且不得已有
+/// 提交／完成／回退记录；撤走后同步工作区目录。重复调用幂等。
+///
+/// # Errors
+///
+/// 记录已进入提交／完成／回退或操作号不符时返回 [`BackupError::Undecidable`]。
+pub fn abort_prepared(workspace_dir: &Path, op_id: &str) -> Result<(), BackupError> {
+    let dir = workspace_dir.join(RESTORE_DIR);
+    if !dir.exists() {
+        return Ok(());
+    }
+    let settled = [COMMIT_FILE, DONE_FILE, ROLLBACK_FILE]
+        .iter()
+        .any(|file| dir.join(file).exists());
+    if settled {
+        return Err(BackupError::Undecidable("op_in_progress"));
+    }
+    if dir.join(PREPARE_FILE).exists() {
+        let _rec = read_prepare(&dir, op_id)?;
+    }
+    std::fs::remove_dir_all(&dir).map_err(|_| BackupError::Io("abort_remove"))?;
+    File::open(workspace_dir)
+        .and_then(|handle| handle.sync_all())
+        .map_err(|_| BackupError::Undecidable("abort_sync"))?;
+    Ok(())
 }
 
 /// V3-02/R2 · 交接完成后把已落定的整库切换目录**整体原子移出**活动位，让下一次

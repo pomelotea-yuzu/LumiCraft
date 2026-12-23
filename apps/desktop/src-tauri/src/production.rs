@@ -160,60 +160,45 @@ impl ProdState {
         self.boot_gate.lock().ok().and_then(|g| g.clone())
     }
 
-    /// V3-27：启动时与重试入口共用的裁决：先裁决未结束的切换，再判定是否需要升级。
-    /// 任一阶段受阻即设置门槛并返回原因；成功则清门槛，后续正式入口才允许接库。
+    /// V4-02：启动时与重试入口共用的统一裁决：服务在同一把工作区独占锁内完成恢复与归属
+    /// 裁决、升级与接库。任一阶段受阻即设置门槛并返回原因；成功则清门槛。
     pub fn run_boot_checks(&self, data_dir: &Path) -> Option<BootGate> {
-        let workspace = data_dir.join("workspace");
-        let gate = match self.service.resolve_restore_on_boot(&workspace) {
-            Ok(_) => match self.service.upgrade_on_boot(data_dir, &workspace) {
-                Ok(upgraded) => {
-                    let _ = append_line(
-                        &self.log_dir,
-                        "session.jsonl",
-                        &json!({
-                            "event": "archive-upgrade-boot", "upgraded": upgraded,
-                        })
-                        .to_string(),
-                    );
-                    None
-                }
-                Err(error) => {
-                    let code = error.stable_code();
-                    let _ = append_line(
-                        &self.log_dir,
-                        "session.jsonl",
-                        &json!({
-                            "event": "archive-upgrade-blocked", "code": code,
-                        })
-                        .to_string(),
-                    );
-                    Some(BootGate {
-                        stage: "upgrade",
-                        code,
-                    })
-                }
-            },
-            Err(error) => {
-                let code = error.stable_code();
+        let gate = match self.service.boot_and_attach(data_dir) {
+            Ok(report) => {
                 let _ = append_line(
                     &self.log_dir,
                     "session.jsonl",
                     &json!({
-                        "event": "restore-boot-blocked", "code": code,
+                        "event": "archive-boot",
+                        "recovered": report.recovered,
+                        "upgraded": report.upgraded,
+                        "attached": report.archive_attached,
                     })
                     .to_string(),
                 );
-                Some(BootGate {
-                    stage: "restore",
-                    code,
-                })
+                None
+            }
+            Err(error) => {
+                let code = error.stable_code();
+                let block = self.service.boot_block();
+                let stage = block.as_ref().map_or("restore", |b| b.stage);
+                let event = if stage == "upgrade" {
+                    "archive-upgrade-blocked"
+                } else {
+                    "restore-boot-blocked"
+                };
+                let _ = append_line(
+                    &self.log_dir,
+                    "session.jsonl",
+                    &json!({ "event": event, "code": code, "stage": stage }).to_string(),
+                );
+                Some(BootGate { stage, code })
             }
         };
         if let Ok(mut slot) = self.boot_gate.lock() {
             *slot = gate.clone();
         }
         if gate.is_none()
-            && !self.service.archive_attached()
             && let Ok(mut slot) = self.archive_error.lock()
         {
             *slot = None;
@@ -635,12 +620,17 @@ pub fn prod_boot_hint() -> serde_json::Value {
 #[tauri::command]
 pub fn prod_boot_status(state: State<'_, ProdState>) -> serde_json::Value {
     match state.boot_gate() {
-        Some(gate) => json!({
-            "blocked": true,
-            "stage": gate.stage,
-            "code": gate.code,
-            "archiveAttached": state.service.archive_attached(),
-        }),
+        Some(gate) => {
+            let block = state.service.boot_block();
+            json!({
+                "blocked": true,
+                "stage": gate.stage,
+                "code": gate.code,
+                "reason": block.as_ref().map(|b| b.code),
+                "locations": block.as_ref().map(|b| b.locations.clone()).unwrap_or_default(),
+                "archiveAttached": state.service.archive_attached(),
+            })
+        }
         None => json!({
             "blocked": false,
             "archiveAttached": state.service.archive_attached(),

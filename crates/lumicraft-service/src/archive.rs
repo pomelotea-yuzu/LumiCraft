@@ -635,6 +635,20 @@ impl Archive {
     /// 见 [`ArchiveError`]。
     pub fn with_barrier(data_dir: &Path, barrier: Option<TxBarrier>) -> Result<Self, ArchiveError> {
         let lock = WorkspaceLock::acquire(data_dir)?;
+        Self::open_with_lock(lock, data_dir, barrier)
+    }
+
+    /// V4-02：用调用方已取得的工作区独占锁打开存档。启动裁决、升级与接库共享同一把锁，
+    /// 锁随档库句柄保留到关闭为止；调用方不得在其他地方重复取证同一目录的锁。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`ArchiveError`]。
+    pub fn open_with_lock(
+        lock: WorkspaceLock,
+        data_dir: &Path,
+        barrier: Option<TxBarrier>,
+    ) -> Result<Self, ArchiveError> {
         let db_path = data_dir.join(DB_FILE_NAME);
         // 先只读识别原版本：不能先设 WAL、先跑旧升级或先写任何持久状态，
         // 否则"备份的是原始旧库"就不成立（D2 / C26-01）。

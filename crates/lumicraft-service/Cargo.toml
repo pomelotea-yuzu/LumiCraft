@@ -19,6 +19,10 @@ path = "tests/support/archive_child.rs"
 name = "backup_child"
 path = "tests/support/backup_child.rs"
 
+[[bin]]
+name = "bundle_child"
+path = "tests/support/bundle_child.rs"
+
 [dependencies]
 base64 = "0.23"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

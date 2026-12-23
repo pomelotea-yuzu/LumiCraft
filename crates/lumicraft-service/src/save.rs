@@ -643,6 +643,12 @@ impl SaveQueue {
         self.changed.notify_all();
     }
 
+    /// V4-02：确认失败重新接回旧库时，允许新写入线程继续取件。
+    pub fn resume(&self) {
+        self.stop.store(false, Ordering::SeqCst);
+        self.changed.notify_all();
+    }
+
     #[must_use]
     pub fn should_stop(&self) -> bool {
         self.stop.load(Ordering::SeqCst)

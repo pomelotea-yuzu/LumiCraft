@@ -68,3 +68,32 @@ impl From<BundleError> for crate::error::ServiceError {
         Self::Backup(mapped)
     }
 }
+
+/// V4-02：清理快照副本中的机器级外部服务启用状态与运行授权。
+///
+/// 完整备份在生成清单与摘要前对私有打包快照调用；恢复候选在计算切换身份前复用同一规则，
+/// 兼容仍带启用设置的旧包。源活动库、目标机钥匙串与已采用的生成对象／来源记录保持原样，
+/// 恢复后由用户从原设置入口主动启用外部服务。
+///
+/// # Errors
+///
+/// 快照不可打开或清理失败。
+pub fn scrub_service_state(db: &std::path::Path) -> Result<(), BundleError> {
+    let conn =
+        rusqlite::Connection::open(db).map_err(|_| BundleError::Scan("scrub_service_open"))?;
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'generative_config')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| BundleError::Scan("scrub_service_probe"))?;
+    if exists {
+        // 机器级启用与运行授权一律停用；模型标签与已采用对象不动。
+        conn.execute("UPDATE generative_config SET enabled = 0", [])
+            .map_err(|_| BundleError::Scan("scrub_service_config"))?;
+    }
+    conn.close()
+        .map_err(|_| BundleError::Scan("scrub_service_close"))?;
+    Ok(())
+}
