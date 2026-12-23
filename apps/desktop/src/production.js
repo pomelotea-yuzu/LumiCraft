@@ -7526,12 +7526,29 @@ const versions = createVersionWorkspace({
 });
 const { adoptVariantReceipt } = versions;
 
+// V4-04/3.1：配对合并视图合并候选建议与已确认配对（已确认配对也可查看直出/续修侧）。
+function currentPairView() {
+  const entries = state.workspaceState?.entries ?? [];
+  const base = (state.browsePairs?.groups ?? []).map((group) => ({ rawId: group.rawId, jpegId: group.jpegId }));
+  const seen = new Set(base.map((pair) => `${pair.rawId}|${pair.jpegId}`));
+  let confirmed = [];
+  try { confirmed = curation.markView?.().confirmedPairs ?? []; } catch { confirmed = []; }
+  for (const pair of confirmed) {
+    if (!pair.rawId || !pair.jpegId) continue;
+    const key = `${pair.rawId}|${pair.jpegId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    base.push({ rawId: pair.rawId, jpegId: pair.jpegId });
+  }
+  return createPairView({ pairs: base }, entries);
+}
+
 const comparison = createComparisonController({
   document, window, invoke, openTopLayer, closeTopLayer, displayReqFields,
   activateGroupPhoto, adoptVariantReceipt, status, fail, clearError, fix02,
   readContext: () => ({
     view: state.view, region: state.region, variant: state.variant, workspace: state.workspaceState,
-    pairs: state.browsePairs, photoId: state.currentPhotoId, sourceId: state.sourceId,
+    pairs: currentPairView(), photoId: state.currentPhotoId, sourceId: state.sourceId,
     gridOpen: state.gridOpen, browseMode: state.browseMode,
   }),
   readHistory: versions.readHistory,

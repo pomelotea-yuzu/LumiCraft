@@ -18,8 +18,14 @@ export interface PairViewLike {
   anchorOf?: Map<string, string>;
 }
 
+/** 工作区投影输入：线上线格式用 starIds，前端工作区状态以 stars 保存同一集合。 */
+export type ProjectionWorkspace = Omit<WorkspaceWire, "starIds"> & {
+  starIds?: string[];
+  stars?: string[];
+};
+
 export interface CurationProjectionInput {
-  workspace: WorkspaceWire | null | undefined;
+  workspace: ProjectionWorkspace | null | undefined;
   flags: Record<string, FlagCode>;
   revisions: Record<string, number>;
   confirmedPairs: ConfirmedPairWire[];
@@ -37,7 +43,7 @@ export function formatOfName(name = ""): string {
 export function projectCurationEntries(input: CurationProjectionInput): CurationProjectionEntry[] {
   const ws = input.workspace;
   if (!ws?.workspaceId) return [];
-  const stars = new Set(ws.starIds ?? []);
+  const stars = new Set(ws.starIds ?? ws.stars ?? []);
   const byId = new Map(ws.entries.map((entry) => [entry.photoId, entry]));
   const flags = input.flags ?? {};
   const revisions = input.revisions ?? {};

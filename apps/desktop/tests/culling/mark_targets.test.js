@@ -189,3 +189,20 @@ test("已确认配对展开后两侧各自成卡并保留配对引用", () => {
   assert.ok(entries.every((e) => e.explicitSide && e.pair?.pairId === "pair-1"));
   assert.deepEqual(entries.map((e) => e.photoId), ["w1-p1", "w1-p2"]);
 });
+
+test("工作区状态以 stars 保存星标时精选筛选仍命中", () => {
+  const ws = {
+    workspaceId: "w1",
+    currentId: null,
+    entries: [
+      { photoId: "w1-p1", name: "a.jpg" },
+      { photoId: "w1-p2", name: "b.jpg" },
+    ],
+    stars: ["w1-p2"],
+    starGeneration: 2,
+  };
+  const entries = project(ws);
+  assert.equal(entries.find((e) => e.photoId === "w1-p2").members[0].starred, true);
+  const result = runCurationQuery(entries, createCurationQuery({ starredOnly: true }));
+  assert.deepEqual(result.visible.map((e) => e.photoId), ["w1-p2"]);
+});

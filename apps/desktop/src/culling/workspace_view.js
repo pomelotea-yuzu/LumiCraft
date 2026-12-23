@@ -106,6 +106,8 @@ export function createWorkspaceView({
     maxCache: 64,
   });
   let thumbTimer = null;
+  // V4-04/2.2：网格条目焦点身份——点击工具条按钮时活动元素已离开卡片，仍按最近卡片焦点定位。
+  let lastGridFocusId = null;
 
   function thumbFields(photoId, fallbackName) {
     const state = thumbLoader.stateOf(photoId);
@@ -177,6 +179,7 @@ export function createWorkspaceView({
 
   function reset() {
     clear();
+    lastGridFocusId = null;
     if (refitTimer) { clearTimeout(refitTimer); refitTimer = null; }
     if (thumbTimer) { clearTimeout(thumbTimer); thumbTimer = null; }
     gridFilter = "all";
@@ -217,6 +220,7 @@ export function createWorkspaceView({
         .map((card) => card.dataset.photoCard);
       const cardIds = new Set(cardEls.map((card) => card.dataset.photoCard));
       const focus = doc.activeElement?.closest?.("[data-photo-card]")?.dataset?.photoCard
+        ?? lastGridFocusId
         ?? readWorkspace()?.currentId ?? null;
       const primary = (focus ? [focus, ...visible] : visible).filter((id) => cardIds.has(id));
       const visibleSet = new Set(visible);
@@ -573,7 +577,11 @@ export function createWorkspaceView({
     scheduleThumbRefresh(120);
   }, { passive: true });
   for (const container of [el.strip, el.gridSlot]) {
-    container.addEventListener("focusin", () => scheduleThumbRefresh(80));
+    container.addEventListener("focusin", (event) => {
+      const card = event.target?.closest?.("[data-photo-card]");
+      if (container === el.gridSlot && card?.dataset?.photoCard) lastGridFocusId = card.dataset.photoCard;
+      scheduleThumbRefresh(80);
+    });
   }
   el.prev.addEventListener("click", () => {
     if (!readGridOpen()) {
@@ -626,6 +634,7 @@ export function createWorkspaceView({
     const active = doc.activeElement;
     const card = active?.closest?.("[data-photo-card]");
     if (card?.dataset?.photoCard) return card.dataset.photoCard;
+    if (lastGridFocusId) return lastGridFocusId;
     const ws = readWorkspace();
     if (ws?.currentId) return ws.currentId;
     const first = el.gridSlot?.querySelector?.("[data-open-photo]");
