@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V4-01 · 统一桌面构建和测试](2026-12-23-unify-desktop-build-and-tests/proposal.md) · 统一正式前端的开发、测试和打包入口，开展严格 TS 试点，修复右栏监听累积并建立切换测量基线。
+当前无活动提案。
 
 ## 已归档
+
+- [V4-01 · 统一桌面构建和测试](archive/2026-12-23-unify-desktop-build-and-tests/proposal.md) · 开发、检查、无 bundle Release 与候选 DMG 统一到锁定依赖与同一正式前端构建入口，官方 Tauri SDK 进入构建输出；126 个正式模块按功能归位，Node 自动发现 105 份前端测试并由本机与 macOS CI 共用；`mark_controller` 迁为严格 TS；右栏重建释放旧实例并建立面板可操作与正确照片绘制两个独立端点。全量 `./scripts/check.sh` 绿（698 项 node + Rust + clippy + fmt + hygiene），最终候选隔离实机断网开图与正常关窗退出通过。合入 [桌面构建与验证](../specs/desktop-build-verification/spec.md)；测量边界与未覆盖项见[交接](archive/2026-12-23-unify-desktop-build-and-tests/HANDOFF.md)。
 
 - [V3-27 · 本机安装与整体验证](archive/2026-12-22-qualify-local-macos-delivery/proposal.md) · 当前 Apple Silicon Mac 的 DMG 已验证断网首开、v13→v15 升级、选片／修图／排版、跨位置恢复和冻结队列续跑。最终包连续四轮各实际出片 16 张。新增 [macOS 本机交付](../specs/local-macos-delivery/spec.md)，进阶工具及切片限制见[任务](archive/2026-12-22-qualify-local-macos-delivery/tasks.md)。
 

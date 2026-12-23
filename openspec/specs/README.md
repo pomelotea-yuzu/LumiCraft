@@ -2,6 +2,8 @@
 
 ## 活动规范
 
+- [桌面构建与验证](desktop-build-verification/spec.md) · V4-01。开发、检查、无 bundle Release 与候选共用锁定依赖与同一正式前端构建入口；官方 Tauri SDK 与许可声明进入构建输出，Node 自动发现正式测试并由本机与 macOS CI 共用，应用冒烟先核对其实际解析的数据根。诊断运行显式启用时分别记录目标面板可操作与正确照片 Canvas 绘制端点。具体验证边界见[归档交接](../changes/archive/2026-12-23-unify-desktop-build-and-tests/HANDOFF.md)。
+
 - [macOS 本机交付](local-macos-delivery/spec.md) · V3-27。已在当前 Apple Silicon Mac 核对离线启动、旧库升级、选片／修图／整幅排版出片与恢复。最终包和验证边界见[任务](../changes/archive/2026-12-22-qualify-local-macos-delivery/tasks.md)。
 
 - [个人资源](personal-resource-library/spec.md) · V3-26。资源检索、分享范围与导入冲突处理。桌面端分享的验证范围见[归档说明](../changes/archive/2026-12-22-migrate-workspaces-and-share-resources/tasks.md#归档说明)。
