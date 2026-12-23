@@ -12,6 +12,7 @@
 #import <objc/runtime.h>
 
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 enum {
@@ -67,6 +68,110 @@ typedef struct {
     uint32_t has_develop; // 0 时不写基础显影旋钮（保持解码器默认，与 CPU 旧路径一致）
 } LCRawDevelopParams;
 
+typedef struct {
+    uint32_t dst_width;
+    uint32_t dst_height;
+    uint32_t src_x;
+    uint32_t src_y;
+    uint32_t src_flip_y;
+    float coord_ox;
+    float coord_oy;
+    float exposure_gain;
+    uint32_t has_wb;
+    float wb_r;
+    float wb_g;
+    float wb_b;
+    uint32_t has_light;
+    float light_brightness;
+    float light_highlights;
+    float light_shadows;
+    float light_whites;
+    float light_blacks;
+    uint32_t has_contrast;
+    float contrast;
+    uint32_t has_vibrance;
+    float vibrance;
+    uint32_t has_saturation;
+    float saturation;
+    uint32_t has_luma_curve;
+    uint32_t has_rgb_curve;
+    uint32_t has_red_curve;
+    uint32_t has_green_curve;
+    uint32_t has_blue_curve;
+    uint32_t has_lut;
+    uint32_t lut_size;
+    float lut_strength;
+    uint32_t lut_interpretation;
+    uint32_t has_mix;
+    float mix_bands[24]; // 8 × (hue_shift 度, saturation, lightness)，后两项为原始整数
+    uint32_t has_split;
+    float split_center;
+    float split_width;
+    float split_softness;
+    float split_hue_shift;
+    float split_saturation;
+    float split_lightness;
+    uint32_t has_grading;
+    float grading_bands[12]; // 4 区（总体、阴影、中间调、高光）× (hue_shift, saturation, lightness)
+    float grading_balance;
+    float grading_mix;
+    uint32_t has_mono;
+    float mono_weights[8];
+    uint32_t run_base;
+    uint32_t run_color;
+    uint32_t local_count;
+} LcrColorParams;
+
+typedef struct {
+    uint32_t kind; // 0 线性：a=start,b=end；1 径向：a=center,b=(radius_x,radius_y)
+    float a_x;
+    float a_y;
+    float b_x;
+    float b_y;
+    float feather;
+    float ev;
+    float highlights;
+    float shadows;
+} LcrLocalRegion;
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t has_denoise;
+    float denoise;
+    uint32_t has_dehaze;
+    float dehaze;
+    uint32_t has_clarity;
+    float clarity;
+    uint32_t has_texture;
+    float texture;
+    uint32_t has_sharpen;
+    float sharpen;
+} LcrNeighborhoodParams;
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t radius;
+    uint32_t select; // 0 亮度，1 最小通道
+} LcrNbBoxParams;
+
+typedef struct {
+    uint32_t src_x;
+    uint32_t src_y;
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t dst_w;
+    uint32_t dst_h;
+} LcrScaleParams;
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t mode; // 0 去雾，1 清晰度，2 纹理
+    float amount;
+} LcrNbApplyParams;
+
 static const char *kDisplayKernelSource =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -111,6 +216,803 @@ static id<MTLComputePipelineState> LCGetDisplayPipeline(LCPreviewSession *sessio
     pipe = [session.device newComputePipelineStateWithFunction:fn error:&err];
     if (pipe != nil) objc_setAssociatedObject(session, assocKey, pipe, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return pipe;
+}
+
+static const char *kColorChainKernelSource =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct LcrColorParams {\n"
+    "    uint dst_width; uint dst_height; uint src_x; uint src_y; uint src_flip_y;\n"
+    "    float coord_ox; float coord_oy; float exposure_gain;\n"
+    "    uint has_wb; float wb_r; float wb_g; float wb_b;\n"
+    "    uint has_light; float light_brightness; float light_highlights; float light_shadows; float light_whites; float light_blacks;\n"
+    "    uint has_contrast; float contrast;\n"
+    "    uint has_vibrance; float vibrance;\n"
+    "    uint has_saturation; float saturation;\n"
+    "    uint has_luma_curve; uint has_rgb_curve; uint has_red_curve; uint has_green_curve; uint has_blue_curve;\n"
+    "    uint has_lut; uint lut_size; float lut_strength; uint lut_interpretation;\n"
+    "    uint has_mix; float mix_bands[24];\n"
+    "    uint has_split; float split_center; float split_width; float split_softness; float split_hue_shift; float split_saturation; float split_lightness;\n"
+    "    uint has_grading; float grading_bands[12]; float grading_balance; float grading_mix;\n"
+    "    uint has_mono; float mono_weights[8];\n"
+    "    uint run_base; uint run_color;\n"
+    "    uint local_count;\n"
+    "};\n"
+    "struct LcrLocalRegion {\n"
+    "    uint kind; float a_x; float a_y; float b_x; float b_y; float feather; float ev; float highlights; float shadows;\n"
+    "};\n"
+    "constant float LC_EPS = 1.1920928955078125e-7f;\n"
+    "inline float lc_luma(float r, float g, float b) { return 0.2126f * r + 0.7152f * g + 0.0722f * b; }\n"
+    "inline float lc_smooth(float t) { t = clamp(t, 0.0f, 1.0f); return t * t * (3.0f - 2.0f * t); }\n"
+    "inline float lc_smooth_ab(float a, float b, float x) { return lc_smooth((x - a) / (b - a)); }\n"
+    "inline float lc_rem(float v, float m) { float r = fmod(v, m); return r < 0.0f ? r + m : r; }\n"
+    "inline float lc_enc(float v) {\n"
+    "    if (v < 0.0f) return -lc_enc(-v);\n"
+    "    return v <= 0.0031308f ? v * 12.92f : 1.055f * powr(v, 1.0f / 2.4f) - 0.055f;\n"
+    "}\n"
+    "inline float lc_dec(float v) {\n"
+    "    if (v < 0.0f) return -lc_dec(-v);\n"
+    "    return v <= 0.04045f ? v / 12.92f : powr((v + 0.055f) / 1.055f, 2.4f);\n"
+    "}\n"
+    "inline float lc_curve(device const float *lut, float code) {\n"
+    "    if (code <= 0.0f) return lut[0] + code;\n"
+    "    if (code >= 1.0f) return lut[4096] + code - 1.0f;\n"
+    "    float scaled = code * 4096.0f;\n"
+    "    float idxf = floor(scaled);\n"
+    "    float frac = scaled - idxf;\n"
+    "    uint idx = min((uint)idxf, 4095u);\n"
+    "    float lo = lut[idx];\n"
+    "    float hi = lut[idx + 1];\n"
+    "    return lo + (hi - lo) * frac;\n"
+    "}\n"
+    "inline float lc_hue_deg(float3 proxy, float chroma) {\n"
+    "    float sector;\n"
+    "    if (proxy.r >= proxy.g && proxy.r >= proxy.b) sector = (proxy.g - proxy.b) / chroma;\n"
+    "    else if (proxy.g >= proxy.b) sector = (proxy.b - proxy.r) / chroma + 2.0f;\n"
+    "    else sector = (proxy.r - proxy.g) / chroma + 4.0f;\n"
+    "    return min(lc_rem(sector, 6.0f) * 60.0f, 360.0f - LC_EPS);\n"
+    "}\n"
+    "inline float lc_sat(float chroma, float lightness) {\n"
+    "    float denom = 1.0f - fabs(2.0f * lightness - 1.0f);\n"
+    "    return denom <= 1e-6f ? 0.0f : clamp(chroma / denom, 0.0f, 1.0f);\n"
+    "}\n"
+    "inline float lc_gate(float chroma) { return lc_smooth(min(chroma / 0.10f, 1.0f)); }\n"
+    "inline float lc_shift_bound(float v, float amount) {\n"
+    "    float moved = amount >= 0.0f ? v + (1.0f - v) * amount : v * (1.0f + amount);\n"
+    "    return clamp(moved, 0.0f, 1.0f);\n"
+    "}\n"
+    "inline float3 lc_hsl_to_rgb(float hue, float saturation, float lightness) {\n"
+    "    float chroma = (1.0f - fabs(2.0f * lightness - 1.0f)) * saturation;\n"
+    "    float sector = hue / 60.0f;\n"
+    "    float second = chroma * (1.0f - fabs(lc_rem(sector, 2.0f) - 1.0f));\n"
+    "    float3 rgb;\n"
+    "    if (sector < 1.0f) rgb = float3(chroma, second, 0.0f);\n"
+    "    else if (sector < 2.0f) rgb = float3(second, chroma, 0.0f);\n"
+    "    else if (sector < 3.0f) rgb = float3(0.0f, chroma, second);\n"
+    "    else if (sector < 4.0f) rgb = float3(0.0f, second, chroma);\n"
+    "    else if (sector < 5.0f) rgb = float3(second, 0.0f, chroma);\n"
+    "    else rgb = float3(chroma, 0.0f, second);\n"
+    "    return rgb + (lightness - chroma * 0.5f);\n"
+    "}\n"
+    "inline void lc_band_pair(float hue, thread uint &low, thread uint &high, thread float &t) {\n"
+    "    const float centers[8] = {0.0f, 30.0f, 60.0f, 120.0f, 180.0f, 240.0f, 280.0f, 320.0f};\n"
+    "    for (uint i = 1; i < 8; ++i) {\n"
+    "        if (hue < centers[i]) {\n"
+    "            low = i - 1; high = i; t = (hue - centers[i - 1]) / (centers[i] - centers[i - 1]); return;\n"
+    "        }\n"
+    "    }\n"
+    "    low = 7; high = 0; t = (hue - centers[7]) / (360.0f - centers[7]);\n"
+    "}\n"
+    "inline float lc_linear_weight(float px, float py, float sx, float sy, float ex, float ey) {\n"
+    "    float dx = ex - sx; float dy = ey - sy; float denom = dx * dx + dy * dy;\n"
+    "    if (denom == 0.0f) return 1.0f;\n"
+    "    return clamp(((px - sx) * dx + (py - sy) * dy) / denom, 0.0f, 1.0f);\n"
+    "}\n"
+    "inline float lc_radial_weight(float px, float py, float cx, float cy, float rx, float ry, float feather) {\n"
+    "    float nx = (px - cx) / rx; float ny = (py - cy) / ry;\n"
+    "    float d = sqrt(nx * nx + ny * ny);\n"
+    "    if (feather <= 0.0f) return d <= 1.0f ? 1.0f : 0.0f;\n"
+    "    float inner = 1.0f - feather;\n"
+    "    if (d <= inner) return 1.0f;\n"
+    "    if (d >= 1.0f) return 0.0f;\n"
+    "    return 1.0f - lc_smooth_ab(inner, 1.0f, d);\n"
+    "}\n"
+    "inline float lc_enc_pin(float v) { if (v == 0.0f) return 0.0f; if (v == 1.0f) return 1.0f; return lc_enc(v); }\n"
+    "inline float lc_dec_pin(float v) { if (v == 0.0f) return 0.0f; if (v == 1.0f) return 1.0f; return lc_dec(v); }\n"
+    "inline float3 lc_lut_sample(device const float *lut, uint n, float3 rgb) {\n"
+    "    float last = (float)(n - 1u);\n"
+    "    float fx = rgb.r * last; float fy = rgb.g * last; float fz = rgb.b * last;\n"
+    "    float bx = floor(fx); float by = floor(fy); float bz = floor(fz);\n"
+    "    uint x0 = min((uint)bx, n - 1u); uint y0 = min((uint)by, n - 1u); uint z0 = min((uint)bz, n - 1u);\n"
+    "    float tx = fx - bx; float ty = fy - by; float tz = fz - bz;\n"
+    "    uint x1 = min(x0 + 1u, n - 1u); uint y1 = min(y0 + 1u, n - 1u); uint z1 = min(z0 + 1u, n - 1u);\n"
+    "    float3 out = float3(0.0f);\n"
+    "    for (uint c = 0; c < 3u; ++c) {\n"
+    "        uint i000 = (((z0 * n + y0) * n + x0) * 3u + c);\n"
+    "        uint i100 = (((z0 * n + y0) * n + x1) * 3u + c);\n"
+    "        uint i010 = (((z0 * n + y1) * n + x0) * 3u + c);\n"
+    "        uint i110 = (((z0 * n + y1) * n + x1) * 3u + c);\n"
+    "        uint i001 = (((z1 * n + y0) * n + x0) * 3u + c);\n"
+    "        uint i101 = (((z1 * n + y0) * n + x1) * 3u + c);\n"
+    "        uint i011 = (((z1 * n + y1) * n + x0) * 3u + c);\n"
+    "        uint i111 = (((z1 * n + y1) * n + x1) * 3u + c);\n"
+    "        float c00 = lut[i000] * (1.0f - tx) + lut[i100] * tx;\n"
+    "        float c10 = lut[i010] * (1.0f - tx) + lut[i110] * tx;\n"
+    "        float c01 = lut[i001] * (1.0f - tx) + lut[i101] * tx;\n"
+    "        float c11 = lut[i011] * (1.0f - tx) + lut[i111] * tx;\n"
+    "        float c0 = c00 * (1.0f - ty) + c10 * ty;\n"
+    "        float c1 = c01 * (1.0f - ty) + c11 * ty;\n"
+    "        out[c] = c0 * (1.0f - tz) + c1 * tz;\n"
+    "    }\n"
+    "    return out;\n"
+    "}\n"
+    "inline float3 lc_srgb_to_p3(float3 c) {\n"
+    "    return float3(0.8224621f * c.r + 0.177538f * c.g, 0.0331942f * c.r + 0.9668058f * c.g, 0.0170827f * c.r + 0.0723974f * c.g + 0.9105199f * c.b);\n"
+    "}\n"
+    "inline float3 lc_p3_to_srgb(float3 c) {\n"
+    "    return float3(1.2249401f * c.r - 0.2249401f * c.g, -0.0420569f * c.r + 1.0420569f * c.g, -0.0196376f * c.r - 0.0786361f * c.g + 1.0982736f * c.b);\n"
+    "}\n"
+    "kernel void lc_color_chain(texture2d<float, access::read> src [[texture(0)]],\n"
+    "                           texture2d<float, access::write> dst [[texture(1)]],\n"
+    "                           constant LcrColorParams &p [[buffer(0)]],\n"
+    "                           device const float *luts [[buffer(1)]],\n"
+    "                           device const LcrLocalRegion *locals [[buffer(2)]],\n"
+    "                           device const float *lut [[buffer(3)]],\n"
+    "                           uint2 gid [[thread_position_in_grid]]) {\n"
+    "    if (gid.x >= p.dst_width || gid.y >= p.dst_height) return;\n"
+    "    uint tx = p.src_x + gid.x;\n"
+    "    uint ty = p.src_y + gid.y;\n"
+    "    if (p.src_flip_y != 0u) ty = src.get_height() - 1u - ty;\n"
+    "    float4 px = src.read(uint2(tx, ty));\n"
+    "    float3 rgb = px.rgb;\n"
+    "    if (p.run_base != 0u) {\n"
+    "    rgb *= p.exposure_gain;\n"
+    "    if (p.has_wb != 0u) rgb *= float3(p.wb_r, p.wb_g, p.wb_b);\n"
+    "    if (p.has_light != 0u) {\n"
+    "        float y = lc_luma(rgb.r, rgb.g, rgb.b);\n"
+    "        float brightness = lc_smooth_ab(0.015f, 0.10f, y) * (1.0f - lc_smooth_ab(0.40f, 0.90f, y));\n"
+    "        float highlights = lc_smooth_ab(0.45f, 0.80f, y);\n"
+    "        float shadows = 1.0f - lc_smooth_ab(0.08f, 0.35f, y);\n"
+    "        float whites = lc_smooth_ab(0.78f, 0.97f, y);\n"
+    "        float blacks = 1.0f - lc_smooth_ab(0.015f, 0.09f, y);\n"
+    "        float exponent = 0.40f * p.light_brightness * brightness\n"
+    "            + 0.50f * p.light_highlights * highlights\n"
+    "            + 0.55f * p.light_shadows * shadows\n"
+    "            + 0.42f * p.light_whites * whites\n"
+    "            + 0.45f * p.light_blacks * blacks;\n"
+    "        rgb *= exp2(exponent);\n"
+    "    }\n"
+    "    if (p.has_contrast != 0u) {\n"
+    "        float y = lc_luma(rgb.r, rgb.g, rgb.b);\n"
+    "        float anchor = clamp(log2(max(y, 1.0e-6f) / 0.18f), -2.0f, 2.0f);\n"
+    "        rgb *= exp2(0.30f * p.contrast * anchor / 2.0f);\n"
+    "    }\n"
+    "    if (p.has_vibrance != 0u) {\n"
+    "        float mx = max(max(rgb.r, rgb.g), rgb.b);\n"
+    "        float mn = min(min(rgb.r, rgb.g), rgb.b);\n"
+    "        float sv = (mx - mn) / max(mx, 1.0e-6f);\n"
+    "        float gain = 1.0f + 0.60f * p.vibrance * (1.0f - lc_smooth_ab(0.18f, 0.70f, sv));\n"
+    "        float y = lc_luma(rgb.r, rgb.g, rgb.b);\n"
+    "        rgb = float3(y) + (rgb - float3(y)) * gain;\n"
+    "    }\n"
+    "    if (p.has_saturation != 0u) {\n"
+    "        float gain = 1.0f + 0.60f * p.saturation;\n"
+    "        float y = lc_luma(rgb.r, rgb.g, rgb.b);\n"
+    "        rgb = float3(y) + (rgb - float3(y)) * gain;\n"
+    "    }\n"
+    "    }\n"
+    "    if (p.run_color != 0u) {\n"
+    "    if (p.has_luma_curve != 0u) {\n"
+    "        float ly = lc_luma(rgb.r, rgb.g, rgb.b);\n"
+    "        float code = lc_enc(ly);\n"
+    "        float new_y = lc_dec(lc_curve(luts, code));\n"
+    "        rgb += (new_y - ly);\n"
+    "    }\n"
+    "    if (p.has_rgb_curve != 0u || p.has_red_curve != 0u || p.has_green_curve != 0u || p.has_blue_curve != 0u) {\n"
+    "        uint flags = p.has_red_curve | (p.has_green_curve << 1) | (p.has_blue_curve << 2);\n"
+    "        for (uint c = 0; c < 3; ++c) {\n"
+    "            bool has_ch = ((flags >> c) & 1u) != 0u;\n"
+    "            if (p.has_rgb_curve == 0u && !has_ch) continue;\n"
+    "            float code = lc_enc(rgb[c]);\n"
+    "            if (p.has_rgb_curve != 0u) code = lc_curve(luts + 4097, code);\n"
+    "            if (has_ch) code = lc_curve(luts + (size_t)(2 + c) * 4097, code);\n"
+    "            rgb[c] = lc_dec(code);\n"
+    "        }\n"
+    "    }\n"
+    "    if (p.has_lut != 0u) {\n"
+    "        if (rgb.r >= 0.0f && rgb.g >= 0.0f && rgb.b >= 0.0f && rgb.r <= 1.0f && rgb.g <= 1.0f && rgb.b <= 1.0f) {\n"
+    "            float3 enc;\n"
+    "            if (p.lut_interpretation == 1u) {\n"
+    "                enc = rgb;\n"
+    "            } else if (p.lut_interpretation == 2u) {\n"
+    "                float3 p3 = lc_srgb_to_p3(rgb);\n"
+    "                enc = clamp(float3(lc_enc_pin(p3.r), lc_enc_pin(p3.g), lc_enc_pin(p3.b)), 0.0f, 1.0f);\n"
+    "            } else {\n"
+    "                enc = clamp(float3(lc_enc_pin(rgb.r), lc_enc_pin(rgb.g), lc_enc_pin(rgb.b)), 0.0f, 1.0f);\n"
+    "            }\n"
+    "            float3 looked = lc_lut_sample(lut, p.lut_size, enc);\n"
+    "            float3 working;\n"
+    "            if (p.lut_interpretation == 1u) {\n"
+    "                working = looked;\n"
+    "            } else if (p.lut_interpretation == 2u) {\n"
+    "                float3 p3 = float3(lc_dec_pin(looked.r), lc_dec_pin(looked.g), lc_dec_pin(looked.b));\n"
+    "                working = lc_p3_to_srgb(p3);\n"
+    "            } else {\n"
+    "                working = float3(lc_dec_pin(looked.r), lc_dec_pin(looked.g), lc_dec_pin(looked.b));\n"
+    "            }\n"
+    "            float mixv = p.lut_strength;\n"
+    "            rgb = rgb * (1.0f - mixv) + working * mixv;\n"
+    "        }\n"
+    "    }\n"
+    "    if (p.has_mix != 0u) {\n"
+    "        float3 proxy = clamp(float3(lc_enc(rgb.r), lc_enc(rgb.g), lc_enc(rgb.b)), 0.0f, 1.0f);\n"
+    "        float mx = max(max(proxy.r, proxy.g), proxy.b);\n"
+    "        float mn = min(min(proxy.r, proxy.g), proxy.b);\n"
+    "        float chroma = mx - mn;\n"
+    "        if (chroma > 1e-6f) {\n"
+    "            float gate = lc_gate(chroma);\n"
+    "            float hue = lc_hue_deg(proxy, chroma);\n"
+    "            float lightness = (mx + mn) * 0.5f;\n"
+    "            float saturation = lc_sat(chroma, lightness);\n"
+    "            uint low = 0u; uint high = 0u; float t = 0.0f;\n"
+    "            lc_band_pair(hue, low, high, t);\n"
+    "            float upper = lc_smooth(t);\n"
+    "            float lower_w = 1.0f - upper;\n"
+    "            float hue_shift = (p.mix_bands[low * 3] * lower_w + p.mix_bands[high * 3] * upper) * gate;\n"
+    "            float sat_shift = (p.mix_bands[low * 3 + 1] * lower_w + p.mix_bands[high * 3 + 1] * upper) * gate / 100.0f;\n"
+    "            float light_shift = (p.mix_bands[low * 3 + 2] * lower_w + p.mix_bands[high * 3 + 2] * upper) * gate / 100.0f;\n"
+    "            if (hue_shift != 0.0f || sat_shift != 0.0f || light_shift != 0.0f) {\n"
+    "                float hue2 = lc_rem(hue + hue_shift, 360.0f);\n"
+    "                float3 mapped = lc_hsl_to_rgb(hue2, lc_shift_bound(saturation, sat_shift), lc_shift_bound(lightness, light_shift));\n"
+    "                rgb.r += lc_dec(mapped.r) - lc_dec(proxy.r);\n"
+    "                rgb.g += lc_dec(mapped.g) - lc_dec(proxy.g);\n"
+    "                rgb.b += lc_dec(mapped.b) - lc_dec(proxy.b);\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    if (p.has_split != 0u) {\n"
+    "        float3 proxy = clamp(float3(lc_enc(rgb.r), lc_enc(rgb.g), lc_enc(rgb.b)), 0.0f, 1.0f);\n"
+    "        float mx = max(max(proxy.r, proxy.g), proxy.b);\n"
+    "        float mn = min(min(proxy.r, proxy.g), proxy.b);\n"
+    "        float chroma = mx - mn;\n"
+    "        if (chroma > 1e-6f) {\n"
+    "            float hue = lc_hue_deg(proxy, chroma);\n"
+    "            float d = lc_rem(hue - p.split_center, 360.0f);\n"
+    "            float dist = min(d, 360.0f - d);\n"
+    "            float hw;\n"
+    "            if (dist <= p.split_width) hw = 1.0f;\n"
+    "            else if (p.split_softness <= 0.0f || dist >= p.split_width + p.split_softness) hw = 0.0f;\n"
+    "            else hw = 1.0f - lc_smooth((dist - p.split_width) / p.split_softness);\n"
+    "            float weight = hw * lc_gate(chroma);\n"
+    "            if (weight != 0.0f) {\n"
+    "                float lightness = (mx + mn) * 0.5f;\n"
+    "                float saturation = lc_sat(chroma, lightness);\n"
+    "                float hue2 = lc_rem(hue + p.split_hue_shift * weight, 360.0f);\n"
+    "                float sat2 = lc_shift_bound(saturation, p.split_saturation * weight);\n"
+    "                float light2 = lc_shift_bound(lightness, p.split_lightness * weight);\n"
+    "                float3 mapped = lc_hsl_to_rgb(hue2, sat2, light2);\n"
+    "                rgb.r += lc_dec(mapped.r) - lc_dec(proxy.r);\n"
+    "                rgb.g += lc_dec(mapped.g) - lc_dec(proxy.g);\n"
+    "                rgb.b += lc_dec(mapped.b) - lc_dec(proxy.b);\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    if (p.has_grading != 0u) {\n"
+    "        float3 proxy = clamp(float3(lc_enc(rgb.r), lc_enc(rgb.g), lc_enc(rgb.b)), 0.0f, 1.0f);\n"
+    "        float mx = max(max(proxy.r, proxy.g), proxy.b);\n"
+    "        float mn = min(min(proxy.r, proxy.g), proxy.b);\n"
+    "        float chroma = mx - mn;\n"
+    "        float lightness = (mx + mn) * 0.5f;\n"
+    "        float saturation = lc_sat(chroma, lightness);\n"
+    "        float hue = lc_hue_deg(proxy, max(chroma, 1e-6f));\n"
+    "        float y = lc_luma(rgb.r, rgb.g, rgb.b);\n"
+    "        float shift = p.grading_balance * 0.5f;\n"
+    "        float halfw = 0.10f + 0.30f * p.grading_mix;\n"
+    "        float low_center = 0.25f + shift;\n"
+    "        float high_center = 0.75f + shift;\n"
+    "        float shadow = 1.0f - lc_smooth((y - (low_center - halfw)) / (2.0f * halfw));\n"
+    "        float highlight = lc_smooth((y - (high_center - halfw)) / (2.0f * halfw));\n"
+    "        float midtone = max(1.0f - shadow - highlight, 0.0f);\n"
+    "        float weights[4] = {1.0f, shadow, midtone, highlight};\n"
+    "        float hue_delta = 0.0f; float sat_delta = 0.0f; float light_delta = 0.0f;\n"
+    "        for (uint i = 0; i < 4; ++i) {\n"
+    "            float w = weights[i];\n"
+    "            if (w == 0.0f) continue;\n"
+    "            hue_delta += p.grading_bands[i * 3] * w;\n"
+    "            sat_delta += p.grading_bands[i * 3 + 1] * w;\n"
+    "            light_delta += p.grading_bands[i * 3 + 2] * w;\n"
+    "        }\n"
+    "        float hue2 = lc_rem(hue + hue_delta, 360.0f);\n"
+    "        float sat2 = lc_shift_bound(saturation, clamp(sat_delta, -1.0f, 1.0f));\n"
+    "        float light2 = lc_shift_bound(lightness, clamp(light_delta, -1.0f, 1.0f));\n"
+    "        float3 mapped = lc_hsl_to_rgb(hue2, sat2, light2);\n"
+    "        float gate = lc_gate(chroma);\n"
+    "        rgb.r += (lc_dec(mapped.r) - lc_dec(proxy.r)) * gate;\n"
+    "        rgb.g += (lc_dec(mapped.g) - lc_dec(proxy.g)) * gate;\n"
+    "        rgb.b += (lc_dec(mapped.b) - lc_dec(proxy.b)) * gate;\n"
+    "    }\n"
+    "    if (p.has_mono != 0u) {\n"
+    "        float3 proxy = clamp(float3(lc_enc(rgb.r), lc_enc(rgb.g), lc_enc(rgb.b)), 0.0f, 1.0f);\n"
+    "        float mx = max(max(proxy.r, proxy.g), proxy.b);\n"
+    "        float mn = min(min(proxy.r, proxy.g), proxy.b);\n"
+    "        float chroma = mx - mn;\n"
+    "        float gray_code = lc_luma(proxy.r, proxy.g, proxy.b);\n"
+    "        if (chroma <= 1e-6f) {\n"
+    "            rgb = float3(lc_dec(gray_code));\n"
+    "        } else {\n"
+    "            float hue = lc_hue_deg(proxy, chroma);\n"
+    "            uint low = 0u; uint high = 0u; float t = 0.0f;\n"
+    "            lc_band_pair(hue, low, high, t);\n"
+    "            float w = (p.mono_weights[low] * (1.0f - t) + p.mono_weights[high] * t) * lc_gate(chroma);\n"
+    "            float code = w >= 0.0f ? gray_code + (1.0f - gray_code) * w : gray_code * (1.0f + w);\n"
+    "            rgb = float3(lc_dec(clamp(code, 0.0f, 1.0f)));\n"
+    "        }\n"
+    "    }\n"
+    "    if (p.local_count > 0u) {\n"
+    "        float px_x = p.coord_ox + (float)gid.x + 0.5f;\n"
+    "        float px_y = p.coord_oy + (float)gid.y + 0.5f;\n"
+    "        float ly = lc_luma(rgb.r, rgb.g, rgb.b);\n"
+    "        float total = 0.0f;\n"
+    "        for (uint i = 0; i < p.local_count; ++i) {\n"
+    "            LcrLocalRegion r = locals[i];\n"
+    "            float w = r.kind == 0u ? lc_linear_weight(px_x, px_y, r.a_x, r.a_y, r.b_x, r.b_y)\n"
+    "                : lc_radial_weight(px_x, px_y, r.a_x, r.a_y, r.b_x, r.b_y, r.feather);\n"
+    "            if (w <= 0.0f) continue;\n"
+    "            float e = r.ev;\n"
+    "            if (r.highlights != 0.0f) e += 0.50f * r.highlights * lc_smooth_ab(0.45f, 0.80f, ly);\n"
+    "            if (r.shadows != 0.0f) e += 0.55f * r.shadows * (1.0f - lc_smooth_ab(0.08f, 0.35f, ly));\n"
+    "            total += w * e;\n"
+    "        }\n"
+    "        rgb *= exp2(total);\n"
+    "    }\n"
+    "    }\n"
+    "    dst.write(float4(rgb, px.a), gid);\n"
+    "}\n";
+
+static id<MTLComputePipelineState> LCGetColorPipeline(LCPreviewSession *session) {
+    static void *assocKey = &assocKey;
+    id<MTLComputePipelineState> pipe = objc_getAssociatedObject(session, assocKey);
+    if (pipe != nil) return pipe;
+    NSError *err = nil;
+    NSString *src = [NSString stringWithUTF8String:kColorChainKernelSource];
+    id<MTLLibrary> lib = [session.device newLibraryWithSource:src options:nil error:&err];
+    if (lib == nil) { if (err != nil) fprintf(stderr, "lc_color lib: %s\n", [[err localizedDescription] UTF8String]); return nil; }
+    id<MTLFunction> fn = [lib newFunctionWithName:@"lc_color_chain"];
+    if (fn == nil) return nil;
+    pipe = [session.device newComputePipelineStateWithFunction:fn error:&err];
+    if (pipe == nil && err != nil) fprintf(stderr, "lc_color pipe: %s\n", [[err localizedDescription] UTF8String]);
+    if (pipe != nil) objc_setAssociatedObject(session, assocKey, pipe, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return pipe;
+}
+
+static const char *kNeighborhoodKernelSource =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct LcrNeighborhoodParams {\n"
+    "    uint width; uint height; uint has_denoise; float denoise; uint has_dehaze; float dehaze;\n"
+    "    uint has_clarity; float clarity; uint has_texture; float texture; uint has_sharpen; float sharpen;\n"
+    "};\n"
+    "struct LcrNbBoxParams { uint width; uint height; uint radius; uint select; };\n"
+    "struct LcrNbApplyParams { uint width; uint height; uint mode; float amount; };\n"
+    "inline float nb_luma(float4 p) { return 0.2126f * p.r + 0.7152f * p.g + 0.0722f * p.b; }\n"
+    "inline float nb_luma_safe(float4 p) { return p.a == 0.0f ? 0.0f : nb_luma(p); }\n"
+    "inline float nb_smooth(float a, float b, float x) {\n"
+    "    float t = clamp((x - a) / (b - a), 0.0f, 1.0f);\n"
+    "    return t * t * (3.0f - 2.0f * t);\n"
+    "}\n"
+    "kernel void lc_nb_denoise(texture2d<float, access::read> src [[texture(0)]],\n"
+    "                          texture2d<float, access::write> dst [[texture(1)]],\n"
+    "                          uint2 gid [[thread_position_in_grid]]) {\n"
+    "    uint w = src.get_width(); uint h = src.get_height();\n"
+    "    if (gid.x >= w || gid.y >= h) return;\n"
+    "    float4 center = src.read(gid);\n"
+    "    if (center.a == 0.0f) { dst.write(float4(0.0f), gid); return; }\n"
+    "    float base = nb_luma(center);\n"
+    "    float3 sum = float3(0.0f);\n"
+    "    float weight = 0.0f;\n"
+    "    int r = 2;\n"
+    "    for (int dy = -r; dy <= r; ++dy) {\n"
+    "        int sy = (int)gid.y + dy;\n"
+    "        if (sy < 0 || sy >= (int)h) continue;\n"
+    "        for (int dx = -r; dx <= r; ++dx) {\n"
+    "            int sx = (int)gid.x + dx;\n"
+    "            if (sx < 0 || sx >= (int)w) continue;\n"
+    "            float4 sample = src.read(uint2((uint)sx, (uint)sy));\n"
+    "            if (sample.a == 0.0f) continue;\n"
+    "            float ax = (float)dx / 3.0f; float ay = (float)dy / 3.0f;\n"
+    "            float spatial = exp(-0.5f * ax * ax) * exp(-0.5f * ay * ay);\n"
+    "            float diff = nb_luma(sample) - base;\n"
+    "            float range = exp(-(diff * diff) / (2.0f * 0.05f * 0.05f));\n"
+    "            float wgt = spatial * range;\n"
+    "            sum += sample.rgb * wgt;\n"
+    "            weight += wgt;\n"
+    "        }\n"
+    "    }\n"
+    "    float3 rgb = weight > 0.0f ? sum / weight : center.rgb;\n"
+    "    dst.write(float4(rgb, center.a), gid);\n"
+    "}\n"
+    "kernel void lc_nb_box_h(texture2d<float, access::read> src [[texture(0)]],\n"
+    "                        texture2d<float, access::write> dst [[texture(1)]],\n"
+    "                        constant LcrNbBoxParams &p [[buffer(0)]],\n"
+    "                        uint2 gid [[thread_position_in_grid]]) {\n"
+    "    if (gid.x >= p.width || gid.y >= p.height) return;\n"
+    "    int x0 = max(0, (int)gid.x - (int)p.radius);\n"
+    "    int x1 = min((int)p.width - 1, (int)gid.x + (int)p.radius);\n"
+    "    float sum_v = 0.0f; float sum_w = 0.0f;\n"
+    "    for (int x = x0; x <= x1; ++x) {\n"
+    "        float4 px = src.read(uint2((uint)x, gid.y));\n"
+    "        float v = p.select == 0u ? nb_luma(px) : min(px.r, min(px.g, px.b));\n"
+    "        sum_v += v * px.a;\n"
+    "        sum_w += px.a;\n"
+    "    }\n"
+    "    dst.write(float4(sum_v, sum_w, 0.0f, 0.0f), gid);\n"
+    "}\n"
+    "kernel void lc_nb_box_v(texture2d<float, access::read> hbuf [[texture(0)]],\n"
+    "                        texture2d<float, access::write> dst [[texture(1)]],\n"
+    "                        constant LcrNbBoxParams &p [[buffer(0)]],\n"
+    "                        uint2 gid [[thread_position_in_grid]]) {\n"
+    "    if (gid.x >= p.width || gid.y >= p.height) return;\n"
+    "    int y0 = max(0, (int)gid.y - (int)p.radius);\n"
+    "    int y1 = min((int)p.height - 1, (int)gid.y + (int)p.radius);\n"
+    "    float sum_v = 0.0f; float sum_w = 0.0f;\n"
+    "    for (int y = y0; y <= y1; ++y) {\n"
+    "        float4 h = hbuf.read(uint2(gid.x, (uint)y));\n"
+    "        sum_v += h.r; sum_w += h.g;\n"
+    "    }\n"
+    "    float mean = sum_w > 0.0f ? sum_v / sum_w : 0.0f;\n"
+    "    dst.write(float4(mean, 0.0f, 0.0f, 0.0f), gid);\n"
+    "}\n"
+    "kernel void lc_nb_apply(texture2d<float, access::read> src [[texture(0)]],\n"
+    "                        texture2d<float, access::read> aux_a [[texture(1)]],\n"
+    "                        texture2d<float, access::read> aux_b [[texture(2)]],\n"
+    "                        texture2d<float, access::write> dst [[texture(3)]],\n"
+    "                        constant LcrNbApplyParams &p [[buffer(0)]],\n"
+    "                        uint2 gid [[thread_position_in_grid]]) {\n"
+    "    if (gid.x >= p.width || gid.y >= p.height) return;\n"
+    "    float4 px = src.read(gid);\n"
+    "    if (px.a == 0.0f) { dst.write(float4(0.0f), gid); return; }\n"
+    "    float3 rgb = px.rgb;\n"
+    "    if (p.mode == 0u) {\n"
+    "        float veil = aux_a.read(gid).r;\n"
+    "        float y = nb_luma(px);\n"
+    "        float coeff = 0.32f * p.amount * nb_smooth(0.08f, 0.55f, veil)\n"
+    "            * nb_smooth(0.02f, 0.12f, y) * (1.0f - nb_smooth(0.78f, 0.98f, y));\n"
+    "        rgb = px.rgb + coeff * (px.rgb - 1.0f);\n"
+    "    } else if (p.mode == 1u) {\n"
+    "        float fine = aux_a.read(gid).r;\n"
+    "        float coarse = aux_b.read(gid).r;\n"
+    "        float y = nb_luma(px);\n"
+    "        float delta = p.amount * 0.60f * nb_smooth(0.08f, 0.22f, y)\n"
+    "            * (1.0f - nb_smooth(0.65f, 0.90f, y)) * (fine - coarse);\n"
+    "        rgb = px.rgb + delta;\n"
+    "    } else {\n"
+    "        float fine = aux_a.read(gid).r;\n"
+    "        float delta = 0.45f * p.amount * (nb_luma(px) - fine);\n"
+    "        rgb = px.rgb + delta;\n"
+    "    }\n"
+    "    dst.write(float4(rgb, px.a), gid);\n"
+    "}\n"
+    "kernel void lc_nb_sharpen(texture2d<float, access::read> src [[texture(0)]],\n"
+    "                          texture2d<float, access::write> dst [[texture(1)]],\n"
+    "                          constant LcrNbApplyParams &p [[buffer(0)]],\n"
+    "                          uint2 gid [[thread_position_in_grid]]) {\n"
+    "    uint w = src.get_width(); uint h = src.get_height();\n"
+    "    if (gid.x >= w || gid.y >= h) return;\n"
+    "    float4 px = src.read(gid);\n"
+    "    if (px.a == 0.0f) { dst.write(float4(0.0f), gid); return; }\n"
+    "    float base = nb_luma(px);\n"
+    "    float blur = 0.0f; float weight = 0.0f;\n"
+    "    for (int dy = -1; dy <= 1; ++dy) {\n"
+    "        int sy = (int)gid.y + dy;\n"
+    "        if (sy < 0 || sy >= (int)h) continue;\n"
+    "        for (int dx = -1; dx <= 1; ++dx) {\n"
+    "            int sx = (int)gid.x + dx;\n"
+    "            if (sx < 0 || sx >= (int)w) continue;\n"
+    "            float wgt = (dx == 0 && dy == 0) ? 4.0f : ((dx == 0 || dy == 0) ? 2.0f : 1.0f);\n"
+    "            float4 s = src.read(uint2((uint)sx, (uint)sy));\n"
+    "            blur += wgt * nb_luma_safe(s);\n"
+    "            weight += wgt;\n"
+    "        }\n"
+    "    }\n"
+    "    blur /= weight;\n"
+    "    float high = base - blur;\n"
+    "    float shrunk = fabs(high) <= 0.008f ? 0.0f : high - sign(high) * 0.008f;\n"
+    "    float capped = clamp(shrunk, -0.2f, 0.2f);\n"
+    "    float delta = p.amount * capped;\n"
+    "    float scale = base > 1e-6f ? (base + delta) / base : 1.0f;\n"
+    "    dst.write(float4(px.rgb * scale, px.a), gid);\n"
+    "}\n";
+
+static id<MTLComputePipelineState> LCGetNeighborhoodPipeline(LCPreviewSession *session, NSString *name) {
+    static void *assocKey = &assocKey;
+    NSMutableDictionary *cache = objc_getAssociatedObject(session, assocKey);
+    if (cache == nil) {
+        cache = [NSMutableDictionary dictionary];
+        objc_setAssociatedObject(session, assocKey, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    id<MTLComputePipelineState> pipe = cache[name];
+    if (pipe != nil) return pipe;
+    static const char *libKey = "";
+    id<MTLLibrary> lib = objc_getAssociatedObject(session, &libKey);
+    if (lib == nil) {
+        NSError *err = nil;
+        NSString *src = [NSString stringWithUTF8String:kNeighborhoodKernelSource];
+        lib = [session.device newLibraryWithSource:src options:nil error:&err];
+        if (lib == nil) {
+            if (err != nil) fprintf(stderr, "lc_nb lib: %s\\n", [[err localizedDescription] UTF8String]);
+            return nil;
+        }
+        objc_setAssociatedObject(session, &libKey, lib, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    if (fn == nil) return nil;
+    NSError *err = nil;
+    pipe = [session.device newComputePipelineStateWithFunction:fn error:&err];
+    if (pipe == nil) {
+        if (err != nil) fprintf(stderr, "lc_nb pipe %s: %s\\n", [name UTF8String], [[err localizedDescription] UTF8String]);
+        return nil;
+    }
+    cache[name] = pipe;
+    return pipe;
+}
+
+static id<MTLTexture> LCMakeFloatTexture(id<MTLDevice> device, uint32_t w, uint32_t h) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                                                  width:w height:h mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    td.storageMode = MTLStorageModeShared;
+    return [device newTextureWithDescriptor:td];
+}
+
+static int LCNeighborhoodEncode(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pipe,
+                                id<MTLTexture> t0, id<MTLTexture> t1, id<MTLTexture> t2, id<MTLTexture> t3,
+                                const void *params, size_t paramsLen, uint32_t w, uint32_t h) {
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (enc == nil) return LC_PM_RENDER_FAIL;
+    [enc setComputePipelineState:pipe];
+    if (t0 != nil) [enc setTexture:t0 atIndex:0];
+    if (t1 != nil) [enc setTexture:t1 atIndex:1];
+    if (t2 != nil) [enc setTexture:t2 atIndex:2];
+    if (t3 != nil) [enc setTexture:t3 atIndex:3];
+    if (params != NULL) [enc setBytes:params length:paramsLen atIndex:0];
+    [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [enc endEncoding];
+    return LC_PM_OK;
+}
+
+/// 在一个纹理上按固定顺序执行活跃邻域阶段（降噪→去雾→清晰度→纹理→锐化），返回新纹理。
+int lc_preview_neighborhood_chain(void *session_handle, void *src_tex_handle, const LcrNeighborhoodParams *params,
+                                  void **out_tex_handle) {
+    if (session_handle == NULL || src_tex_handle == NULL || params == NULL || out_tex_handle == NULL) {
+        return LC_PM_BAD_ARG;
+    }
+    @autoreleasepool {
+        LCPreviewSession *session = (__bridge LCPreviewSession *)session_handle;
+        LCPreviewTextureBox *srcBox = (__bridge LCPreviewTextureBox *)src_tex_handle;
+        id<MTLTexture> srcTex = srcBox.texture;
+        if (srcTex == nil) return LC_PM_BAD_ARG;
+        uint32_t w = (uint32_t)srcTex.width;
+        uint32_t h = (uint32_t)srcTex.height;
+        if ((params->has_denoise | params->has_dehaze | params->has_clarity | params->has_texture | params->has_sharpen) == 0) {
+            return LC_PM_BAD_ARG;
+        }
+        id<MTLTexture> bufA = LCMakeFloatTexture(session.device, w, h);
+        id<MTLTexture> bufB = LCMakeFloatTexture(session.device, w, h);
+        if (bufA == nil || bufB == nil) return LC_PM_TEXTURE_FAIL;
+        id<MTLCommandBuffer> cb = [session.queue commandBuffer];
+        if (cb == nil) return LC_PM_RENDER_FAIL;
+        id<MTLTexture> cur = srcTex;
+        int pong = 0;
+        int rc = LC_PM_OK;
+        #define NB_NEXT() ((pong == 0) ? bufA : bufB)
+        #define NB_SWAP() (pong ^= 1)
+        if (params->has_denoise != 0u) {
+            id<MTLComputePipelineState> pipe = LCGetNeighborhoodPipeline(session, @"lc_nb_denoise");
+            if (pipe == nil) return LC_PM_PIPELINE_FAIL;
+            id<MTLTexture> next = NB_NEXT();
+            rc = LCNeighborhoodEncode(cb, pipe, cur, next, nil, nil, NULL, 0, w, h);
+            if (rc != LC_PM_OK) return rc;
+            cur = next; NB_SWAP();
+        }
+        if (params->has_dehaze != 0u) {
+            id<MTLComputePipelineState> boxh = LCGetNeighborhoodPipeline(session, @"lc_nb_box_h");
+            id<MTLComputePipelineState> boxv = LCGetNeighborhoodPipeline(session, @"lc_nb_box_v");
+            id<MTLComputePipelineState> apply = LCGetNeighborhoodPipeline(session, @"lc_nb_apply");
+            if (boxh == nil || boxv == nil || apply == nil) return LC_PM_PIPELINE_FAIL;
+            id<MTLTexture> hTex = LCMakeFloatTexture(session.device, w, h);
+            id<MTLTexture> meanA = LCMakeFloatTexture(session.device, w, h);
+            if (hTex == nil || meanA == nil) return LC_PM_TEXTURE_FAIL;
+            LcrNbBoxParams box = {w, h, 32u, 1u};
+            rc = LCNeighborhoodEncode(cb, boxh, cur, hTex, nil, nil, &box, sizeof(box), w, h);
+            if (rc != LC_PM_OK) return rc;
+            rc = LCNeighborhoodEncode(cb, boxv, hTex, meanA, nil, nil, &box, sizeof(box), w, h);
+            if (rc != LC_PM_OK) return rc;
+            id<MTLTexture> next = NB_NEXT();
+            LcrNbApplyParams ap = {w, h, 0u, params->dehaze};
+            rc = LCNeighborhoodEncode(cb, apply, cur, meanA, meanA, next, &ap, sizeof(ap), w, h);
+            if (rc != LC_PM_OK) return rc;
+            cur = next; NB_SWAP();
+        }
+        if (params->has_clarity != 0u) {
+            id<MTLComputePipelineState> boxh = LCGetNeighborhoodPipeline(session, @"lc_nb_box_h");
+            id<MTLComputePipelineState> boxv = LCGetNeighborhoodPipeline(session, @"lc_nb_box_v");
+            id<MTLComputePipelineState> apply = LCGetNeighborhoodPipeline(session, @"lc_nb_apply");
+            if (boxh == nil || boxv == nil || apply == nil) return LC_PM_PIPELINE_FAIL;
+            id<MTLTexture> hTex = LCMakeFloatTexture(session.device, w, h);
+            id<MTLTexture> fine = LCMakeFloatTexture(session.device, w, h);
+            id<MTLTexture> coarse = LCMakeFloatTexture(session.device, w, h);
+            if (hTex == nil || fine == nil || coarse == nil) return LC_PM_TEXTURE_FAIL;
+            LcrNbBoxParams box2 = {w, h, 2u, 0u};
+            rc = LCNeighborhoodEncode(cb, boxh, cur, hTex, nil, nil, &box2, sizeof(box2), w, h);
+            if (rc != LC_PM_OK) return rc;
+            rc = LCNeighborhoodEncode(cb, boxv, hTex, fine, nil, nil, &box2, sizeof(box2), w, h);
+            if (rc != LC_PM_OK) return rc;
+            LcrNbBoxParams box12 = {w, h, 12u, 0u};
+            rc = LCNeighborhoodEncode(cb, boxh, cur, hTex, nil, nil, &box12, sizeof(box12), w, h);
+            if (rc != LC_PM_OK) return rc;
+            rc = LCNeighborhoodEncode(cb, boxv, hTex, coarse, nil, nil, &box12, sizeof(box12), w, h);
+            if (rc != LC_PM_OK) return rc;
+            id<MTLTexture> next = NB_NEXT();
+            LcrNbApplyParams ap = {w, h, 1u, params->clarity};
+            rc = LCNeighborhoodEncode(cb, apply, cur, fine, coarse, next, &ap, sizeof(ap), w, h);
+            if (rc != LC_PM_OK) return rc;
+            cur = next; NB_SWAP();
+        }
+        if (params->has_texture != 0u) {
+            id<MTLComputePipelineState> boxh = LCGetNeighborhoodPipeline(session, @"lc_nb_box_h");
+            id<MTLComputePipelineState> boxv = LCGetNeighborhoodPipeline(session, @"lc_nb_box_v");
+            id<MTLComputePipelineState> apply = LCGetNeighborhoodPipeline(session, @"lc_nb_apply");
+            if (boxh == nil || boxv == nil || apply == nil) return LC_PM_PIPELINE_FAIL;
+            id<MTLTexture> hTex = LCMakeFloatTexture(session.device, w, h);
+            id<MTLTexture> fine = LCMakeFloatTexture(session.device, w, h);
+            if (hTex == nil || fine == nil) return LC_PM_TEXTURE_FAIL;
+            LcrNbBoxParams box2 = {w, h, 2u, 0u};
+            rc = LCNeighborhoodEncode(cb, boxh, cur, hTex, nil, nil, &box2, sizeof(box2), w, h);
+            if (rc != LC_PM_OK) return rc;
+            rc = LCNeighborhoodEncode(cb, boxv, hTex, fine, nil, nil, &box2, sizeof(box2), w, h);
+            if (rc != LC_PM_OK) return rc;
+            id<MTLTexture> next = NB_NEXT();
+            LcrNbApplyParams ap = {w, h, 2u, params->texture};
+            rc = LCNeighborhoodEncode(cb, apply, cur, fine, fine, next, &ap, sizeof(ap), w, h);
+            if (rc != LC_PM_OK) return rc;
+            cur = next; NB_SWAP();
+        }
+        if (params->has_sharpen != 0u) {
+            id<MTLComputePipelineState> pipe = LCGetNeighborhoodPipeline(session, @"lc_nb_sharpen");
+            if (pipe == nil) return LC_PM_PIPELINE_FAIL;
+            id<MTLTexture> next = NB_NEXT();
+            LcrNbApplyParams ap = {w, h, 0u, params->sharpen};
+            rc = LCNeighborhoodEncode(cb, pipe, cur, next, nil, nil, &ap, sizeof(ap), w, h);
+            if (rc != LC_PM_OK) return rc;
+            cur = next; NB_SWAP();
+        }
+        #undef NB_NEXT
+        #undef NB_SWAP
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            if (cb.error != nil) fprintf(stderr, "lc_nb cb: %s\n", [[cb.error localizedDescription] UTF8String]);
+            return LC_PM_RENDER_FAIL;
+        }
+        LCPreviewTextureBox *box = [[LCPreviewTextureBox alloc] init];
+        box.texture = cur;
+        box.width = w;
+        box.height = h;
+        box.isFloat = YES;
+        *out_tex_handle = (__bridge_retained void *)box;
+        return LC_PM_OK;
+    }
+}
+
+static const char *kScaleKernelSource =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct LcrScaleParams { uint src_x; uint src_y; uint src_w; uint src_h; uint dst_w; uint dst_h; };\n"
+    "kernel void lc_area_scale(texture2d<float, access::read> src [[texture(0)]],\n"
+    "                          texture2d<float, access::write> dst [[texture(1)]],\n"
+    "                          constant LcrScaleParams &p [[buffer(0)]],\n"
+    "                          uint2 gid [[thread_position_in_grid]]) {\n"
+    "    if (gid.x >= p.dst_w || gid.y >= p.dst_h) return;\n"
+    "    float sw = (float)p.src_w; float sh = (float)p.src_h;\n"
+    "    float dw = (float)p.dst_w; float dh = (float)p.dst_h;\n"
+    "    float u0 = (float)gid.x * sw / dw;\n"
+    "    float u1 = (float)(gid.x + 1u) * sw / dw;\n"
+    "    float v0 = (float)gid.y * sh / dh;\n"
+    "    float v1 = (float)(gid.y + 1u) * sh / dh;\n"
+    "    float xlen = u1 - u0; float ylen = v1 - v0;\n"
+    "    int xlo = min(max((int)floor(u0), 0), (int)p.src_w - 1);\n"
+    "    int xhi = min(max((int)ceil(u1), xlo + 1), (int)p.src_w);\n"
+    "    int ylo = min(max((int)floor(v0), 0), (int)p.src_h - 1);\n"
+    "    int yhi = min(max((int)ceil(v1), ylo + 1), (int)p.src_h);\n"
+    "    float3 sum = float3(0.0f); float pa = 0.0f;\n"
+    "    for (int sy = ylo; sy < yhi; ++sy) {\n"
+    "        float a0 = max(v0, (float)sy);\n"
+    "        float a1 = min(v1, (float)(sy + 1));\n"
+    "        float wy = max(a1 - a0, 0.0f) / ylen;\n"
+    "        for (int sx = xlo; sx < xhi; ++sx) {\n"
+    "            float b0 = max(u0, (float)sx);\n"
+    "            float b1 = min(u1, (float)(sx + 1));\n"
+    "            float wx = max(b1 - b0, 0.0f) / xlen;\n"
+    "            float w = wx * wy;\n"
+    "            float4 px = src.read(uint2(p.src_x + (uint)sx, p.src_y + (uint)sy));\n"
+    "            float a = px.a;\n"
+    "            sum += px.rgb * a * w;\n"
+    "            pa += a * w;\n"
+    "        }\n"
+    "    }\n"
+    "    if (pa == 0.0f) { dst.write(float4(0.0f), gid); return; }\n"
+    "    dst.write(float4(sum / pa, pa), gid);\n"
+    "}\n";
+
+static id<MTLComputePipelineState> LCGetScalePipeline(LCPreviewSession *session) {
+    static void *assocKey = &assocKey;
+    id<MTLComputePipelineState> pipe = objc_getAssociatedObject(session, assocKey);
+    if (pipe != nil) return pipe;
+    NSError *err = nil;
+    NSString *src = [NSString stringWithUTF8String:kScaleKernelSource];
+    id<MTLLibrary> lib = [session.device newLibraryWithSource:src options:nil error:&err];
+    if (lib == nil) {
+        if (err != nil) fprintf(stderr, "lc_scale lib: %s\\n", [[err localizedDescription] UTF8String]);
+        return nil;
+    }
+    id<MTLFunction> fn = [lib newFunctionWithName:@"lc_area_scale"];
+    if (fn == nil) return nil;
+    pipe = [session.device newComputePipelineStateWithFunction:fn error:&err];
+    if (pipe == nil) {
+        if (err != nil) fprintf(stderr, "lc_scale pipe: %s\\n", [[err localizedDescription] UTF8String]);
+        return nil;
+    }
+    objc_setAssociatedObject(session, assocKey, pipe, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return pipe;
+}
+
+/// 在浮点纹理上按源窗口做面积加权缩放（预乘 alpha，与 core `scale_window` 同权口径）。
+int lc_preview_area_scale(void *session_handle, void *src_tex_handle, const LcrScaleParams *params,
+                          void **out_tex_handle) {
+    if (session_handle == NULL || src_tex_handle == NULL || params == NULL || out_tex_handle == NULL) {
+        return LC_PM_BAD_ARG;
+    }
+    if (params->src_w == 0 || params->src_h == 0 || params->dst_w == 0 || params->dst_h == 0) {
+        return LC_PM_BAD_ARG;
+    }
+    @autoreleasepool {
+        LCPreviewSession *session = (__bridge LCPreviewSession *)session_handle;
+        LCPreviewTextureBox *srcBox = (__bridge LCPreviewTextureBox *)src_tex_handle;
+        id<MTLTexture> srcTex = srcBox.texture;
+        if (srcTex == nil) return LC_PM_BAD_ARG;
+        if ((uint64_t)params->src_x + params->src_w > srcTex.width
+            || (uint64_t)params->src_y + params->src_h > srcTex.height) {
+            return LC_PM_BAD_ARG;
+        }
+        id<MTLComputePipelineState> pipe = LCGetScalePipeline(session);
+        if (pipe == nil) return LC_PM_PIPELINE_FAIL;
+        id<MTLTexture> dstTex = LCMakeFloatTexture(session.device, params->dst_w, params->dst_h);
+        if (dstTex == nil) return LC_PM_TEXTURE_FAIL;
+        id<MTLCommandBuffer> cb = [session.queue commandBuffer];
+        if (cb == nil) return LC_PM_RENDER_FAIL;
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) return LC_PM_RENDER_FAIL;
+        [enc setComputePipelineState:pipe];
+        [enc setTexture:srcTex atIndex:0];
+        [enc setTexture:dstTex atIndex:1];
+        [enc setBytes:params length:sizeof(LcrScaleParams) atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(params->dst_w, params->dst_h, 1)
+            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            if (cb.error != nil) fprintf(stderr, "lc_scale cb: %s\\n", [[cb.error localizedDescription] UTF8String]);
+            return LC_PM_RENDER_FAIL;
+        }
+        LCPreviewTextureBox *box = [[LCPreviewTextureBox alloc] init];
+        box.texture = dstTex;
+        box.width = params->dst_w;
+        box.height = params->dst_h;
+        box.isFloat = YES;
+        *out_tex_handle = (__bridge_retained void *)box;
+        return LC_PM_OK;
+    }
 }
 
 void *lc_preview_create(uint32_t *status) {
@@ -395,6 +1297,84 @@ int lc_preview_texture_to_srgb8(void *session_handle, void *tex_handle, uint8_t 
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) return LC_PM_RENDER_FAIL;
         memcpy(out, buffer.contents, length);
+        return LC_PM_OK;
+    }
+}
+
+/// 按 GPU 颜色链对源纹理求值并输出到新的 rgba32Float 纹理（同设备/队列）。
+int lc_preview_color_chain(void *session_handle, void *src_tex_handle, const LcrColorParams *params,
+                           const float *luts, const LcrLocalRegion *locals, uint32_t local_count,
+                           const float *lut_samples, uint32_t lut_size,
+                           uint32_t dst_width, uint32_t dst_height, void **out_tex_handle) {
+    if (session_handle == NULL || src_tex_handle == NULL || params == NULL || luts == NULL || out_tex_handle == NULL) {
+        return LC_PM_BAD_ARG;
+    }
+    if (dst_width == 0 || dst_height == 0) return LC_PM_BAD_ARG;
+    @autoreleasepool {
+        LCPreviewSession *session = (__bridge LCPreviewSession *)session_handle;
+        LCPreviewTextureBox *srcBox = (__bridge LCPreviewTextureBox *)src_tex_handle;
+        id<MTLTexture> srcTex = srcBox.texture;
+        if (srcTex == nil) return LC_PM_BAD_ARG;
+        uint32_t src_w = (uint32_t)srcTex.width;
+        uint32_t src_h = (uint32_t)srcTex.height;
+        if ((uint64_t)params->src_x + dst_width > src_w || (uint64_t)params->src_y + dst_height > src_h) {
+            return LC_PM_BAD_ARG;
+        }
+        id<MTLComputePipelineState> pipe = LCGetColorPipeline(session);
+        if (pipe == nil) return LC_PM_PIPELINE_FAIL;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                                                      width:dst_width height:dst_height mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> dstTex = [session.device newTextureWithDescriptor:td];
+        if (dstTex == nil) return LC_PM_TEXTURE_FAIL;
+        id<MTLCommandBuffer> cb = [session.queue commandBuffer];
+        if (cb == nil) return LC_PM_RENDER_FAIL;
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) return LC_PM_RENDER_FAIL;
+        [enc setComputePipelineState:pipe];
+        [enc setTexture:srcTex atIndex:0];
+        [enc setTexture:dstTex atIndex:1];
+        [enc setBytes:params length:sizeof(LcrColorParams) atIndex:0];
+        id<MTLBuffer> lutBuf = [session.device newBufferWithBytes:luts
+                                                          length:(sizeof(float) * 4097u * 5u)
+                                                         options:MTLResourceStorageModeShared];
+        if (lutBuf == nil) return LC_PM_TEXTURE_FAIL;
+        [enc setBuffer:lutBuf offset:0 atIndex:1];
+        size_t lutBytes = 16;
+        if (params->has_lut != 0u && lut_size > 0 && lut_samples != NULL) {
+            lutBytes = sizeof(float) * (size_t)lut_size * (size_t)lut_size * (size_t)lut_size * 3u;
+        }
+        id<MTLBuffer> lut3dBuf = nil;
+        if (lutBytes > 16) {
+            lut3dBuf = [session.device newBufferWithBytes:lut_samples length:lutBytes options:MTLResourceStorageModeShared];
+        } else {
+            lut3dBuf = [session.device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        }
+        if (lut3dBuf == nil) return LC_PM_TEXTURE_FAIL;
+        [enc setBuffer:lut3dBuf offset:0 atIndex:3];
+        id<MTLBuffer> localBuf = nil;
+        if (local_count > 0 && locals != NULL) {
+            localBuf = [session.device newBufferWithBytes:locals
+                                                   length:(sizeof(LcrLocalRegion) * local_count)
+                                                  options:MTLResourceStorageModeShared];
+            if (localBuf == nil) return LC_PM_TEXTURE_FAIL;
+            [enc setBuffer:localBuf offset:0 atIndex:2];
+        }
+        [enc dispatchThreads:MTLSizeMake(dst_width, dst_height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            if (cb.error != nil) fprintf(stderr, "lc_color cb: %s\n", [[cb.error localizedDescription] UTF8String]);
+            return LC_PM_RENDER_FAIL;
+        }
+        LCPreviewTextureBox *box = [[LCPreviewTextureBox alloc] init];
+        box.texture = dstTex;
+        box.width = dst_width;
+        box.height = dst_height;
+        box.isFloat = YES;
+        *out_tex_handle = (__bridge_retained void *)box;
         return LC_PM_OK;
     }
 }

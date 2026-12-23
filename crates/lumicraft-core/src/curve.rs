@@ -57,6 +57,12 @@ impl CurveLut {
         }
     }
 
+    /// 整数刻度上的精确采样值（长度 `CURVE_TICKS + 1`），供 GPU 后端上传查表。
+    #[must_use]
+    pub fn values(&self) -> &[f32] {
+        &self.values
+    }
+
     /// 曲线上的一点（码值进、码值出）。
     ///
     /// 0…1 内查表并线性插值；越界只延续端点偏移（`y0 + x`、`y1 + x − 1`），不钳平输入。
@@ -113,6 +119,17 @@ impl CurveOps {
 
     fn is_active(&self) -> bool {
         self.rgb.is_some() || self.red.is_some() || self.green.is_some() || self.blue.is_some()
+    }
+
+    /// 四条曲线的运行时查表（顺序：RGB、红、绿、蓝），供 GPU 后端镜像同一条链。
+    #[must_use]
+    pub fn luts(&self) -> [Option<&CurveLut>; 4] {
+        [
+            self.rgb.as_ref(),
+            self.red.as_ref(),
+            self.green.as_ref(),
+            self.blue.as_ref(),
+        ]
     }
 
     /// 施加到线性 RGB：编码 → 总曲线 → 通道曲线 → 解码。

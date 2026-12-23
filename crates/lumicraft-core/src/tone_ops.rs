@@ -43,6 +43,12 @@ impl LumaCurveOps {
             })
     }
 
+    /// 明度曲线的运行时查表，供 GPU 后端镜像同一条链。
+    #[must_use]
+    pub const fn lut(&self) -> &CurveLut {
+        &self.lut
+    }
+
     /// 对线性 RGB 施加明度曲线：Y 编码 → 查表 → 解码 → 三通道各加同一亮度差。
     pub fn apply(&self, rgb: &mut [f32; 3]) {
         let linear_y = luma(rgb);
@@ -81,6 +87,19 @@ impl SplitOps {
             saturation: f32::from(split.saturation) / 100.0,
             lightness: f32::from(split.lightness) / 100.0,
         })
+    }
+
+    /// 运行时参数：中心、宽度、软度、色相偏移（度）、饱和度与明度（−1…1）。
+    #[must_use]
+    pub const fn params(&self) -> (f32, f32, f32, f32, f32, f32) {
+        (
+            self.center,
+            self.width,
+            self.softness,
+            self.hue_shift,
+            self.saturation,
+            self.lightness,
+        )
     }
 
     /// 该色相处的范围权重：内圈满效，软过渡区平滑衰减，圈外为零。
@@ -165,6 +184,16 @@ impl GradingOps {
         })
     }
 
+    /// 运行时参数：四区（总体、阴影、中间调、高光）的色相偏移与归一后的饱和度／明度，平衡与混合。
+    #[must_use]
+    pub fn params(&self) -> ([[f32; 3]; 4], f32, f32) {
+        let mut bands = [[0.0f32; 3]; 4];
+        for (slot, band) in bands.iter_mut().zip(self.bands.iter()) {
+            *slot = [band.hue_shift, band.saturation, band.lightness];
+        }
+        (bands, self.balance, self.mix)
+    }
+
     /// 输入亮度 `y` 处四区的权重：总体恒 1，暗／中／亮平滑交叠且和为 1。
     #[must_use]
     pub fn zone_weights(&self, y: f32) -> [f32; 4] {
@@ -233,6 +262,12 @@ impl MonoOps {
         Some(Self {
             weights: mono.weights.map(|w| f32::from(w) / 100.0),
         })
+    }
+
+    /// 八个色域的灰度权重（已除以 100），供 GPU 后端镜像同一条链。
+    #[must_use]
+    pub const fn weights(&self) -> [f32; 8] {
+        self.weights
     }
 
     /// 八色域权重按色相环插值，与 `mix` 的两相邻中心混合一致。

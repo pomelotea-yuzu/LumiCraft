@@ -1813,6 +1813,110 @@ impl PointwiseChain {
     }
 }
 
+/// 局部选区在颜色链上的几何：只含可按源坐标解析求值的线性与径向渐变。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ColorChainLocalShape {
+    /// 线性渐变：起点权重 0、终点权重 1。
+    Linear {
+        start_x: f32,
+        start_y: f32,
+        end_x: f32,
+        end_y: f32,
+    },
+    /// 径向渐变：轴对齐椭圆与羽化。
+    Radial {
+        center_x: f32,
+        center_y: f32,
+        radius_x: f32,
+        radius_y: f32,
+        feather: f32,
+    },
+}
+
+/// 一个局部选区的运行时参数（曝光、高光、阴影），按源坐标权重求值。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorChainLocal {
+    pub shape: ColorChainLocalShape,
+    pub ev: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+}
+
+/// 单段 3D LUT 的运行时数据（整图作用域；编码→三线性查表→解码→线性混合）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColorChainLut {
+    pub size: u32,
+    /// 规范立方表，`size^3 × 3` 个 f32（z、y、x 为轴，与 `LutCube::samples` 同序）。
+    pub samples: Vec<f32>,
+    /// 解释索引：0 sRGB 曲线、1 sRGB 线性、2 Display P3 曲线。
+    pub interpretation: u8,
+    pub strength_percent: u8,
+}
+
+/// 可完整映射到 GPU 颜色链的计划算子集合：基础光色 + 明度／RGB 曲线 + 混色 + 分色／分级／黑白
+/// + 线性／径向局部调整。
+///
+/// 参数与 CPU `SampleStage` 同源（同一份配方解释结果、同一顺序）；GPU 后端只按此顺序求值，
+/// 不重新解释快照。含邻域、修复、人像、形变、构图、LUT、创意效果、图层、HDR 等步骤时返回 `None`。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColorChain {
+    /// 普通图曝光线性增益 `2^EV`；RAW 为 `1.0`。
+    pub exposure_gain: f32,
+    pub white_balance: Option<[f32; 3]>,
+    pub light: Option<LightAdjustments>,
+    pub contrast: Option<ContrastAdjustment>,
+    pub vibrance: Option<VibranceAdjustment>,
+    pub saturation: Option<SaturationAdjustment>,
+    /// 明度曲线查表（`CURVE_TICKS + 1` 个 f32）。
+    pub luma_curve: Option<Vec<f32>>,
+    /// 四条 RGB 曲线查表：顺序 RGB、红、绿、蓝。
+    pub curves: [Option<Vec<f32>>; 4],
+    /// 八色域原始调整（`HueBand::ALL` 顺序）：`(hue_shift 度, saturation, lightness)` 原始整数。
+    pub mix: Option<[[f32; 3]; 8]>,
+    /// 分色：`(center, width, softness, hue_shift, saturation, lightness)`（后两项已归一）。
+    pub split: Option<[f32; 6]>,
+    /// 分级：四区（总体、阴影、中间调、高光）的 `(hue_shift, saturation, lightness)`（后两项已归一）、
+    /// 平衡与混合。
+    pub grading: Option<([[f32; 3]; 4], f32, f32)>,
+    /// 黑白：八个色域的灰度权重（已除以 100）。
+    pub mono: Option<[f32; 8]>,
+    /// 生效的局部选区（只含线性／径向；按稳定文档顺序）。
+    pub locals: Vec<ColorChainLocal>,
+    /// 邻域阶段（降噪/去雾/清晰度/纹理/锐化）；缺失或全中性为 `None`，执行顺序固定。
+    pub neighborhood: Option<crate::neighborhood::NeighborhoodOps>,
+    /// 单段 3D LUT（整图作用域）；缺失或零强度为 `None`。
+    pub local_lut: Option<ColorChainLut>,
+}
+
+impl ColorChain {
+    /// 是否不改变任何像素。
+    #[must_use]
+    #[allow(clippy::float_cmp, reason = "1.0 是曝光零增益哨兵值")]
+    pub fn is_identity(&self) -> bool {
+        self.exposure_gain == 1.0
+            && self.white_balance.is_none()
+            && self.light.is_none()
+            && self.contrast.is_none()
+            && self.vibrance.is_none()
+            && self.saturation.is_none()
+            && !self.has_extended_steps()
+    }
+
+    /// 是否含基础光色之外的步骤（曲线、混色、分色／分级／黑白、局部、邻域或 LUT）。
+    #[must_use]
+    pub fn has_extended_steps(&self) -> bool {
+        self.luma_curve.is_some()
+            || self.curves.iter().any(Option::is_some)
+            || self.mix.is_some()
+            || self.split.is_some()
+            || self.grading.is_some()
+            || self.mono.is_some()
+            || !self.locals.is_empty()
+            || self.neighborhood.is_some()
+            || self.local_lut.is_some()
+    }
+}
+
 /// 目标无关的成像配方（C30 D1）。
 ///
 /// 一次解释经核验的快照与绑定，得到不可变的有序带值步骤、源解释、语义版本、构图、

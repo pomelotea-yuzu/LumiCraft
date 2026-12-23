@@ -312,7 +312,8 @@ pub use photo_blur_ops::{
 };
 pub use pipeline::{Effect, Pipeline, RenderCtx};
 pub use plan::{
-    DevelopInputs, ExecutionStrategy, FootprintKind, ImageRecipe, ImageVersions, ImagingSnapshot,
+    ColorChain, ColorChainLocal, ColorChainLocalShape, ColorChainLut, DevelopInputs,
+    ExecutionStrategy, FootprintKind, ImageRecipe, ImageVersions, ImagingSnapshot,
     OP_CONTRACT_VERSION, PlanError, PlanStep, PointwiseChain, RenderPlan, RenderTarget,
     ResolveError, SourceIdentity, StepContract, TargetDescription, TargetError, digest,
     ordinary_white_balance_gains,

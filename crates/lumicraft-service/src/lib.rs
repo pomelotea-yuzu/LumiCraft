@@ -3535,6 +3535,109 @@ impl EditorService {
         }))
     }
 
+    /// V4-5.5/2.2：RAW 适窗候选在 GPU 上直接缩放显影到纹理并执行完整颜色链。
+    ///
+    /// 与 CPU 路径同一显影设置/尺度/方向；滤镜按内容身份跨帧复用。仅当源为 RAW、
+    /// 计划可由颜色链完整表达且缩放结果达到 GPU 最小像素门槛时启用。
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "尺度换算与 CIRAWFilter 对齐；有界尺寸结果必在 u32 范围"
+    )]
+    fn gpu_raw_fit_chain(
+        &self,
+        source: &SourceRef,
+        bytes: &VerifiedBytes,
+        plan: &lumicraft_core::RenderPlan,
+        chain: &lumicraft_core::ColorChain,
+    ) -> Result<Option<RenderedWork>, ServiceError> {
+        const GPU_MIN_PIXELS: u64 = 300_000;
+        const BASE_CACHE_MIN_PIXELS: u64 = 1_000_000;
+        let lumicraft_core::RenderTarget::Fit { width, height } = plan.target else {
+            return Ok(None);
+        };
+        if plan.has_generative() || source.source_kind() != lumicraft_core::SourceKind::Raw {
+            return Ok(None);
+        }
+        let pixels = u64::from(source.effective_size.0) * u64::from(source.effective_size.1);
+        if pixels < BASE_CACHE_MIN_PIXELS || width == 0 || height == 0 {
+            return Ok(None);
+        }
+        let scale = (f64::from(width) / f64::from(source.effective_size.0))
+            .min(f64::from(height) / f64::from(source.effective_size.1));
+        if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
+            return Ok(None);
+        }
+        let ev = plan.develop_inputs();
+        let settings = RawSettings {
+            exposure_ev: ev.exposure_ev,
+            temperature_offset: ev.temperature,
+            tint_offset: ev.tint,
+            develop: plan
+                .snapshot
+                .raw_develop
+                .as_ref()
+                .map(|seg| lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective())),
+        };
+        settings.validate()?;
+        if settings
+            .develop
+            .is_some_and(lumicraft_io::raw::RawDevelopSpec::needs_full_frame_postprocess)
+        {
+            return Ok(None);
+        }
+        let exif_orientation = match source.orientation {
+            OrientationState::Missing => None,
+            OrientationState::Declared(o) => Some(o.exif_value()),
+            OrientationState::Illegal(_) => return Ok(None),
+        };
+        let Some(uti) = source.container.ciraw_uti() else {
+            return Ok(None);
+        };
+        let sw = (f64::from(source.effective_size.0) * scale).ceil() as u32;
+        let sh = (f64::from(source.effective_size.1) * scale).ceil() as u32;
+        if u64::from(sw) * u64::from(sh) < GPU_MIN_PIXELS {
+            return Ok(None);
+        }
+        let needed = ResourceBudget::estimate_work_bytes(sw.max(1), sh.max(1))?;
+        let Ok(lease) = self.budget.try_acquire(BudgetKind::Work, needed) else {
+            return Ok(None);
+        };
+        let filter_key = format!("{}:{uti}", source.identity.as_hex());
+        let request = preview_metal::RawDevelopRequest {
+            settings,
+            scale: scale as f32,
+            region: None,
+            exif_orientation,
+        };
+        let Some(image) = self.preview_gpu.chain_on_raw(
+            &filter_key,
+            bytes.bytes(),
+            uti,
+            &request,
+            chain,
+            (0.0, 0.0),
+        ) else {
+            return Ok(None);
+        };
+        let actual = ResourceBudget::estimate_work_bytes(image.width(), image.height())?;
+        if actual > needed {
+            drop(lease);
+            let Ok(lease) = self.budget.try_acquire(BudgetKind::Work, actual) else {
+                return Ok(None);
+            };
+            return Ok(Some(RenderedWork {
+                image,
+                _lease: Some(lease),
+            }));
+        }
+        Ok(Some(RenderedWork {
+            image,
+            _lease: Some(lease),
+        }))
+    }
+
     /// V4-05/T3.4：全局曝光等活跃手势候选的适窗交互求值。
     ///
     /// 适用条件（全部满足才启用，否则返回 `None` 回退完整正式路径）：
@@ -3596,9 +3699,6 @@ impl EditorService {
                     | PlanStep::Monochrome
             )
         });
-        if !pointwise {
-            return Ok(None);
-        }
         let max_pixels = self.budget.config().max_pixels;
         let small_plan = lumicraft_core::RenderPlan::for_target(
             plan.recipe().clone(),
@@ -3606,8 +3706,25 @@ impl EditorService {
             lumicraft_core::RenderTarget::Full,
         )?;
         let gpu_chain = small_plan.pointwise_chain();
+        let color_chain = small_plan.color_chain();
+        if !pointwise && color_chain.is_none() {
+            return Ok(None);
+        }
+        // 基础链沿用既有适窗 GPU 逐像素后端；只有含曲线／混色／局部等扩展步骤（或基础链
+        // 无法表达）时才走新颜色链，避免 L0/L1 冷建第二套 RAW 滤镜。
+        let chain_gpu = color_chain
+            .as_ref()
+            .filter(|chain| chain.has_extended_steps() || gpu_chain.is_none());
         match source.source_kind() {
             lumicraft_core::SourceKind::Raw => {
+                if let Some(chain) = chain_gpu
+                    && let Some(fast) = self.gpu_raw_fit_chain(source, bytes, plan, chain)?
+                {
+                    return Ok(Some(fast));
+                }
+                if !pointwise {
+                    return Ok(None);
+                }
                 let Some(scaled) = self.raw_scaled_develop_work(source, bytes, plan)? else {
                     return Ok(None);
                 };
@@ -3707,6 +3824,21 @@ impl EditorService {
                 };
                 let (fw, fh) = (fit_base.image.width(), fit_base.image.height());
                 if u64::from(fw) * u64::from(fh) >= GPU_MIN_PIXELS
+                    && let Some(chain) = chain_gpu
+                    && let Ok(out_lease) = self.budget.try_acquire(
+                        BudgetKind::Work,
+                        ResourceBudget::estimate_work_bytes(fw.max(1), fh.max(1))?,
+                    )
+                    && let Some(image) =
+                        self.preview_gpu
+                            .chain_on_image(Some(&fit_key), &fit_base.image, chain)
+                {
+                    return Ok(Some(RenderedWork {
+                        image,
+                        _lease: Some(out_lease),
+                    }));
+                }
+                if u64::from(fw) * u64::from(fh) >= GPU_MIN_PIXELS
                     && let Some(chain) = gpu_chain
                     && let Ok(out_lease) = self.budget.try_acquire(
                         BudgetKind::Work,
@@ -3723,6 +3855,9 @@ impl EditorService {
                         image,
                         _lease: Some(out_lease),
                     }));
+                }
+                if !pointwise {
+                    return Ok(None);
                 }
                 let mut image = fit_base.image.clone();
                 let ev = plan.develop_inputs().exposure_ev;
@@ -3764,7 +3899,8 @@ impl EditorService {
     /// 只省掉视口以外的全尺寸工作图派生/显影与逐像素计算，不改任何像素值。
     #[allow(
         clippy::too_many_lines,
-        reason = "普通图与 RAW 两条区域求值分支共用同一白名单/区域校验/预算口径"
+        clippy::cast_precision_loss,
+        reason = "普通图与 RAW 两条区域求值分支共用同一白名单/区域校验/预算口径；源坐标远小于 2^24"
     )]
     fn try_interactive_region_candidate(
         &self,
@@ -3774,6 +3910,7 @@ impl EditorService {
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<Option<RenderedWork>, ServiceError> {
         use lumicraft_core::RenderTarget;
+        let direct_region = matches!(plan.target, RenderTarget::Region(_));
         let (region, output_target, out_w, out_h) = match plan.target {
             RenderTarget::Region(region) => {
                 (region, RenderTarget::Full, region.width, region.height)
@@ -3807,9 +3944,14 @@ impl EditorService {
         if region.width == 0 || region.height == 0 || source.is_hdr() {
             return Ok(None);
         }
-        if plan.pointwise_chain().is_none() {
+        let color_chain = plan.color_chain();
+        let pointwise_ok = plan.pointwise_chain().is_some();
+        if color_chain.is_none() && !pointwise_ok {
             return Ok(None);
         }
+        let chain_gpu = color_chain
+            .as_ref()
+            .filter(|chain| chain.has_extended_steps() || !pointwise_ok);
         let (rw, rh) = (region.width, region.height);
         let in_bounds = region
             .x
@@ -3822,6 +3964,18 @@ impl EditorService {
         if !in_bounds {
             return Ok(None);
         }
+        let nb_halo = chain_gpu
+            .and_then(|chain| chain.neighborhood)
+            .map_or(0, lumicraft_core::NeighborhoodOps::total_halo);
+        let expanded = if nb_halo > 0 {
+            let x0 = region.x.saturating_sub(nb_halo);
+            let y0 = region.y.saturating_sub(nb_halo);
+            let x1 = (region.x + rw + nb_halo).min(source.effective_size.0);
+            let y1 = (region.y + rh + nb_halo).min(source.effective_size.1);
+            (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+        } else {
+            (region.x, region.y, rw, rh)
+        };
         let small_plan = lumicraft_core::RenderPlan::for_target(
             plan.recipe().clone(),
             &plan.snapshot,
@@ -3841,6 +3995,52 @@ impl EditorService {
                 let Some(base) = self.ensure_ordinary_base(source, bytes, &base_key)? else {
                     return Ok(None);
                 };
+                if let Some(chain) = chain_gpu
+                    && let Ok(out_lease) = self.budget.try_acquire(BudgetKind::Work, out_needed)
+                {
+                    if direct_region {
+                        if let Some(image) = self.preview_gpu.chain_on_region(
+                            &base_key,
+                            &base.image,
+                            expanded,
+                            chain,
+                        ) {
+                            let image = if nb_halo > 0 {
+                                crop_working(
+                                    &image,
+                                    region.x - expanded.0,
+                                    region.y - expanded.1,
+                                    rw,
+                                    rh,
+                                )
+                            } else {
+                                Some(image)
+                            };
+                            if let Some(image) = image {
+                                return Ok(Some(RenderedWork {
+                                    image,
+                                    _lease: Some(out_lease),
+                                }));
+                            }
+                        }
+                    } else if let Some(image) = self.preview_gpu.chain_on_region_scaled(
+                        &base_key,
+                        &base.image,
+                        expanded,
+                        (region.x - expanded.0, region.y - expanded.1, rw, rh),
+                        out_w,
+                        out_h,
+                        chain,
+                    ) {
+                        return Ok(Some(RenderedWork {
+                            image,
+                            _lease: Some(out_lease),
+                        }));
+                    }
+                }
+                if !pointwise_ok {
+                    return Ok(None);
+                }
                 let Ok(roi_lease) = self.budget.try_acquire(BudgetKind::Work, needed) else {
                     return Ok(None);
                 };
@@ -3898,6 +4098,70 @@ impl EditorService {
                     OrientationState::Declared(o) => Some(o.exif_value()),
                     OrientationState::Illegal(_) => return Ok(None),
                 };
+                if let Some(chain) = chain_gpu
+                    && !settings.develop.is_some_and(
+                        lumicraft_io::raw::RawDevelopSpec::needs_full_frame_postprocess,
+                    )
+                    && let Some(uti) = source.container.ciraw_uti()
+                {
+                    let filter_key = format!("{}:{uti}", source.identity.as_hex());
+                    let request = preview_metal::RawDevelopRequest {
+                        settings,
+                        scale: 1.0,
+                        region: Some(expanded),
+                        exif_orientation,
+                    };
+                    let Ok(out_lease) = self.budget.try_acquire(BudgetKind::Work, out_needed)
+                    else {
+                        return Ok(None);
+                    };
+                    if direct_region {
+                        if let Some(image) = self.preview_gpu.chain_on_raw(
+                            &filter_key,
+                            bytes.bytes(),
+                            uti,
+                            &request,
+                            chain,
+                            (expanded.0 as f32, expanded.1 as f32),
+                        ) {
+                            let image = if nb_halo > 0 {
+                                crop_working(
+                                    &image,
+                                    region.x - expanded.0,
+                                    region.y - expanded.1,
+                                    rw,
+                                    rh,
+                                )
+                            } else {
+                                Some(image)
+                            };
+                            if let Some(image) = image {
+                                return Ok(Some(RenderedWork {
+                                    image,
+                                    _lease: Some(out_lease),
+                                }));
+                            }
+                        }
+                    } else if let Some(image) = self.preview_gpu.chain_on_raw_scaled(
+                        &filter_key,
+                        bytes.bytes(),
+                        uti,
+                        &request,
+                        chain,
+                        (expanded.0 as f32, expanded.1 as f32),
+                        (region.x - expanded.0, region.y - expanded.1, rw, rh),
+                        out_w,
+                        out_h,
+                    ) {
+                        return Ok(Some(RenderedWork {
+                            image,
+                            _lease: Some(out_lease),
+                        }));
+                    }
+                }
+                if !pointwise_ok {
+                    return Ok(None);
+                }
                 let limits = limits_from(self.budget.config());
                 let req = RawRequest {
                     bytes,
@@ -6688,6 +6952,29 @@ fn same_inode(a: &Path, b: &Path) -> bool {
 #[cfg(not(unix))]
 fn same_inode(_a: &Path, _b: &Path) -> bool {
     false
+}
+
+/// 从工作图裁出源坐标子区域（行跨距尾部填充不复制）。
+fn crop_working(
+    image: &lumicraft_core::WorkingImage,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) -> Option<lumicraft_core::WorkingImage> {
+    let stride = usize::try_from(u64::from(w) * 4).ok()?;
+    let mut data = vec![0f32; stride.checked_mul(usize::try_from(h).ok()?)?];
+    let src_stride = image.stride();
+    let slice = image.as_slice();
+    for row in 0..usize::try_from(h).ok()? {
+        let start = (usize::try_from(y).ok()? + row) * src_stride + usize::try_from(x).ok()? * 4;
+        let end = start.checked_add(stride)?;
+        if end > slice.len() {
+            return None;
+        }
+        data[row * stride..(row + 1) * stride].copy_from_slice(&slice[start..end]);
+    }
+    lumicraft_core::WorkingImage::from_samples(w, h, stride, data).ok()
 }
 
 fn limits_from(config: &BudgetConfig) -> Limits {

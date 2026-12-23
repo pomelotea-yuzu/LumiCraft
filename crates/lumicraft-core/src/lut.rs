@@ -388,6 +388,12 @@ impl LocalLutBinding {
         self.strength_percent
     }
 
+    /// 是否整图作用域（未绑定手动蒙版）；绑定蒙版时需要逐像素掩码，GPU 后端暂不接。
+    #[must_use]
+    pub const fn is_full_scope(&self) -> bool {
+        self.scope.is_none()
+    }
+
     /// 进入成像／计划身份的规范文本：算子版本、解释、规范内容与强度。
     #[must_use]
     pub fn canonical(&self) -> Vec<String> {

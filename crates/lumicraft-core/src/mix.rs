@@ -46,6 +46,12 @@ impl ColorMixOps {
         Some(Self { bands })
     }
 
+    /// 八个色域的原始调整（按 `HueBand::ALL` 顺序），供 GPU 后端镜像同一条链。
+    #[must_use]
+    pub const fn bands(&self) -> [BandAdjust; 8] {
+        self.bands
+    }
+
     /// 施加到线性 RGB。
     pub fn apply(&self, rgb: &mut [f32; 3]) {
         // sRGB 代理：编码后钳到 0…1。HSL 只在正常码值范围里有定义。

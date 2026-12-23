@@ -553,6 +553,193 @@ impl RenderPlan {
         })
     }
 
+    /// GPU 颜色链的完整表示；仅当计划的所有生效步骤都属于基础光色、曲线、混色、分色／分级／黑白
+    /// 与线性／径向局部调整时返回 `Some`。任何邻域、修复、人像、形变、构图、LUT、创意效果、
+    /// 图层、HDR 等步骤或绑定返回 `None`，由调用方回退 CPU 执行。
+    ///
+    /// 与 [`Self::pointwise_chain`] 一样按同一份配方解释结果取值，不重读快照；运算顺序与
+    /// CPU `SampleStage::apply_color`（明度曲线 → RGB 曲线 → 混色 → 分色 → 分级 → 黑白）
+    /// 及随后按源坐标的局部增益保持一致。
+    #[must_use]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "逐项核对配方里的非颜色链算子与绑定，集中在一处避免漏判"
+    )]
+    pub fn color_chain(&self) -> Option<super::ColorChain> {
+        let supported_steps = self.steps.iter().all(|step| {
+            matches!(
+                step,
+                PlanStep::NormalizeInput
+                    | PlanStep::DevelopRaw { .. }
+                    | PlanStep::WorkingLinearGain { .. }
+                    | PlanStep::OrdinaryWhiteBalance { .. }
+                    | PlanStep::LightAdjustments(_)
+                    | PlanStep::ContrastAdjustment(_)
+                    | PlanStep::VibranceAdjustment(_)
+                    | PlanStep::SaturationAdjustment(_)
+                    | PlanStep::Denoise { .. }
+                    | PlanStep::Dehaze { .. }
+                    | PlanStep::Clarity { .. }
+                    | PlanStep::Texture { .. }
+                    | PlanStep::Sharpen { .. }
+                    | PlanStep::LumaCurve
+                    | PlanStep::Curves
+                    | PlanStep::LocalLut
+                    | PlanStep::ColorMix
+                    | PlanStep::Split
+                    | PlanStep::Grading
+                    | PlanStep::Monochrome
+                    | PlanStep::LocalAdjustments
+            )
+        });
+        if !supported_steps {
+            return None;
+        }
+        let recipe = &self.recipe;
+        let has_extra = recipe.hdr_highlight.is_some()
+            || recipe.manual_masks.is_some()
+            || !recipe.external.is_empty()
+            || !recipe.framing.is_neutral()
+            || recipe.crop.is_some()
+            || recipe.frame_extras.is_some()
+            || !recipe.repair_spots.is_empty()
+            || recipe.sampled_repairs.is_some()
+            || recipe.analysis.is_some()
+            || recipe.person.is_some()
+            || recipe.composite.is_some()
+            || recipe.skin.is_some()
+            || recipe.warp.is_some()
+            || recipe.makeup.is_some()
+            || recipe.portrait.is_some()
+            || recipe.features.is_some()
+            || recipe.refine.is_some()
+            || !recipe.auto_masks.is_empty()
+            || !recipe.range_bindings.is_empty()
+            || recipe.skin_protection.is_some()
+            || recipe.composition.is_some()
+            || recipe.layer_tree.is_some()
+            || recipe.generative.is_some()
+            || recipe.film.is_some()
+            || recipe.color_ops.is_some()
+            || recipe.effect_ops.is_some()
+            || recipe.lens.is_some()
+            || recipe.photo_blur.is_some()
+            || recipe.photo_blur_depth.is_some();
+        if has_extra {
+            return None;
+        }
+        let local_lut = match recipe.local_lut.as_ref() {
+            None => None,
+            Some(binding) => {
+                if !binding.is_full_scope() {
+                    return None;
+                }
+                let lut = binding.lut();
+                let cube = lut.cube();
+                let interpretation = match lut.interpretation() {
+                    crate::lut::LUT_INTERPRETATION_SRGB_LINEAR => 1,
+                    crate::lut::LUT_INTERPRETATION_P3_SRGB => 2,
+                    _ => 0,
+                };
+                Some(super::ColorChainLut {
+                    size: cube.size,
+                    samples: cube.samples.to_vec(),
+                    interpretation,
+                    strength_percent: binding.strength_percent(),
+                })
+            }
+        };
+        let mut locals = Vec::new();
+        for region in &recipe.local_regions {
+            if !region.is_effective() {
+                continue;
+            }
+            let shape = match &region.geometry {
+                crate::local::RegionGeometry::Linear { start, end } => {
+                    super::ColorChainLocalShape::Linear {
+                        start_x: start.x,
+                        start_y: start.y,
+                        end_x: end.x,
+                        end_y: end.y,
+                    }
+                }
+                crate::local::RegionGeometry::Radial {
+                    center,
+                    radius_x,
+                    radius_y,
+                    feather,
+                } => super::ColorChainLocalShape::Radial {
+                    center_x: center.x,
+                    center_y: center.y,
+                    radius_x: *radius_x,
+                    radius_y: *radius_y,
+                    feather: *feather,
+                },
+                _ => return None,
+            };
+            locals.push(super::ColorChainLocal {
+                shape,
+                ev: region.param("exposure.ev"),
+                highlights: region.param("tone.highlights"),
+                shadows: region.param("tone.shadows"),
+            });
+        }
+        let mut curves: [Option<Vec<f32>>; 4] = [None, None, None, None];
+        if let Some(ops) = recipe.curves.as_ref() {
+            let [rgb, red, green, blue] = ops.luts();
+            curves = [
+                rgb.map(|lut| lut.values().to_vec()),
+                red.map(|lut| lut.values().to_vec()),
+                green.map(|lut| lut.values().to_vec()),
+                blue.map(|lut| lut.values().to_vec()),
+            ];
+        }
+        let mix = recipe.mix.as_ref().map(|ops| {
+            let mut bands = [[0.0f32; 3]; 8];
+            for (slot, band) in bands.iter_mut().zip(ops.bands().iter()) {
+                *slot = [
+                    f32::from(band.hue_shift),
+                    f32::from(band.saturation),
+                    f32::from(band.lightness),
+                ];
+            }
+            bands
+        });
+        let split = recipe.split.as_ref().map(|ops| {
+            let (center, width, softness, hue_shift, saturation, lightness) = ops.params();
+            [center, width, softness, hue_shift, saturation, lightness]
+        });
+        let grading = recipe.grading.as_ref().map(crate::GradingOps::params);
+        let mono = recipe.mono.as_ref().map(crate::MonoOps::weights);
+        let luma_curve = recipe
+            .luma_curve
+            .as_ref()
+            .map(|ops| ops.lut().values().to_vec());
+        let exposure_gain = match self.snapshot.source_kind {
+            crate::SourceKind::Ordinary => {
+                crate::exposure::gain_for(self.develop_inputs().exposure_ev)
+            }
+            crate::SourceKind::Raw => 1.0,
+        };
+        Some(super::ColorChain {
+            exposure_gain,
+            white_balance: recipe.white_balance,
+            light: recipe.light,
+            contrast: recipe.contrast,
+            vibrance: recipe.vibrance,
+            saturation: recipe.saturation,
+            luma_curve,
+            curves,
+            mix,
+            split,
+            grading,
+            mono,
+            locals,
+            neighborhood: recipe.neighborhood,
+            local_lut,
+        })
+    }
+
     /// 仅测试：经正常编译入口注入合成色彩步骤，验证扩展接缝。
     #[cfg(test)]
     pub(crate) fn compile_with_probe(
