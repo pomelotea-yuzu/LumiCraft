@@ -25,6 +25,17 @@ use crate::error::ServiceError;
 
 use crate::EditorService;
 
+/// V4-03：排版写入把真实修订冲突与存档 I/O 失败分开，后者保留原始存档错误以便重试。
+fn layout_archive_error(error: crate::archive::ArchiveError) -> ServiceError {
+    match error {
+        crate::archive::ArchiveError::Rejected
+        | crate::archive::ArchiveError::Write("layout_commit_stale" | "layout_nav_stale") => {
+            ServiceError::Stale("layout.stale_revision")
+        }
+        other => ServiceError::Archive(other),
+    }
+}
+
 /// 稳定作品 ID：时间纳秒 + 单调序列，只增不复用。
 pub fn new_layout_asset_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -193,7 +204,7 @@ impl EditorService {
                 document,
                 view_state,
             )
-            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+            .map_err(layout_archive_error)
     }
 
     /// 首建网格：按行列/边距/间距把待放栏分格，未核验项留空框。
@@ -229,7 +240,7 @@ impl EditorService {
                 &document,
                 &record.view_state,
             )
-            .map_err(|_| ServiceError::Stale("layout.stale_revision"))?;
+            .map_err(layout_archive_error)?;
         Ok(report)
     }
 
@@ -379,7 +390,7 @@ impl EditorService {
                 &document,
                 &record.view_state,
             )
-            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+            .map_err(layout_archive_error)
     }
 
     /// 从空框恢复原绑定：按待放项稳定身份匹配，填回并消费待放项。
@@ -411,7 +422,7 @@ impl EditorService {
                 &document,
                 &record.view_state,
             )
-            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+            .map_err(layout_archive_error)
     }
 
     /// 列出来源框可用的覆盖对象候选（只读，不写盘）。
@@ -512,7 +523,7 @@ impl EditorService {
                 &document,
                 &record.view_state,
             )
-            .map_err(|_| ServiceError::Stale("layout.stale_revision"))?;
+            .map_err(layout_archive_error)?;
         Ok((revision, node_id))
     }
 
@@ -544,7 +555,7 @@ impl EditorService {
                 &document,
                 &record.view_state,
             )
-            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+            .map_err(layout_archive_error)
     }
 
     /// 写入切片设置（一步确认）：行列、等分切线与留隙，默认行优先顺序。
@@ -581,7 +592,7 @@ impl EditorService {
                 &document,
                 &record.view_state,
             )
-            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+            .map_err(layout_archive_error)
     }
 
     /// 调整切片出片顺序（一步确认）：`order` 必须是位置索引的一个排列。
@@ -619,7 +630,7 @@ impl EditorService {
                 &document,
                 &record.view_state,
             )
-            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+            .map_err(layout_archive_error)
     }
 
     /// 生成作品的切片出片计划（只读预检，不写盘）。
@@ -723,7 +734,7 @@ impl EditorService {
             .ok_or(ServiceError::Fault("layout.missing"))?;
         let step = archive
             .navigate_layout_history(asset_id, expected_revision, direction)
-            .map_err(|_| ServiceError::Stale("layout.stale_revision"))?;
+            .map_err(layout_archive_error)?;
         let Some(step) = step else {
             return Ok(None);
         };
@@ -948,7 +959,7 @@ impl EditorService {
                 &document,
                 &record.view_state,
             )
-            .map_err(|_| ServiceError::Stale("layout.stale_revision"))?;
+            .map_err(layout_archive_error)?;
         Ok((revision, node_id))
     }
 
@@ -996,7 +1007,7 @@ impl EditorService {
                 &document,
                 &record.view_state,
             )
-            .map_err(|_| ServiceError::Stale("layout.stale_revision"))?;
+            .map_err(layout_archive_error)?;
         Ok((revision, node_id))
     }
 
@@ -1029,7 +1040,7 @@ impl EditorService {
                 &document,
                 &record.view_state,
             )
-            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+            .map_err(layout_archive_error)
     }
 
     /// 按内容身份从工作区解析一条待放照片的确切绑定，放入画框（一步确认）。
@@ -1136,7 +1147,7 @@ impl EditorService {
                 &doc,
                 &record.view_state,
             )
-            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+            .map_err(layout_archive_error)
     }
 
     /// 读工作区一张照片的文件头，按题签字段类别生成核验回执。
@@ -1310,7 +1321,7 @@ impl EditorService {
                 &document,
                 &record.view_state,
             )
-            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+            .map_err(layout_archive_error)
     }
 
     /// 一步编辑画框：框内取景与框外变换分开部分更新，随后整文档校验并提交。
@@ -1341,7 +1352,7 @@ impl EditorService {
                 &document,
                 &record.view_state,
             )
-            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+            .map_err(layout_archive_error)
     }
 
     /// 换片：把指定画框绑定整体替换（`None` 清空成占位），一步确认。
@@ -1372,7 +1383,7 @@ impl EditorService {
                 &document,
                 &record.view_state,
             )
-            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+            .map_err(layout_archive_error)
     }
 
     /// 组图套版：把待放栏第 `pending_index` 条放入空框并从待放栏移除，一步确认。
@@ -1404,7 +1415,7 @@ impl EditorService {
                 &document,
                 &record.view_state,
             )
-            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+            .map_err(layout_archive_error)
     }
 }
 

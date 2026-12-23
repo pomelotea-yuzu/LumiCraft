@@ -560,7 +560,7 @@ impl EditorService {
         let admission = self.backup_gate.admit().ok_or(ServiceError::Backup(
             crate::backup::BackupError::Unsettled("maintenance"),
         ))?;
-        let result = self.relink_intent_admitted(
+        let (result, reached_write) = self.relink_intent_admitted(
             layer_id,
             locator,
             activation,
@@ -568,7 +568,13 @@ impl EditorService {
             expected_revision,
             revision_token,
         );
-        self.backup_gate.settle(admission, result.is_ok());
+        // V4-03：过期激活或验素材拒绝没有推进确认头，直接释放许可；
+        // 进入条件写之后才按真实写入结果结算失败位。
+        if reached_write {
+            self.backup_gate.settle(admission, result.is_ok());
+        } else {
+            self.backup_gate.release(admission);
+        }
         result
     }
 
@@ -584,139 +590,144 @@ impl EditorService {
         variant_id: &str,
         expected_revision: u64,
         revision_token: &str,
-    ) -> Result<(), ServiceError> {
-        // 第一段：在锁内一次性捕获受检对象（绑定／确切方案文档／版本／目标层引用／
-        // provider），核对捕获身份；锁外验素材用同一份受检引用，不读实时状态。
-        let (binding, document, target_ref, provider) = {
-            let state = lock(&self.state)?;
-            if state.activation_id != activation {
-                return Err(ServiceError::Stale("activation"));
-            }
-            let variant = state
-                .variant
-                .as_ref()
-                .ok_or(ServiceError::Fault("archive.detached"))?;
-            if variant.variant_id != variant_id || variant.revision_token != revision_token {
-                return Err(ServiceError::Stale("revision_token"));
-            }
-            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
-            if ledger.revision() != expected_revision || ledger.is_frozen() {
-                return Err(ServiceError::Stale("revision"));
-            }
-            let binding = state
-                .binding
-                .clone()
-                .ok_or(ServiceError::Fault("composition.no_binding"))?;
-            if state.committed.is_none() {
-                return Err(ServiceError::NotCommitted);
-            }
-            let document = ledger.confirmed().clone();
-            let stack = document
-                .composition
-                .as_ref()
-                .filter(|stack| !stack.is_empty())
-                .ok_or(ServiceError::Fault("composition.no_stack"))?;
-            let target_ref = stack
-                .layers
-                .iter()
-                .find(|layer| layer.id == layer_id)
-                .and_then(|layer| match &layer.content {
-                    LayerContent::Image { asset } => Some(asset.clone()),
-                    _ => None,
-                })
-                .ok_or(ServiceError::Fault("composition.layer_not_found"))?;
-            let provider = self
-                .composition_provider
-                .lock()
-                .ok()
-                .and_then(|guard| guard.clone());
-            (binding, document, target_ref, provider)
-        };
-
-        // 锁外验候选：按捕获的目标引用逐项核同（摘要、宽高、解释、算子、来源），
-        // 同摘要异形状也拒；内建角标不接受外部重绑。验过的同一份字节摘要随定位落库。
-        let verified_sha256 = if target_ref.builtin == lumicraft_core::BUILTIN_BADGE_ID {
-            None
-        } else {
-            let provider =
-                provider.ok_or(ServiceError::Fault("composition.provider_unavailable"))?;
-            let raw = provider.load(
-                layer_id,
-                &target_ref.content_id,
-                &target_ref.builtin,
-                locator,
-            )?;
-            if !raw.matches_ref(&target_ref) {
-                return Err(ServiceError::External(
-                    ExternalError::ContentMismatch.to_string(),
-                ));
-            }
-            Some(raw.byte_sha256)
-        };
-
-        // 只在目标层换定位与已验字节追溯；成像身份与其他层不动。
-        let mut next = document.composition.clone().unwrap_or_default();
-        let mut found = false;
-        for layer in &mut next.layers {
-            if layer.id == layer_id {
-                if let LayerContent::Image { asset } = &mut layer.content {
-                    asset.locator = locator.to_string();
-                    if let Some(sha) = &verified_sha256 {
-                        asset.byte_sha256.clone_from(sha);
-                    }
-                    found = true;
+    ) -> (Result<(), ServiceError>, bool) {
+        let mut reached_write = false;
+        let result = (|| -> Result<(), ServiceError> {
+            // 第一段：在锁内一次性捕获受检对象（绑定／确切方案文档／版本／目标层引用／
+            // provider），核对捕获身份；锁外验素材用同一份受检引用，不读实时状态。
+            let (binding, document, target_ref, provider) = {
+                let state = lock(&self.state)?;
+                if state.activation_id != activation {
+                    return Err(ServiceError::Stale("activation"));
                 }
-                break;
-            }
-        }
-        if !found {
-            return Err(ServiceError::Fault("composition.layer_not_found"));
-        }
-        next.validate()
-            .map_err(|_| ServiceError::Fault("composition.stack_invalid"))?;
-        let mut next_document = document;
-        next_document.composition = Some(next);
-        let new_revision = expected_revision.saturating_add(1);
+                let variant = state
+                    .variant
+                    .as_ref()
+                    .ok_or(ServiceError::Fault("archive.detached"))?;
+                if variant.variant_id != variant_id || variant.revision_token != revision_token {
+                    return Err(ServiceError::Stale("revision_token"));
+                }
+                let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+                if ledger.revision() != expected_revision || ledger.is_frozen() {
+                    return Err(ServiceError::Stale("revision"));
+                }
+                let binding = state
+                    .binding
+                    .clone()
+                    .ok_or(ServiceError::Fault("composition.no_binding"))?;
+                if state.committed.is_none() {
+                    return Err(ServiceError::NotCommitted);
+                }
+                let document = ledger.confirmed().clone();
+                let stack = document
+                    .composition
+                    .as_ref()
+                    .filter(|stack| !stack.is_empty())
+                    .ok_or(ServiceError::Fault("composition.no_stack"))?;
+                let target_ref = stack
+                    .layers
+                    .iter()
+                    .find(|layer| layer.id == layer_id)
+                    .and_then(|layer| match &layer.content {
+                        LayerContent::Image { asset } => Some(asset.clone()),
+                        _ => None,
+                    })
+                    .ok_or(ServiceError::Fault("composition.layer_not_found"))?;
+                let provider = self
+                    .composition_provider
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone());
+                (binding, document, target_ref, provider)
+            };
 
-        // 第二段：同一锁内按确切方案头条件写档库，成功后一起推进账本／镜像／凭据。
-        // 档库同步落库（不进普通保存队列），避免"先报成功再异步失败"与镜像-头不一致。
-        let mut state = lock(&self.state)?;
-        let archive = self
-            .archive_handle()
-            .ok_or(ServiceError::Fault("archive.detached"))?;
-        let snapshot = lumicraft_io::snapshot_with_document(
-            &state
-                .session
-                .as_ref()
-                .ok_or(ServiceError::NoSession)?
-                .source,
-            &next_document,
-            new_revision,
-        );
-        let saved = archive.save_exact_variant_checked(
-            &binding,
-            variant_id,
-            expected_revision,
-            revision_token,
-            new_revision,
-            &next_document,
-            &snapshot.versions,
-        )?;
-        // 条件写成功后的推进不可失败地整体完成；账本 publish_relocation 保留 content_key、
-        // 不推进渲染代次（locator 不进成像身份），但持久化新文档并写历史。
-        let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
-        let published = ledger
-            .publish_relocation(next_document.clone(), expected_revision)
-            .map_err(|_| ServiceError::Fault("composition.relink_frozen"))?;
-        if published != new_revision {
-            return Err(ServiceError::Fault("composition.relink_revision"));
-        }
-        state.revision = published;
-        if let Some(variant) = state.variant.as_mut() {
-            variant.revision_token = saved.revision_token;
-        }
-        state.committed = Some(snapshot);
-        Ok(())
+            // 锁外验候选：按捕获的目标引用逐项核同（摘要、宽高、解释、算子、来源），
+            // 同摘要异形状也拒；内建角标不接受外部重绑。验过的同一份字节摘要随定位落库。
+            let verified_sha256 = if target_ref.builtin == lumicraft_core::BUILTIN_BADGE_ID {
+                None
+            } else {
+                let provider =
+                    provider.ok_or(ServiceError::Fault("composition.provider_unavailable"))?;
+                let raw = provider.load(
+                    layer_id,
+                    &target_ref.content_id,
+                    &target_ref.builtin,
+                    locator,
+                )?;
+                if !raw.matches_ref(&target_ref) {
+                    return Err(ServiceError::External(
+                        ExternalError::ContentMismatch.to_string(),
+                    ));
+                }
+                Some(raw.byte_sha256)
+            };
+
+            // 只在目标层换定位与已验字节追溯；成像身份与其他层不动。
+            let mut next = document.composition.clone().unwrap_or_default();
+            let mut found = false;
+            for layer in &mut next.layers {
+                if layer.id == layer_id {
+                    if let LayerContent::Image { asset } = &mut layer.content {
+                        asset.locator = locator.to_string();
+                        if let Some(sha) = &verified_sha256 {
+                            asset.byte_sha256.clone_from(sha);
+                        }
+                        found = true;
+                    }
+                    break;
+                }
+            }
+            if !found {
+                return Err(ServiceError::Fault("composition.layer_not_found"));
+            }
+            next.validate()
+                .map_err(|_| ServiceError::Fault("composition.stack_invalid"))?;
+            let mut next_document = document;
+            next_document.composition = Some(next);
+            let new_revision = expected_revision.saturating_add(1);
+
+            // 第二段：同一锁内按确切方案头条件写档库，成功后一起推进账本／镜像／凭据。
+            // 档库同步落库（不进普通保存队列），避免"先报成功再异步失败"与镜像-头不一致。
+            let mut state = lock(&self.state)?;
+            let archive = self
+                .archive_handle()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            let snapshot = lumicraft_io::snapshot_with_document(
+                &state
+                    .session
+                    .as_ref()
+                    .ok_or(ServiceError::NoSession)?
+                    .source,
+                &next_document,
+                new_revision,
+            );
+            reached_write = true;
+            let saved = archive.save_exact_variant_checked(
+                &binding,
+                variant_id,
+                expected_revision,
+                revision_token,
+                new_revision,
+                &next_document,
+                &snapshot.versions,
+            )?;
+            // 条件写成功后的推进不可失败地整体完成；账本 publish_relocation 保留 content_key、
+            // 不推进渲染代次（locator 不进成像身份），但持久化新文档并写历史。
+            let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+            let published = ledger
+                .publish_relocation(next_document.clone(), expected_revision)
+                .map_err(|_| ServiceError::Fault("composition.relink_frozen"))?;
+            if published != new_revision {
+                return Err(ServiceError::Fault("composition.relink_revision"));
+            }
+            state.revision = published;
+            if let Some(variant) = state.variant.as_mut() {
+                variant.revision_token = saved.revision_token;
+            }
+            state.committed = Some(snapshot);
+            Ok(())
+        })();
+        (result, reached_write)
     }
 
     /// 模板试用预览：返回展开后的栈（独立层），试用本身不写档。

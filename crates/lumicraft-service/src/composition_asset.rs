@@ -282,6 +282,31 @@ impl CompositionAssetProvider for LocalFileCompositionProvider {
 }
 
 /// 标准 sRGB 8-bit → 线性（IEC 61966-2-1 EOTF），与 C19 规范线性 RGBA 同口径。
+/// V4-03：按受管合成素材相同的解码样点口径重算 `content_id`，
+/// 供备份归集核对逻辑身份；与文件字节摘要分开记录。
+#[must_use]
+pub fn decode_content_id(bytes: &[u8]) -> Option<String> {
+    if bytes.len() as u64 > MAX_ASSET_BYTES {
+        return None;
+    }
+    let image = image::load_from_memory(bytes).ok()?;
+    let (w, h) = (image.width(), image.height());
+    if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| n > MAX_ASSET_PIXELS) {
+        return None;
+    }
+    let rgba8 = image.to_rgba8().into_raw();
+    let mut samples = Vec::with_capacity(rgba8.len());
+    for px in rgba8.as_chunks::<4>().0 {
+        samples.push(srgb_to_linear(px[0]));
+        samples.push(srgb_to_linear(px[1]));
+        samples.push(srgb_to_linear(px[2]));
+        samples.push(f32::from(px[3]) / 255.0);
+    }
+    Some(digest_bytes(&crate::compositing::canonical_rgba_bytes(
+        &samples,
+    )))
+}
+
 fn srgb_to_linear(code: u8) -> f32 {
     let c = f32::from(code) / 255.0;
     if c <= 0.04045 {

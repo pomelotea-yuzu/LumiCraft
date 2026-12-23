@@ -274,6 +274,124 @@ fn default_variant_alias_is_established_only_after_a_committed_default_save() {
 }
 
 #[test]
+fn save_view_keeps_last_success_time_and_archive_path_when_a_later_save_fails() {
+    let dir = workdir("save-view");
+    let (service, token, activation) = failed_session(&dir, "a.png");
+    let view = service.save_view();
+    assert_eq!(
+        view.state,
+        SaveState::Failed {
+            revision: 2,
+            code: "service.archive.write_failed"
+        }
+    );
+    assert_eq!(view.archive_path.as_deref(), data(&dir).to_str());
+    assert!(
+        view.last_saved_at.is_some(),
+        "编辑保存失败时仍可查到最后成功时间"
+    );
+    assert!(
+        view.failure_reason
+            .as_deref()
+            .is_some_and(|m| m.contains("重试"))
+    );
+    assert!(
+        view.retry
+            .as_ref()
+            .is_some_and(|r| r.token == token && r.activation_id == activation)
+    );
+    service
+        .archive()
+        .unwrap()
+        .inject_write_failure(false)
+        .unwrap();
+    assert_eq!(service.retry_save_exact(token, activation), Ok(2));
+    assert_eq!(
+        service.flush_saves(Duration::from_secs(5)),
+        SaveState::Saved { revision: 2 }
+    );
+    let after = service.save_view();
+    assert!(
+        after
+            .last_saved_at
+            .is_some_and(|t| t >= view.last_saved_at.unwrap())
+    );
+    assert!(after.failure_reason.is_none());
+    drop(service);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn save_view_reports_last_saved_time_after_reopen() {
+    let dir = workdir("save-view-reopen");
+    let shot = source(&dir, "a.png", [71, 82, 93, 255]);
+    {
+        let service = service_with(&dir);
+        service.open(&shot).unwrap();
+        set_ev(&service, 1.0);
+        assert_eq!(
+            service.flush_saves(Duration::from_secs(5)),
+            SaveState::Saved { revision: 1 }
+        );
+        service.close_archive().unwrap();
+    }
+    let reopened = service_with(&dir);
+    reopened.open(&shot).unwrap();
+    let view = reopened.save_view();
+    assert_eq!(view.state, SaveState::Saved { revision: 1 });
+    assert!(
+        view.last_saved_at.is_some(),
+        "重开后最后成功时间来自已提交版本头"
+    );
+    assert_eq!(view.archive_path.as_deref(), data(&dir).to_str());
+    drop(reopened);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn maintenance_gate_waits_for_failed_revision_to_be_retried() {
+    let dir = workdir("gate-retry");
+    let (service, token, activation) = failed_session(&dir, "a.png");
+    assert!(
+        matches!(service.bundle_inventory(), Err(ServiceError::Backup(_))),
+        "真实保存失败未解决前，维护清单必须退回"
+    );
+    service
+        .archive()
+        .unwrap()
+        .inject_write_failure(false)
+        .unwrap();
+    assert_eq!(service.retry_save_exact(token, activation), Ok(2));
+    assert_eq!(
+        service.flush_saves(Duration::from_secs(5)),
+        SaveState::Saved { revision: 2 }
+    );
+    assert!(
+        service.bundle_inventory().is_ok(),
+        "按原修订重试成功后才解除维护阻塞"
+    );
+    service.close_archive().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn maintenance_gate_unblocks_after_explicit_abandon() {
+    let dir = workdir("gate-abandon");
+    let (service, _token, _activation) = failed_session(&dir, "a.png");
+    assert!(matches!(
+        service.bundle_inventory(),
+        Err(ServiceError::Backup(_))
+    ));
+    service.abandon_saves();
+    assert!(
+        service.bundle_inventory().is_ok(),
+        "明确放弃未落盘编辑后解除对应阻塞"
+    );
+    service.close_archive().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn old_leave_retry_does_not_duplicate_a_local_dispatch() {
     let dir = workdir("dedupe");
     let (service, token, activation) = failed_session(&dir, "a.png");

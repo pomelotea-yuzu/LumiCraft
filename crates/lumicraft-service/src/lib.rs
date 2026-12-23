@@ -141,6 +141,7 @@ mod preset_flow;
 pub mod preview;
 mod preview_flow;
 mod project_flow;
+pub mod publish_flow;
 pub mod refine;
 pub mod refine_candidates;
 pub mod save;
@@ -364,6 +365,10 @@ pub struct PublishView {
     /// `settling` / `published` / `needs_review`。
     pub status: &'static str,
     pub in_flight: bool,
+    /// V4-03：已确认发布的成功时间、实际成片路径，或待核对原因。
+    pub published_at: Option<i64>,
+    pub path: Option<String>,
+    pub reason: Option<String>,
 }
 
 impl PublishView {
@@ -380,6 +385,13 @@ impl PublishView {
             file_name,
             status,
             in_flight: item.in_flight,
+            published_at: None,
+            path: None,
+            reason: match status {
+                "settling" => Some("成片正在落定，等待发布者退出".to_string()),
+                "needs_review" => Some("成片证据未吻合或目标不可核实，保持待核对".to_string()),
+                _ => None,
+            },
         }
     }
 }
@@ -512,6 +524,61 @@ pub struct SaveView {
     pub retry: Option<SaveRetryProjection>,
     pub pending: bool,
     pub in_flight: bool,
+    /// V4-03：已提交版本头的更新时间（Unix 秒），与当前绑定和方案对应。
+    pub last_saved_at: Option<i64>,
+    /// V4-03：当前档库目录，供界面展示"编辑保存到了哪里"。
+    pub archive_path: Option<String>,
+    /// V4-03：失败时的可读文案；稳定码仍在 `state.code` / `retry.code`。
+    pub failure_reason: Option<String>,
+}
+
+impl SaveView {
+    fn detached() -> Self {
+        Self {
+            activation: 0,
+            revision: None,
+            state: SaveState::Detached,
+            retry: None,
+            pending: false,
+            in_flight: false,
+            last_saved_at: None,
+            archive_path: None,
+            failure_reason: None,
+        }
+    }
+}
+
+/// V4-03：把存档稳定码翻成可操作的中文提示，不向用户暴露路径或内部阶段名。
+#[must_use]
+pub fn save_failure_message(code: &str) -> String {
+    match code {
+        "service.archive.write_failed" => {
+            "档库写入失败，修改仍保留在内存中；可重试保存，或另存编辑副本到其他位置".into()
+        }
+        "service.archive.unavailable" => {
+            "无法打开档库，检查磁盘与权限后可重试保存或另存编辑副本".into()
+        }
+        "service.archive.busy" => "档库正被其他进程占用，稍后重试或另存编辑副本".into(),
+        "service.archive.sealed" => "档库已封存，无法写入；请另存编辑副本".into(),
+        "service.archive.stale_write" | "service.archive.rejected" => {
+            "存档版本已变化，请重新载入后再保存".into()
+        }
+        "service.archive.init_failed" | "service.archive.unknown_schema" => {
+            "档库结构无法初始化或版本过新，请另存编辑副本并保留原档库".into()
+        }
+        _ => "保存未完成，修改仍保留在内存中；可重试保存或另存编辑副本".into(),
+    }
+}
+
+/// V4-03：写入许可的结算口径，区分"无变更拒绝"和"已确认但尚未落定"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmissionOutcome {
+    /// 过期激活、同值提交或校验拒绝：没有推进确认头，释放许可。
+    NoChange,
+    /// 已接纳并落定（提交成功或入队完成）。
+    Accepted,
+    /// 确认头已推进但落盘未定：保留失败位，直到按原修订重试或明确放弃。
+    Unsettled,
 }
 
 #[derive(Debug)]
@@ -690,6 +757,9 @@ pub struct EditorService {
     backup_ticket: Mutex<Option<backup::flow::RestoreTicket>>,
     /// V3-26 · 当前完整备份目录包恢复票；与单文件备份票分开仲裁。
     bundle_ticket: Mutex<Option<backup::bundle::restore::BundleTicket>>,
+    /// V4-03：日常自动副本的最近成功、最近失败与在途状态。
+    auto_backup_status: Mutex<backup::rotation::AutoBackupStatus>,
+    auto_backup_busy: AtomicBool,
     /// V4-02：最近一次启动／重新检查受阻的原因与涉及位置（未受阻为 None）。
     boot_block: Mutex<Option<backup::bundle::restore::BootBlock>>,
     /// V4-02：测试／诊断用的恢复中断点与故障注入；生产路径默认全空。
@@ -894,6 +964,8 @@ impl EditorService {
             backup_gate: backup::gate::WriteGate::new(),
             backup_ticket: Mutex::new(None),
             bundle_ticket: Mutex::new(None),
+            auto_backup_status: Mutex::new(backup::rotation::AutoBackupStatus::default()),
+            auto_backup_busy: AtomicBool::new(false),
             boot_block: Mutex::new(None),
             restore_hooks: Mutex::new(backup::bundle::restore::RestoreHooks::default()),
             layout_reconcile_hook: Mutex::new(None),
@@ -1816,18 +1888,31 @@ impl EditorService {
         let admission = self.backup_gate.admit().ok_or(ServiceError::Backup(
             backup::BackupError::Unsettled("maintenance"),
         ))?;
-        let result = self.commit_admitted();
-        // 入队/同值分支都已走完；写是否最终落库由备份门位另核 save queue 状态。
-        self.backup_gate.settle(admission, result.is_ok());
+        let (result, outcome) = self.commit_admitted();
+        // V4-03：无变更的拒绝释放许可；已推进确认头但未落定则保留失败位，
+        // 由保存队列按原修订重试成功或用户明确放弃后解除阻塞。
+        match outcome {
+            AdmissionOutcome::NoChange => self.backup_gate.release(admission),
+            AdmissionOutcome::Accepted => self.backup_gate.settle(admission, true),
+            AdmissionOutcome::Unsettled => self.backup_gate.settle(admission, false),
+        }
         result
     }
 
-    fn commit_admitted(&self) -> Result<ImagingSnapshot, ServiceError> {
+    fn commit_admitted(&self) -> (Result<ImagingSnapshot, ServiceError>, AdmissionOutcome) {
         let changed = {
-            let mut state = lock(&self.state)?;
+            let mut state = match lock(&self.state) {
+                Ok(state) => state,
+                Err(e) => return (Err(e), AdmissionOutcome::NoChange),
+            };
             let outcome = {
-                let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
-                let outcome = ledger.commit_current()?;
+                let Some(ledger) = state.ledger.as_mut() else {
+                    return (Err(ServiceError::NoSession), AdmissionOutcome::NoChange);
+                };
+                let outcome = match ledger.commit_current() {
+                    Ok(outcome) => outcome,
+                    Err(e) => return (Err(ServiceError::Ledger(e)), AdmissionOutcome::NoChange),
+                };
                 (
                     outcome,
                     ledger.revision(),
@@ -1840,10 +1925,13 @@ impl EditorService {
             matches!(outcome.0, CommitOutcome::Committed { .. })
         };
         if changed {
-            return self.publish_committed();
+            return match self.publish_committed() {
+                Ok(snapshot) => (Ok(snapshot), AdmissionOutcome::Accepted),
+                Err(e) => (Err(e), AdmissionOutcome::Unsettled),
+            };
         }
         // 同值／空提交：修订不变，返回当前确认快照，不写库也不进历史。
-        self.snapshot_of_confirmed()
+        (self.snapshot_of_confirmed(), AdmissionOutcome::NoChange)
     }
 
     /// 把账本里的确认文档编成快照，更新 `committed` 并排队保存。
@@ -3531,6 +3619,8 @@ impl EditorService {
                 return Err(ServiceError::Backup(backup::BackupError::Undecidable(code)));
             }
         };
+        // V4-03：持有工作区锁时回收可证明属于本档库已结束操作的遗留暂存。
+        let _ = backup::stage::cleanup_startup(&workspace);
         let upgraded = match Self::upgrade_in_workspace(data_root, &workspace) {
             Ok(upgraded) => upgraded,
             Err(error) => {
@@ -3693,25 +3783,21 @@ impl EditorService {
     ///
     /// 发布记录不可用（无存档）。
     pub fn reconcile_publishes(&self) -> Result<Vec<PublishView>, ServiceError> {
+        Ok(self.publish_reconcile_report()?.views)
+    }
+
+    /// V4-03：发布核对的完整报告，包含坏记录与整体读取受阻；与写出职责分离。
+    ///
+    /// # Errors
+    ///
+    /// 发布账本不可用（无存档）。
+    pub fn publish_reconcile_report(
+        &self,
+    ) -> Result<publish_flow::PublishReconcileReport, ServiceError> {
         let journal = self
             .publish_journal()
             .ok_or(ServiceError::Fault("publish_journal_unavailable"))?;
-        let mut out = Vec::new();
-        for item in journal.unsettled() {
-            if item.in_flight {
-                out.push(PublishView::from(item, "settling"));
-                continue;
-            }
-            // 只读核对：不跟随符号链接、不改目标。
-            if journal.verify_target(&item.intent) {
-                // 可证才补持久回执；已有时 settle 返回错误但事实不变，视作幂等成功。
-                let _ = journal.settle(&item.intent.key, &PublishSettlement::Published);
-                out.push(PublishView::from(item, "published"));
-            } else {
-                out.push(PublishView::from(item, "needs_review"));
-            }
-        }
-        Ok(out)
+        Ok(publish_flow::reconcile(&journal))
     }
 
     /// 失败任务的方案归属是否与当前激活一致。默认空键只在两种情况下成立：
@@ -3741,42 +3827,80 @@ impl EditorService {
     /// 同一会话和队列快照中的保存状态、归属与就地重试凭据。
     #[must_use]
     pub fn save_view(&self) -> SaveView {
-        let Ok(state) = lock(&self.state) else {
-            return SaveView {
-                activation: 0,
-                revision: None,
-                state: SaveState::Detached,
-                retry: None,
-                pending: false,
-                in_flight: false,
+        // 首次保存由后台写入生成方案 ID，会话身份尚未回填时按存档指针补齐，
+        // 否则最后成功时间与重试归属会读到空方案键。
+        if self
+            .state
+            .lock()
+            .is_ok_and(|s| s.variant.as_ref().is_none_or(|v| v.variant_id.is_empty()))
+        {
+            let _ = self.variant_info();
+        }
+        let captured = {
+            let Ok(state) = lock(&self.state) else {
+                return SaveView::detached();
             };
+            let ledger = state.ledger.as_ref();
+            let revision = ledger.map(EditLedger::revision);
+            let (save, failed, work) = self.queue.status_for(state.binding.as_ref(), revision);
+            let frozen = ledger.is_some_and(|l| l.is_frozen_by(gesture::FreezeReason::Leave));
+            let retry = failed
+                .filter(|failed| {
+                    !frozen
+                        && !self.switching.load(Ordering::SeqCst)
+                        && Self::retry_variant_matches(&state, failed)
+                })
+                .map(|failed| SaveRetryProjection {
+                    available: true,
+                    token: failed.token,
+                    revision: failed.revision,
+                    code: failed.code.to_string(),
+                    activation_id: state.activation_id,
+                    pending: work.0,
+                    in_flight: work.1,
+                });
+            (
+                state.activation_id,
+                revision,
+                save,
+                retry,
+                work,
+                state.binding.clone(),
+                state
+                    .variant
+                    .as_ref()
+                    .map_or(String::new(), |v| v.variant_id.clone()),
+            )
         };
-        let ledger = state.ledger.as_ref();
-        let revision = ledger.map(EditLedger::revision);
-        let (save, failed, work) = self.queue.status_for(state.binding.as_ref(), revision);
-        let frozen = ledger.is_some_and(|l| l.is_frozen_by(gesture::FreezeReason::Leave));
-        let retry = failed
-            .filter(|failed| {
-                !frozen
-                    && !self.switching.load(Ordering::SeqCst)
-                    && Self::retry_variant_matches(&state, failed)
-            })
-            .map(|failed| SaveRetryProjection {
-                available: true,
-                token: failed.token,
-                revision: failed.revision,
-                code: failed.code.to_string(),
-                activation_id: state.activation_id,
-                pending: work.0,
-                in_flight: work.1,
-            });
+        let (activation, revision, state, retry, (pending, in_flight), binding, variant_id) =
+            captured;
+        let archive = self.archive_handle();
+        let archive_path = archive
+            .as_ref()
+            .and_then(|a| a.db_path().parent())
+            .map(|p| p.to_string_lossy().to_string());
+        // 最后成功时间只从已提交版本头读，不采信队列的保存中或失败回执。
+        let last_saved_at = archive.as_ref().and_then(|a| {
+            let binding = binding.as_ref()?;
+            a.last_saved_header(binding, &variant_id)
+                .ok()
+                .flatten()
+                .map(|(_, updated_at)| updated_at)
+        });
+        let failure_reason = match &state {
+            SaveState::Failed { code, .. } => Some(save_failure_message(code)),
+            _ => None,
+        };
         SaveView {
-            activation: state.activation_id,
+            activation,
             revision,
-            state: save,
+            state,
             retry,
-            pending: work.0,
-            in_flight: work.1,
+            pending,
+            in_flight,
+            last_saved_at,
+            archive_path,
+            failure_reason,
         }
     }
 
@@ -4114,6 +4238,14 @@ impl EditorService {
             && self.queue.in_flight_revision().is_none()
             && self.queue.pending_count() == 0;
         let sync_ok = self.sync_quiesce(Duration::from_secs(5));
+        // V4-03：保存队列已落定且无未解决失败，说明历史许可的失败已按原修订重试成功
+        // 或用户明确放弃；清除旧失败位后再排空，避免过期拒绝永久封门。
+        let gate_ok = if gate_ok || !save_ok {
+            gate_ok
+        } else {
+            self.backup_gate.resolve_all();
+            self.backup_gate.drain(Duration::from_secs(8))
+        };
         if gate_ok && save_ok && sync_ok {
             return Ok(());
         }
@@ -4133,53 +4265,76 @@ impl EditorService {
     /// 门位未落定、无档库、快照或依赖扫描失败。
     pub fn bundle_inventory(
         &self,
-    ) -> Result<backup::bundle::manifest::BundleInventory, ServiceError> {
+    ) -> Result<backup::bundle::manifest::BundleInventorySummary, ServiceError> {
+        let (stage, inventory) = self.bundle_inventory_owned()?;
+        let summary = backup::bundle::manifest::BundleInventorySummary::from(&inventory);
+        // V4-03：清单预览只交付摘要，取得快照后立即释放写入门并回收本次临时快照。
+        drop(stage);
+        Ok(summary)
+    }
+
+    /// V4-03：取得带所有权登记的一致快照；门位在快照落定后立即释放，
+    /// 归集与复制由返回的 [`backup::stage::OwnedStage`] 负责清理。
+    fn bundle_inventory_owned(
+        &self,
+    ) -> Result<
+        (
+            backup::stage::OwnedStage,
+            backup::bundle::manifest::BundleInventory,
+        ),
+        ServiceError,
+    > {
+        // V4-03：与整库恢复交错时先走同一裁决；待裁决时守住写入阻断，不让备份覆盖现场。
+        let workspace = self.backup_workspace_dir()?;
+        self.adjudicate_active_restore(&workspace)?;
         self.maintenance_quiesce()?;
-        let result = self.bundle_inventory_locked();
+        let result = self.bundle_inventory_staged();
         self.backup_gate.unseal();
         result
     }
 
-    fn bundle_inventory_locked(
+    fn bundle_inventory_staged(
         &self,
-    ) -> Result<backup::bundle::manifest::BundleInventory, ServiceError> {
+    ) -> Result<
+        (
+            backup::stage::OwnedStage,
+            backup::bundle::manifest::BundleInventory,
+        ),
+        ServiceError,
+    > {
         use backup::bundle::manifest as bm;
         let workspace = self.backup_workspace_dir()?;
-        let stage_dir = workspace.join("backup-staging");
-        std::fs::create_dir_all(&stage_dir)
-            .map_err(|_| ServiceError::Backup(backup::BackupError::Io("bundle_stage")))?;
         let op_id = backup::flow::new_id("bundle-");
-        let snapshot = stage_dir.join(format!("{op_id}.sqlite3"));
+        let mut stage = backup::stage::OwnedStage::begin(&workspace, &op_id, "inventory")?;
+        let snapshot = workspace
+            .join(backup::stage::STAGE_DIR)
+            .join(format!("{op_id}.sqlite3"));
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("backup.no_archive"))?;
         archive
             .consistent_snapshot_into(&snapshot)
             .map_err(ServiceError::Archive)?;
+        stage.track(&snapshot);
         // V4-02：在生成清单与摘要前清理私有打包快照的外部服务启用状态与授权（源库不动）。
         if let Err(error) = backup::bundle::scrub_service_state(&snapshot) {
-            let _ = std::fs::remove_file(&snapshot);
             return Err(ServiceError::from(error));
         }
-        let cleanup = snapshot.clone();
-        let result = (|| -> Result<bm::BundleInventory, ServiceError> {
-            let digest = backup::file_sha256(&snapshot).map_err(ServiceError::Backup)?;
-            let manifest = bm::collect(&snapshot)?;
-            let snapshot_bytes = std::fs::metadata(&snapshot)
-                .map_err(|_| ServiceError::Backup(backup::BackupError::Io("bundle_meta")))?
-                .len();
-            Ok(bm::BundleInventory {
+        let digest = backup::file_sha256(&snapshot).map_err(ServiceError::Backup)?;
+        let manifest = bm::collect(&snapshot)?;
+        let snapshot_bytes = std::fs::metadata(&snapshot)
+            .map_err(|_| ServiceError::Backup(backup::BackupError::Io("bundle_meta")))?
+            .len();
+        Ok((
+            stage,
+            bm::BundleInventory {
                 snapshot,
                 snapshot_digest: digest,
                 snapshot_bytes,
                 db_version: crate::archive::ARCHIVE_USER_VERSION as u32,
                 manifest,
-            })
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&cleanup);
-        }
-        result
+            },
+        ))
     }
 
     /// V3-26/2.1：把一份已归集快照发布为完整备份目录包。
@@ -4197,16 +4352,34 @@ impl EditorService {
         include_originals: bool,
         preferences: &std::collections::BTreeMap<String, String>,
     ) -> Result<backup::bundle::package::PublishedBundle, ServiceError> {
-        use backup::bundle::{collect, package, preferences as prefs};
-        let inventory = self.bundle_inventory()?;
+        use backup::bundle::{collect, creation, package, preferences as prefs};
+        let (stage, inventory) = self.bundle_inventory_owned()?;
         let workspace = self.backup_workspace_dir()?;
         let data_root = workspace.parent().unwrap_or(&workspace);
-        let staging_root = workspace.join("backup-staging");
         let plan = collect::plan(
             &inventory.manifest,
             data_root,
             collect::CollectOptions { include_originals },
         )?;
+        let preflight = creation::preflight(&inventory, &plan, dest, include_originals)?;
+        if !preflight.volume.name_free {
+            return Err(ServiceError::Backup(backup::BackupError::Target(
+                "name_occupied",
+            )));
+        }
+        if !preflight.volume.writable {
+            return Err(ServiceError::Backup(backup::BackupError::Target(
+                "parent_not_writable",
+            )));
+        }
+        if preflight.space_verdict == "insufficient" {
+            return Err(ServiceError::Backup(backup::BackupError::Io(
+                "space_insufficient",
+            )));
+        }
+        let parent = dest
+            .parent()
+            .ok_or(backup::BackupError::Io("target_no_parent"))?;
         let carried = prefs::from_source(preferences);
         let has_prefs = !carried.favorite_tools.is_empty()
             || !carried.shortcuts.is_empty()
@@ -4215,19 +4388,86 @@ impl EditorService {
             || carried.export_format.is_some()
             || carried.export_size.is_some();
         let prefs_ref = has_prefs.then_some(&carried);
-        let result = package::publish(
-            dest,
-            &staging_root,
+        let created_at = backup::flow::now_secs();
+        let expected_manifest = package::build_manifest(
             &inventory,
             &plan,
             prefs_ref,
-            package::PublishOptions {
-                created_at: backup::flow::now_secs(),
-            },
+            package::PublishOptions { created_at },
         );
-        // 快照是归集时复制的临时件，发布成功与否都不再需要。
-        let _ = std::fs::remove_file(&inventory.snapshot);
-        result.map_err(ServiceError::from)
+        let expected_digest = expected_manifest
+            .to_json()
+            .map(|text| backup::file_sha256_from_bytes(text.as_bytes()))
+            .unwrap_or_default();
+        let op_id = backup::flow::new_id("bundle-c-");
+        let record = creation::record_pending(
+            &workspace,
+            &preflight,
+            &op_id,
+            &format!(".lumicraft-stage-{op_id}"),
+            &expected_digest,
+        )?;
+        // 发布前复核预检绑定的源快照与目标目录身份。
+        let current = creation::inspect_target(parent, &preflight.final_name)?;
+        if current.dev != preflight.volume.dev || !current.name_free {
+            return Err(ServiceError::Backup(backup::BackupError::Target(
+                "target_changed",
+            )));
+        }
+        // 目标卷上的应用专属暂存目录写完、校验后无覆盖原子发布；跨卷不再 EXDEV。
+        let result = package::publish(
+            dest,
+            parent,
+            &inventory,
+            &plan,
+            prefs_ref,
+            package::PublishOptions { created_at },
+        );
+        // 快照是归集时复制的临时件，发布成功与否都由所有权登记清理。
+        drop(stage);
+        match result {
+            Ok(published) => {
+                creation::finish(&workspace, &record, &published.manifest);
+                Ok(published)
+            }
+            Err(error) => Err(ServiceError::from(error)),
+        }
+    }
+
+    /// V4-03：绑定本次一致快照的创建预检，展示目标卷、估算空间与携带／缺件情况。
+    ///
+    /// # Errors
+    ///
+    /// 门位未落定、快照失败、父目录不可读或目标非法。
+    pub fn bundle_create_preflight(
+        &self,
+        dest: &Path,
+        include_originals: bool,
+    ) -> Result<backup::bundle::creation::CreatePreflight, ServiceError> {
+        use backup::bundle::{collect, creation};
+        let (stage, inventory) = self.bundle_inventory_owned()?;
+        let workspace = self.backup_workspace_dir()?;
+        let data_root = workspace.parent().unwrap_or(&workspace);
+        let plan = collect::plan(
+            &inventory.manifest,
+            data_root,
+            collect::CollectOptions { include_originals },
+        )?;
+        let preflight = creation::preflight(&inventory, &plan, dest, include_originals)?;
+        drop(stage);
+        Ok(preflight)
+    }
+
+    /// V4-03：重开后核对本档库完整包发布的待补回执记录。
+    ///
+    /// # Errors
+    ///
+    /// 无工作区目录。
+    pub fn bundle_reconcile_creations(
+        &self,
+    ) -> Result<Vec<backup::bundle::creation::CreationReconcile>, ServiceError> {
+        let workspace = self.backup_workspace_dir()?;
+        Ok(backup::bundle::creation::reconcile(&workspace))
     }
 
     /// V4-02：运行中失败或重新选择备份前，先用同一裁决处理活动恢复记录。
@@ -4923,36 +5163,163 @@ impl EditorService {
     pub fn auto_backup_maybe(
         &self,
     ) -> Result<Option<backup::rotation::RotationEntry>, ServiceError> {
+        if self
+            .auto_backup_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            if let Ok(mut slot) = self.auto_backup_status.lock() {
+                slot.busy = true;
+                slot.last_failure = Some(backup::rotation::AutoBackupFailure {
+                    at: backup::flow::now_secs(),
+                    stage: "busy".into(),
+                    code: "service.backup.unsettled".into(),
+                    message: "自动副本正在创建，请稍后再试".into(),
+                });
+            }
+            return Err(ServiceError::Backup(backup::BackupError::Unsettled(
+                "auto_backup_busy",
+            )));
+        }
+        let result = self.auto_backup_maybe_inner();
+        self.auto_backup_busy.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = self.auto_backup_status.lock() {
+            slot.busy = false;
+            match &result {
+                Ok(Some(entry)) => {
+                    slot.last_success = Some(entry.clone());
+                    slot.last_failure = None;
+                }
+                Ok(None) => {}
+                Err(error) => slot.last_failure = Some(Self::auto_backup_failure(error)),
+            }
+        }
+        result
+    }
+
+    /// V4-03：自动副本入口的持久可查询状态（最近成功、最近失败与旧副本列表）。
+    #[must_use]
+    pub fn auto_backup_status(&self) -> backup::rotation::AutoBackupStatus {
+        let mut status = self
+            .auto_backup_status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        status.busy = self.auto_backup_busy.load(Ordering::SeqCst);
+        if status.last_success.is_none() {
+            status.last_success = self
+                .auto_backup_list()
+                .ok()
+                .and_then(|entries| entries.into_iter().next());
+        }
+        status
+    }
+
+    fn auto_backup_failure(error: &ServiceError) -> backup::rotation::AutoBackupFailure {
+        let code = error.stable_code();
+        let stage = match error {
+            ServiceError::Backup(backup) => backup.stage(),
+            ServiceError::Archive(_) => "snapshot",
+            _ => "prepare",
+        };
+        let message = match error {
+            ServiceError::Backup(backup) => match backup {
+                backup::BackupError::Unsettled("auto_backup_busy") => {
+                    "自动副本正在创建，请稍后再试".to_string()
+                }
+                backup::BackupError::Unsettled(_) => {
+                    "有未落定的写入或维护操作挡住自动副本，等保存完成后可单独重试".to_string()
+                }
+                backup::BackupError::Undecidable(_) => {
+                    "整库恢复记录待核对，自动副本已暂停以免覆盖现场".to_string()
+                }
+                backup::BackupError::Target(_) | backup::BackupError::Io(_) => {
+                    "目标不可写、空间不足或盘已断开；保留上一份有效副本，可换位置或稍后重试"
+                        .to_string()
+                }
+                _ => "自动副本创建失败，保留上一份有效副本，可单独重试".to_string(),
+            },
+            ServiceError::Archive(_) => "无法取得一致档库快照，请稍后单独重试".to_string(),
+            _ => "自动副本准备失败，可单独重试；已保存的编辑不受影响".to_string(),
+        };
+        backup::rotation::AutoBackupFailure {
+            at: backup::flow::now_secs(),
+            stage: stage.to_string(),
+            code,
+            message,
+        }
+    }
+
+    fn auto_backup_maybe_inner(
+        &self,
+    ) -> Result<Option<backup::rotation::RotationEntry>, ServiceError> {
+        let workspace = self.backup_workspace_dir()?;
+        self.adjudicate_active_restore(&workspace)?;
         self.maintenance_quiesce()?;
-        let result = self.auto_backup_maybe_locked();
+        let result = self.auto_backup_bundle_locked(&workspace);
         self.backup_gate.unseal();
         result
     }
 
-    fn auto_backup_maybe_locked(
+    /// V4-03：自动副本采用与完整包相同的目录包流程，默认携带档库、库内对象及必要的
+    /// 库外受管资源；原片与环境依赖保留为引用。只有回读校验并发布的副本才参与轮换。
+    fn auto_backup_bundle_locked(
         &self,
+        workspace: &Path,
     ) -> Result<Option<backup::rotation::RotationEntry>, ServiceError> {
-        let workspace = self.backup_workspace_dir()?;
-        let data_root = workspace.parent().unwrap_or(&workspace);
+        use backup::bundle::{collect, package};
+        let data_root = workspace.parent().unwrap_or(workspace);
         let now = backup::flow::now_secs();
         if backup::rotation::has_backup_for_day(data_root, now).map_err(ServiceError::Backup)? {
             return Ok(None);
         }
-        let stage_dir = workspace.join("backup-staging");
-        std::fs::create_dir_all(&stage_dir)
-            .map_err(|_| ServiceError::Backup(backup::BackupError::Io("auto_stage_dir")))?;
-        let op_id = backup::flow::new_id("autosnap-");
-        let snapshot = stage_dir.join(format!("{op_id}.sqlite3"));
-        let archive = self
-            .archive_handle()
-            .ok_or(ServiceError::Fault("backup.no_archive"))?;
-        archive
-            .consistent_snapshot_into(&snapshot)
-            .map_err(ServiceError::Archive)?;
-        let created = backup::rotation::create_if_due(&snapshot, data_root, now)
-            .map_err(ServiceError::Backup);
-        let _ = std::fs::remove_file(&snapshot);
-        created
+        let dir = backup::rotation::auto_backup_dir(data_root);
+        std::fs::create_dir_all(&dir)
+            .map_err(|_| ServiceError::Backup(backup::BackupError::Io("auto_dir")))?;
+        let dest = dir.join(format!("auto-{now}"));
+        if dest.exists() {
+            return Ok(backup::rotation::list(data_root)
+                .map_err(ServiceError::Backup)?
+                .into_iter()
+                .find(|entry| entry.path == dest.to_string_lossy()));
+        }
+        let (stage, inventory) = self.bundle_inventory_staged()?;
+        let plan = collect::plan(
+            &inventory.manifest,
+            data_root,
+            collect::CollectOptions {
+                include_originals: false,
+            },
+        )?;
+        let published = package::publish(
+            &dest,
+            &workspace.join(backup::stage::STAGE_DIR),
+            &inventory,
+            &plan,
+            None,
+            package::PublishOptions { created_at: now },
+        )?;
+        drop(stage);
+        backup::rotation::rotate(&dir).map_err(ServiceError::Backup)?;
+        let size_bytes = published
+            .manifest
+            .payload
+            .iter()
+            .map(|p| p.bytes)
+            .sum::<u64>()
+            .saturating_add(published.manifest.snapshot_bytes);
+        Ok(Some(backup::rotation::RotationEntry {
+            file_name: published
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            created_at: now,
+            db_version: published.manifest.db_version,
+            size_bytes,
+            kind: "bundle".to_string(),
+            path: published.path.to_string_lossy().to_string(),
+        }))
     }
 
     /// 取消候选：使当前票失效并清理私有暂存。
@@ -5376,6 +5743,8 @@ pub struct ExportResult {
     pub published: PathBuf,
     pub bytes: u64,
     pub terminal: TerminalState,
+    /// V4-03：成片已物理写出，但发布回执未落盘，需只读核对后补记。
+    pub receipt_pending: bool,
 }
 
 /// 换图前排空在途写入的等待上限。

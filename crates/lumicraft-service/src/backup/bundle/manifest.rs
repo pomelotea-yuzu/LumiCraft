@@ -97,6 +97,37 @@ pub struct BundleInventory {
     pub manifest: DependencyManifest,
 }
 
+/// V4-03：清单预览只交付摘要，不向界面暴露私有暂存路径。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BundleInventorySummary {
+    pub snapshot_digest: String,
+    pub snapshot_bytes: u64,
+    pub db_version: u32,
+    pub dependency_count: usize,
+    pub by_kind: BTreeMap<String, usize>,
+    pub schema: u32,
+}
+
+impl From<&BundleInventory> for BundleInventorySummary {
+    fn from(value: &BundleInventory) -> Self {
+        let mut by_kind = BTreeMap::new();
+        for dep in &value.manifest.dependencies {
+            *by_kind
+                .entry(dep.kind.as_str().to_string())
+                .or_insert(0usize) += 1;
+        }
+        Self {
+            snapshot_digest: value.snapshot_digest.clone(),
+            snapshot_bytes: value.snapshot_bytes,
+            db_version: value.db_version,
+            dependency_count: value.manifest.dependencies.len(),
+            by_kind,
+            schema: value.manifest.schema,
+        }
+    }
+}
+
 impl DependencyManifest {
     /// 按类别计数，供界面展示"将带走哪些依赖"。
     #[must_use]

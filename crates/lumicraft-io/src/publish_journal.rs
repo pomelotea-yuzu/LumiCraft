@@ -87,6 +87,16 @@ pub struct UnsettledPublish {
     pub in_flight: bool,
 }
 
+/// V4-03：一次发布账本只读扫描。区分真正空账本、部分坏记录与整体读取失败。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JournalScan {
+    pub unsettled: Vec<UnsettledPublish>,
+    /// 单条损坏的意图或终态文件名；不吞掉健康项。
+    pub damaged: Vec<String>,
+    /// 整个账本目录不可读时的稳定原因；空账本为 `None`。
+    pub read_error: Option<String>,
+}
+
 /// 本机发布记录。同一数据根的所有发布共用一份，按唯一键分文件。
 #[derive(Debug, Clone)]
 pub struct PublishJournal {
@@ -219,7 +229,13 @@ impl PublishJournal {
             return Err(io_error(IoErrorCode::TargetExists));
         }
         let text = match settlement {
-            PublishSettlement::Published => "published\n".to_string(),
+            // V4-03：记录已确认发布时间；旧版无时间戳的 `published\n` 仍按兼容口径读回。
+            PublishSettlement::Published => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                format!("published\t{now}\n")
+            }
             PublishSettlement::NotPublished(code) => format!("not_published\t{code}\n"),
         };
         let mut file = OpenOptions::new()
@@ -254,18 +270,31 @@ impl PublishJournal {
         parse_settlement(&text)
     }
 
-    /// 重启后只读列出未闭环的尝试。没有终态即有意图的项；带在途标记时只报告落定中。
-    ///
-    /// # Errors
-    ///
-    /// 目录不存在视为空；读取单项失败跳过该项而不是伪装成空结果。
+    /// 已确认发布的成功时间（Unix 秒）；旧记录没有时间时返回 `None`。
     #[must_use]
-    pub fn unsettled(&self) -> Vec<UnsettledPublish> {
+    pub fn settled_at(&self, key: &str) -> Option<i64> {
+        let text = fs::read_to_string(self.settle_path(key)).ok()?;
+        let line = text.trim_end_matches('\n');
+        line.strip_prefix("published\t")?.parse::<i64>().ok()
+    }
+
+    /// V4-03：只读扫描账本，区分空账本、部分坏记录与整体读取失败。
+    #[must_use]
+    pub fn scan(&self) -> JournalScan {
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
-            Err(_) => return Vec::new(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return JournalScan::default();
+            }
+            Err(_) => {
+                return JournalScan {
+                    unsettled: Vec::new(),
+                    damaged: Vec::new(),
+                    read_error: Some("publish_journal.read_failed".to_string()),
+                };
+            }
         };
-        let mut out = Vec::new();
+        let mut out = JournalScan::default();
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -275,22 +304,38 @@ impl PublishJournal {
             if key.starts_with('.') {
                 continue;
             }
+            if let Ok(text) = fs::read_to_string(self.settle_path(key))
+                && parse_settlement(&text).is_none()
+            {
+                out.damaged.push(key.to_string());
+                continue;
+            }
             if self.terminal(key).is_some() {
                 continue;
             }
             let Ok(text) = fs::read_to_string(self.intent_path(key)) else {
+                out.damaged.push(key.to_string());
                 continue;
             };
             let Ok(intent) = decode_intent(&text) else {
+                out.damaged.push(key.to_string());
                 continue;
             };
             // 只有发布者确实存活才算「正在落定」；进程崩溃后标记残留但 PID 已死，
             // 视为无在途、开放核对（D4：无在途发布者且未结案才待核对）。
             let in_flight = self.publisher_alive(key);
-            out.push(UnsettledPublish { intent, in_flight });
+            out.unsettled.push(UnsettledPublish { intent, in_flight });
         }
-        out.sort_by(|a, b| a.intent.key.cmp(&b.intent.key));
+        out.unsettled
+            .sort_by(|a, b| a.intent.key.cmp(&b.intent.key));
+        out.damaged.sort();
         out
+    }
+
+    /// 重启后只读列出未闭环的尝试。没有终态即有意图的项；带在途标记时只报告落定中。
+    #[must_use]
+    pub fn unsettled(&self) -> Vec<UnsettledPublish> {
+        self.scan().unsettled
     }
 
     /// 只读核对目标：锚定父目录、不跟随末级符号链接，按同一普通文件的长度与限长摘要
@@ -474,7 +519,7 @@ fn decode_intent(text: &str) -> Result<PublishIntent, IoError> {
 
 fn parse_settlement(text: &str) -> Option<PublishSettlement> {
     let line = text.trim_end_matches('\n');
-    if line == "published" {
+    if line == "published" || line.strip_prefix("published\t").is_some() {
         Some(PublishSettlement::Published)
     } else {
         line.strip_prefix("not_published\t")

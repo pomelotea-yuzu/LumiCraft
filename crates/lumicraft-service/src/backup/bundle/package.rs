@@ -266,19 +266,36 @@ pub fn build_manifest(
     let mut payload = Vec::new();
     let mut external = Vec::new();
     let mut missing = Vec::new();
+    let mut seen_payload = BTreeSet::new();
+    let mut seen_external = BTreeSet::new();
+    let mut seen_missing = BTreeSet::new();
     for item in &plan.items {
         match &item.status {
-            PayloadStatus::Verified { bytes, .. } => {
-                // 摘要取依赖身份；LUT 身份即文件摘要，合成素材身份是 content_id，
-                // 但包内核验应以身份为准，读取方按此摘要核对。
-                payload.push(PayloadEntry {
-                    path: item.package_path.clone(),
-                    bytes: *bytes,
-                    sha256: item.identity.clone(),
-                });
+            PayloadStatus::Verified {
+                bytes,
+                payload_digest,
+                ..
+            } => {
+                // V4-03：包内摘要一律取载荷文件的真实字节摘要；逻辑身份（如合成素材的
+                // 解码 content_id）留在清单依赖侧，不混作文件摘要。重复引用只写一份载荷。
+                if seen_payload.insert(item.package_path.clone()) {
+                    payload.push(PayloadEntry {
+                        path: item.package_path.clone(),
+                        bytes: *bytes,
+                        sha256: payload_digest.clone(),
+                    });
+                }
             }
-            PayloadStatus::ExternalReference => external.push(item.identity.clone()),
-            PayloadStatus::Missing | PayloadStatus::Changed => missing.push(item.identity.clone()),
+            PayloadStatus::ExternalReference => {
+                if seen_external.insert(item.identity.clone()) {
+                    external.push(item.identity.clone());
+                }
+            }
+            PayloadStatus::Missing | PayloadStatus::Changed => {
+                if seen_missing.insert(item.identity.clone()) {
+                    missing.push(item.identity.clone());
+                }
+            }
         }
     }
     BundleManifest {
@@ -324,9 +341,8 @@ fn copy_verified(source: &Path, dest: &Path, expected_digest: &str) -> Result<u6
     let bytes = std::fs::metadata(dest)
         .map_err(|_| BundleError::Scan("payload_meta"))?
         .len();
-    // LUT 的期望摘要是文件字节摘要；合成素材的 content_id 不是文件摘要，跳过字节核对，
-    // 仅记录长度。发布完整性由清单长度与源文件核验保证。
-    if expected_digest.len() == 64 && !digest.eq_ignore_ascii_case(expected_digest) {
+    // V4-03：期望摘要来自归集阶段的载荷文件字节摘要，合成素材的逻辑身份另行核验。
+    if !expected_digest.is_empty() && !digest.eq_ignore_ascii_case(expected_digest) {
         let _ = std::fs::remove_file(dest);
         return Err(BundleError::Scan("payload_digest"));
     }
@@ -359,7 +375,10 @@ pub fn publish(
         return Err(BundleError::Scan("publish_no_parent"));
     }
     std::fs::create_dir_all(staging_root).map_err(|_| BundleError::Scan("publish_stage"))?;
-    let op_id = super::super::flow::new_id("bundle-pub-");
+    let op_id = format!(
+        ".lumicraft-stage-{}",
+        super::super::flow::new_id("bundle-pub-")
+    );
     let staging = staging_root.join(&op_id);
     if staging.exists() {
         return Err(BundleError::Scan("publish_stage_exists"));
@@ -563,6 +582,7 @@ mod tests {
                 status: PayloadStatus::Verified {
                     source: lut.clone(),
                     bytes: 9,
+                    payload_digest: lut_digest.clone(),
                 },
             }],
             copies: vec![(lut, "payload/lut-0000".to_string())],

@@ -152,9 +152,16 @@ impl EditorService {
             );
             let (state, release) = match result {
                 Ok(report) => (
-                    BatchItemState::Published {
-                        file_name: ticket.file_name.clone(),
-                        bytes: report.bytes,
+                    if report.receipt_pending {
+                        BatchItemState::ReceiptPending {
+                            file_name: ticket.file_name.clone(),
+                            bytes: report.bytes,
+                        }
+                    } else {
+                        BatchItemState::Published {
+                            file_name: ticket.file_name.clone(),
+                            bytes: report.bytes,
+                        }
                     },
                     true,
                 ),

@@ -23,6 +23,60 @@ pub struct RotationEntry {
     pub created_at: i64,
     pub db_version: u32,
     pub size_bytes: u64,
+    /// V4-03：`bundle` 为带受管资源的目录包，`legacy` 为旧 `.lcbackup` 封装。
+    pub kind: String,
+    /// 副本的实际路径（供选中后走对应预检）。
+    pub path: String,
+}
+
+fn bundle_entry(path: &Path, file_name: &str) -> Option<RotationEntry> {
+    let text = std::fs::read_to_string(path.join(super::bundle::package::MANIFEST_FILE)).ok()?;
+    let manifest = super::bundle::package::BundleManifest::from_json(&text).ok()?;
+    let size_bytes = manifest
+        .payload
+        .iter()
+        .map(|p| p.bytes)
+        .sum::<u64>()
+        .saturating_add(manifest.snapshot_bytes);
+    Some(RotationEntry {
+        file_name: file_name.to_string(),
+        created_at: manifest.created_at,
+        db_version: manifest.db_version,
+        size_bytes,
+        kind: "bundle".to_string(),
+        path: path.to_string_lossy().to_string(),
+    })
+}
+
+fn legacy_entry(path: &Path, file_name: &str) -> Option<RotationEntry> {
+    let header = format::peek_header(path)?;
+    Some(RotationEntry {
+        file_name: file_name.to_string(),
+        created_at: header.created_at,
+        db_version: header.db_version,
+        size_bytes: std::fs::metadata(path).ok()?.len(),
+        kind: "legacy".to_string(),
+        path: path.to_string_lossy().to_string(),
+    })
+}
+
+/// V4-03：最近一次自动副本尝试失败的可读原因与稳定码。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoBackupFailure {
+    pub at: i64,
+    pub stage: String,
+    pub code: String,
+    pub message: String,
+}
+
+/// V4-03：日常自动副本入口展示的状态；最近成功与最近尝试分开。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoBackupStatus {
+    pub last_success: Option<RotationEntry>,
+    pub last_failure: Option<AutoBackupFailure>,
+    pub busy: bool,
 }
 
 /// 自动副本目录（应用数据根下）。
@@ -50,31 +104,23 @@ pub fn list(data_root: &Path) -> Result<Vec<RotationEntry>, BackupError> {
     let entries = std::fs::read_dir(&dir).map_err(|_| BackupError::Io("rotation_read_dir"))?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file()
-            || path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_none_or(|n| !n.starts_with(FILE_PREFIX) || !n.ends_with(".lcbackup"))
-        {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(FILE_PREFIX) {
             continue;
         }
-        // 只读头拿元数据；摘要在 restore 的预检里校验，这里只做展示。
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
+        // V4-03：新目录包只读已发布清单；旧封装只读头部小段，选择恢复时才完整核验。
+        let item = if path.is_dir() {
+            bundle_entry(&path, name)
+        } else if name.ends_with(".lcbackup") {
+            legacy_entry(&path, name)
+        } else {
+            None
         };
-        let Some(header) = format::peek_header_bytes(&bytes) else {
-            continue;
-        };
-        out.push(RotationEntry {
-            file_name: path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default()
-                .to_string(),
-            created_at: header.created_at,
-            db_version: header.db_version,
-            size_bytes: bytes.len() as u64,
-        });
+        if let Some(item) = item {
+            out.push(item);
+        }
     }
     out.sort_by(|a, b| {
         b.created_at
@@ -154,13 +200,19 @@ fn publish(
         size_bytes: std::fs::metadata(dest)
             .map_err(|_| BackupError::Io("rotation_meta"))?
             .len(),
+        kind: "legacy".to_string(),
+        path: dest.to_string_lossy().to_string(),
     };
     rotate(dir)?;
     Ok(Some(entry))
 }
 
 /// 保留最近 [`KEEP_LATEST`] 份，删除多余的自动副本。只动本模块前缀的文件。
-fn rotate(dir: &Path) -> Result<(), BackupError> {
+///
+/// # Errors
+///
+/// 目录不可读时返回 [`BackupError::Io`]。
+pub fn rotate(dir: &Path) -> Result<(), BackupError> {
     let mut files: Vec<(PathBuf, i64, String)> = Vec::new();
     let entries = std::fs::read_dir(dir).map_err(|_| BackupError::Io("rotation_rotate_dir"))?;
     for entry in entries.flatten() {
@@ -172,19 +224,26 @@ fn rotate(dir: &Path) -> Result<(), BackupError> {
         else {
             continue;
         };
-        if !path.is_file() || !name.starts_with(FILE_PREFIX) || !name.ends_with(".lcbackup") {
+        if !name.starts_with(FILE_PREFIX) {
             continue;
         }
-        // 用封装头里的创建时间排序，而非文件 mtime（拷贝／同步会改写 mtime）。
-        let created = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| format::peek_header_bytes(&bytes))
-            .map_or(0, |header| header.created_at);
+        // 用已发布清单或封装头里的创建时间排序，而非文件 mtime（拷贝／同步会改写 mtime）。
+        let created = if path.is_dir() {
+            bundle_entry(&path, &name).map_or(0, |e| e.created_at)
+        } else if path.is_file() && name.ends_with(".lcbackup") {
+            format::peek_header(&path).map_or(0, |h| h.created_at)
+        } else {
+            continue;
+        };
         files.push((path, created, name));
     }
     files.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
     for (path, _, _) in files.into_iter().skip(KEEP_LATEST) {
-        let _ = std::fs::remove_file(path);
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(path);
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
     }
     Ok(())
 }

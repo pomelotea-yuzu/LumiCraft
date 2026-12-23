@@ -18,6 +18,12 @@ use lumicraft_core::{WorkingImage, lens_exec::CapturedLensCore};
 use lumicraft_io::Faults;
 use serde_json::{Value, json};
 
+/// V4-03：物理成片已发布，但持久发布回执是否落定的结果。
+struct PublishedOutcome {
+    bytes: u64,
+    receipt_pending: bool,
+}
+
 struct LeasedLensFrame {
     // Drop pixels before their grant. The row allowance lives until the
     // encoder has returned, including failures on the write path.
@@ -357,7 +363,7 @@ impl EditorService {
         outcome: &mut OutcomeJournal,
         cancel: &dyn Fn() -> bool,
         attempt_key: Option<&str>,
-    ) -> Result<u64, ServiceError> {
+    ) -> Result<PublishedOutcome, ServiceError> {
         let journal = self.publish_journal();
         let key = attempt_key.map_or_else(|| self.next_publish_key(), str::to_owned);
         let target = staged.target_path().to_path_buf();
@@ -394,11 +400,14 @@ impl EditorService {
                 return Err(ServiceError::Cancelled("export"));
             }
             let result = staged.publish(&faults, outcome);
+            let mut receipt_pending = false;
             match &result {
                 Ok(_) => {
                     // T12 子进程中断：链接已成功、持久回执未写。
                     maybe_crash("after_link_ok");
-                    let _ = journal.settle(&key, &PublishSettlement::Published);
+                    // V4-03：物理写出成功但回执未落盘时保留成片，回报待补回执，
+                    // 不让普通重试把已发布成片当成未发布再次生成。
+                    receipt_pending = journal.settle(&key, &PublishSettlement::Published).is_err();
                 }
                 Err(_) => {
                     // 具体失败分类已由 OutcomeJournal 记录；发布记录只需标"未发布"。
@@ -407,9 +416,20 @@ impl EditorService {
                 }
             }
             journal.clear_in_flight(&key);
-            result.map_err(ServiceError::Io)
+            result
+                .map(|bytes| PublishedOutcome {
+                    bytes,
+                    receipt_pending,
+                })
+                .map_err(ServiceError::Io)
         } else {
-            staged.publish(&faults, outcome).map_err(ServiceError::Io)
+            staged
+                .publish(&faults, outcome)
+                .map(|bytes| PublishedOutcome {
+                    bytes,
+                    receipt_pending: false,
+                })
+                .map_err(ServiceError::Io)
         }
     }
 
@@ -625,7 +645,7 @@ impl EditorService {
             "publish",
             TraceContext::source(task.source.log_label()).with_task(task.id),
         );
-        let written = self.publish_recorded(
+        let published = self.publish_recorded(
             target_file,
             faults,
             &mut journal,
@@ -642,8 +662,9 @@ impl EditorService {
             plan_id: task.plan_id.clone(),
             source_label: task.source.log_label(),
             published: task.spec.target.clone(),
-            bytes: written,
+            bytes: published.bytes,
             terminal: TerminalState::Published,
+            receipt_pending: published.receipt_pending,
         })
     }
 
@@ -1042,7 +1063,7 @@ impl EditorService {
             return Err(ServiceError::Cancelled("export"));
         }
         let mut journal = OutcomeJournal::new();
-        let bytes = self.publish_recorded(
+        let published = self.publish_recorded(
             staged,
             faults,
             &mut journal,
@@ -1059,8 +1080,9 @@ impl EditorService {
             plan_id: plan.plan_id,
             source_label: frozen.source.log_label(),
             published: frozen.target.clone(),
-            bytes,
+            bytes: published.bytes,
             terminal: TerminalState::Published,
+            receipt_pending: published.receipt_pending,
         })
     }
 

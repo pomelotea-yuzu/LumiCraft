@@ -626,6 +626,50 @@ impl std::fmt::Debug for Archive {
 }
 
 impl Archive {
+    /// V4-03：当前绑定与方案的已提交版本头（修订号与更新时间）。
+    /// 只读取真已落盘的记录；保存队列的在途与失败不会改变它。
+    ///
+    /// # Errors
+    ///
+    /// 档库连接或查询不可用时返回 [`ArchiveError`]。
+    pub fn last_saved_header(
+        &self,
+        binding: &SourceBinding,
+        variant_id: &str,
+    ) -> Result<Option<(u64, i64)>, ArchiveError> {
+        let conn = self.connection()?;
+        let bytes = binding.canonical_path.as_os_str().as_bytes();
+        let read = |conn: &Connection, variant: &str| -> Result<Option<(i64, i64)>, ArchiveError> {
+            conn.query_row(
+                "SELECT revision, updated_at FROM photo_edit
+                  WHERE source_path = ?1 AND source_sha256 = ?2 AND variant_id = ?3",
+                params![bytes, &binding.sha256, variant],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("last_saved_header_read"))
+        };
+        let found = read(&conn, variant_id)?;
+        if found.is_some() || variant_id.is_empty() {
+            return Ok(found.and_then(|(revision, updated_at)| {
+                Some((u64::try_from(revision).ok()?, updated_at))
+            }));
+        }
+        // 默认方案首次保存使用空键，之后才回填正式 ID：
+        // 仅当该绑定没有非空方案记录时回退空键，避免把别的方案尾时间认作当前方案。
+        let named: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM photo_edit
+                  WHERE source_path = ?1 AND source_sha256 = ?2 AND variant_id != ''",
+                params![bytes, &binding.sha256],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("last_saved_header_count"))?;
+        let found = if named == 0 { read(&conn, "")? } else { None };
+        Ok(found
+            .and_then(|(revision, updated_at)| Some((u64::try_from(revision).ok()?, updated_at))))
+    }
+
     /// 打开（必要时初始化）存档。锁在开库**之前**取，取不到就完全不碰数据库（W03）。
     ///
     /// # Errors

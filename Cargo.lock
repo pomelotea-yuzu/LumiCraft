@@ -1990,6 +1990,7 @@ dependencies = [
  "flate2",
  "fs2",
  "image",
+ "libc",
  "lumicraft-core",
  "lumicraft-io",
  "rusqlite",

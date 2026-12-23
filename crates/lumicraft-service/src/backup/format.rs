@@ -92,6 +92,17 @@ pub fn peek_header_bytes(bytes: &[u8]) -> Option<BackupHeader> {
     let header = BackupHeader::from_bytes(&raw)?;
     (header.version == ENVELOPE_VERSION).then_some(header)
 }
+
+/// V4-03：只读封装头的小段字节，不把整份副本读入内存。
+#[must_use]
+pub fn peek_header(path: &Path) -> Option<BackupHeader> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut raw = [0_u8; HEADER_LEN];
+    file.read_exact(&mut raw).ok()?;
+    let header = BackupHeader::from_bytes(&raw)?;
+    (header.version == ENVELOPE_VERSION).then_some(header)
+}
 /// 先 `sync_all` 文件再无覆盖原子发布（rename 不覆盖已存在目标），最后同步父目录。
 ///
 /// `snapshot` 必须是已经一致的 SQLite 快照文件；`dest` 是用户选择的目标路径。

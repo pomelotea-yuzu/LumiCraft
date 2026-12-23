@@ -375,6 +375,11 @@ pub enum BatchItemState {
         file_name: String,
         bytes: u64,
     },
+    /// V4-03：成片已物理发布，但持久发布回执尚未落盘，需只读核对补记。
+    ReceiptPending {
+        file_name: String,
+        bytes: u64,
+    },
     Failed {
         reason: String,
         retryable: bool,
@@ -430,6 +435,14 @@ impl ExportBatch {
                     BatchItemState::Published { file_name, bytes } => (
                         "published",
                         None,
+                        Some(file_name.clone()),
+                        Some(*bytes),
+                        None,
+                        false,
+                    ),
+                    BatchItemState::ReceiptPending { file_name, bytes } => (
+                        "receiptPending",
+                        Some("queue.publish_receipt_pending".to_string()),
                         Some(file_name.clone()),
                         Some(*bytes),
                         None,

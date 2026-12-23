@@ -373,6 +373,21 @@ fn r11_stale_intent_is_rejected_without_writing() {
         Err(ServiceError::Stale("revision_token"))
     ));
     assert_eq!(locator_of(&service), before);
+    // V4-03：过期重连是无变更拒绝，必须释放维护许可，后续有效保存与清单读取不被阻塞。
+    service
+        .set_param("exposure.ev", lumicraft_service::ParamValue::F32(0.4))
+        .unwrap();
+    service.commit().unwrap();
+    assert_eq!(
+        service.flush_saves(std::time::Duration::from_secs(5)),
+        lumicraft_service::SaveState::Saved {
+            revision: revision + 1
+        }
+    );
+    assert!(
+        service.bundle_inventory().is_ok(),
+        "过期重连不得阻塞清单读取"
+    );
     service.close_archive().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

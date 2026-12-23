@@ -64,10 +64,28 @@ impl WriteGate {
         }
     }
 
+    /// V4-03：无变更的拒绝（过期激活、同值提交、校验未通过）释放许可，不记失败。
+    pub fn release(&self, admission: Admission) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.admitted.remove(&admission.token);
+            self.changed.notify_all();
+        }
+    }
+
     /// 清理一次已结算的失败：重试成功或用户明确放弃后调用。
     pub fn resolve(&self, token: u64) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.failures.remove(&token);
+            self.changed.notify_all();
+        }
+    }
+
+    /// V4-03：保存队列已落定且无未解决失败时，清除历史失败位。
+    /// 仅由维护排空在确认队列状态后调用，避免过期拒绝永久封门。
+    pub fn resolve_all(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.failures.clear();
+            self.changed.notify_all();
         }
     }
 

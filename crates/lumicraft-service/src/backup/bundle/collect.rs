@@ -18,8 +18,13 @@ use super::manifest::{Dependency, DependencyKind, DependencyManifest};
 /// 载荷项的处置状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PayloadStatus {
-    /// 文件存在且字节身份吻合，可以复制。
-    Verified { source: PathBuf, bytes: u64 },
+    /// 文件存在且逻辑身份与载荷字节均已核验，可以复制。
+    /// `payload_digest` 是包内载荷文件的真实字节摘要，与逻辑 `identity` 分开记录。
+    Verified {
+        source: PathBuf,
+        bytes: u64,
+        payload_digest: String,
+    },
     /// 声明为外部引用（原片默认不携带），不复制。
     ExternalReference,
     /// 源文件缺失或不可读。
@@ -111,6 +116,7 @@ fn package_path(kind: DependencyKind, identity: &str, ordinal: usize) -> String 
 ///
 /// `data_root` 是应用数据根（受管素材所在），`manifest` 来自 1.1。逐项核验源文件字节；
 /// 缺件与内容变更单独标注，不阻断其他项。规划可在后台执行，调用方在复制开始前已释放门位。
+/// 空间估算、打包与界面展示共用这一份去重后的复制计划；每条作品引用仍各自保留在 `items`。
 ///
 /// # Errors
 ///
@@ -126,17 +132,31 @@ pub fn plan(
     let mut items = Vec::with_capacity(manifest.dependencies.len());
     let mut copies: Vec<(PathBuf, String)> = Vec::new();
     let mut seen: BTreeMap<(DependencyKind, String), String> = BTreeMap::new();
+    let mut ordinal = 0usize;
 
-    for (ordinal, dep) in manifest.dependencies.iter().enumerate() {
-        let path = package_path(dep.kind, &dep.identity, ordinal);
+    for dep in &manifest.dependencies {
         let status = resolve_status(dep, data_root, options);
-        if let PayloadStatus::Verified { ref source, .. } = status {
-            let key = (dep.kind, dep.identity.clone());
-            if let std::collections::btree_map::Entry::Vacant(entry) = seen.entry(key) {
-                entry.insert(path.clone());
+        let path = if let PayloadStatus::Verified {
+            ref source,
+            ref payload_digest,
+            ..
+        } = status
+        {
+            let key = (dep.kind, payload_digest.clone());
+            if let Some(existing) = seen.get(&key) {
+                existing.clone()
+            } else {
+                let path = package_path(dep.kind, payload_digest, ordinal);
+                ordinal += 1;
+                seen.insert(key, path.clone());
                 copies.push((source.clone(), path.clone()));
+                path
             }
-        }
+        } else {
+            let path = package_path(dep.kind, &dep.identity, ordinal);
+            ordinal += 1;
+            path
+        };
         items.push(PayloadItem {
             kind: dep.kind,
             identity: dep.identity.clone(),
@@ -170,9 +190,11 @@ fn resolve_status(dep: &Dependency, data_root: &Path, options: CollectOptions) -
             return PayloadStatus::Missing;
         }
         return match super::super::file_sha256(&source) {
-            Ok(digest) if digest.eq_ignore_ascii_case(&dep.identity) => {
-                PayloadStatus::Verified { source, bytes }
-            }
+            Ok(digest) if digest.eq_ignore_ascii_case(&dep.identity) => PayloadStatus::Verified {
+                source,
+                bytes,
+                payload_digest: digest,
+            },
             Ok(_) => PayloadStatus::Changed,
             Err(_) => PayloadStatus::Missing,
         };
@@ -193,19 +215,35 @@ fn resolve_status(dep: &Dependency, data_root: &Path, options: CollectOptions) -
     if bytes == 0 {
         return PayloadStatus::Missing;
     }
-    // LUT 的 identity 就是规范文件的字节摘要，做一次实读核验防止复制期间内容变化。
-    // 合成素材的 identity 是解码样点 content_id，不是文件字节摘要，落点名已含摘要前缀且
-    // 由受管发布流程保证，这里只核验存在与非空，避免用错误口径误判为变更。
-    if dep.kind == DependencyKind::Lut {
-        return match super::super::file_sha256(&source) {
-            Ok(digest) if digest.eq_ignore_ascii_case(&dep.identity) => {
-                PayloadStatus::Verified { source, bytes }
+    let Ok(payload_digest) = super::super::file_sha256(&source) else {
+        return PayloadStatus::Missing;
+    };
+    match dep.kind {
+        // LUT 的 identity 就是规范文件字节摘要。
+        DependencyKind::Lut => {
+            if !payload_digest.eq_ignore_ascii_case(&dep.identity) {
+                return PayloadStatus::Changed;
             }
-            Ok(_) => PayloadStatus::Changed,
-            Err(_) => PayloadStatus::Missing,
-        };
+        }
+        // 合成素材的 identity 是解码样点 content_id；同时核验逻辑身份与包内载荷字节摘要。
+        DependencyKind::CompositionAsset => {
+            let Ok(raw) = std::fs::read(&source) else {
+                return PayloadStatus::Missing;
+            };
+            let Some(content_id) = crate::composition_asset::decode_content_id(&raw) else {
+                return PayloadStatus::Changed;
+            };
+            if !content_id.eq_ignore_ascii_case(&dep.identity) {
+                return PayloadStatus::Changed;
+            }
+        }
+        _ => {}
     }
-    PayloadStatus::Verified { source, bytes }
+    PayloadStatus::Verified {
+        source,
+        bytes,
+        payload_digest,
+    }
 }
 
 #[cfg(test)]
@@ -291,15 +329,30 @@ mod tests {
         let root = temp("missing");
         let dir = root.join("composition-assets");
         std::fs::create_dir_all(&dir).unwrap();
-        // 合成素材路径由 identity 前 24 字符决定。
-        let good_identity = "abcdef0123456789abcdef01-extra";
-        let good = dir.join(format!("{}.png", &good_identity[..24]));
-        std::fs::write(&good, b"good").unwrap();
+        // V4-03：合成素材按解码样点 identity 定位，并按真实文件字节摘要记包内载荷。
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([10, 20, 30, 255]),
+        ))
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .unwrap();
+        let image_bytes = buf.into_inner();
+        let good_identity = crate::composition_asset::decode_content_id(&image_bytes).unwrap();
+        let good = dir.join(format!(
+            "{}.png",
+            &good_identity[..good_identity.len().min(24)]
+        ));
+        std::fs::write(&good, &image_bytes).unwrap();
+        let payload_digest = super::super::super::file_sha256(&good).unwrap();
+        assert_ne!(payload_digest, good_identity, "逻辑身份与文件摘要必须分开");
 
         let manifest = DependencyManifest {
             schema: super::super::manifest::MANIFEST_SCHEMA,
             dependencies: vec![
-                dep(DependencyKind::CompositionAsset, good_identity, None),
+                dep(DependencyKind::CompositionAsset, &good_identity, None),
+                dep(DependencyKind::CompositionAsset, &good_identity, None),
                 dep(
                     DependencyKind::Lut,
                     "absent",
@@ -318,11 +371,17 @@ mod tests {
         assert_eq!(
             plan.items[0].status,
             PayloadStatus::Verified {
-                source: good,
-                bytes: 4
+                source: good.clone(),
+                bytes: u64::try_from(image_bytes.len()).unwrap(),
+                payload_digest: payload_digest.clone(),
             }
         );
-        assert_eq!(plan.items[1].status, PayloadStatus::Missing);
+        assert_eq!(
+            plan.items[1].package_path, plan.items[0].package_path,
+            "重复引用共享同一落点"
+        );
+        assert_eq!(plan.copies.len(), 1, "去重复制计划只复制一份载荷");
+        assert_eq!(plan.items[2].status, PayloadStatus::Missing);
     }
 
     #[test]

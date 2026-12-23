@@ -297,9 +297,18 @@ fn precheck_into(
         let dest = staging.join(&entry.path);
         let (digest, bytes) =
             copy_into(&src, &dest).map_err(|_| BundleError::Damaged("payload_unreadable"))?;
-        if bytes != entry.bytes
-            || (entry.sha256.len() == 64 && !digest.eq_ignore_ascii_case(&entry.sha256))
-        {
+        // V4-03：新包以真实文件字节摘要核对；旧包曾把合成素材的解码 content_id 记在
+        // sha256 字段，保留按解码内容身份核实的兼容分支，避免旧包被误判损坏。
+        let digest_ok = if entry.sha256.len() == 64 && !digest.eq_ignore_ascii_case(&entry.sha256) {
+            super::apply::payload_kind(&entry.path) == Some("composition_asset")
+                && std::fs::read(&dest)
+                    .ok()
+                    .and_then(|raw| crate::composition_asset::decode_content_id(&raw))
+                    .is_some_and(|cid| cid.eq_ignore_ascii_case(&entry.sha256))
+        } else {
+            true
+        };
+        if bytes != entry.bytes || !digest_ok {
             checks.push((entry.path.clone(), PayloadCheck::Damaged));
             return Err(BundleError::Damaged("payload_digest"));
         }

@@ -89,6 +89,9 @@ impl EditorService {
                 use crate::batch_export::BatchItemState as S;
                 let (state, bytes) = match &batch_item.state {
                     S::Published { bytes, .. } => (QueueItemState::Published, Some(*bytes)),
+                    S::ReceiptPending { bytes, .. } => {
+                        (QueueItemState::NeedsReconcile, Some(*bytes))
+                    }
                     S::Failed { .. } => (QueueItemState::Failed, None),
                     S::NotRun | S::Cancelled { .. } => (QueueItemState::NotRun, None),
                     S::Skipped { .. } => (QueueItemState::Skipped, None),
@@ -101,6 +104,7 @@ impl EditorService {
                 item.bytes = bytes;
                 item.reason = match &batch_item.state {
                     S::Failed { reason, .. } | S::Skipped { reason } => Some(reason.clone()),
+                    S::ReceiptPending { .. } => Some("queue.publish_receipt_pending".into()),
                     _ => None,
                 };
             }
@@ -686,13 +690,20 @@ impl EditorService {
                             Some(lumicraft_io::PublishSettlement::NotPublished(_))
                         ) && journal.verify_target(&intent) =>
                     {
-                        let _ = journal.settle(key, &lumicraft_io::PublishSettlement::Published);
+                        let settled =
+                            journal.settle(key, &lumicraft_io::PublishSettlement::Published);
                         if let Some(parent) = intent.target.parent() {
                             let _ = lumicraft_io::publish::cleanup_task_temps(parent, key);
                         }
-                        item.state = QueueItemState::Published;
                         item.bytes = Some(intent.bytes);
-                        item.reason = None;
+                        if settled.is_err() {
+                            // V4-03：成片证据吻合但回执未落盘，保留成片并等待补记。
+                            item.state = QueueItemState::NeedsReconcile;
+                            item.reason = Some("queue.publish_receipt_pending".into());
+                        } else {
+                            item.state = QueueItemState::Published;
+                            item.reason = None;
+                        }
                         continue;
                     }
                     Ok(None) if journal.terminal(key).is_none() => {}

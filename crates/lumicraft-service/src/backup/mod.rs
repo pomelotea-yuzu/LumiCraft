@@ -16,6 +16,7 @@ pub mod inspect;
 /// V3-02 · 自动轮换的本机近期备份。
 pub mod rotation;
 pub mod schema;
+pub mod stage;
 pub mod switch;
 /// V3-02 · 升级前保护与副本迁移。
 pub mod upgrade;
@@ -89,11 +90,11 @@ impl From<BackupError> for ServiceError {
 ///
 /// 文件不可读或读取失败。
 pub fn file_sha256(path: &std::path::Path) -> Result<String, BackupError> {
-    use sha2::{Digest, Sha256};
+    use sha2::Digest as _;
     use std::io::Read;
     let mut file = std::fs::File::open(path).map_err(|_| BackupError::Io("sha_open"))?;
-    let mut hasher = Sha256::new();
     let mut buf = vec![0_u8; 64 * 1024];
+    let mut hasher = sha2::Sha256::new();
     loop {
         let n = file
             .read(&mut buf)
@@ -104,6 +105,13 @@ pub fn file_sha256(path: &std::path::Path) -> Result<String, BackupError> {
         hasher.update(&buf[..n]);
     }
     Ok(format::hex_digest(hasher.finalize()))
+}
+
+/// 计算字节切片的 SHA-256（小写十六进制），用于清单摘要与内存视图核对。
+#[must_use]
+pub fn file_sha256_from_bytes(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format::hex_digest(Sha256::digest(bytes))
 }
 
 impl From<format::FormatError> for BackupError {
