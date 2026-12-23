@@ -92,6 +92,22 @@ fn elapsed_us(origin: &Instant) -> u64 {
     origin.elapsed().as_micros() as u64
 }
 
+/// V4-5.5 · 跨进程墙钟（Unix 纪元纳秒）：诊断行与外部驱动/显示探针对齐用。
+pub(crate) fn wall_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+        })
+}
+
+/// V4-5.5 · 前端时钟锚点：返回 Rust 侧墙钟纳秒，前端在 invoke 前后各记一次
+/// `performance.now()` 以估算 JS 单调钟与墙钟的偏移（误差 ≤ 半个往返）。
+#[tauri::command]
+pub fn prod_clock_anchor() -> serde_json::Value {
+    json!({ "wallNs": wall_ns().to_string() })
+}
+
 /// 启动门槛：启动裁决或升级受阻时记录阶段与稳定码，所有接库入口共享这一状态。
 #[derive(Debug, Clone)]
 pub struct BootGate {
@@ -1212,7 +1228,7 @@ pub struct Fix02TraceReq {
 
 #[tauri::command]
 pub fn prod_fix02_trace(state: State<'_, ProdState>, req: Fix02TraceReq) -> Result<(), String> {
-    const EVENTS: [&str; 10] = [
+    const EVENTS: [&str; 11] = [
         "gesture",
         "input",
         "target",
@@ -1223,6 +1239,7 @@ pub fn prod_fix02_trace(state: State<'_, ProdState>, req: Fix02TraceReq) -> Resu
         "compare-draw",
         "finish",
         "cancel",
+        "clock",
     ];
     if !EVENTS.contains(&req.event.as_str()) {
         return Err("event not allowed".to_string());
@@ -1238,7 +1255,8 @@ pub fn prod_fix02_trace(state: State<'_, ProdState>, req: Fix02TraceReq) -> Resu
         "fix02-trace.jsonl",
         &json!({
             "event": req.event, "intent": req.intent, "seq": req.seq,
-            "generation": req.generation, "t": req.t, "detail": req.detail,
+            "generation": req.generation, "t": req.t, "wallNs": wall_ns(),
+            "detail": req.detail,
         })
         .to_string(),
     )

@@ -2106,6 +2106,19 @@ function fix02(event, fields = {}) {
   }).catch(() => {});
 }
 
+// V4-5.5/1.2：JS 单调钟（performance.now）→ 墙钟纳秒锚点（诊断）。外部输入驱动与
+// 屏幕采集探针用同一墙钟；invoke 前后各记一次 JS 时间，偏移误差 ≤ 半个往返。
+async function anchorClock() {
+  const jsT0 = Math.round(performance.now() * 1000);
+  try {
+    const res = await invoke("prod_clock_anchor", {});
+    const jsT1 = Math.round(performance.now() * 1000);
+    fix02("clock", { wallNs: String(res?.wallNs ?? ""), jsT0, jsT1, rttUs: jsT1 - jsT0 });
+  } catch {
+    // 诊断锚点失败不影响业务。
+  }
+}
+
 const overlayRenderer = createOverlayRenderer({
   canvas: overlay,
   ctx: octx,
@@ -7938,7 +7951,26 @@ if (boot?.diagnostics && !state.switchDiagnostics.enabled) {
   window.__LUMICRAFT_DIAGNOSTICS_SNAPSHOT__ = () => state.switchDiagnostics.snapshot();
   // V4-04/3.4：缩略图请求、并发、驻留与释放观察值（诊断开启时只读暴露）。
   window.__LUMICRAFT_THUMB_SNAPSHOT__ = () => workspaceView.thumbStats();
+  // V4-5.5/1.2：诊断开启时记录窗口内容区与画布矩形（供显示探针按照片区域取证）。
+  let lastGeometryKey = "";
+  const recordGeometry = async () => {
+    if (!state.sourceId) return;
+    try {
+      const g = geometrySnapshot();
+      const key = [g.screenX, g.screenY, g.innerWidth, g.innerHeight,
+        g.canvas?.left, g.canvas?.top, g.canvas?.width, g.canvas?.height].join(",");
+      if (key === lastGeometryKey) return;
+      lastGeometryKey = key;
+      await invoke("prod_gui_geometry", { geometry: g });
+    } catch {
+      // 仅为诊断记录，不打断操作。
+    }
+  };
+  setInterval(recordGeometry, 800);
+  void recordGeometry();
 }
+void anchorClock();
+setTimeout(() => void anchorClock(), 2000);
 if (boot?.autoOpen) await openPath(boot.autoOpen);
 if (boot?.autoWorkspace) {
   await openWorkspacePaths(String(boot.autoWorkspace).split(":").filter(Boolean));

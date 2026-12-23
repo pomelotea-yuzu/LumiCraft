@@ -940,6 +940,7 @@ pub fn run() {
             production::prod_gui_geometry,
             production::prod_record_frontend,
             production::prod_fix02_trace,
+            production::prod_clock_anchor,
             production::edit::prod_gesture_begin,
             production::edit::prod_gesture_begin_intent,
             production::edit::prod_gesture_apply_intent,

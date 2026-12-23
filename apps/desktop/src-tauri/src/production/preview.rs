@@ -838,6 +838,7 @@ fn prod_preview_blocking(
                 "frameBytes": bytes.len(),
                 "frameLeaseOutstanding": service.frame_lease_outstanding(),
                 "quarantined": service.frames_quarantined(),
+                "wallNs": super::wall_ns(),
             })
             .to_string(),
         );
