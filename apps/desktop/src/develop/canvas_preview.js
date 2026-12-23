@@ -16,7 +16,8 @@ export function createCanvasPreview({
   document: doc, canvas, overlay, state, invoke, frameProbe, showHistogram, syncFitZoom,
   drawOverlay, scheduleViewportRefresh, fix02, fail, clearError, nativeHeadroom, presentNative,
 }) {
-  let ctx = canvas.getContext("2d", { alpha: false, colorSpace: DISPLAY_SRGB });
+  // V4-5.5/1.4：原生照片层模式下画布需可透明（露出下方原生层），其余保持不透明最快路径。
+  let ctx = canvas.getContext("2d", { alpha: Boolean(state.nativePhoto), colorSpace: DISPLAY_SRGB });
 
   function resizeSurfaces() {
     return resizeFrameSurfaces(canvas, overlay, doc.defaultView.devicePixelRatio || 1);
@@ -55,11 +56,52 @@ export function createCanvasPreview({
   /** 按送显目标确保主画布上下文色域匹配；返回是否重建过。 */
   function ensureCanvasColorSpace(target) {
     const wanted = target === "display-p3" ? "display-p3" : DISPLAY_SRGB;
-    if (ctx && ctx.canvas === canvas && ctx.getContextAttributes?.().colorSpace === wanted) {
+    const alpha = Boolean(state.nativePhoto);
+    const attrs = ctx?.canvas === canvas ? ctx.getContextAttributes?.() : null;
+    if (attrs?.colorSpace === wanted && Boolean(attrs?.alpha) === alpha) {
       return false;
     }
-    ctx = canvas.getContext("2d", { alpha: false, colorSpace: wanted });
+    ctx = canvas.getContext("2d", { alpha, colorSpace: wanted });
     return true;
+  }
+
+  /** V4-5.5/1.4：原生照片层模式下的按需取色探针（真实呈现帧纹理 + 帧身份/色域核对）。 */
+  async function runCanvasProbe(meta, imageData) {
+    const presented = state.presentedFrame;
+    if (!presented || !imageData?.data) return;
+    const w = meta.width;
+    const h = meta.height;
+    const pts = [
+      [Math.floor(w / 2), Math.floor(h / 2)],
+      [Math.min(12, w - 1), Math.min(12, h - 1)],
+      [Math.max(0, w - 13), Math.max(0, h - 13)],
+    ];
+    for (const [px, py] of pts) {
+      const idx = (py * w + px) * 4;
+      const ref = [imageData.data[idx], imageData.data[idx + 1], imageData.data[idx + 2], imageData.data[idx + 3]];
+      try {
+        const r = await invoke("prod_photo_sample", { req: { key: presented.key, x: px, y: py, width: 1, height: 1 } });
+        fix02("sample", {
+          phase: r?.stale ? "stale" : "ok", seq: meta.seq, requestKey: presented.key,
+          presentedKey: r?.presentedKey, colorSpace: r?.colorSpace, metaColorSpace: meta.colorSpace,
+          x: px, y: py, sample: r?.rgba, ref,
+        });
+      } catch (error) {
+        fix02("sample", { phase: "error", seq: meta.seq, x: px, y: py, error: String(error?.message || error).slice(0, 40) });
+      }
+    }
+    if (state.prevPresentedKey && state.prevPresentedKey !== presented.key) {
+      try {
+        const late = await invoke("prod_photo_sample", { req: { key: state.prevPresentedKey, x: 4, y: 4, width: 1, height: 1 } });
+        fix02("sample", {
+          phase: "late", seq: meta.seq, requestKey: state.prevPresentedKey,
+          presentedKey: late?.presentedKey, stale: Boolean(late?.stale),
+        });
+      } catch {
+        // 迟到/过期取样失败同理不影响画面。
+      }
+    }
+    state.prevPresentedKey = presented.key;
   }
 
   function frameDigest() {
@@ -349,9 +391,37 @@ export function createCanvasPreview({
         // V3-03/3.4：按接纳帧的色域确保画布上下文匹配，再绘制。P3 帧落 display-p3 上下文，
         // 由系统做最后一次屏幕适配；sRGB 回退落 sRGB 上下文。覆盖层坐标系不变。
         ensureCanvasColorSpace(meta.colorSpace);
-        ctx.fillStyle = doc.defaultView.getComputedStyle(doc.body).getPropertyValue("--canvas-bg").trim();
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.putImageData(imageData, Math.round((canvas.width - meta.width) / 2), Math.round((canvas.height - meta.height) / 2));
+        let nativePresented = false;
+        if (state.nativePhoto) {
+          // V4-5.5/1.4：照片由 WebView 下方的原生照片层呈现；网页画布保持透明（仅覆盖层可见）。
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          const rectCss = canvas.getBoundingClientRect();
+          const cssToPhysical = rectCss.width ? canvas.width / rectCss.width : 1;
+          const scale = rectCss.width / (canvas.width || 1);
+          const fx = rectCss.left + Math.round((canvas.width - meta.width) / 2) * scale;
+          const fy = rectCss.top + Math.round((canvas.height - meta.height) / 2) * scale;
+          const background = doc.defaultView.getComputedStyle(doc.body).getPropertyValue("--canvas-bg").trim();
+          nativePresented = Boolean(await invoke("prod_photo_present", {
+            req: {
+              key: `preview:${meta.seq}`,
+              rect: { x: fx, y: fy, width: meta.width * scale, height: meta.height * scale },
+              background,
+            },
+          }).catch(() => false));
+          if (nativePresented) {
+            state.presentedFrame = {
+              key: `preview:${meta.seq}`, width: meta.width, height: meta.height,
+              colorSpace: meta.colorSpace, seq: meta.seq,
+            };
+            if (state.canvasProbe) void runCanvasProbe(meta, imageData);
+          }
+          void cssToPhysical;
+        }
+        if (!nativePresented) {
+          ctx.fillStyle = doc.defaultView.getComputedStyle(doc.body).getPropertyValue("--canvas-bg").trim();
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.putImageData(imageData, Math.round((canvas.width - meta.width) / 2), Math.round((canvas.height - meta.height) / 2));
+        }
         // V4-01/3.2：画面端点与面板端点独立记录，按操作 ID 与照片/激活/请求配对。
         if (state.switchDiagnostics?.enabled && state.switchOpId) {
           state.switchDiagnostics.markCanvasDrawn(state.switchOpId, {
@@ -405,7 +475,8 @@ export function createCanvasPreview({
           phase: state.gesture ? "candidate" : "confirmed",
           generation: meta.editGeneration ?? report.editGeneration,
           planId: meta.planId, revision: requestedRevision, viewGeneration: meta.viewGeneration,
-          digest: frameDigest(), bytesMs: Math.round(tBytes - tSent), paintMs: Math.round(tDrawn - tBytes),
+          digest: nativePresented ? `native:${meta.seq}` : frameDigest(),
+          bytesMs: Math.round(tBytes - tSent), paintMs: Math.round(tDrawn - tBytes),
         });
         clearError();
         // 帧尺寸、序号与耗时只写 production.jsonl（ipc/draw 行），不占用户状态区

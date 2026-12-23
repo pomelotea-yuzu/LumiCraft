@@ -133,6 +133,7 @@ pub mod patch;
 pub mod person;
 pub mod person_parts;
 pub mod photo_blur;
+pub mod photo_layer;
 /// V4-05 · 交互适窗候选的全局逐像素链 Metal 执行后端。
 pub mod pointwise_metal;
 pub mod portrait;

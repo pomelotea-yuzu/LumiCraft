@@ -1,0 +1,262 @@
+// V4-5.5/1.4 · 原生照片层桥接（CAMetalLayer，位于 WKWebView 下方的 SDR 照片呈现）。
+//
+// 网页照片区域透明时由该层显示已接纳的 RGB A8 帧（sRGB 或 Display P3）；
+// 提供按需取色（从当前呈现纹理读取有界小区域，带帧身份与色域）与窗口/网页透明接缝。
+// Metal 设备/纹理/管线都留在适配层，像素由调用方按帧 key 暂存并上传。失败返回状态码。
+
+#import <AppKit/AppKit.h>
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <WebKit/WebKit.h>
+
+#include <stdint.h>
+#include <string.h>
+
+enum {
+    LC_PHOTO_OK = 0,
+    LC_PHOTO_NO_DEVICE = 1,
+    LC_PHOTO_VIEW_FAIL = 2,
+    LC_PHOTO_PIPELINE_FAIL = 3,
+    LC_PHOTO_BAD_ARG = 4,
+    LC_PHOTO_UPLOAD_FAIL = 5,
+    LC_PHOTO_SAMPLE_STALE = 6,
+    LC_PHOTO_SAMPLE_RANGE = 7,
+};
+
+@interface LCPhotoView : NSView
+@property (nonatomic, strong) id<MTLDevice> device;
+@property (nonatomic, strong) id<MTLCommandQueue> queue;
+@property (nonatomic, strong) id<MTLRenderPipelineState> pipeline;
+@property (nonatomic, strong) id<MTLSamplerState> sampler;
+@property (nonatomic, strong) id<MTLTexture> texture;
+@property (nonatomic, copy) NSString *textureKey;
+@property (nonatomic, assign) uint32_t texWidth;
+@property (nonatomic, assign) uint32_t texHeight;
+@property (nonatomic, assign) int colorSpaceKind; // 0 = sRGB, 1 = Display P3
+@end
+
+@implementation LCPhotoView
+
+- (CALayer *)makeBackingLayer {
+    return [CAMetalLayer layer];
+}
+
+- (NSView *)hitTest:(NSPoint)point {
+    return nil;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        [self setWantsLayer:YES];
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        self.device = dev;
+        if (dev == nil) return self;
+        CAMetalLayer *layer = (CAMetalLayer *)[self layer];
+        layer.device = dev;
+        layer.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        layer.framebufferOnly = YES;
+        layer.opaque = NO;
+        layer.contentsScale = [[NSScreen mainScreen] backingScaleFactor] ?: 1.0;
+        self.queue = [dev newCommandQueue];
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.minFilter = MTLSamplerMinMagFilterLinear;
+        sd.magFilter = MTLSamplerMinMagFilterLinear;
+        sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        self.sampler = [dev newSamplerStateWithDescriptor:sd];
+
+        NSString *src = @"#include <metal_stdlib>\n"
+                        @"using namespace metal;\n"
+                        @"struct V { float4 p [[position]]; float2 uv; };\n"
+                        @"vertex V vtx(unsigned int i [[vertex_id]]) {\n"
+                        @"  V o;\n"
+                        @"  float2 p = float2((i == 1) ? 3.0 : -1.0, (i == 2) ? 3.0 : -1.0);\n"
+                        @"  o.p = float4(p, 0.0, 1.0);\n"
+                        @"  o.uv = float2((p.x + 1.0) * 0.5, 1.0 - (p.y + 1.0) * 0.5);\n"
+                        @"  return o;\n"
+                        @"}\n"
+                        @"fragment float4 frg(V in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+                        @"  return tex.sample(s, in.uv);\n"
+                        @"}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+        if (lib == nil) return self;
+        id<MTLFunction> vf = [lib newFunctionWithName:@"vtx"];
+        id<MTLFunction> ff = [lib newFunctionWithName:@"frg"];
+        MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = vf;
+        desc.fragmentFunction = ff;
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        desc.colorAttachments[0].blendingEnabled = YES;
+        desc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        desc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        desc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+        desc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        desc.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+        self.pipeline = [dev newRenderPipelineStateWithDescriptor:desc error:&err];
+    }
+    return self;
+}
+
+@end
+
+static WKWebView *LCFindWebView(NSView *root) {
+    if (root == nil) return nil;
+    if ([root isKindOfClass:[WKWebView class]]) return (WKWebView *)root;
+    for (NSView *sub in root.subviews) {
+        WKWebView *found = LCFindWebView(sub);
+        if (found != nil) return found;
+    }
+    return nil;
+}
+
+void *lc_photo_view_create(double scale) {
+    LCPhotoView *view = [[LCPhotoView alloc] initWithFrame:NSMakeRect(0, 0, 64, 64)];
+    if (view == nil || view.pipeline == nil) return NULL;
+    CAMetalLayer *layer = (CAMetalLayer *)[view layer];
+    layer.contentsScale = scale > 0 ? scale : 1.0;
+    view.hidden = YES;
+    return (__bridge_retained void *)view;
+}
+
+void lc_photo_view_destroy(void *handle) {
+    if (handle == NULL) return;
+    LCPhotoView *view = (__bridge_transfer LCPhotoView *)handle;
+    if ([NSThread isMainThread]) {
+        [view removeFromSuperview];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{ [view removeFromSuperview]; });
+    }
+}
+
+/// 挂到宿主的 WKWebView 下方（无 WebView 时放最底层）。
+void lc_photo_view_attach_below(void *handle, void *host_view) {
+    if (handle == NULL || host_view == NULL) return;
+    LCPhotoView *view = (__bridge LCPhotoView *)handle;
+    NSView *host = (__bridge NSView *)host_view;
+    WKWebView *web = LCFindWebView(host);
+    if ([view superview] == host && web != nil) return;
+    [view removeFromSuperview];
+    if (web != nil && [web superview] == host) {
+        [host addSubview:view positioned:NSWindowBelow relativeTo:web];
+    } else {
+        [host addSubview:view positioned:NSWindowBelow relativeTo:nil];
+    }
+}
+
+/// 让 WebView 透明（网页透明区域露出下方原生层/窗口底色）；返回 0 成功。
+int lc_photo_make_webview_transparent(void *host_view) {
+    if (host_view == NULL) return LC_PHOTO_BAD_ARG;
+    NSView *host = (__bridge NSView *)host_view;
+    WKWebView *web = LCFindWebView(host);
+    if (web == nil) return LC_PHOTO_VIEW_FAIL;
+    @try {
+        [web setValue:@NO forKey:@"drawsBackground"];
+    } @catch (NSException *exception) {
+        return LC_PHOTO_VIEW_FAIL;
+    }
+    if (@available(macOS 12.0, *)) {
+        web.underPageBackgroundColor = [NSColor clearColor];
+    }
+    web.wantsLayer = YES;
+    web.layer.backgroundColor = [NSColor clearColor].CGColor;
+    return LC_PHOTO_OK;
+}
+
+/// 设置窗口底色（网页透明处与画布留边显示该色，如 --canvas-bg）。
+void lc_photo_set_window_background(void *host_view, double r, double g, double b) {
+    if (host_view == NULL) return;
+    NSView *host = (__bridge NSView *)host_view;
+    NSWindow *win = host.window;
+    if (win == nil) return;
+    win.backgroundColor = [NSColor colorWithSRGBRed:r green:g blue:b alpha:1.0];
+}
+
+void lc_photo_view_place(void *handle, double x, double y, double w, double h) {
+    if (handle == NULL) return;
+    LCPhotoView *view = (__bridge LCPhotoView *)handle;
+    NSView *host = view.superview;
+    if (host == nil) return;
+    double top = host.isFlipped ? y : NSHeight(host.bounds) - y - h;
+    [view setFrame:NSMakeRect(x, top, w, h)];
+    CAMetalLayer *layer = (CAMetalLayer *)[view layer];
+    double scale = view.window.backingScaleFactor;
+    if (scale <= 0) scale = 1.0;
+    layer.contentsScale = scale;
+    layer.drawableSize = CGSizeMake(w * scale, h * scale);
+}
+
+void lc_photo_view_set_hidden(void *handle, int hidden) {
+    if (handle == NULL) return;
+    [(__bridge LCPhotoView *)handle setHidden:hidden != 0];
+}
+
+/// 上传并呈现一帧 RGBA8（display 色域字节）：key 为帧身份（如 preview:seq）。
+int lc_photo_view_present(void *handle, const char *key, const uint8_t *rgba, uint32_t w, uint32_t h, int color_space_kind) {
+    if (handle == NULL || key == NULL || rgba == NULL || w == 0 || h == 0) return LC_PHOTO_BAD_ARG;
+    LCPhotoView *view = (__bridge LCPhotoView *)handle;
+    if (view.device == nil || view.pipeline == nil) return LC_PHOTO_PIPELINE_FAIL;
+    if (view.window == nil) return LC_PHOTO_VIEW_FAIL;
+    CAMetalLayer *layer = (CAMetalLayer *)[view layer];
+    if (view.texture == nil || view.texWidth != w || view.texHeight != h) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:w height:h mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        view.texture = [view.device newTextureWithDescriptor:td];
+        if (view.texture == nil) return LC_PHOTO_UPLOAD_FAIL;
+        view.texWidth = w;
+        view.texHeight = h;
+    }
+    [view.texture replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:rgba bytesPerRow:(NSUInteger)w * 4];
+    view.textureKey = [NSString stringWithUTF8String:key];
+    view.colorSpaceKind = color_space_kind;
+    layer.colorspace = (color_space_kind == 1) ? CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3)
+                                                : CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    view.hidden = NO;
+    id<CAMetalDrawable> drawable = [layer nextDrawable];
+    if (drawable == nil) return LC_PHOTO_UPLOAD_FAIL;
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = drawable.texture;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [view.queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (enc == nil) return LC_PHOTO_UPLOAD_FAIL;
+    [enc setRenderPipelineState:view.pipeline];
+    [enc setFragmentTexture:view.texture atIndex:0];
+    [enc setFragmentSamplerState:view.sampler atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    [cb presentDrawable:drawable];
+    [cb commit];
+    return LC_PHOTO_OK;
+}
+
+/// 从当前呈现纹理按需取小区域（帧像素坐标），帧身份不符返回 STALE。
+/// 输出缓冲须至少 w*h*4 字节；返回 0 时 out_w/out_h/out_space 写实际值。
+int lc_photo_view_sample(void *handle, const char *key, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                         uint8_t *out, uint32_t *out_w, uint32_t *out_h, int *out_space) {
+    if (handle == NULL || key == NULL || out == NULL || w == 0 || h == 0 || w * h > 4096) return LC_PHOTO_BAD_ARG;
+    LCPhotoView *view = (__bridge LCPhotoView *)handle;
+    if (view.texture == nil || view.textureKey == nil) return LC_PHOTO_SAMPLE_STALE;
+    if (![view.textureKey isEqualToString:[NSString stringWithUTF8String:key]]) return LC_PHOTO_SAMPLE_STALE;
+    if (x + w > view.texWidth || y + h > view.texHeight) return LC_PHOTO_SAMPLE_RANGE;
+    [view.texture getBytes:out bytesPerRow:(NSUInteger)w * 4
+               fromRegion:MTLRegionMake2D(x, y, w, h) mipmapLevel:0];
+    if (out_w != NULL) *out_w = w;
+    if (out_h != NULL) *out_h = h;
+    if (out_space != NULL) *out_space = view.colorSpaceKind;
+    return LC_PHOTO_OK;
+}
+
+/// 当前呈现帧的 key（诊断/核对用）；无则返回空串。
+const char *lc_photo_view_current_key(void *handle) {
+    if (handle == NULL) return "";
+    LCPhotoView *view = (__bridge LCPhotoView *)handle;
+    if (view.textureKey == nil) return "";
+    return [view.textureKey UTF8String];
+}

@@ -56,6 +56,8 @@ pub(crate) mod lens;
 pub(crate) mod lut;
 pub(crate) mod makeup;
 pub(crate) mod person;
+/// V4-5.5/1.4 · 原生照片层与按需取色命令。
+pub(crate) mod photo;
 /// V3-21 · 景深与动态模糊命令。
 pub(crate) mod photo_blur;
 /// V3-15 · 按人精修命令。
@@ -133,6 +135,10 @@ pub struct ProdState {
     /// V3-19：原生 EDR 呈现视图句柄（按需创建，附着到主窗口内容视图）。
     pub edr_view: Mutex<Option<lumicraft_service::edr_view::EdrView>>,
     pub edr_frame: edr::PendingFrame,
+    /// V4-5.5/1.4：WebView 下方的原生照片层（`LUMICRAFT_PHOTO_LAYER=1` 启用）。
+    pub photo_layer: Mutex<Option<lumicraft_service::photo_layer::PhotoLayer>>,
+    /// V4-5.5/1.4：预览已接纳帧暂存（供原生层呈现）。
+    pub photo_stage: Arc<photo::PhotoStage>,
     /// V4-05：主画布预览调度（一个执行槽 + 一个可替换待办）。
     pub preview_scheduler: Arc<preview::PreviewScheduler>,
 }
@@ -147,10 +153,12 @@ impl ProdState {
         service
             .set_generative_transport(Arc::new(lumicraft_service::CurlGenerativeTransport::new()));
         let clock_origin = Arc::new(service.observe_log().origin());
+        let photo_stage = Arc::new(photo::PhotoStage::new());
         let preview_scheduler = Arc::new(preview::PreviewScheduler::new(
             Arc::clone(&service),
             log_dir.clone(),
             Arc::clone(&clock_origin),
+            Arc::clone(&photo_stage),
         ));
         Self {
             service,
@@ -164,6 +172,8 @@ impl ProdState {
             clock_origin,
             edr_view: Mutex::new(None),
             edr_frame: edr::PendingFrame::default(),
+            photo_layer: Mutex::new(None),
+            photo_stage,
         }
     }
 
@@ -613,6 +623,9 @@ pub fn prod_boot_hint() -> serde_json::Value {
         "dev": std::env::var("LUMICRAFT_DEV").as_deref() == Ok("1"),
         // V4-01/3.2：切换诊断仅在本次运行显式启用时写入本机日志。
         "diagnostics": std::env::var("LUMICRAFT_DIAGNOSTICS").as_deref() == Ok("1"),
+        // V4-5.5/1.4：原生照片层（WebView 下方）与按需取色探针。
+        "photoLayer": photo::photo_layer_enabled(),
+        "canvasProbe": photo::canvas_probe_enabled(),
         "c12Trace": c12_trace_enabled(),
         // C29 T11：真 GUI 主串预置路径，绕过自动化不可达的原生文件面板；仍走同一服务命令。
         "c29BackupSave": std::env::var("LUMICRAFT_C29_BACKUP_SAVE").unwrap_or_default(),
@@ -1228,7 +1241,7 @@ pub struct Fix02TraceReq {
 
 #[tauri::command]
 pub fn prod_fix02_trace(state: State<'_, ProdState>, req: Fix02TraceReq) -> Result<(), String> {
-    const EVENTS: [&str; 11] = [
+    const EVENTS: [&str; 12] = [
         "gesture",
         "input",
         "target",
@@ -1240,6 +1253,7 @@ pub fn prod_fix02_trace(state: State<'_, ProdState>, req: Fix02TraceReq) -> Resu
         "finish",
         "cancel",
         "clock",
+        "sample",
     ];
     if !EVENTS.contains(&req.event.as_str()) {
         return Err("event not allowed".to_string());

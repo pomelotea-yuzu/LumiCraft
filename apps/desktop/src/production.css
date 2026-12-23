@@ -1555,3 +1555,10 @@ body[data-layout="1"] :is(#stage-wrap, #grid-view, #panel, #history-panel, #work
 #strip-slot .photo-mark { display: none; }
 #strip-slot .photo-side-switch { height: 16px; padding: 0 4px; font-size: 9px; }
 .photo-card-actions .photo-side-switch[hidden] { display: none; }
+
+    /* V4-5.5/1.4：原生照片层模式（WebView 下方呈现）下网页照片区域透明；面板/顶栏/模态保持不透明 */
+    html { background: transparent; }
+    body[data-native-photo="1"] { background: transparent; }
+    body[data-native-photo="1"] #stage,
+    body[data-native-photo="1"] #stage-wrap { background: transparent; }
+    body[data-native-photo="1"] #view-canvas { background: transparent; }

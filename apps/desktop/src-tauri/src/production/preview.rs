@@ -474,9 +474,17 @@ impl PreviewScheduler {
         service: Arc<lumicraft_service::EditorService>,
         log_dir: PathBuf,
         origin: Arc<Instant>,
+        photo_stage: Arc<super::photo::PhotoStage>,
     ) -> Self {
         Self::with_runner(Box::new(move |req, request_us| {
-            prod_preview_blocking(&service, &log_dir, origin.as_ref(), request_us, req)
+            prod_preview_blocking(
+                &service,
+                &log_dir,
+                origin.as_ref(),
+                request_us,
+                &photo_stage,
+                req,
+            )
         }))
     }
 
@@ -598,6 +606,7 @@ fn prod_preview_blocking(
     log_dir: &std::path::Path,
     origin: &Instant,
     request_us: Option<u64>,
+    photo_stage: &super::photo::PhotoStage,
     req: PreviewReq,
 ) -> Result<PreviewResponse, ServiceError> {
     // 预览不写视图：只认已经发布的那一份代次与几何。
@@ -809,6 +818,16 @@ fn prod_preview_blocking(
         gesture_intent: task.identity.gesture.as_ref().map(|scope| scope.intent),
         gesture_patch_seq: task.identity.gesture.as_ref().map(|scope| scope.patch_seq),
     };
+    // V4-5.5/1.4：原生照片层模式暂存已接纳帧（有界一份）；默认关闭零开销。
+    if super::photo::photo_layer_enabled() {
+        photo_stage.stage(
+            format!("preview:{}", meta.seq),
+            meta.width,
+            meta.height,
+            meta.color_space.clone(),
+            pixels.rgba.clone(),
+        );
+    }
     let encode_started = Instant::now();
     let packet = service.encode_frame(&meta, &pixels.rgba)?;
     let encode_us = encode_started.elapsed().as_micros() as u64;

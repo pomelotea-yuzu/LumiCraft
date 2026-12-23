@@ -13,6 +13,7 @@ fn main() {
     println!("cargo:rerun-if-changed=lens_metal_bridge.m");
     println!("cargo:rerun-if-changed=pointwise_metal_bridge.m");
     println!("cargo:rerun-if-changed=edr_view_bridge.m");
+    println!("cargo:rerun-if-changed=photo_layer_bridge.m");
     println!("cargo:rerun-if-changed=shaders/lc_lens_blur.metal");
     println!("cargo:rerun-if-changed=shaders/lc_pointwise.metal");
     // 自定义 cfg 必须对所有目标声明，否则非 macOS 上 rustc 报 unexpected cfg。
@@ -34,6 +35,7 @@ fn main() {
         "lens_metal_bridge.m",
         "pointwise_metal_bridge.m",
         "edr_view_bridge.m",
+        "photo_layer_bridge.m",
     ] {
         let object = std::path::Path::new(&out_dir).join(source.replace(".m", ".o"));
         let status = std::process::Command::new("clang")
@@ -70,6 +72,8 @@ fn main() {
     // V3-19：原生 EDR 呈现视图（NSView + CAMetalLayer）。
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rustc-link-lib=framework=QuartzCore");
+    // V4-5.5：原生照片层位于 WKWebView 下方（查找并置透明）。
+    println!("cargo:rustc-link-lib=framework=WebKit");
     // 弱链接：macOS 13 仍能启动二进制，只是检测明确报不可用。
     println!("cargo:rustc-link-arg=-Wl,-weak_framework,Vision");
     // C33 T03（D1）：有完整 Xcode 的 metal 工具链时，构建期把 shader 预编译为随包

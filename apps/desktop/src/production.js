@@ -578,6 +578,11 @@ const state = {
   region: { x: 0, y: 0 },
   // 服务给的构图回执（三种观察配方各一份）与"当前画面属于哪份几何"
   geometryReport: null,
+  // V4-5.5/1.4：原生照片层模式（WebView 下方呈现）与按需取色探针。
+  nativePhoto: false,
+  canvasProbe: false,
+  presentedFrame: null,
+  prevPresentedKey: null,
   composition: null,
   compositionMode: "fit",
   // 视图模式：适窗 / 100% / custom（V3-03/2.1 中间倍率）。切换入口在画面浮动条。
@@ -7004,6 +7009,8 @@ function setGridOpen(on) {
   syncWorkspaceNavigation();
   void syncHdrViewPresentation();
   state.workspaceState = setWorkspaceView(state.workspaceState, on ? "grid" : "strip");
+  // V4-5.5/1.4：回到网格时隐藏下方原生照片层，避免网页透明区露出旧照片。
+  if (state.nativePhoto) void invoke("prod_photo_hide").catch(() => {});
   workspaceView.render();
   void workspaceView.refreshThumbs();
   // V3-06：网格打开时显示查询/标记条，并加载已存标记与初始结果。
@@ -7971,6 +7978,12 @@ if (boot?.diagnostics && !state.switchDiagnostics.enabled) {
 }
 void anchorClock();
 setTimeout(() => void anchorClock(), 2000);
+// V4-5.5/1.4：原生照片层（`LUMICRAFT_PHOTO_LAYER=1`）在 WebView 下方呈现照片，网页照片区透明。
+if (boot?.photoLayer) {
+  state.nativePhoto = true;
+  document.body.dataset.nativePhoto = "1";
+}
+if (boot?.canvasProbe) state.canvasProbe = true;
 if (boot?.autoOpen) await openPath(boot.autoOpen);
 if (boot?.autoWorkspace) {
   await openWorkspacePaths(String(boot.autoWorkspace).split(":").filter(Boolean));
