@@ -157,7 +157,7 @@
 
 **范围边界**　负责照片之间的取舍和对焦检查。同一张照片的修前修后及版本对照归 08，长期磁盘缓存管理归 21。
 
-**相关规范与代码**　[工作区视图](../../apps/desktop/src/workspace_view.js#L117) · [比较控制器](../../apps/desktop/src/comparison_controller.js) · [比较服务](../../crates/lumicraft-service/src/compare_flow.rs#L481)
+**相关提案、规范与代码**　[活动提案](../../openspec/changes/2026-12-24-unify-photo-comparison-and-large-list-browsing/proposal.md) · [选片规范](../../openspec/specs/folder-photo-workspace/spec.md) · [工作区视图](../../apps/desktop/src/culling/workspace_view.js) · [选片比较](../../apps/desktop/src/culling/curation_workspace.js) · [比较服务](../../crates/lumicraft-service/src/compare_flow.rs)
 
 ### V4-08 修图工作区、曲线与历史
 
