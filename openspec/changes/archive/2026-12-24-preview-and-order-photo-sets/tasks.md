@@ -33,14 +33,14 @@
 
 ### 全量门禁与自动测试
 
-- 最终代码提交 `ca1f1204` 上运行 `./scripts/check.sh` 通过（exit 0）：`hygiene`、`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、全部 Rust 测试、877 项 node 测试（139 份文件）均通过；日志见 `artifacts/v4-09-verification/full-check-final.log`。
+- 最终代码树（提交 `0210a8b9`）上运行 `./scripts/check.sh` 通过（exit 0）：`hygiene`、`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、全部 Rust 测试、877 项 node 测试（139 份文件）均通过；日志见 `artifacts/v4-09-verification/full-check-final.log`。
 - 服务级回归 `crates/lumicraft-service/tests/photo_set_v409.rs` 12 项：工作区创建顺序/修订/轻量位置，候选引用与替换复核，显式版 token 与取景重置，指定版本/非当前版/草稿备图/RAW 回退类型，构图隔离（裁后预览与导出尺寸），重连（多组与标记原子迁移、占用、同名异内容、过期、无编辑档原片、未核验），精修接纳（原片另建、慢准备复核、最新意图过期），排版交接（清单原因、子集、容量、作品修订），导出预检（页外成员、混合版本、失联原因、旧修订），同代读取、写失败重试与冲突保留。
 - 迁移与备份回归：`v409_v16_to_v17_adds_set_preview_fields_and_preserves_rows`、旧 v15 包恢复缺省、`bundle_roundtrip_preserves_set_preview_mode_and_member_center`。
 - 前端单测：`photo_set_state.test.js`（10 项）、`photo_set_create.test.js`（5 项）、`photo_set_preview_loader.test.js`（6 项，含可控慢回执、预算压力暂停预读、重排复用缓存、迟到旧帧丢弃与释放）、`photo_set_view.test.js`（7 项，含翻页/关闭释放图像引用与取景草稿即时状态）。
 
 ### 4.1 冷热计时、内存复测与资源释放
 
-- 候选安装版（`artifacts/v4-09-verification/builds/20261224-215450-d5928ec7`，提交 `d5928ec7`，DMG SHA-256 `e51325cd61a43fef75db73c6750d2c22416c2a829ff1902bb0a9ea4998b25615`）在隔离 HOME 上对同一组 10 张（9 张 640×480 小型 JPEG + 1 张 22.4MB NEF）测量；结果见 `artifacts/v4-09-verification/timing/result.json`。
+- 候选安装版（`artifacts/v4-09-verification/builds/20261224-215450-d5928ec7`，构建身份 `d5928ec7`，其前端树与最终提交 `76ef7bcc` 相同，DMG SHA-256 `e51325cd61a43fef75db73c6750d2c22416c2a829ff1902bb0a9ea4998b25615`）在隔离 HOME 上对同一组 10 张（9 张 640×480 小型 JPEG + 1 张 22.4MB NEF）测量；结果见 `artifacts/v4-09-verification/timing/result.json`。
 - 进程冷启动后首次打开组图：可操作 52.5ms；第 1 页 JPEG 小图出现 54.8ms；翻到第 2 页可操作 32.1ms，RAW 小图出现 134.3ms。进程内热重开（5 轮）：可操作 34.4–43.7ms，翻回第 1 页 44.4–47.1ms，JPEG 小图 60.4–63.1ms，第 2 页可操作 16.0–22.4ms，RAW 小图 7.1–8.4ms。
 - 退出与释放：退出后进程已结束，工作区 `workspace.lock` 文件仍存在但已实测可取得排他锁（正常释放）；5 轮开关 RSS 关闭后稳定在 814.2–814.5MB（冷开翻到 RAW 页后的固定基线 811.9MB，首次 RAW 解码带来约 160MB 常驻缓存，随后不再增长）。
 - 复测中修复的可复现累积：修复前每次热开关 RSS 增长约 46MB，`vmmap` 显示大块 Malloc 与 RAW 预览请求同步增长。修复了 Apple RAW 适配器 Objective-C 调用缺少自动释放池（`CIRAWFilter` 探测/渲染对象滞留）、`ReadOnlyInput::read_from` 对大文件反复扩容造成的分配器空区累积，以及组图翻页/关闭时 DOM 中残留 blob 小图引用；修复后同一脚本 5 轮 RSS 无增长。浏览器/GPU 私有内存无法与进程 RSS 精确归属，本记录只按进程 RSS 与脚本可观测结果判定。
@@ -54,5 +54,5 @@
   - 版本与精修返回：从 p10 进入所选版本精修，在编辑器另存「候选修法」并返回；返回后成员仍引用原片，需显式选用才改引用；显式选用并保存修订 3，档库版本引用与取景重置一致。
   - 交接与缺件：导出对话框显示「候选走查组」、`p10.jpg · 指定版本` 与「按组图顺序导出 10 张」；关闭导出返回原组；排版待放栏按组序写入 10 项且首项保留指定版本 ID；移动原片 p05 后重开，显示「原片缺失 · 可重新定位」，动作栏保留「重新定位…」入口。
   - 入口与可理解性：删除整组有独立确认与影响说明，取消保留原组；移出/版本/替换/重新定位与返回入口均可辨认；取景检查说明「方形取景只用于组图预览，不改变照片原有构图与裁剪」。
-- 限制与说明：打开导出/排版/编辑器后 WebKit AX 树对后续对话框会变稀疏，关闭导出返回与排版结果改用截图与档库回读核对（截图 `14-export-close-debug.png`、`16-layout-done.png`）；重连的「重新定位…」入口与缺件提示已在 GUI 核对，系统选择新位置后的端到端接回由服务集成测试覆盖，未单独用系统文件选择器自动走查；候选安装版由提交 `d5928ec7` 构建，最终提交 `ca1f1204` 仅调整 RAW 辅助函数的 clippy 属性、不改运行行为。
+- 限制与说明：打开导出/排版/编辑器后 WebKit AX 树对后续对话框会变稀疏，关闭导出返回与排版结果改用截图与档库回读核对（截图 `14-export-close-debug.png`、`16-layout-done.png`）；重连的「重新定位…」入口与缺件提示已在 GUI 核对，系统选择新位置后的端到端接回由服务集成测试覆盖，未单独用系统文件选择器自动走查；候选安装版由与最终前端树相同的行为提交构建（构建身份 `d5928ec7`）；整合归档时仅重排本地提交并调整 RAW 辅助函数的 clippy 属性，不改运行行为。
 - 其他限制：真实 RAW 内嵌参考回退分支未在 CI 或 GUI 强制耗尽预算触发（前端加载器与视图单测覆盖其独立状态/标签，服务代码路径已实现但无真实预算压力集成用例）；冷热计时样本中的 JPEG 为 640×480 小型样片、未做系统磁盘缓存清理，耗时用于同机前后对照；跨来源系统文件选择器候选只在服务级与前端契约单测覆盖，未纳入本次候选版 GUI 自动走查。
