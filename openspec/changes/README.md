@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V4-5.5 · 修图预览 GPU 化](2026-12-23-render-interactive-preview-on-gpu/proposal.md) · 设计已审阅，待实施。覆盖从显影到显示的完整链路，交付要求是受支持的照片叠加多种效果时，默认修图画布持续显示至少 60 个有效新照片帧每秒。
+暂无活动提案。
 
 ## 已归档
+
+- [V4-5.5 · 修图预览 GPU 化](archive/2026-12-23-render-interactive-preview-on-gpu/proposal.md) · 已交付：正式修图主画布默认走 GPU 出帧与原生照片层/EDR 直达呈现；完整颜色/曲线/局部/邻域/创意/胶片/RAW 后处理链、源阶段与 RAW 显影/整幅 ROI 缓存、混合执行前缀+CPU 尾段、严格 Work 租约与预算回退、草稿手势与非阻塞预览流水。最终候选 `67b4bd01` 默认设置真机验收：20.7MP JPEG/NEF 叠加多效果、100%、平移与后台整组导出同时拖动，所有场景每完整秒 ≥84 有效新照片帧（目标 ≥60），首输入→呈现 12–104ms、松手→末次 29–81ms，后台导出写出成片；原生层取样/模态/画笔/快捷键/对照/版本面板/HDR 走查通过。全量 `./scripts/check.sh` 通过；行为增量合入[单张修图工作区](../specs/photo-editing-workspace/spec.md)与[全局曝光连续预览](../specs/interactive-exposure-preview/spec.md)。限制见[任务](archive/2026-12-23-render-interactive-preview-on-gpu/tasks.md)。
 
 - [V4-05 · RAW 曝光到实际成片](archive/2026-12-23-stabilize-raw-exposure-to-export/proposal.md) · 严格 TS 手势控制器绑定激活身份、合并草稿，慢回执不回拨新输入；确认结算与清晰帧拆开，重复结束复用结算，回执丢失按原身份查结算，账本推进但快照未发布时补齐发布不重复历史；照片带切图、版本切换、撤销重做、退出与单张导出（含 ⌘E）统一先等可判别结算。全局手势候选按账本冻结快照接纳、确认/取消/切换严格作废；Tauri 预览调度持有唯一执行槽与可替换待办；适窗手势候选以同一配方与算子在适窗分辨率求值，叠加光色后 RAW 247→60 ms/帧、JPEG 117→53 ms/帧（100% 与确认帧保留完整求值）。全量 `./scripts/check.sh` 绿（806 项 node 测试、121 份测试文件与全部 Rust 门禁）；候选安装版 RAW/JPEG 各 42 步正式入口走查、首包联测与分层采样通过，并修复重开后撤销/重做未按持久历史回显。能力增量合入[全局曝光连续预览](../specs/interactive-exposure-preview/spec.md)；曲线/LUT/局部叠加复测与物理上屏缺口见[任务](archive/2026-12-23-stabilize-raw-exposure-to-export/tasks.md)。
 

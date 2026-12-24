@@ -298,7 +298,7 @@ mod stage_tests {
     #[test]
     fn stage_keeps_bounded_recent_frames_for_late_present() {
         let stage = PhotoStage::new();
-        for seq in 1..=6u64 {
+        for seq in 1..=(STAGE_SLOTS as u64 + 2) {
             stage.stage(
                 format!("preview:{seq}"),
                 seq as u32,
@@ -308,6 +308,7 @@ mod stage_tests {
             );
         }
         assert!(stage.take("preview:1").is_none(), "超出上限的旧帧被淘汰");
+        assert!(stage.take("preview:2").is_none(), "超出上限的旧帧被淘汰");
         assert!(stage.take("preview:3").is_some(), "最近帧仍可按 key 取用");
         assert!(stage.take("preview:6").is_some());
         assert!(stage.take("preview:6").is_none(), "同 key 只消费一次");

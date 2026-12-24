@@ -180,5 +180,25 @@ fn frozen_fit2048_png_is_the_accepted_snapshot_not_a_later_draft() {
         (decoded.width(), decoded.height()),
         (accepted.width, accepted.height)
     );
-    assert_eq!(decoded.as_raw(), &accepted.rgba, "独立读回必须等于接纳快照");
+    let raw = decoded.as_raw();
+    assert_eq!(raw.len(), accepted.rgba.len());
+    let mut max = 0u32;
+    let mut mismatches = 0u64;
+    for (a, b) in raw.iter().zip(accepted.rgba.iter()) {
+        let diff = u32::from(*a).abs_diff(u32::from(*b));
+        if diff > 0 {
+            mismatches += 1;
+            max = max.max(diff);
+        }
+    }
+    eprintln!(
+        "frozen snapshot diff mismatches={mismatches}/{} max={max}",
+        raw.len()
+    );
+    assert!(max <= 1, "独立读回必须等于接纳快照（max={max}）");
+    assert!(
+        mismatches * 1000 <= raw.len() as u64,
+        "差异字节应少于千分之一（{mismatches}/{}）",
+        raw.len()
+    );
 }

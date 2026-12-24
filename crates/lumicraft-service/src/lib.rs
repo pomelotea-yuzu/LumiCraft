@@ -727,6 +727,14 @@ pub struct MigrationConfirmOutcome {
     pub failed: Vec<(String, String)>,
 }
 
+/// 小于 0.1MP 的 SDR 普通图沿用 CPU 工作缓存路径；HDR 原生 EDR 直出不受此限。
+const GPU_PREVIEW_MIN_PIXELS: u64 = 100_000;
+
+fn gpu_preview_eligible(source: &SourceRef, hdr_headroom: Option<f32>) -> bool {
+    let pixels = u64::from(source.effective_size.0) * u64::from(source.effective_size.1);
+    pixels >= GPU_PREVIEW_MIN_PIXELS || (source.is_hdr() && hdr_headroom.is_some())
+}
+
 #[derive(Debug)]
 pub struct EditorService {
     budget: Arc<ResourceBudget>,
@@ -3731,7 +3739,7 @@ impl EditorService {
             return Ok(None);
         }
         let (ew, eh) = source.effective_size;
-        if ew == 0 || eh == 0 {
+        if ew == 0 || eh == 0 || u64::from(ew) * u64::from(eh) < GPU_PREVIEW_MIN_PIXELS {
             return Ok(None);
         }
         let needed = ResourceBudget::estimate_work_bytes(ew, eh)?;
@@ -3846,7 +3854,10 @@ impl EditorService {
         };
         let (ew, eh) = source.effective_size;
         let pixels = u64::from(ew) * u64::from(eh);
-        if pixels == 0 || pixels > FULL_GPU_MAX_PIXELS {
+        if pixels == 0
+            || pixels > FULL_GPU_MAX_PIXELS
+            || !gpu_preview_eligible(source, hdr_headroom)
+        {
             return Ok(None);
         }
         let (out_w, out_h) = lumicraft_core::exec::fit_extent((ew, eh), width, height);
@@ -4132,6 +4143,9 @@ impl EditorService {
         let lumicraft_core::RenderTarget::Fit { width, height } = plan.target else {
             return Ok(None);
         };
+        if !gpu_preview_eligible(source, hdr_headroom) {
+            return Ok(None);
+        }
         if width == 0 || height == 0 || (source.is_hdr() && hdr_headroom.is_none()) {
             return Ok(None);
         }
@@ -4439,6 +4453,9 @@ impl EditorService {
             _ => return Ok(None),
         };
         if region.width == 0 || region.height == 0 || (source.is_hdr() && hdr_headroom.is_none()) {
+            return Ok(None);
+        }
+        if !gpu_preview_eligible(source, hdr_headroom) {
             return Ok(None);
         }
         let color_chain = plan.color_chain();
