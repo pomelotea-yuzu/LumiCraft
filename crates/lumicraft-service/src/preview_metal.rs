@@ -1654,8 +1654,8 @@ impl PreviewGpu {
         #[cfg(target_os = "macos")]
         {
             self.with_session(|session| {
-                let transient_bytes = texture_pixels_bytes(expanded.2, expanded.3)
-                    .saturating_add(texture_pixels_bytes(out_w, out_h));
+                // 输出缓冲由服务 out_lease 与显示纹理租约分别计入，过渡租约只计中间源区域纹理。
+                let transient_bytes = texture_pixels_bytes(expanded.2, expanded.3);
                 let Ok(_transient) = strict_gpu_lease(session, transient_bytes) else {
                     return None;
                 };
@@ -2080,18 +2080,12 @@ fn finalize_fast(
             }
             let Ok(sdr_lease) = strict_native_lease(session, u64::from(cw) * u64::from(ch) * 4)
             else {
-                unsafe {
-                    lc_preview_texture_destroy(target_box.handle);
-                    lc_preview_texture_destroy(edr_handle);
-                }
+                unsafe { lc_preview_texture_destroy(edr_handle) };
                 return None;
             };
             let Ok(edr_lease) = strict_native_lease(session, u64::from(cw) * u64::from(ch) * 8)
             else {
-                unsafe {
-                    lc_preview_texture_destroy(target_box.handle);
-                    lc_preview_texture_destroy(edr_handle);
-                }
+                unsafe { lc_preview_texture_destroy(edr_handle) };
                 return None;
             };
             let mut target_box = target_box;
@@ -2124,7 +2118,6 @@ fn finalize_fast(
             })
         } else {
             let Ok(lease) = strict_native_lease(session, u64::from(cw) * u64::from(ch) * 4) else {
-                unsafe { lc_preview_texture_destroy(target_box.handle) };
                 return None;
             };
             let mut target_box = target_box;

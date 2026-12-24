@@ -7,8 +7,9 @@
 use super::*;
 use lumicraft_service::photo_layer::{PhotoLayer, SampleError};
 use lumicraft_service::preview_metal::NativeTexture;
+use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// 是否启用原生照片层（默认启用；显式设 `0` 关闭）。
 pub(crate) fn photo_layer_enabled() -> bool {
@@ -44,11 +45,17 @@ pub(crate) enum StagedPhoto {
     Native(StagedNative),
 }
 
+const STAGE_SLOTS: usize = 8;
+
 #[derive(Debug, Default)]
 pub(crate) struct PhotoStage {
-    frame: Mutex<Option<StagedPhoto>>,
+    /// 有界已接纳帧队列：前端呈现回执可能晚于后续结果到达，保留最近几帧按 key 取用；
+    /// 每帧的 GPU 显示纹理自带资源租约，队列上限固定。
+    frames: Mutex<VecDeque<StagedPhoto>>,
     /// 原生层已成功呈现过至少一帧（之后预览改走 GPU 直出元数据帧）。
     native_ready: AtomicBool,
+    /// 连续呈现失败计数：瞬时 drawable/队列压力不立刻关闭直出，连续失败才回退。
+    native_failures: AtomicU32,
 }
 
 impl PhotoStage {
@@ -63,45 +70,68 @@ impl PhotoStage {
         self.native_ready.load(Ordering::Acquire)
     }
 
-    pub fn mark_native_ready(&self, ready: bool) {
-        self.native_ready.store(ready, Ordering::Release);
+    /// 记录一次原生呈现结果：成功保持直出；连续失败达到阈值才退回像素路径。
+    pub fn note_native_present(&self, ok: bool) {
+        if ok {
+            self.native_failures.store(0, Ordering::Release);
+            self.native_ready.store(true, Ordering::Release);
+            return;
+        }
+        if self.native_ready.load(Ordering::Acquire) {
+            let failures = self.native_failures.fetch_add(1, Ordering::AcqRel) + 1;
+            if failures >= 30 {
+                self.native_failures.store(0, Ordering::Release);
+                self.native_ready.store(false, Ordering::Release);
+            }
+        }
     }
 
-    /// 暂存最新已接纳帧（CPU RGBA8；替换旧帧；有界一份）。
+    fn key_of(frame: &StagedPhoto) -> &str {
+        match frame {
+            StagedPhoto::Bytes(frame) => &frame.key,
+            StagedPhoto::Native(frame) => &frame.key,
+        }
+    }
+
+    fn push(&self, frame: StagedPhoto) {
+        if let Ok(mut frames) = self.frames.lock() {
+            let key = Self::key_of(&frame).to_string();
+            frames.retain(|old| Self::key_of(old) != key);
+            frames.push_back(frame);
+            while frames.len() > STAGE_SLOTS {
+                frames.pop_front();
+            }
+        }
+    }
+
+    /// 暂存已接纳 CPU RGBA8 帧（有界队列；替换同 key）。
     pub fn stage(&self, key: String, width: u32, height: u32, color_space: String, rgba: Vec<u8>) {
-        if let Ok(mut slot) = self.frame.lock() {
-            *slot = Some(StagedPhoto::Bytes(StagedFrame {
-                key,
-                width,
-                height,
-                color_space,
-                rgba,
-            }));
-        }
+        self.push(StagedPhoto::Bytes(StagedFrame {
+            key,
+            width,
+            height,
+            color_space,
+            rgba,
+        }));
     }
 
-    /// 暂存最新 GPU 显示纹理帧（原生直出）。
+    /// 暂存已接纳 GPU 显示纹理帧（原生直出；有界队列）。
     pub fn stage_native(&self, key: String, texture: NativeTexture) {
-        if let Ok(mut slot) = self.frame.lock() {
-            *slot = Some(StagedPhoto::Native(StagedNative { key, texture }));
-        }
+        self.push(StagedPhoto::Native(StagedNative { key, texture }));
     }
 
     fn take(&self, key: &str) -> Option<StagedPhoto> {
-        let mut slot = self.frame.lock().ok()?;
-        let matches = match slot.as_ref() {
-            Some(StagedPhoto::Bytes(frame)) => frame.key == key,
-            Some(StagedPhoto::Native(frame)) => frame.key == key,
-            None => false,
-        };
-        if matches { slot.take() } else { None }
+        let mut frames = self.frames.lock().ok()?;
+        let index = frames.iter().position(|frame| Self::key_of(frame) == key)?;
+        frames.remove(index)
     }
 
     pub fn clear(&self) {
-        if let Ok(mut slot) = self.frame.lock() {
-            *slot = None;
+        if let Ok(mut frames) = self.frames.lock() {
+            frames.clear();
         }
         self.native_ready.store(false, Ordering::Release);
+        self.native_failures.store(0, Ordering::Release);
     }
 }
 
@@ -188,7 +218,15 @@ pub fn prod_photo_present(
             .is_ok(),
         StagedPhoto::Native(frame) => layer.present_gpu(&frame.key, &frame.texture).is_ok(),
     };
-    stage.mark_native_ready(ok);
+    stage.note_native_present(ok);
+    if std::env::var_os("LUMICRAFT_PHOTO_DEBUG").is_some() {
+        eprintln!(
+            "photo_present key={} ok={} ready={}",
+            req.key,
+            ok,
+            stage.native_ready()
+        );
+    }
     Ok(ok)
 }
 
@@ -250,5 +288,30 @@ pub fn prod_photo_sample(
         Err(SampleError::Range) => Err("photo_sample.range".to_string()),
         Err(SampleError::BadArgument) => Err("photo_sample.bad_arg".to_string()),
         Err(SampleError::Unavailable) => Err("photo_sample.unavailable".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::*;
+
+    #[test]
+    fn stage_keeps_bounded_recent_frames_for_late_present() {
+        let stage = PhotoStage::new();
+        for seq in 1..=6u64 {
+            stage.stage(
+                format!("preview:{seq}"),
+                seq as u32,
+                4,
+                "srgb".to_string(),
+                vec![0; 16],
+            );
+        }
+        assert!(stage.take("preview:1").is_none(), "超出上限的旧帧被淘汰");
+        assert!(stage.take("preview:3").is_some(), "最近帧仍可按 key 取用");
+        assert!(stage.take("preview:6").is_some());
+        assert!(stage.take("preview:6").is_none(), "同 key 只消费一次");
+        stage.clear();
+        assert!(stage.take("preview:4").is_none());
     }
 }

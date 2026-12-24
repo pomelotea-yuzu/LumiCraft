@@ -2789,7 +2789,7 @@ impl EditorService {
                 fast: None,
             });
         }
-        if hdr_headroom.is_none() {
+        if hdr_headroom.is_none() && native_color_space.is_none() {
             // V3-01/T02：RAW 适窗按视口出图（曝光仍在显影里生效一次，小图不进工作图缓存）。
             if let Some(fast) = self.try_raw_fit_fast(source, bytes, &plan)? {
                 return Ok(fast);
@@ -4174,13 +4174,9 @@ impl EditorService {
             // 手动蒙版/非线形局部等两类 GPU 链都无法表达时交给后续源前缀+尾段或完整路径。
             return Ok(None);
         }
-        // 基础链沿用既有适窗 GPU 逐像素后端；只有含曲线／混色／局部等扩展步骤（或基础链
-        // 无法表达）时才走新颜色链，避免 L0/L1 冷建第二套 RAW 滤镜。
-        let chain_gpu = color_chain.as_ref().filter(|chain| {
-            chain.has_extended_steps()
-                || gpu_chain.is_none()
-                || raw_postprocess_active(source, plan)
-        });
+        // V4-5.5/4.2：基础光色也走统一 GPU 颜色链 + 原生直出，避免 L0/L1 在适窗
+        // 反复回读 f32 工作图并做 CPU 显示编码/直方图；链不可表达时仍回退旧后端。
+        let chain_gpu = color_chain.as_ref();
         match source.source_kind() {
             lumicraft_core::SourceKind::Raw => {
                 if let Some(chain) = chain_gpu
@@ -4299,6 +4295,9 @@ impl EditorService {
                     return Ok(None);
                 };
                 let (fw, fh) = (fit_base.image.width(), fit_base.image.height());
+                if let Ok(needed) = ResourceBudget::estimate_work_bytes(fw.max(1), fh.max(1)) {
+                    let _ = self.reclaim_work_for(needed.saturating_mul(4));
+                }
                 if u64::from(fw) * u64::from(fh) >= GPU_MIN_PIXELS
                     && let Some(chain) = chain_gpu
                     && let Ok(out_lease) = self.budget.try_acquire(
@@ -4447,9 +4446,7 @@ impl EditorService {
         if color_chain.is_none() && !pointwise_ok {
             return Ok(None);
         }
-        let chain_gpu = color_chain.as_ref().filter(|chain| {
-            chain.has_extended_steps() || !pointwise_ok || raw_postprocess_active(source, plan)
-        });
+        let chain_gpu = color_chain.as_ref();
         let (rw, rh) = (region.width, region.height);
         let in_bounds = region
             .x
@@ -7549,10 +7546,6 @@ fn raw_develop_spec(
         .raw_develop
         .as_ref()
         .map(|seg| lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective()))
-}
-
-fn raw_postprocess_active(source: &SourceRef, plan: &lumicraft_core::RenderPlan) -> bool {
-    raw_develop_spec(source, plan).is_some_and(|spec| spec.vignette > 0 || spec.defringe > 0)
 }
 
 /// 去紫边按右/下邻域品红度判定，ROI 需各扩一格保证核心邻域完整。

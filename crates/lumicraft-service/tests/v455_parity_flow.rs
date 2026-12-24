@@ -3,6 +3,7 @@
 #![allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
     clippy::unwrap_used,
     clippy::too_many_lines,
     reason = "端到端对照沿一条合成透明边缘样片走完整编辑/确认/导出/撤销/重开流程"
@@ -160,7 +161,7 @@ fn gpu_preview_confirm_export_undo_redo_and_reopen_match() {
     let base = preview(&service, 1, None);
     let base_pixels = base.pixels.rgba.clone();
     assert!(
-        base_pixels.chunks_exact(4).any(|px| px[3] == 0),
+        base_pixels.as_chunks::<4>().0.iter().any(|px| px[3] == 0),
         "透明边缘须保留 alpha"
     );
 
@@ -179,7 +180,13 @@ fn gpu_preview_confirm_export_undo_redo_and_reopen_match() {
     );
     assert_ne!(final_frame.pixels.rgba, base_pixels);
     assert!(
-        final_frame.pixels.rgba.chunks_exact(4).any(|px| px[3] == 0),
+        final_frame
+            .pixels
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[3] == 0),
         "编辑与送显须保留透明边缘"
     );
 

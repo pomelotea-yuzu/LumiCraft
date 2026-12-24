@@ -992,7 +992,7 @@ impl EditorService {
                         lumicraft_core::target_temp_bytes(&plan.target, full)?,
                     )?
                 };
-                let _placed_photo = self.lease_placed_photo(&plan, &working.image)?;
+                let placed_photo = self.lease_placed_photo(&plan, &working.image)?;
                 let image = if active_warp
                     && !plan.placed_photo()
                     && matches!(target, RenderTarget::Fit { .. })
@@ -1010,6 +1010,11 @@ impl EditorService {
                         fast: None,
                     }
                 };
+                // V4-5.5/2.4：成片工作图已生成后释放源工作图与源阶段借用，PNG/JPEG
+                // 编码期间只保留成片工作图与必要 scratch，让出后台导出所占交互 Work 额度。
+                drop(source_stages);
+                drop(placed_photo);
+                drop(working);
                 if output.is_some() {
                     self.write_export_bands(
                         frozen.format,

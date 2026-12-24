@@ -2265,3 +2265,172 @@ fn failed_gpu_raw_develop_returns_none_without_lease_and_recovers() {
     drop(gpu);
     assert_eq!(budget.snapshot().work, 0, "会话释放后租约全部归还");
 }
+
+#[test]
+fn native_display_lease_failure_falls_back_without_double_free() {
+    let _route_guard = GPU_ROUTE_LOCK.lock().unwrap();
+    if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let width = 64u32;
+    let height = 48u32;
+    let src = sample_image(width, height);
+    let fx = fixture(false);
+    let pixel16 = u64::from(width) * u64::from(height) * 16;
+    // 底图缓存 16B/px + 过渡 16B/px 刚好可租；显示纹理 4B/px 不足时必须干净回退，不能二次释放。
+    let budget = Arc::new(lumicraft_service::budget::ResourceBudget::new(
+        lumicraft_service::budget::BudgetConfig {
+            max_work_bytes: pixel16 * 2,
+            ..lumicraft_service::budget::BudgetConfig::default()
+        },
+    ));
+    let gpu = PreviewGpu::with_budget(Arc::clone(&budget));
+    let result = gpu.preview_on_image(Some("display-lease-fail"), &src, &fx.chain, Some(0), None);
+    assert!(result.is_none(), "显示纹理租约不足应回退而非崩溃");
+    assert!(
+        budget.snapshot().work <= pixel16,
+        "失败后只保留已缓存底图租约"
+    );
+    drop(gpu);
+    assert_eq!(budget.snapshot().work, 0, "会话释放后全部归还");
+}
+
+#[test]
+fn service_fit_preview_native_direct_with_default_budget() {
+    let _route_guard = GPU_ROUTE_LOCK.lock().unwrap();
+    if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../artifacts/v4-05-verification/fixtures/_DSC3073.JPG");
+    if !path.exists() {
+        eprintln!("skip: JPEG fixture unavailable");
+        return;
+    }
+    let service = lumicraft_service::EditorService::new();
+    service.open(&path).unwrap();
+    // 模拟桌面已有一帧完成原生呈现（native_ready）后请求适窗。
+    let decision = service
+        .request_preview_observed_scoped(
+            1,
+            lumicraft_service::ViewportSignature {
+                width: 1820,
+                height: 1214,
+                dpr_milli: 2000,
+                pan_x: 0,
+                pan_y: 0,
+            },
+            lumicraft_core::RenderTarget::Fit {
+                width: 1820,
+                height: 1214,
+            },
+            lumicraft_service::Observation::After,
+            None,
+        )
+        .unwrap();
+    let mut task = match decision {
+        lumicraft_service::PreviewDecision::Start(t)
+        | lumicraft_service::PreviewDecision::Queue(t) => t,
+    };
+    task.native_color_space = Some(0);
+    let frame = service.execute_preview_with_edr(&task, None).unwrap();
+    eprintln!(
+        "native={} rgba_len={} render_plan={}",
+        frame.native.is_some(),
+        frame.pixels.rgba.len(),
+        frame.plan_id
+    );
+    assert!(frame.native.is_some(), "默认预算下适窗应产出原生显示纹理");
+    let _ = service.complete_preview(task.token, Ok(frame));
+    assert!(service.budget_snapshot().work > 0);
+}
+
+#[test]
+fn service_interactive_pure_exposure_native_direct() {
+    let _route_guard = GPU_ROUTE_LOCK.lock().unwrap();
+    if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../artifacts/v4-05-verification/fixtures/_DSC3073.JPG");
+    if !path.exists() {
+        eprintln!("skip: JPEG fixture unavailable");
+        return;
+    }
+    let service = lumicraft_service::EditorService::new();
+    service.open(&path).unwrap();
+    // 先做一帧非原生正式适窗，复现桌面初始 CPU/GPU 底图缓存。
+    let warm = service
+        .request_preview_observed_scoped(
+            100,
+            lumicraft_service::ViewportSignature {
+                width: 1820,
+                height: 1214,
+                dpr_milli: 2000,
+                pan_x: 0,
+                pan_y: 0,
+            },
+            lumicraft_core::RenderTarget::Fit {
+                width: 1820,
+                height: 1214,
+            },
+            lumicraft_service::Observation::After,
+            None,
+        )
+        .unwrap();
+    let warm_task = match warm {
+        lumicraft_service::PreviewDecision::Start(t)
+        | lumicraft_service::PreviewDecision::Queue(t) => t,
+    };
+    let warm_frame = service.execute_preview_with_edr(&warm_task, None).unwrap();
+    let _ = service.complete_preview(warm_task.token, Ok(warm_frame));
+    eprintln!("after warm work={}", service.budget_snapshot().work);
+    let token = service.begin_gesture_intent(1).unwrap();
+    service
+        .draft_apply_intent(
+            token,
+            1,
+            1,
+            &[lumicraft_service::EditPatch::Global {
+                key: "exposure.ev".into(),
+                value: lumicraft_core::ParamValue::F32(0.4),
+            }],
+        )
+        .unwrap();
+    let decision = service
+        .request_preview_observed_scoped(
+            101,
+            lumicraft_service::ViewportSignature {
+                width: 1820,
+                height: 1214,
+                dpr_milli: 2000,
+                pan_x: 0,
+                pan_y: 0,
+            },
+            lumicraft_core::RenderTarget::Fit {
+                width: 1820,
+                height: 1214,
+            },
+            lumicraft_service::Observation::After,
+            Some(1),
+        )
+        .unwrap();
+    let mut task = match decision {
+        lumicraft_service::PreviewDecision::Start(t)
+        | lumicraft_service::PreviewDecision::Queue(t) => t,
+    };
+    task.native_color_space = Some(1);
+    let frame = service.execute_preview_with_edr(&task, None).unwrap();
+    eprintln!(
+        "interactive native={} rgba_len={} render_us? plan={}",
+        frame.native.is_some(),
+        frame.pixels.rgba.len(),
+        frame.plan_id
+    );
+    assert!(frame.native.is_some(), "交互纯曝光适窗应产出原生显示纹理");
+    let _ = service.complete_preview(task.token, Ok(frame));
+    let _ = service.draft_cancel_intent(1);
+}

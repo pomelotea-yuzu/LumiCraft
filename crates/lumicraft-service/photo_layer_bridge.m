@@ -34,6 +34,7 @@ enum {
 @property (nonatomic, assign) uint32_t texWidth;
 @property (nonatomic, assign) uint32_t texHeight;
 @property (nonatomic, assign) int colorSpaceKind; // 0 = sRGB, 1 = Display P3
+@property (nonatomic, strong) id<MTLCommandBuffer> pending;
 @end
 
 @implementation LCPhotoView
@@ -216,6 +217,10 @@ int lc_photo_view_present(void *handle, const char *key, const uint8_t *rgba, ui
     layer.colorspace = (color_space_kind == 1) ? CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3)
                                                 : CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     view.hidden = NO;
+    // 上一帧未完成时先等其呈现，避免 drawable 池耗尽导致 nextDrawable 空而误判原生层不可用。
+    if (view.pending != nil && view.pending.status < MTLCommandBufferStatusCompleted) {
+        [view.pending waitUntilCompleted];
+    }
     id<CAMetalDrawable> drawable = [layer nextDrawable];
     if (drawable == nil) return LC_PHOTO_UPLOAD_FAIL;
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -233,6 +238,7 @@ int lc_photo_view_present(void *handle, const char *key, const uint8_t *rgba, ui
     [enc endEncoding];
     [cb presentDrawable:drawable];
     [cb commit];
+    view.pending = cb;
     return LC_PHOTO_OK;
 }
 
@@ -287,6 +293,9 @@ int lc_photo_view_present_gpu(void *handle, const char *key, void *preview_tex_h
     layer.colorspace = (color_space_kind == 1) ? CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3)
                                                 : CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     view.hidden = NO;
+    if (view.pending != nil && view.pending.status < MTLCommandBufferStatusCompleted) {
+        [view.pending waitUntilCompleted];
+    }
     id<CAMetalDrawable> drawable = [layer nextDrawable];
     if (drawable == nil) {
         lc_preview_texture_mtl_release(ref);
@@ -310,6 +319,7 @@ int lc_photo_view_present_gpu(void *handle, const char *key, void *preview_tex_h
     [enc endEncoding];
     [cb presentDrawable:drawable];
     [cb commit];
+    view.pending = cb;
     lc_preview_texture_mtl_release(ref);
     return LC_PHOTO_OK;
 }

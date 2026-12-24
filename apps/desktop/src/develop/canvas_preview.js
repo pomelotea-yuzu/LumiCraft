@@ -266,7 +266,13 @@ export function createCanvasPreview({
 
   function requestPreview() {
     if (!state.sourceId || !canvas.clientWidth || !canvas.clientHeight) return Promise.resolve();
-    if (previewInFlight.size >= 3) {
+    // 连续取景（平移/缩放）改变视口时串行发布：在途视图样本可先完成并按序呈现，
+    // 不因每次移动推进视代次而全部作废；新视口在上一帧收尾后立即取最新值。
+    const viewChanging = Boolean(
+      state.publishedView
+      && viewportKey(state.publishedView.viewport) !== viewportKey(currentViewport()),
+    );
+    if ((viewChanging && previewInFlight.size >= 1) || previewInFlight.size >= 3) {
       previewQueued = true;
       return Promise.resolve();
     }
