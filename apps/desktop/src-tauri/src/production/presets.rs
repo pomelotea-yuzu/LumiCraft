@@ -587,3 +587,467 @@ pub async fn prod_sync_retry_preview(
         .map_err(|_| state.fail(ServiceError::Fault("sync.retry_worker")))?
         .map_err(|error| state.fail(error))
 }
+
+/// V4-10/3：同步确认窗的分组候选；从已确认来源取稳定键、分组、基线改动与可用状态。
+#[tauri::command]
+pub fn prod_sync_candidates(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let document = state
+        .service
+        .document()
+        .ok_or_else(|| state.fail(ServiceError::NoSession))?;
+    let lut_ok = source_lut_available(&state.service, &document);
+    Ok(sync_candidates_for(&document, lut_ok))
+}
+
+fn source_lut_available(service: &EditorService, document: &lumicraft_core::EditDocument) -> bool {
+    let Some(lut) = document.local_lut.as_ref() else {
+        return true;
+    };
+    if lut.mask_id.is_some() || !lut.is_effective() {
+        return true;
+    }
+    service
+        .lut_library()
+        .is_some_and(|library| library.verify(lut).is_ok())
+}
+
+fn raw_sync_item(key: &str, label: &str, group: &str, kind: &str) -> serde_json::Value {
+    json!({
+        "key": key,
+        "label": label,
+        "group": group,
+        "kind": kind,
+        "value": null,
+        "default": null,
+        "enabled": null,
+        "sourceId": null,
+        "strength": null,
+        "modified": false,
+        "available": true,
+        "reason": null,
+        "defaultSelected": false,
+        "combo": true,
+        "photoScoped": false,
+    })
+}
+
+fn scalar_sync_items(
+    document: &lumicraft_core::EditDocument,
+) -> Vec<(&'static str, serde_json::Value)> {
+    use lumicraft_core::{C05_KEYS, ParamValue, spec_for_str};
+    let mut out = Vec::new();
+    for key in C05_KEYS {
+        let Some(spec) = spec_for_str(key) else {
+            continue;
+        };
+        let group = match key {
+            "exposure.ev" | "tone.brightness" | "tone.highlights" | "tone.shadows"
+            | "tone.whites" | "tone.blacks" | "tone.contrast" => "tone",
+            "color.temperature" | "color.tint" | "color.vibrance" | "color.saturation" => "color",
+            _ => "detail",
+        };
+        let value = document
+            .global
+            .get(&spec.key)
+            .and_then(ParamValue::as_f32)
+            .unwrap_or(spec.default);
+        let modified = (value - spec.default).abs() > 1e-6;
+        let mut item = raw_sync_item(key, label_of(key), group, "scalar");
+        item["value"] = json!(value);
+        item["default"] = json!(spec.default);
+        item["modified"] = json!(modified);
+        item["defaultSelected"] = json!(modified);
+        out.push((group, item));
+    }
+    out
+}
+
+fn light_sync_group(key: &str) -> &'static str {
+    use lumicraft_core::light_color_keys as LCK;
+    match key {
+        LCK::LUMA_CURVE
+        | LCK::CURVE_RGB
+        | LCK::CURVE_RED
+        | LCK::CURVE_GREEN
+        | LCK::CURVE_BLUE
+        | LCK::GROUP_CURVES => "curves",
+        LCK::GROUP_BASE_TONE => "tone",
+        LCK::GROUP_TEXTURE => "detail",
+        _ => "color",
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "逐光色键对齐单张面板的基线改动与开关状态，拆开会打散同一映射"
+)]
+fn light_sync_items(
+    document: &lumicraft_core::EditDocument,
+) -> Vec<(&'static str, serde_json::Value)> {
+    use lumicraft_core::{LightColorGroupKind as G, ToneCurve, light_color_keys as LCK};
+    let segment = document.light_color.clone().unwrap_or_default();
+    let curve_non_identity =
+        |curve: &Option<ToneCurve>| curve.as_ref().is_some_and(|value| !value.is_identity());
+    let mut out = Vec::new();
+    for key in LCK::ALL {
+        let (modified, enabled) = match key {
+            LCK::LUMA_CURVE => (curve_non_identity(&segment.luma_curve), None),
+            LCK::CURVE_RGB => (curve_non_identity(&document.curves.rgb), None),
+            LCK::CURVE_RED => (curve_non_identity(&document.curves.red), None),
+            LCK::CURVE_GREEN => (curve_non_identity(&document.curves.green), None),
+            LCK::CURVE_BLUE => (curve_non_identity(&document.curves.blue), None),
+            LCK::BAND_RED => (!document.color_mix.red.is_neutral(), None),
+            LCK::BAND_ORANGE => (!document.color_mix.orange.is_neutral(), None),
+            LCK::BAND_YELLOW => (!document.color_mix.yellow.is_neutral(), None),
+            LCK::BAND_GREEN => (!document.color_mix.green.is_neutral(), None),
+            LCK::BAND_CYAN => (!document.color_mix.cyan.is_neutral(), None),
+            LCK::BAND_BLUE => (!document.color_mix.blue.is_neutral(), None),
+            LCK::BAND_PURPLE => (!document.color_mix.purple.is_neutral(), None),
+            LCK::BAND_MAGENTA => (!document.color_mix.magenta.is_neutral(), None),
+            LCK::SPLIT => (
+                segment
+                    .split
+                    .as_ref()
+                    .is_some_and(|value| !value.is_neutral()),
+                None,
+            ),
+            LCK::GRADING => (
+                segment
+                    .grading
+                    .as_ref()
+                    .is_some_and(|value| !value.is_neutral()),
+                None,
+            ),
+            LCK::MONOCHROME => (
+                segment
+                    .monochrome
+                    .as_ref()
+                    .is_some_and(|value| !value.is_neutral()),
+                None,
+            ),
+            LCK::GROUP_BASE_TONE => {
+                let on = segment.groups.enabled(G::BaseTone);
+                (!on, Some(on))
+            }
+            LCK::GROUP_VIBRANCE => {
+                let on = segment.groups.enabled(G::VibranceSaturation);
+                (!on, Some(on))
+            }
+            LCK::GROUP_CURVES => {
+                let on = segment.groups.enabled(G::Curves);
+                (!on, Some(on))
+            }
+            LCK::GROUP_SPLIT => {
+                let on = segment.groups.enabled(G::Split);
+                (!on, Some(on))
+            }
+            LCK::GROUP_GRADING => {
+                let on = segment.groups.enabled(G::Grading);
+                (!on, Some(on))
+            }
+            LCK::GROUP_TEXTURE => {
+                let on = segment.groups.enabled(G::Texture);
+                (!on, Some(on))
+            }
+            _ => (false, None),
+        };
+        let group = light_sync_group(key);
+        let mut item = raw_sync_item(key, light_label(key), group, "light");
+        item["modified"] = json!(modified);
+        item["defaultSelected"] = json!(modified);
+        if let Some(on) = enabled {
+            item["enabled"] = json!(on);
+        }
+        out.push((group, item));
+    }
+    out
+}
+
+fn film_sync_label(key: &str) -> &'static str {
+    use lumicraft_core::{FILM_GLOW_KEY, FILM_GRAIN_KEY, FILM_TEXTURE_KEY};
+    match key {
+        FILM_TEXTURE_KEY => "胶片质感",
+        FILM_GRAIN_KEY => "颗粒",
+        FILM_GLOW_KEY => "辉光",
+        _ => "胶片效果",
+    }
+}
+
+fn creative_sync_label(key: &str) -> &'static str {
+    match key {
+        "style.color.match" => "参考匹配",
+        "style.color.gradient" => "渐变映射",
+        "style.color.duotone" => "双色调",
+        "style.color.selective" => "选择性留色",
+        "style.color.split_tone" => "分区染色",
+        "style.color.film_tone" => "胶片色调",
+        "style.fx.fade" => "褪色",
+        "style.fx.vignette" => "暗角",
+        "style.fx.spot" => "光斑",
+        "style.fx.leak" => "漏光",
+        "style.fx.softFocus" => "柔焦",
+        "style.fx.glow" => "辉光",
+        _ => "风格效果",
+    }
+}
+
+fn creative_item_present(segment: &lumicraft_core::CreativeStyleSegment, key: &str) -> bool {
+    use lumicraft_core::{
+        COLOR_DUOTONE_KEY, COLOR_FILM_TONE_KEY, COLOR_GRADIENT_KEY, COLOR_MATCH_KEY,
+        COLOR_SELECTIVE_KEY, COLOR_SPLIT_TONE_KEY,
+    };
+    let color = segment.color.as_ref();
+    let effects = segment.effects.as_ref();
+    match key {
+        COLOR_MATCH_KEY => color.and_then(|c| c.reference_match.as_ref()).is_some(),
+        COLOR_GRADIENT_KEY => color.and_then(|c| c.gradient.as_ref()).is_some(),
+        COLOR_DUOTONE_KEY => color.and_then(|c| c.duotone.as_ref()).is_some(),
+        COLOR_SELECTIVE_KEY => color.and_then(|c| c.selective.as_ref()).is_some(),
+        COLOR_SPLIT_TONE_KEY => color.and_then(|c| c.split_tone.as_ref()).is_some(),
+        COLOR_FILM_TONE_KEY => color.and_then(|c| c.film_tone.as_ref()).is_some(),
+        "style.fx.fade" => effects.and_then(|e| e.fade.as_ref()).is_some(),
+        "style.fx.vignette" => effects.and_then(|e| e.vignette.as_ref()).is_some(),
+        "style.fx.spot" => effects.and_then(|e| e.spot.as_ref()).is_some(),
+        "style.fx.leak" => effects.and_then(|e| e.leak.as_ref()).is_some(),
+        "style.fx.softFocus" => effects.and_then(|e| e.soft_focus.as_ref()).is_some(),
+        "style.fx.glow" => effects.and_then(|e| e.glow_ext.as_ref()).is_some(),
+        _ => false,
+    }
+}
+
+fn style_sync_items(
+    document: &lumicraft_core::EditDocument,
+    lut_ok: bool,
+) -> Vec<serde_json::Value> {
+    use lumicraft_core::{
+        COLOR_MATCH_KEY, CREATIVE_STYLE_SELECT_KEYS, CreativeStylePatch, FILM_SELECT_KEYS,
+        FilmStyle,
+    };
+    let mut out = Vec::new();
+    let lut = document.local_lut.as_ref();
+    let present = lut.is_some();
+    let masked = lut.is_some_and(|reference| reference.mask_id.is_some());
+    let missing = lut.is_some_and(|reference| {
+        reference.mask_id.is_none() && reference.is_effective() && !lut_ok
+    });
+    let mut lut_item = raw_sync_item(
+        lumicraft_service::patch::LUT_PATCH_KEY,
+        "全图 LUT",
+        "style",
+        "lut",
+    );
+    lut_item["value"] = json!(lut.map(|reference| reference.strength_percent));
+    lut_item["enabled"] = json!(present && !masked);
+    lut_item["modified"] = json!(present);
+    let (available, reason) = if masked {
+        (false, Some("style.lut_masked"))
+    } else if missing {
+        (false, Some("style.lut_missing"))
+    } else {
+        (true, None)
+    };
+    lut_item["available"] = json!(available);
+    lut_item["reason"] = json!(reason);
+    lut_item["defaultSelected"] = json!(present && available);
+    out.push(lut_item);
+
+    let style = document.film_style.unwrap_or_else(FilmStyle::initial);
+    let initial = FilmStyle::initial();
+    for key in FILM_SELECT_KEYS {
+        let (Some(current), Some(base)) = (style.component(key), initial.component(key)) else {
+            continue;
+        };
+        let modified = current != base;
+        let mut item = raw_sync_item(key, film_sync_label(key), "style", "film");
+        item["value"] = json!(current.strength_percent);
+        item["default"] = json!(base.strength_percent);
+        item["enabled"] = json!(current.enabled);
+        item["modified"] = json!(modified);
+        item["defaultSelected"] = json!(modified);
+        out.push(item);
+    }
+
+    if let Some(segment) = document.creative_style.as_ref() {
+        for key in CREATIVE_STYLE_SELECT_KEYS {
+            if !creative_item_present(segment, key) {
+                continue;
+            }
+            let reusable = CreativeStylePatch::capture(Some(segment), &[key.to_string()]).is_some();
+            let protected = key == COLOR_MATCH_KEY
+                && segment
+                    .color
+                    .as_ref()
+                    .and_then(|color| color.reference_match.as_ref())
+                    .is_some_and(|matching| !matching.protect_skin_range_id.is_empty());
+            let (available, reason) = if protected {
+                (false, Some("style.protected"))
+            } else if reusable {
+                (true, None)
+            } else if key == "style.fx.spot" || key == "style.fx.leak" {
+                (false, Some("style.positioned"))
+            } else {
+                (false, Some("style.scoped"))
+            };
+            let mut item = raw_sync_item(key, creative_sync_label(key), "style", "creative");
+            item["modified"] = json!(true);
+            item["available"] = json!(available);
+            item["reason"] = json!(reason);
+            item["defaultSelected"] = json!(available);
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn segment_sync_items(
+    document: &lumicraft_core::EditDocument,
+) -> Vec<(&'static str, serde_json::Value)> {
+    let raw_manual = document
+        .raw_develop
+        .as_ref()
+        .is_some_and(|raw| !raw.is_untouched());
+    let mut raw_item = raw_sync_item(
+        "segment.raw_develop",
+        "RAW 手动显影",
+        "rawDevelop",
+        "segment",
+    );
+    raw_item["modified"] = json!(raw_manual);
+    raw_item["available"] = json!(raw_manual);
+    raw_item["reason"] = json!((!raw_manual).then_some("raw.no_manual"));
+
+    let geometry_nonneutral = !document.framing.quarter_turns.is_multiple_of(4)
+        || document.framing.angle_tenths != 0
+        || document.crop.is_some()
+        || document
+            .frame_extras
+            .as_ref()
+            .is_some_and(|extra| !extra.is_neutral());
+    let mut geometry = raw_sync_item("segment.geometry", "构图", "geometry", "segment");
+    geometry["modified"] = json!(geometry_nonneutral);
+    geometry["available"] = json!(geometry_nonneutral);
+    geometry["reason"] = json!((!geometry_nonneutral).then_some("geometry.neutral"));
+    vec![("rawDevelop", raw_item), ("geometry", geometry)]
+}
+
+fn local_sync_items(document: &lumicraft_core::EditDocument) -> Vec<serde_json::Value> {
+    use lumicraft_core::ComponentGeometry;
+    let Some(segment) = document.manual_masks.as_ref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for mask in &segment.masks {
+        let eligible = mask.enabled
+            && mask.components.iter().any(|component| {
+                component.enabled
+                    && matches!(component.geometry, ComponentGeometry::Automatic { .. })
+            });
+        if !eligible {
+            continue;
+        }
+        let mut item = raw_sync_item(
+            &format!("local.mask.{}", mask.id),
+            &mask.name,
+            "local",
+            "mask",
+        );
+        item["sourceId"] = json!(mask.id.to_string());
+        item["modified"] = json!(true);
+        item["combo"] = json!(false);
+        item["photoScoped"] = json!(true);
+        out.push(item);
+    }
+    out
+}
+
+fn portrait_sync_items(document: &lumicraft_core::EditDocument) -> Vec<serde_json::Value> {
+    let Some(segment) = document.portrait.as_ref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (index, entry) in segment.entries.iter().enumerate() {
+        let groups = [
+            (
+                "texture",
+                "肤质",
+                entry.texture_enabled,
+                entry.texture.is_neutral(),
+            ),
+            ("tone", "肤色", entry.tone_enabled, entry.tone.is_neutral()),
+            (
+                "light",
+                "光影",
+                entry.light_enabled,
+                entry.light.is_neutral(),
+            ),
+        ];
+        for (strength, part, group_enabled, neutral) in groups {
+            let enabled = entry.enabled && group_enabled;
+            let mut item = raw_sync_item(
+                &format!("portrait.{}.{strength}", entry.entry_id),
+                &format!("人物 {} · {part}", index + 1),
+                "portrait",
+                "portrait",
+            );
+            item["sourceId"] = json!(entry.entry_id);
+            item["strength"] = json!(strength);
+            item["enabled"] = json!(enabled);
+            item["modified"] = json!(enabled && !neutral);
+            item["available"] = json!(enabled);
+            item["reason"] = json!((!enabled).then_some(if entry.enabled {
+                "portrait.group_disabled"
+            } else {
+                "portrait.entry_disabled"
+            }));
+            item["combo"] = json!(false);
+            item["photoScoped"] = json!(true);
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn sync_candidates_for(document: &lumicraft_core::EditDocument, lut_ok: bool) -> serde_json::Value {
+    use std::collections::BTreeMap;
+    const GROUPS: [(&str, &str); 9] = [
+        ("tone", "明暗"),
+        ("color", "色彩"),
+        ("curves", "曲线"),
+        ("detail", "质感与锐化"),
+        ("style", "风格"),
+        ("rawDevelop", "RAW 显影"),
+        ("geometry", "构图"),
+        ("local", "局部"),
+        ("portrait", "人像"),
+    ];
+    let mut by_group: BTreeMap<&'static str, Vec<serde_json::Value>> = BTreeMap::new();
+    for (group, item) in scalar_sync_items(document) {
+        by_group.entry(group).or_default().push(item);
+    }
+    for (group, item) in light_sync_items(document) {
+        by_group.entry(group).or_default().push(item);
+    }
+    by_group
+        .entry("style")
+        .or_default()
+        .extend(style_sync_items(document, lut_ok));
+    for (group, item) in segment_sync_items(document) {
+        by_group.entry(group).or_default().push(item);
+    }
+    let local = local_sync_items(document);
+    if !local.is_empty() {
+        by_group.entry("local").or_default().extend(local);
+    }
+    let portrait = portrait_sync_items(document);
+    if !portrait.is_empty() {
+        by_group.entry("portrait").or_default().extend(portrait);
+    }
+    let groups: Vec<serde_json::Value> = GROUPS
+        .iter()
+        .filter_map(|(id, label)| {
+            let items = by_group.remove(id)?;
+            (!items.is_empty()).then(|| json!({ "id": id, "label": label, "items": items }))
+        })
+        .collect();
+    json!({ "formatVersion": 1, "groups": groups })
+}

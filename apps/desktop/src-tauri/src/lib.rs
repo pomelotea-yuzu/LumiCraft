@@ -726,6 +726,7 @@ pub fn run() {
             production::presets::prod_preset_thumb_release,
             production::presets::prod_sync_precheck,
             production::presets::prod_sync_thumbnail,
+            production::presets::prod_sync_candidates,
             production::presets::prod_sync_saved_source,
             production::presets::prod_sync_photo_set,
             production::presets::prod_sync_begin,
