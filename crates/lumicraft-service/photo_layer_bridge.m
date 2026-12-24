@@ -166,13 +166,16 @@ int lc_photo_make_webview_transparent(void *host_view) {
     return LC_PHOTO_OK;
 }
 
-/// 设置窗口底色（网页透明处与画布留边显示该色，如 --canvas-bg）。
+/// 兼容旧调用：内容视图底色保持透明，画布留边改由网页 canvas 自身绘制。
+/// 任何给窗口/内容视图设置画布深灰的做法都会透到 macOS 标题栏，导致浅色界面标题栏变灰黑。
 void lc_photo_set_window_background(void *host_view, double r, double g, double b) {
+    (void)r; (void)g; (void)b;
     if (host_view == NULL) return;
     NSView *host = (__bridge NSView *)host_view;
-    NSWindow *win = host.window;
-    if (win == nil) return;
-    win.backgroundColor = [NSColor colorWithSRGBRed:r green:g blue:b alpha:1.0];
+    host.wantsLayer = YES;
+    if (host.layer != nil) {
+        host.layer.backgroundColor = [NSColor clearColor].CGColor;
+    }
 }
 
 void lc_photo_view_place(void *handle, double x, double y, double w, double h) {

@@ -490,6 +490,8 @@ function syncProjectSaveButton() {
 
 function setBlank(on) {
   if (on && state.browseMode && state.gridOpen) void saveBrowseState();
+  // V4-06/3.1：进入工作区后原生视图可能重置 NSWindow appearance，再同步标题栏外观。
+  if (!on) theme?.syncNative();
   blankEl.hidden = !on;
   document.body.dataset.blank = on ? "1" : "0";
   if (on) void refreshRecentList();
@@ -6851,8 +6853,9 @@ async function openPath(path, opts = {}) {
     // R1：路径与会话一起接替——只有打开成功才让候选路径替换原路径。此前先改路径再开图，
     // 坏片失败后 sourcePath 停留在坏片路径，而会话仍是原片，另存/重连/导出会用错路径。
     state.sourcePath = sourcePathAfterOpen(previousPath, { ok: true, path });
+    // V4-06/2.1：已核验的打开与版本记录统一由 adoptOpenInfo 写入，
+    // 不再写一份未核验的 single 旧记录造成同一照片重复卡片。
     await adoptOpenInfo(info, path);
-    recordRecent(path, "single", info.fileName ?? String(path).split("/").pop(), info.currentPhotoId);
   } catch (error) {
     if (!openSequence.isCurrent(seq)) return;
     // 空白态失败仍是空白态；已开图失败才说"仍在使用原来的照片"
@@ -7010,6 +7013,7 @@ async function adoptOpenInfo(info, path) {
     await requestPreview();
     void workspaceView.refreshThumbs();
     comparison.syncViewDirectButton();
+    requestAnimationFrame(() => theme.syncNative());
     // V4-06/2.1：正式接纳单张或切到另一版本后，记录已核验的原片绑定与实际版本。
     void recordRecentWork(path, info.fileName, info);
 }
@@ -7211,6 +7215,36 @@ async function refreshRecentList() {
   return recentWork?.refresh();
 }
 
+/** V4-06/2.4-2.5：最近工作重新定位的影响确认，使用正式对话框层管理焦点。 */
+function confirmRecentAction(title, message) {
+  return new Promise((resolve) => {
+    const dialog = document.getElementById("recent-confirm-dialog");
+    if (!dialog) { resolve(false); return; }
+    const titleEl = document.getElementById("recent-confirm-title");
+    const msgEl = document.getElementById("recent-confirm-message");
+    const cancelBtn = document.getElementById("recent-confirm-cancel");
+    const okBtn = document.getElementById("recent-confirm-ok");
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      dialog.hidden = true;
+      closeTopLayer(dialog);
+      cancelBtn.removeEventListener("click", onCancel);
+      okBtn.removeEventListener("click", onOk);
+      resolve(ok);
+    };
+    const onCancel = () => finish(false);
+    const onOk = () => finish(true);
+    cancelBtn.addEventListener("click", onCancel);
+    okBtn.addEventListener("click", onOk);
+    titleEl.textContent = title;
+    msgEl.textContent = message;
+    dialog.hidden = false;
+    openTopLayer(dialog, okBtn, onCancel);
+  });
+}
+
 /** V4-06/2.4：照片卡片上的原片重新定位（核验 → 显示影响 → 确认时复核提交）。 */
 async function relinkRecentPhoto(card) {
   const req = {
@@ -7234,8 +7268,9 @@ async function relinkRecentPhoto(card) {
       : kind === "sync_only"
         ? ZH.relocate.photoSyncOnly
         : ZH.relocate.photoLocalOnly;
-    const ok = document.defaultView.confirm?.(
-      `${ZH.relocate.photoConfirmTitle}：${newPath}\n${impact}\n${ZH.relocate.photoConfirmNext}`,
+    const ok = await confirmRecentAction(
+      `${ZH.relocate.photoConfirmTitle}：${newPath}`,
+      `${impact}\n${ZH.relocate.photoConfirmNext}`,
     );
     if (!ok) return;
     const receipt = await invoke("prod_recent_relocate_photo_commit", { req });
@@ -7277,9 +7312,9 @@ async function relinkRecentFolder(entry) {
       status(`${ZH.relocate.folderRejected}（${matched}/${total}，${detail || "无可用成员"}）`);
       return;
     }
-    const ok = document.defaultView.confirm?.(
-      `${ZH.relocate.photoConfirmTitle}：${chosen}\n${matched}/${total}。\n`
-      + `${ZH.relocate.folderImpact}\n${ZH.relocate.folderConfirmNext}`,
+    const ok = await confirmRecentAction(
+      `${ZH.relocate.photoConfirmTitle}：${chosen}`,
+      `${matched}/${total}。\n${ZH.relocate.folderImpact}\n${ZH.relocate.folderConfirmNext}`,
     );
     if (!ok) return;
     // V4-06/2.5：确认时复核以前记录的成员，防止候选文件在核验后被替换。
@@ -8070,6 +8105,9 @@ const theme = createThemeController({
   onThemeChange: () => {
     showHistogram({ histogram: state.lastHistogram });
     scheduleViewportRefresh();
+  },
+  onNativeTheme: (mode) => {
+    void invoke("prod_set_window_theme", { mode }).catch(() => {});
   },
 });
 void listen("prod-system-theme", (event) => theme.setSystemDark(Boolean(event?.payload?.dark)));

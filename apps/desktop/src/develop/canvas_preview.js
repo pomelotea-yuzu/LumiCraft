@@ -432,19 +432,28 @@ export function createCanvasPreview({
         ensureCanvasColorSpace(meta.colorSpace);
         let nativePresented = false;
         if (state.nativePhoto) {
-          // V4-5.5/1.4：照片由 WebView 下方的原生照片层呈现；网页画布保持透明（仅覆盖层可见）。
-          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          // V4-5.5/1.4 + V4-06：照片由 WebView 下方的原生照片层呈现；
+          // 画布留边由 canvas 自身绘制深灰，只清空照片矩形露出原生层。
+          // 不再把深灰写到窗口/内容视图底色，避免 macOS 标题栏跟着变成灰黑。
           const rectCss = canvas.getBoundingClientRect();
-          const cssToPhysical = rectCss.width ? canvas.width / rectCss.width : 1;
-          const scale = rectCss.width / (canvas.width || 1);
-          const fx = rectCss.left + Math.round((canvas.width - meta.width) / 2) * scale;
-          const fy = rectCss.top + Math.round((canvas.height - meta.height) / 2) * scale;
-          const background = doc.defaultView.getComputedStyle(doc.body).getPropertyValue("--canvas-bg").trim();
+          // 画布离屏尺寸为物理像素，原生层矩形与清空后的照片矩形都按 CSS 点提交。
+          const cssPerBacking = rectCss.width ? rectCss.width / canvas.width : 1;
+          const px = Math.round((canvas.width - meta.width) / 2);
+          const py = Math.round((canvas.height - meta.height) / 2);
+          const fx = rectCss.left + px * cssPerBacking;
+          const fy = rectCss.top + py * cssPerBacking;
+          ctx.fillStyle = doc.defaultView.getComputedStyle(doc.body).getPropertyValue("--canvas-bg").trim();
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.clearRect(px, py, meta.width, meta.height);
           nativePresented = Boolean(await invoke("prod_photo_present", {
             req: {
               key: `preview:${meta.seq}`,
-              rect: { x: fx, y: fy, width: meta.width * scale, height: meta.height * scale },
-              background,
+              rect: {
+                x: fx,
+                y: fy,
+                width: meta.width * cssPerBacking,
+                height: meta.height * cssPerBacking,
+              },
             },
           }).catch(() => false));
           if (!stillCurrent()) return;
@@ -455,7 +464,6 @@ export function createCanvasPreview({
             };
             if (state.canvasProbe) void runCanvasProbe(meta, imageData);
           }
-          void cssToPhysical;
           if (!nativePresented && !imageData) {
             // GPU 直出帧呈现失败（如窗口暂不可见）：原生层已标记需回退，重新取一帧像素回退路径。
             scheduleViewportRefresh();

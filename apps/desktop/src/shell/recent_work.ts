@@ -211,21 +211,18 @@ export function createRecentWork(deps: RecentWorkDeps): RecentWorkView {
     return thumb;
   }
 
+  /** V4-06/1.4：行操作用原生可聚焦按钮，键盘与辅助技术均可直接到达。 */
   function makeMenu(card: RecentWorkCard): HTMLElement {
-    const menu = doc.createElement("details");
-    menu.className = "recent-menu";
-    const summary = doc.createElement("summary");
-    summary.setAttribute("aria-label", `${card.name} ${ZH.recent.more}`);
-    summary.textContent = "⋯";
-    menu.append(summary);
     const box = doc.createElement("div");
-    box.className = "recent-menu-items";
+    box.className = "recent-card-menu";
+    box.setAttribute("role", "group");
+    box.setAttribute("aria-label", `${card.name} ${ZH.recent.more}`);
     if (card.kind === "photo" || card.kind === "single" || card.kind === "folder") {
       const relink = doc.createElement("button");
       relink.type = "button";
       relink.textContent = ZH.recent.relocate;
+      relink.setAttribute("aria-label", `${ZH.recent.relocate} ${card.name}`);
       relink.addEventListener("click", () => {
-        menu.open = false;
         const handler = card.kind === "folder" ? deps.onRelocateFolder : deps.onRelocatePhoto;
         void (handler ? handler(card) : deps.onOpen({ card, ...openFields(card) }))
           .catch((e) => fail(errorContextZh(errText(e), `${card.name} ${ZH.recent.relocate}`)));
@@ -237,7 +234,6 @@ export function createRecentWork(deps: RecentWorkDeps): RecentWorkView {
     remove.textContent = ZH.recent.remove;
     remove.setAttribute("aria-label", `${ZH.recent.remove} ${card.name}`);
     remove.addEventListener("click", () => {
-      menu.open = false;
       void invoke("prod_recent_hide", { key: card.key })
         .then(() => {
           loader.release(card.key);
@@ -247,8 +243,7 @@ export function createRecentWork(deps: RecentWorkDeps): RecentWorkView {
         .catch((e) => fail(`${errText(e)}：${ZH.errors.removeFailed}`));
     });
     box.append(remove);
-    menu.append(box);
-    return menu;
+    return box;
   }
 
   function openFields(card: RecentWorkCard): Omit<RecentOpenAction, "card"> {
@@ -332,12 +327,12 @@ export function createRecentWork(deps: RecentWorkDeps): RecentWorkView {
     primary.className = "recent-primary";
     primary.textContent = primaryActionLabel(card);
     primary.addEventListener("click", () => void openCard(card));
-    actions.append(primary, makeMenu(card));
-    el.append(actions);
+    actions.append(primary);
+    el.append(actions, makeMenu(card));
     const note = doc.createElement("div");
     note.className = "recent-card-note";
-    if (!card.verified && card.kind === "photo") note.textContent = ZH.recent.legacyPathNote;
-    else if (!card.verified && card.kind === "single") note.textContent = ZH.recent.unverifiedNote;
+    if (!card.verified && !card.savedVariants.length) note.textContent = ZH.recent.legacyPathNote;
+    else if (!card.verified) note.textContent = ZH.recent.unverifiedNote;
     if (note.textContent) el.append(note);
     return el;
   }

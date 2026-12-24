@@ -624,6 +624,9 @@ pub fn prod_boot_hint() -> serde_json::Value {
         // V3-05 真 GUI：预置「最近使用重连」的目标目录，绕过自动化不可达的原生面板；
         // 只注入路径字符串，核对/验源/条件写仍走同一 prod_folder_reconnect_plan/relink。
         "relinkRoot": std::env::var("LUMICRAFT_RELINK_ROOT").unwrap_or_default(),
+        // V4-06/2.4：预置「照片卡片重新定位」的候选路径，绕过自动化不可达的原生面板；
+        // 只注入路径字符串，内容核验、占用核对与档库换绑仍走同一服务命令。
+        "relinkPhoto": std::env::var("LUMICRAFT_RELINK_PHOTO").unwrap_or_default(),
         "dev": std::env::var("LUMICRAFT_DEV").as_deref() == Ok("1"),
         // V4-01/3.2：切换诊断仅在本次运行显式启用时写入本机日志。
         "diagnostics": std::env::var("LUMICRAFT_DIAGNOSTICS").as_deref() == Ok("1"),
@@ -659,6 +662,21 @@ pub fn prod_boot_hint() -> serde_json::Value {
         "fix08Asset": std::env::var("LUMICRAFT_FIX08_ASSET").unwrap_or_default(),
         "fix08AssetIntent": std::env::var("LUMICRAFT_FIX08_ASSET_INTENT").unwrap_or_default(),
     })
+}
+
+/// V4-06/3.1：把原生窗口（含 macOS 标题栏与红黄绿按钮）外观同步到界面外观。
+/// `system` 交回系统默认，浅色/深色显式固定，避免浅色界面配深色标题栏。
+#[tauri::command]
+pub fn prod_set_window_theme(app: AppHandle, mode: String) -> Result<(), String> {
+    let theme = match mode.as_str() {
+        "light" => Some(tauri::Theme::Light),
+        "dark" => Some(tauri::Theme::Dark),
+        _ => None,
+    };
+    if let Some(window) = app.get_webview_window("main") {
+        window.set_theme(theme).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// V3-27：启动门槛状态。受阻时启动页与备份恢复入口据此显示原因和可重试操作。

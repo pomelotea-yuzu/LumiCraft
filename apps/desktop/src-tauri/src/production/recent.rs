@@ -401,9 +401,26 @@ pub fn project_recent_work(
     }
     for item in saved {
         let key = saved_key(&item);
+        // 首次打开尚未首存时本机记录可能只有规范路径与内容摘要（无档库 source_id）；
+        // 用同一绑定把「打开过」与「已保存」合成一张卡，并补齐稳定身份。
+        let path_key = format!(
+            "photo:{}|{}",
+            item.source_path,
+            item.sha256.to_ascii_lowercase()
+        );
         let at = u64::try_from(item.updated_at).unwrap_or(0);
         let variant = saved_variant(&item);
-        let Some(card) = cards.iter_mut().find(|c| c.key == key) else {
+        let matched_key = cards
+            .iter()
+            .find(|c| c.key == key)
+            .map(|c| c.key.clone())
+            .or_else(|| {
+                cards
+                    .iter()
+                    .find(|c| c.key == path_key && c.verified)
+                    .map(|c| c.key.clone())
+            });
+        let Some(card) = matched_key.and_then(|k| cards.iter_mut().find(|c| c.key == k)) else {
             cards.push(RecentWorkCard {
                 key,
                 kind: "photo".to_string(),
@@ -428,6 +445,10 @@ pub fn project_recent_work(
             });
             continue;
         };
+        if card.key != key {
+            card.key = key.clone();
+            card.source_id = item.source_id;
+        }
         card.saved_variants.push(variant);
         let saved_at = card.saved_at.unwrap_or(0).max(at);
         card.saved_at = Some(saved_at);
@@ -670,6 +691,33 @@ pub fn prod_recent_work(state: State<'_, ProdState>) -> Result<serde_json::Value
     // V4-06/2.4：档库重连已提交但本机写回中断或重启时，凭重连不变的 source_id
     // 与已保存版本 ID 找回新路径，并补写本机副本；同内容独立副本不会误认。
     let mut local = local;
+    // 已核验但尚无档库 source_id 的记录：把路径归一为规范路径，
+    // 才能与档库保存条目的规范绑定合成同一张卡（/var 与 /private/var 不拆卡）。
+    for entry in &mut local {
+        if entry.source_id == 0
+            && entry.is_verified()
+            && let Ok(canonical) = Path::new(&entry.path).canonicalize()
+        {
+            let canonical = canonical.to_string_lossy().to_string();
+            if canonical != entry.path {
+                let old = entry.path.clone();
+                let key = entry.key();
+                entry.path = canonical.clone();
+                entry.display_path = canonical.clone();
+                let _ = state.recent_store.update(|file| {
+                    if let Some(item) = file
+                        .entries
+                        .iter_mut()
+                        .find(|e| e.key() == key && e.path == old)
+                    {
+                        item.path = canonical.clone();
+                        item.display_path = canonical.clone();
+                    }
+                    file.entries.clone()
+                });
+            }
+        }
+    }
     for entry in &mut local {
         if entry.source_id <= 0 {
             continue;
@@ -711,6 +759,37 @@ pub fn prod_recent_work(state: State<'_, ProdState>) -> Result<serde_json::Value
         Ok(list) => (list, None),
         Err(e) => (Vec::new(), Some(e.stable_code().to_string())),
     };
+    // V4-06/2.1：把档库确认的 source_id 补回本机已核验记录。
+    // 否则本机键仍是 `photo:<path>|<sha>`，而合并卡片键是 `photo:s<id>`，
+    // 后续按卡片键做移除或重新定位会判 entry_missing。
+    let has_unlinked = state.recent_store.snapshot().ok().is_some_and(|file| {
+        file.entries
+            .iter()
+            .any(|e| e.source_id == 0 && e.is_verified())
+    });
+    if has_unlinked {
+        let _ = state.recent_store.update(|file| {
+            let mut changed = false;
+            for entry in &mut file.entries {
+                if entry.source_id == 0
+                    && entry.is_verified()
+                    && let Some(item) = saved.iter().find(|s| {
+                        s.source_id > 0
+                            && entry.path == s.source_path
+                            && entry.source_sha256.eq_ignore_ascii_case(&s.sha256)
+                    })
+                {
+                    entry.source_id = item.source_id;
+                    changed = true;
+                }
+            }
+            if changed {
+                Some(file.entries.clone())
+            } else {
+                None
+            }
+        });
+    }
     let cards = project_recent_work(local, saved, &hidden);
     Ok(json!({
         "cards": cards,
@@ -1081,6 +1160,23 @@ mod tests {
         assert_eq!(cards[0].key, "path:/a/IMG.JPG");
         assert_eq!(cards[0].kind, "single");
         assert_eq!(cards[1].key, "photo:s7");
+    }
+
+    #[test]
+    fn verified_open_without_source_id_merges_into_saved_by_binding() {
+        let mut e = entry("/a/IMG.JPG", 100);
+        e.kind = "photo".into();
+        e.source_sha256 = "aaa".into();
+        let cards = project_recent_work(
+            vec![e],
+            vec![saved("/a/IMG.JPG", "aaa", 7, "v1", "默认", 1, 90)],
+            &HashSet::new(),
+        );
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].key, "photo:s7");
+        assert_eq!(cards[0].source_id, 7);
+        assert_eq!(cards[0].opened_at, Some(100));
+        assert_eq!(cards[0].saved_at, Some(90));
     }
 
     #[test]

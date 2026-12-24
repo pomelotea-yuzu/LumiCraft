@@ -30,8 +30,6 @@ import {
   saveThumbSize,
 } from "./thumb_size_prefs.js";
 
-const prefStorage = () => win?.localStorage ?? doc.defaultView?.localStorage ?? null;
-
 export function createWorkspaceView({
   document: doc,
   window: win,
@@ -66,6 +64,7 @@ export function createWorkspaceView({
   openTopLayer,
   closeTopLayer,
 }) {
+  const prefStorage = () => win?.localStorage ?? doc.defaultView?.localStorage ?? null;
   const el = {
     bar: doc.getElementById("workspace-bar"),
     strip: doc.getElementById("strip-slot"),

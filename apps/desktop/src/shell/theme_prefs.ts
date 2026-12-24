@@ -18,6 +18,7 @@ export interface ThemeController {
   setMode: (mode: ThemeMode) => boolean;
   toggle: () => boolean;
   setSystemDark: (dark: boolean) => void;
+  syncNative: () => void;
   refresh: () => void;
 }
 
@@ -62,9 +63,11 @@ function systemPrefersDark(view: Window | null): boolean {
 export function createThemeController({
   document,
   onThemeChange,
+  onNativeTheme,
 }: {
   document: Document;
   onThemeChange?: (resolved: ResolvedTheme) => void;
+  onNativeTheme?: (mode: ThemeMode) => void;
 }): ThemeController {
   const view = document.defaultView;
   const storage = (): ThemeStorage | null => {
@@ -85,13 +88,16 @@ export function createThemeController({
     }
     const button = document.getElementById("theme");
     if (button) button.textContent = resolved === "dark" ? "切换亮色" : "切换暗色";
+    // 原生标题栏与交通灯按钮必须和界面外观同步，避免浅色界面配深色标题栏。
+    onNativeTheme?.(mode);
     onThemeChange?.(resolved);
   }
 
   function setMode(next: ThemeMode): boolean {
     const ok = saveThemeMode(storage(), next);
     warning = ok ? "" : THEME_STORAGE_WARNING;
-    const changed = resolveTheme(mode, systemDark) !== resolveTheme(next, systemDark);
+    const changed = resolveTheme(mode, systemDark) !== resolveTheme(next, systemDark)
+      || mode !== next;
     mode = next;
     if (changed) apply();
     return ok;
@@ -105,6 +111,7 @@ export function createThemeController({
     if (systemDark === dark) return;
     systemDark = dark;
     if (mode === "system") apply();
+    else onNativeTheme?.(mode);
   }
 
   try {
@@ -125,6 +132,7 @@ export function createThemeController({
     setMode,
     toggle,
     setSystemDark,
+    syncNative: () => onNativeTheme?.(mode),
     refresh: apply,
   };
 }

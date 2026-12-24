@@ -1012,6 +1012,7 @@ pub fn run() {
             production::prod_compare_enter,
             production::prod_compare_exit,
             production::prod_boot_hint,
+            production::prod_set_window_theme,
             production::prod_boot_status,
             production::prod_boot_retry
         ])

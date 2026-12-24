@@ -1857,6 +1857,17 @@
       </div>
     </div>
   </div>
+  <!-- V4-06/2.4-2.5：最近工作重新定位的影响确认（原生可聚焦控件，不依赖浏览器 confirm） -->
+  <div id="recent-confirm-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-labelledby="recent-confirm-title" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title" id="recent-confirm-title">确认重新定位</p>
+      <p class="dlg-note" id="recent-confirm-message"></p>
+      <div class="dlg-actions">
+        <button id="recent-confirm-cancel" type="button">取消</button>
+        <button id="recent-confirm-ok" type="button">确认</button>
+      </div>
+    </div>
+  </div>
   <div id="model-dialog" class="dialog-shell" hidden>
     <div class="dlg-card" role="dialog" aria-modal="true" aria-labelledby="model-dialog-title">
       <header class="model-header">
