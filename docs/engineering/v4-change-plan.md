@@ -173,7 +173,7 @@
 
 **范围边界**　提供共用控件和基础光色、构图、历史的实际接入。各专业工具的参数和操作随 13–18 迁入。
 
-**相关规范与代码**　[版本与历史](../../openspec/specs/photo-version-history/spec.md) · [构图规范](../../openspec/specs/photo-framing/spec.md) · [曲线编辑器](../../apps/desktop/src/curve_editor.js) · [曲线求值](../../crates/lumicraft-core/src/curve.rs)
+**相关提案、规范与代码**　[活动提案](../../openspec/changes/2026-12-24-refine-photo-editing-workspace/proposal.md) · [版本与历史](../../openspec/specs/photo-version-history/spec.md) · [构图规范](../../openspec/specs/photo-framing/spec.md) · [曲线编辑器](../../apps/desktop/src/develop/curve_editor.js) · [曲线求值](../../crates/lumicraft-core/src/curve.rs)
 
 ### V4-09 组图小屏预览
 
