@@ -200,6 +200,54 @@ pub fn prod_workspace_activate(
     Ok(out)
 }
 
+/// V4-07/2.6：比较格「用这张续修」的组内激活，离页后核对实际文件与显示的保存版本。
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivateVerifiedReq {
+    pub workspace_id: String,
+    pub binding_generation: u64,
+    pub photo_id: String,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub variant_id: Option<String>,
+    #[serde(default)]
+    pub revision_token: Option<String>,
+}
+
+#[tauri::command]
+pub fn prod_workspace_activate_verified(
+    state: State<'_, ProdState>,
+    req: ActivateVerifiedReq,
+) -> Result<serde_json::Value, String> {
+    let group = state
+        .service
+        .activate_photo_verified(
+            &req.photo_id,
+            Some(&lumicraft_service::ExpectedBrowseVariant {
+                variant_id: req.variant_id.unwrap_or_default(),
+                revision_token: req.revision_token,
+                sha256: req.expected_sha256,
+            }),
+        )
+        .map_err(|e| state.fail(e))?;
+    if group["workspace"]["workspaceId"].as_str() != Some(req.workspace_id.as_str())
+        || group["workspace"]["bindingGeneration"].as_u64() != Some(req.binding_generation)
+    {
+        return Err(state.fail(lumicraft_service::ServiceError::Stale("compare.workspace")));
+    }
+    let path = state
+        .service
+        .workspace_path(
+            group["workspace"]["workspaceId"].as_str().unwrap_or(""),
+            &req.photo_id,
+        )
+        .map_err(|e| state.fail(e))?;
+    let mut out = open_json(&state, &path);
+    out["workspace"] = group["workspace"].clone();
+    Ok(out)
+}
+
 /// C09：浏览小图。二进制 PNG；RAW 或缺图返回稳定码，前端改用文件名占位。
 /// V4-04/3.4：读片、解码与 PNG 编码在后台阻塞任务执行，不挡住窗口滚动与换来源。
 #[tauri::command]

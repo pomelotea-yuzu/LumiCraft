@@ -18,8 +18,10 @@ use super::{
 };
 use crate::frame::{COMPARE_FRAME_VERSION, CompareFrameMeta, DisplayTarget, encode_compare};
 use crate::{lens::LensTrace, trace::TraceContext};
-use lumicraft_core::{ImagingSnapshot, VerifiedLut};
-use lumicraft_io::{AlphaHandling, to_display_p3_8, to_srgb8};
+use lumicraft_core::{ImagingSnapshot, PixelRegion, VerifiedLut};
+use lumicraft_io::{AlphaHandling, thumbnail_png_from_verified, to_display_p3_8, to_srgb8};
+
+type CompareTraceInput<'a> = (u64, serde_json::Value, Option<&'a dyn Fn() -> bool>);
 
 /// 比较会话中的一侧：身份与不可变快照在开场时冻结。
 #[derive(Debug, Clone)]
@@ -807,7 +809,6 @@ impl EditorService {
                 state.open_generation,
             )
         };
-        let bytes = session.verified()?;
         // C32：并排帧与主画布共用交互工作位（不另配账本）。每侧最新意图作 key，
         // 同侧新意图 Latest 覆盖旧待取；准确帧优先，并排用 Normal 不与主画布冲突。
         let permit = self.admit_task(
@@ -817,6 +818,87 @@ impl EditorService {
             TaskPriority::Normal,
             Duration::from_secs(2),
         )?;
+        let trace_meta = serde_json::json!({"sessionId": session_id, "side": side, "intent": intent,
+            "variantId": view.info.variant_id, "revisionToken": view.info.revision_token});
+        let obsolete = || {
+            !lock(&self.compare).is_ok_and(|slot| {
+                slot.as_ref().is_some_and(|s| {
+                    s.id == session_id
+                        && s.open_generation == open_generation
+                        && s.views[side].intent_high < intent
+                })
+            })
+        };
+        let rendered = self
+            .render_prepared_view(
+                &session,
+                &view,
+                target,
+                display_target,
+                Some((permit.id().get(), trace_meta, Some(&obsolete))),
+            )
+            .map_err(|error| match error {
+                ServiceError::Cancelled(_) if !self.compare_active(session_id) => {
+                    ServiceError::Stale("compare_session")
+                }
+                ServiceError::Cancelled(_) => ServiceError::Stale("compare_intent"),
+                other => other,
+            })?;
+        // C31/T08：封包在 RGBA 之外还有 4B 头与 JSON 元数据。按可核对上界
+        // 先租完整封包（而不是只租像素），分配前覆盖头+元数据+像素的实际长度。
+        let expected = u64::from(rendered.width)
+            .checked_mul(u64::from(rendered.height))
+            .and_then(|value| value.checked_mul(4))
+            .ok_or(ServiceError::Fault("frame_size_overflow"))?;
+        let packet_bound = expected
+            .checked_add(u64::try_from(crate::frame::MAX_META_BYTES).unwrap_or(u64::MAX))
+            .and_then(|v| v.checked_add(4))
+            .ok_or(ServiceError::Fault("frame_size_overflow"))?;
+        // C31/T08：租约不再随函数返回而释放，而是按请求身份登记到待确认表，
+        // 前端原始 invoke Promise 收全包后 ack 才归还（D3/R02）。帧格式不变。
+        let lease = self.budget.try_acquire(BudgetKind::IpcCopy, packet_bound)?;
+        let ack_key = format!("compare:{session_id}:{side}:{intent}");
+        let meta = CompareFrameMeta {
+            version: COMPARE_FRAME_VERSION,
+            session_id,
+            side,
+            intent,
+            plan_id: rendered.plan_id,
+            width: rendered.width,
+            height: rendered.height,
+            color_space: display_target.as_wire().to_string(),
+            display_generation,
+        };
+        let encoded = encode_compare(&meta, &rendered.pixels.rgba)?;
+        // 交付前再核一次：仍是同一开场、同一侧、且该侧意图未被更新的接纳覆盖。
+        {
+            let mut slot = lock(&self.compare)?;
+            let state = slot
+                .as_mut()
+                .filter(|state| state.id == session_id && state.open_generation == open_generation)
+                .ok_or(ServiceError::Stale("compare_session"))?;
+            if state.views[side].intent_high >= intent {
+                return Err(ServiceError::Stale("compare_intent"));
+            }
+            state.views[side].intent_high = intent;
+        }
+        // C33 T11（D3）：交付前拒交（会话作废／意图被覆盖）不得遗留待 ACK 租约，
+        // 因此登记推迟到全部再核通过之后；拒交路径的租约随作用域归还。
+        self.hold_lease(ack_key, lease);
+        Ok(encoded)
+    }
+
+    /// 共用成像求值：比较会话与无会话浏览比较都走同一份计划编译与 `self.render`，
+    /// 只把送显目标、预算租约与过期判据做成参数，不允许两套成像算法。
+    fn render_prepared_view(
+        &self,
+        session: &Arc<Session>,
+        view: &CompareView,
+        target: RenderTarget,
+        display_target: DisplayTarget,
+        trace_input: Option<CompareTraceInput<'_>>,
+    ) -> Result<RenderedPreview, ServiceError> {
+        let bytes = session.verified()?;
         let auto_bindings = view
             .auto
             .as_ref()
@@ -870,28 +952,17 @@ impl EditorService {
             )?
         };
         let plan = self.with_generative_binding(plan, &view.snapshot)?;
-        let trace = self.lens_trace(
-            TraceContext::source(session.source.log_label())
-                .with_seq(intent)
-                .with_task(permit.id().get()),
-            "compare",
-            &plan.plan_id,
-            view.snapshot.revision,
-            target,
-            || {
-                serde_json::json!({"sessionId": session_id, "side": side, "intent": intent,
-                "variantId": view.info.variant_id, "revisionToken": view.info.revision_token})
-            },
-        );
-        let obsolete = || {
-            !lock(&self.compare).is_ok_and(|slot| {
-                slot.as_ref().is_some_and(|s| {
-                    s.id == session_id
-                        && s.open_generation == open_generation
-                        && s.views[side].intent_high < intent
-                })
-            })
-        };
+        let obsolete = trace_input.as_ref().and_then(|(_, _, obsolete)| *obsolete);
+        let trace = trace_input.and_then(|(task_id, meta, _)| {
+            self.lens_trace(
+                TraceContext::source(session.source.log_label()).with_task(task_id),
+                "compare",
+                &plan.plan_id,
+                view.snapshot.revision,
+                target,
+                || meta,
+            )
+        });
         let (delivered, core) = LensTrace::capture(trace.as_ref(), || {
             self.render(
                 &session.source,
@@ -900,7 +971,7 @@ impl EditorService {
                 target,
                 &plan.plan_id,
                 &view.inputs,
-                Some(&obsolete),
+                obsolete,
                 None,
                 view.local_lut.as_ref(),
                 view.person.as_ref().map(|attachment| &attachment.binding),
@@ -917,23 +988,18 @@ impl EditorService {
                 None,
             )
         });
-        let mut delivered = delivered.map_err(|error| match error {
-            ServiceError::Cancelled(_) if !self.compare_active(session_id) => {
-                ServiceError::Stale("compare_session")
-            }
-            ServiceError::Cancelled(_) => ServiceError::Stale("compare_intent"),
-            other => other,
-        })?;
-        let lens_receipt = trace.map(|trace| {
-            trace.finish(
+        let mut delivered = delivered?;
+        if let Some(trace) = trace {
+            let receipt = trace.finish(
                 self.trace(),
                 view.lens
                     .as_ref()
                     .is_some_and(|lens| lens.ops.is_effective()),
                 (delivered.image.width(), delivered.image.height()),
                 core,
-            )
-        });
+            );
+            receipt.delivered(self.trace(), "lens-accepted");
+        }
         let expected = u64::from(delivered.image.width())
             .checked_mul(u64::from(delivered.image.height()))
             .and_then(|value| value.checked_mul(4))
@@ -957,48 +1023,12 @@ impl EditorService {
             DisplayTarget::DisplayP3 => to_display_p3_8(&delivered.image, AlphaHandling::Keep),
             DisplayTarget::Srgb => to_srgb8(&delivered.image, AlphaHandling::Keep),
         };
-        drop(delivered);
-        // C31/T08：封包在 RGBA 之外还有 4B 头与 JSON 元数据。按可核对上界
-        // 先租完整封包（而不是只租像素），分配前覆盖头+元数据+像素的实际长度。
-        let packet_bound = expected
-            .checked_add(u64::try_from(crate::frame::MAX_META_BYTES).unwrap_or(u64::MAX))
-            .and_then(|v| v.checked_add(4))
-            .ok_or(ServiceError::Fault("frame_size_overflow"))?;
-        // C31/T08：租约不再随函数返回而释放，而是按请求身份登记到待确认表，
-        // 前端原始 invoke Promise 收全包后 ack 才归还（D3/R02）。帧格式不变。
-        let lease = self.budget.try_acquire(BudgetKind::IpcCopy, packet_bound)?;
-        let ack_key = format!("compare:{session_id}:{side}:{intent}");
-        let meta = CompareFrameMeta {
-            version: COMPARE_FRAME_VERSION,
-            session_id,
-            side,
-            intent,
-            plan_id: plan.plan_id.clone(),
+        Ok(RenderedPreview {
             width: pixels.width,
             height: pixels.height,
-            color_space: display_target.as_wire().to_string(),
-            display_generation,
-        };
-        let encoded = encode_compare(&meta, &pixels.rgba)?;
-        // 交付前再核一次：仍是同一开场、同一侧、且该侧意图未被更新的接纳覆盖。
-        {
-            let mut slot = lock(&self.compare)?;
-            let state = slot
-                .as_mut()
-                .filter(|state| state.id == session_id && state.open_generation == open_generation)
-                .ok_or(ServiceError::Stale("compare_session"))?;
-            if state.views[side].intent_high >= intent {
-                return Err(ServiceError::Stale("compare_intent"));
-            }
-            state.views[side].intent_high = intent;
-        }
-        // C33 T11（D3）：交付前拒交（会话作废／意图被覆盖）不得遗留待 ACK 租约，
-        // 因此登记推迟到全部再核通过之后；拒交路径的租约随作用域归还。
-        self.hold_lease(ack_key, lease);
-        if let Some(receipt) = lens_receipt {
-            receipt.delivered(self.trace(), "lens-accepted");
-        }
-        Ok(encoded)
+            plan_id: plan.plan_id,
+            pixels,
+        })
     }
 
     /// 退出：丢弃临时快照与输入租约；暖缓存不动。
@@ -1099,6 +1129,356 @@ fn original_compare_document(
                 lens: lumicraft_core::raw_develop::LensManuals::default(),
             });
     d
+}
+
+/// V4-07/2.2：共用成像求值的输出（送显像素与计划身份）。
+struct RenderedPreview {
+    pixels: lumicraft_io::Srgb8,
+    plan_id: String,
+    width: u32,
+    height: u32,
+}
+
+/// V4-07/2.2：无活动修图会话的浏览比较帧请求。
+/// 绑定实际工作区、绑定代次、实际文件与预期内容身份；版本修订仅作核对，不激活会话。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowseCompareFrameReq {
+    pub workspace_id: String,
+    pub binding_generation: u64,
+    pub photo_id: String,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub expected_run_id: Option<u64>,
+    #[serde(default)]
+    pub variant_id: Option<String>,
+    #[serde(default)]
+    pub revision_token: Option<String>,
+    /// "fit" | "full100"；full100 表示一物理像素对一有效画面像素。
+    #[serde(default = "default_browse_mode")]
+    pub mode: String,
+    #[serde(default = "default_center")]
+    pub cx: f64,
+    #[serde(default = "default_center")]
+    pub cy: f64,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    /// 档库受阻时由用户明确临时查看原片，不从档库补齐版本。
+    #[serde(default)]
+    pub force_original: bool,
+}
+
+fn default_browse_mode() -> String {
+    "fit".to_string()
+}
+
+fn default_center() -> f64 {
+    0.5
+}
+
+/// V4-07/2.2、2.4：逐格回执的真实画面来源、有效尺寸、取样区与受限原因。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowseCompareFrame {
+    pub photo_id: String,
+    /// `saved_version` | `baseline` | `original_fallback` | `embedded_preview`
+    pub source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision_token: Option<String>,
+    pub effective_width: u32,
+    pub effective_height: u32,
+    /// 有效画面内的取样矩形 [x, y, w, h]。
+    pub sample: [u32; 4],
+    pub output_width: u32,
+    pub output_height: u32,
+    pub original_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limited_reason: Option<String>,
+    pub sha256: String,
+}
+
+impl EditorService {
+    /// V4-07/2.2：浏览上下文中为单个实际文件只读备图。
+    /// 不接纳修图会话、不建版本、不改当前编辑指针或最近续修活动；
+    /// 只有档库明确 `NoRecord` 时取原始画面/初始 RAW 显影，其余受阻按单格报错。
+    ///
+    /// # Errors
+    ///
+    /// 组/绑定代次不符、成员缺失、源字节身份不符、档库受阻、版本修订不符或预算不足。
+    pub fn compare_browse_frame(
+        &self,
+        req: &BrowseCompareFrameReq,
+    ) -> Result<(BrowseCompareFrame, Vec<u8>), ServiceError> {
+        let group = {
+            let state = lock(&self.state)?;
+            let group = state
+                .workspace
+                .clone()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            if group.id != req.workspace_id || group.binding_generation != req.binding_generation {
+                return Err(ServiceError::Stale("compare.workspace"));
+            }
+            group
+        };
+        let entry = group
+            .find(&req.photo_id)
+            .cloned()
+            .ok_or(ServiceError::Fault("compare.photo_missing"))?;
+        let _permit = self.admit_task(
+            TaskClass::Interactive,
+            format!("browse-compare:{}", req.photo_id),
+            Vec::new(),
+            TaskPriority::Normal,
+            Duration::from_secs(3),
+        )?;
+        if let Some(run_id) = req.expected_run_id {
+            let runtime = lock(&self.culling)?;
+            if runtime.status().is_none_or(|s| s.run_id != run_id) {
+                return Err(ServiceError::Stale("culling.review.run"));
+            }
+            if let Some(cached) = runtime.cached(&req.photo_id)
+                && entry
+                    .expected_binding
+                    .as_ref()
+                    .is_some_and(|b| !b.sha256.eq_ignore_ascii_case(&cached.binding.sha256))
+            {
+                return Err(ServiceError::Stale("culling.review.photo"));
+            }
+        }
+        let expected = expected_binding_for(&entry, req.expected_sha256.as_deref());
+        let prepared = self.prepare_source_expected(&entry.path, expected.as_ref())?;
+        let binding = prepared.binding.clone();
+        let (document, revision, info, source, limited_reason) = if req.force_original {
+            (
+                lumicraft_core::EditDocument::baseline(),
+                0,
+                VariantEntry {
+                    variant_id: String::new(),
+                    name: String::new(),
+                    revision: 0,
+                    revision_token: String::new(),
+                    current: false,
+                },
+                "original_fallback",
+                Some("档库暂不可用，当前临时查看原片".to_string()),
+            )
+        } else {
+            let archive = self
+                .archive_handle()
+                .ok_or_else(|| ServiceError::External("compare.archive_unavailable".into()))?;
+            let headers = archive.strict_headers(std::slice::from_ref(&binding))?;
+            let header = headers
+                .into_iter()
+                .next()
+                .ok_or_else(|| ServiceError::External("compare.archive_unavailable".into()))?;
+            match header {
+                crate::archive::StrictHeader::NoRecord => (
+                    lumicraft_core::EditDocument::baseline(),
+                    0,
+                    VariantEntry {
+                        variant_id: String::new(),
+                        name: String::new(),
+                        revision: 0,
+                        revision_token: String::new(),
+                        current: false,
+                    },
+                    "baseline",
+                    None,
+                ),
+                crate::archive::StrictHeader::Confirmed {
+                    variant_id: id,
+                    variant_name,
+                    revision: rev,
+                    revision_token: token,
+                } => {
+                    if let Some(want_id) = req.variant_id.as_deref().filter(|s| !s.is_empty())
+                        && want_id != id
+                    {
+                        return Err(ServiceError::Stale("compare.variant"));
+                    }
+                    if let Some(want_token) =
+                        req.revision_token.as_deref().filter(|s| !s.is_empty())
+                        && want_token != token
+                    {
+                        return Err(ServiceError::Stale("compare.revision"));
+                    }
+                    let kind = prepared.session.source.source_kind();
+                    let extent = prepared.session.source.effective_size;
+                    let Lookup::Matched(record) =
+                        archive.lookup_variant(&binding, Some(&id), kind, extent, true)?
+                    else {
+                        return Err(ServiceError::Stale("compare.variant"));
+                    };
+                    if record.revision_token != token {
+                        return Err(ServiceError::Stale("compare.revision"));
+                    }
+                    (
+                        record.document,
+                        record.revision,
+                        VariantEntry {
+                            variant_id: id,
+                            name: variant_name,
+                            revision: rev,
+                            revision_token: token,
+                            current: false,
+                        },
+                        "saved_version",
+                        None,
+                    )
+                }
+                crate::archive::StrictHeader::Unavailable(code) => {
+                    return Err(ServiceError::External(format!("compare.archive.{code}")));
+                }
+            }
+        };
+        let snapshot =
+            lumicraft_io::snapshot_with_document(&prepared.session.source, &document, revision);
+        snapshot.validate_params()?;
+        let o_size = Self::o_size_of_snapshot(prepared.session.source(), &snapshot);
+        let mut view = CompareView {
+            info,
+            session: Arc::clone(&prepared.session),
+            photo_id: entry.photo_id.clone(),
+            file_name: entry.name.clone(),
+            o_size,
+            snapshot,
+            inputs: Vec::new(),
+            local_lut: None,
+            person: None,
+            skin: None,
+            skin_slot: document.skin.clone(),
+            warp: None,
+            warp_slot: document.warp.clone(),
+            makeup: None,
+            makeup_slot: document.makeup.clone(),
+            auto: None,
+            composition: None,
+            lens: None,
+            intent_high: 0,
+        };
+        self.prepare_view_attachments(&mut view)?;
+        let full100 = req.mode == "full100";
+        let eff_w = o_size.0.max(1);
+        let eff_h = o_size.1.max(1);
+        let (target, sample) = if full100 {
+            let w = req.width.clamp(1, 1536);
+            let h = req.height.clamp(1, 1536);
+            let x = center_coord(req.cx, eff_w)
+                .saturating_sub(w / 2)
+                .min(eff_w.saturating_sub(w));
+            let y = center_coord(req.cy, eff_h)
+                .saturating_sub(h / 2)
+                .min(eff_h.saturating_sub(h));
+            (
+                RenderTarget::Region(PixelRegion {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                }),
+                [x, y, w.min(eff_w), h.min(eff_h)],
+            )
+        } else {
+            (
+                RenderTarget::Fit {
+                    width: req.width.clamp(1, 2048),
+                    height: req.height.clamp(1, 2048),
+                },
+                [0, 0, eff_w, eff_h],
+            )
+        };
+        let verified = prepared.session.verified()?;
+        let (out, final_source, final_reason) = match self.render_prepared_view(
+            &prepared.session,
+            &view,
+            target,
+            DisplayTarget::Srgb,
+            None,
+        ) {
+            Ok(out) => (out, source, limited_reason),
+            Err(error) if !full100 && lumicraft_io::probe(verified.bytes()).container.is_raw() => {
+                // RAW 细节超出预算：同一份已核验字节走 ImageIO 内嵌小图，明确标「内嵌预览」。
+                let png = thumbnail_png_from_verified(&verified, &entry.path).map_err(|_| error)?;
+                let (w, h) = png_ihdr_size(&png).unwrap_or((0, 0));
+                return Ok((
+                    BrowseCompareFrame {
+                        photo_id: entry.photo_id,
+                        source: "embedded_preview",
+                        version_name: None,
+                        variant_id: None,
+                        revision_token: None,
+                        effective_width: eff_w,
+                        effective_height: eff_h,
+                        sample: [0, 0, eff_w, eff_h],
+                        output_width: w,
+                        output_height: h,
+                        original_available: false,
+                        limited_reason: Some("细节超出预算，当前显示内嵌预览".to_string()),
+                        sha256: binding.sha256,
+                    },
+                    png,
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        let png = lumicraft_io::encode_png(&out.pixels)?;
+        let saved = final_source == "saved_version";
+        Ok((
+            BrowseCompareFrame {
+                photo_id: entry.photo_id,
+                source: final_source,
+                version_name: saved.then(|| view.info.name.clone()),
+                variant_id: saved.then(|| view.info.variant_id.clone()),
+                revision_token: saved.then(|| view.info.revision_token.clone()),
+                effective_width: eff_w,
+                effective_height: eff_h,
+                sample,
+                output_width: out.width,
+                output_height: out.height,
+                original_available: true,
+                limited_reason: final_reason,
+                sha256: binding.sha256,
+            },
+            png,
+        ))
+    }
+}
+
+fn expected_binding_for(
+    entry: &crate::WorkspaceEntry,
+    want_sha: Option<&str>,
+) -> Option<crate::archive::SourceBinding> {
+    let base = entry.expected_binding.as_ref();
+    match (base, want_sha.filter(|s| !s.is_empty())) {
+        (Some(b), Some(sha)) if b.sha256.eq_ignore_ascii_case(sha) => Some(b.clone()),
+        (None, Some(sha)) => Some(crate::archive::SourceBinding {
+            canonical_path: entry.path.clone(),
+            sha256: sha.to_ascii_lowercase(),
+        }),
+        (Some(b), _) => Some(b.clone()),
+        (None, None) => None,
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn center_coord(ratio: f64, extent: u32) -> u32 {
+    (ratio.clamp(0.0, 1.0) * f64::from(extent)).round() as u32
+}
+
+fn png_ihdr_size(png: &[u8]) -> Option<(u32, u32)> {
+    if png.len() < 24 || &png[..8] != b"\x89PNG\r\n\x1a\n" || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(png[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(png[20..24].try_into().ok()?);
+    Some((width, height))
 }
 
 #[cfg(test)]

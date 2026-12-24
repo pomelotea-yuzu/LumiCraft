@@ -475,8 +475,8 @@ const workspaceView = createWorkspaceView({
   // V3-05/3.3：明确指定 JPEG 单独进修图（走同一离页守门的激活路径）。
   onChooseJpeg: (id) => activateGroupPhoto(id),
   onStar: (id, starred) => { void toggleWorkspaceStar(id, starred); },
-  onCompareView: (leftId, rightId) => { void comparison.openPhotoCompare(leftId, rightId); },
-  onCompareCancel: () => { /* 选取模式自身已退出，状态在 view 内 */ },
+  onCompareSelected: () => { void curation.enterMultiCompare(); },
+  readComparePlan: () => curation.comparePlan(),
   openTopLayer,
   closeTopLayer,
 });
@@ -5949,7 +5949,6 @@ window.addEventListener("keydown", (event) => {
   if (dialogs.handleKey(event)) return;
   if (state.gridOpen && event.key === "Escape") {
     if (curation.comparing) curation.exitCompare();
-    else if (workspaceView.isCompareSelecting()) workspaceView.cancelCompareSelection();
     else if (!state.browseMode) setGridOpen(false);
     else return;
     event.preventDefault();
@@ -7484,6 +7483,61 @@ async function performGroupActivation(photoId) {
   return true;
 }
 
+/**
+ * V4-07/2.6：比较格「用这张续修」。
+ * 离页结算之后由服务端核对实际文件绑定、比较时所见保存版本与修订 token；
+ * 守门取消或核验失败时留在比较，保留原会话与返回锚点。
+ */
+async function continueFromCompare(photoId, meta) {
+  const ws = state.workspaceState;
+  if (!ws?.workspaceId || !photoId) {
+    fail("比较会话已失效，请重新进入比较");
+    return false;
+  }
+  const requestWorkspace = ws.workspaceId;
+  const requestEpoch = browseEpoch;
+  const resume = async () => {
+    const info = await invoke("prod_workspace_activate_verified", { req: {
+      workspaceId: requestWorkspace,
+      bindingGeneration: ws.bindingGeneration,
+      photoId,
+      expectedSha256: meta?.sha256 ?? null,
+      variantId: meta?.variantId ?? null,
+      revisionToken: meta?.revisionToken ?? null,
+    } });
+    if ((state.workspaceState?.workspaceId ?? null) !== requestWorkspace || browseEpoch !== requestEpoch) {
+      return false;
+    }
+    const sourcePath = info.sourceDir && info.fileName
+      ? `${info.sourceDir}/${info.fileName}`
+      : (info.sourceDir ? `${info.sourceDir}/${photoId}` : photoId);
+    state.sourcePath = sourcePath;
+    await adoptOpenInfo(info, sourcePath);
+    if (state.gridOpen) setGridOpen(false);
+    const stripCard = document.querySelector(
+      `#strip-slot [data-photo-card="${photoId}"] [data-open-photo]`,
+    );
+    (stripCard ?? document.getElementById("grid-open"))?.focus?.();
+    void recordEditSideForPhoto(photoId);
+    void persistProjectState(photoId).catch((error) => fail(`${error?.message || error}：项目位置未保存`));
+    status(`已用 ${info.fileName ?? photoId} 续修`);
+    return true;
+  };
+  try {
+    if (!(await mayLeaveWithSettle("switch", resume))) {
+      status("已留在比较：请先处理未保存的编辑");
+      return false;
+    }
+    return await resume();
+  } catch (error) {
+    await keepCurrentSession();
+    const message = `${error?.message || error}：续修核对未通过，仍留在比较`;
+    fail(message);
+    status(message);
+    return false;
+  }
+}
+
 /** V4-04/3.2：记录已确认配对当前实际修图侧；失败静默，不挡切图或保存。 */
 async function recordEditSideForPhoto(photoId) {
   const wsId = state.workspaceState?.workspaceId;
@@ -8164,6 +8218,7 @@ const curation = createCurationWorkspace({
   openNamedSetExport: (named, returnToSet) => exportController.openExportDialog(named, returnToSet),
   openNamedSetSync,
   mayLeave: (resume) => mayLeaveWithSettle("switch", resume),
+  onContinueFromCompare: continueFromCompare,
   onQueryChange: () => void saveBrowseState(),
   adoptOpened: async (info, path) => {
     state.sourcePath = path;

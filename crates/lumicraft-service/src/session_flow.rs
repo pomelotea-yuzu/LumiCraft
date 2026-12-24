@@ -8,6 +8,14 @@ use super::{
     limits_from, lock, verify, workspace,
 };
 
+/// V4-07/2.6：从比较格续修时所见的保存版本与实际内容身份。
+#[derive(Debug, Clone, Default)]
+pub struct ExpectedBrowseVariant {
+    pub variant_id: String,
+    pub revision_token: Option<String>,
+    pub sha256: Option<String>,
+}
+
 /// 已验证、尚未接纳的一张候选。只存在于一次激活事务内。
 pub(crate) struct PreparedOpen {
     pub(crate) session: Arc<Session>,
@@ -758,17 +766,36 @@ impl EditorService {
     ///
     /// 没有组、条目不存在、激活事务正忙或候选打不开时返回稳定错误码。
     pub fn activate_photo(&self, photo_id: &str) -> Result<serde_json::Value, ServiceError> {
+        self.activate_photo_verified(photo_id, None)
+    }
+
+    /// V4-07/2.6：比较格「用这张续修」的组内接纳核对。
+    /// 在离页结算之后复核实际绑定、显示的保存版本与修订；即使目标已是当前照片也执行核对。
+    /// 任一不符返回稳定错误，原会话与返回锚点保持不变。
+    ///
+    /// # Errors
+    ///
+    /// 没有组、条目不存在、激活事务忙、实际绑定/版本/修订不符或候选打不开时返回稳定码。
+    pub fn activate_photo_verified(
+        &self,
+        photo_id: &str,
+        expected: Option<&ExpectedBrowseVariant>,
+    ) -> Result<serde_json::Value, ServiceError> {
         // 占用目标先报可重试的「正在同步」，不标坏、不改当前 ID。
         if self.sync_occupies(photo_id) {
             return Err(ServiceError::Busy("sync.target"));
         }
         self.begin_switch()?;
-        let result = self.activate_photo_inner(photo_id);
+        let result = self.activate_photo_inner(photo_id, expected);
         self.switching.store(false, Ordering::SeqCst);
         result
     }
 
-    fn activate_photo_inner(&self, photo_id: &str) -> Result<serde_json::Value, ServiceError> {
+    fn activate_photo_inner(
+        &self,
+        photo_id: &str,
+        expected: Option<&ExpectedBrowseVariant>,
+    ) -> Result<serde_json::Value, ServiceError> {
         let mut group = lock(&self.state)?
             .workspace
             .clone()
@@ -783,19 +810,36 @@ impl EditorService {
         }
         self.drain_ordinary_writes()?;
         // C27 D2：项目成员按预期绑定正式读取；错件 fail closed，不降为普通无档。
-        let expected = entry.expected_binding.as_ref();
-        let prepared = match self.prepare_variant_with_expected(&entry.path, true, None, expected) {
-            Ok(p) => p,
-            Err(error) => {
-                if !is_retryable(&error)
-                    && let Ok(mut state) = self.state.lock()
-                    && let Some(ws) = state.workspace.as_mut()
-                {
-                    ws.mark_failed(photo_id, &error.stable_code());
+        let expected_binding = entry.expected_binding.as_ref();
+        let prepared =
+            match self.prepare_variant_with_expected(&entry.path, true, None, expected_binding) {
+                Ok(p) => p,
+                Err(error) => {
+                    if !is_retryable(&error)
+                        && expected.is_none()
+                        && let Ok(mut state) = self.state.lock()
+                        && let Some(ws) = state.workspace.as_mut()
+                    {
+                        ws.mark_failed(photo_id, &error.stable_code());
+                    }
+                    return Err(error);
                 }
-                return Err(error);
+            };
+        if let Some(want) = expected {
+            if let Some(sha) = want.sha256.as_deref().filter(|s| !s.is_empty())
+                && !prepared.binding.sha256.eq_ignore_ascii_case(sha)
+            {
+                return Err(ServiceError::Stale("source.mismatch"));
             }
-        };
+            if !want.variant_id.is_empty() && prepared.identity.variant_id != want.variant_id {
+                return Err(ServiceError::Stale("compare.variant"));
+            }
+            if let Some(token) = want.revision_token.as_deref().filter(|s| !s.is_empty())
+                && prepared.identity.revision_token != token
+            {
+                return Err(ServiceError::Stale("compare.revision"));
+            }
+        }
         group.clear_failure(photo_id);
         let mut next = group.clone_with_current(photo_id);
         // 一次成功验源后把可信绑定记到成员，切图与保存项目复用。

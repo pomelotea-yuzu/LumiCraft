@@ -132,8 +132,17 @@ export function applyFraming(state, framing, bounds = {}) {
   for (let i = 0; i < state.slotCount; i += 1) {
     const id = state.slots[i];
     if (!id || id === baseId) continue;
-    // 归一化中心 + 相对倍率：以基准格为源，各格按自身限位裁切。
-    framings[id] = clampFraming({ cx: base.cx, cy: base.cy, scale: base.scale, mode: base.mode }, bounds[id]);
+    // 归一化中心 + 相对倍率：以基准格为源，各格按自身限位裁切；
+    // 100% 由每格自己判断是否可用，不把受限格误标为原尺寸。
+    const targetMode = base.mode === "original" && bounds[id]?.originalAvailable === true
+      ? "original"
+      : "fit";
+    framings[id] = clampFraming({
+      cx: base.cx,
+      cy: base.cy,
+      scale: targetMode === "original" ? 1 : base.scale,
+      mode: targetMode,
+    }, bounds[id]);
   }
   return { ...state, framings };
 }
@@ -141,12 +150,13 @@ export function applyFraming(state, framing, bounds = {}) {
 function clampFraming(framing, bound) {
   const maxScale = Math.max(1, bound?.maxScale ?? 8);
   const scale = Math.min(maxScale, Math.max(1, framing.scale ?? 1));
+  const original = framing.mode === "original" && scale <= 1.001 && bound?.originalAvailable !== false;
   return {
     ...framing,
     cx: Math.min(1, Math.max(0, framing.cx ?? 0.5)),
     cy: Math.min(1, Math.max(0, framing.cy ?? 0.5)),
     scale,
-    mode: scale > 1.001 ? "zoom" : "fit",
+    mode: original ? "original" : (scale > 1.001 ? "zoom" : "fit"),
   };
 }
 
@@ -159,7 +169,7 @@ export function canInspectOriginal(state, index, slotInfo = {}) {
   return info.originalAvailable === true;
 }
 
-/** 每格请求的取景目标：给后端的轻量预览/稳定后细节输入。 */
+/** 每格请求的取景目标：给只读备图的适窗／100% 输入。 */
 export function requestTargets(state) {
   return state.slots
     .map((id, index) => {
@@ -170,7 +180,7 @@ export function requestTargets(state) {
         photoId: id,
         reference: state.reference === index,
         active: state.active === index,
-        mode: f.scale > 1.001 ? "zoom" : "fit",
+        mode: f.mode === "original" ? "original" : (f.scale > 1.001 ? "zoom" : "fit"),
         cx: f.cx,
         cy: f.cy,
         scale: f.scale,

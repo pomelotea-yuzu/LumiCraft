@@ -297,3 +297,25 @@ pub async fn prod_culling_review(
     reply.append(&mut png);
     Ok(tauri::ipc::Response::new(reply))
 }
+
+/// V4-07/2.2：无活动修图会话的浏览比较只读备图。
+/// 回包为 `[4B JSON 长度 LE][JSON 元信息][PNG]`，逐格报告来源、有效尺寸、取样区与受限原因。
+#[tauri::command]
+pub async fn prod_curation_compare_frame(
+    state: State<'_, ProdState>,
+    req: lumicraft_service::BrowseCompareFrameReq,
+) -> Result<tauri::ipc::Response, String> {
+    let service = Arc::clone(&state.service);
+    let (meta, mut png) =
+        tauri::async_runtime::spawn_blocking(move || service.compare_browse_frame(&req))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| state.fail(e))?;
+    let json = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
+    let len = u32::try_from(json.len()).map_err(|e| e.to_string())?;
+    let mut reply = Vec::with_capacity(4 + json.len() + png.len());
+    reply.extend_from_slice(&len.to_le_bytes());
+    reply.extend_from_slice(&json);
+    reply.append(&mut png);
+    Ok(tauri::ipc::Response::new(reply))
+}

@@ -1,9 +1,32 @@
 // V3-06 · 选片/比较/组图面板的 DOM 层（薄控制器）。
 // 纯逻辑在 curation_query / mark_controller / curation_compare / curation_set；
-// 这里只负责挂元素、渲染、把事件转成回调，不自己算筛选/标记/换序语义。
+// V4-07：共用格视图标明实际文件、画面来源、版本、倍率、当前格与参考格，
+// 并提供换候选、原尺寸、重试、查看原片与「用这张续修」。
 
 import { MARK_LABEL } from "./mark_controller.js";
 import { ASPECT_MODES } from "./curation_set.js";
+
+/** 后端 frame.meta.source 的中文标签；不把内嵌预览误标为已修版本。 */
+export function compareSourceLabel(meta) {
+  switch (meta?.source) {
+    case "saved_version":
+      return meta.versionName ? `已保存版本 · ${meta.versionName}` : "已保存版本";
+    case "baseline":
+      return "原始画面（无已保存版本）";
+    case "original_fallback":
+      return "临时查看原片";
+    case "embedded_preview":
+      return "内嵌预览";
+    default:
+      return "载入中…";
+  }
+}
+
+export function compareFramingLabel(mode, scale, dpr = 1) {
+  if (mode === "original") return "100%";
+  if (mode !== "zoom" || !(scale > 1.001)) return "适窗";
+  return `${Math.round(scale * 100 / dpr)}%`;
+}
 
 export function createCurationPanel({
   document: doc,
@@ -18,6 +41,7 @@ export function createCurationPanel({
   onEnterCompare,
   onExitCompare,
   onCompareFraming,
+  onCompareAction,
   onNotice,
 }) {
   const el = {
@@ -33,7 +57,7 @@ export function createCurationPanel({
     undo: doc.getElementById("mark-undo"),
     retry: doc.getElementById("mark-retry"),
     autoAdvance: doc.getElementById("auto-advance"),
-    multiBtn: doc.getElementById("multi-compare"),
+    multiBtn: doc.getElementById("grid-compare"),
     multiView: doc.getElementById("multi-compare-view"),
     multiUndo: doc.getElementById("multi-compare-undo"),
     multiStatus: doc.getElementById("multi-compare-status"),
@@ -106,7 +130,6 @@ export function createCurationPanel({
   el.undo?.addEventListener("click", () => onUndoMarks?.());
   el.retry?.addEventListener("click", () => onRetryMarks?.());
   el.autoAdvance?.addEventListener("change", () => onAutoAdvanceChange?.(Boolean(el.autoAdvance.checked)));
-  el.multiUndo?.addEventListener("click", () => onUndoMarks?.());
 
   /** 同步「打标后自动前进」本机开关的显示。 */
   function setAutoAdvance(on) {
@@ -165,7 +188,7 @@ export function createCurationPanel({
     if (el.markNotice) el.markNotice.textContent = text;
   }
 
-  // ---- 多图比较 ----
+  // ---- 共用比较 / 复核格视图 ----
   el.multiBtn?.addEventListener("click", () => onEnterCompare?.());
   el.multiClose?.addEventListener("click", () => onExitCompare?.());
   el.multiLink?.addEventListener("click", () => {
@@ -175,21 +198,30 @@ export function createCurationPanel({
   });
   el.multiFit?.addEventListener("click", () => onCompareFraming?.({ mode: "fit" }));
   el.multiOriginal?.addEventListener("click", () => onCompareFraming?.({ mode: "original" }));
+  el.multiUndo?.addEventListener("click", () => onCompareAction?.({ kind: "undo" }));
 
   function setCompareVisible(on) {
     if (el.multiBtn) el.multiBtn.setAttribute("aria-pressed", on ? "true" : "false");
     if (el.multiView) el.multiView.hidden = !on;
     el.multiView?.closest("#grid-view")?.toggleAttribute("data-review", on);
+    if (el.multiLink) el.multiLink.setAttribute("aria-pressed", "false");
   }
 
-  /** 渲染比较格：每格可设为参考、换候选、显示来源/版本。 */
-  function renderCompare(state, { nameOf, sourceOf, onToggleReference, onRotate, onActivate, frameOf, boxOf, flagOf, onMark, onRetry, onPan }) {
+  /** 渲染比较格：每格可设为参考、换候选、原尺寸、改标、重试与「用这张续修」。 */
+  function renderCompare(state, {
+    nameOf, sourceOf, formatOf, onToggleReference, onRotate, onActivate,
+    frameOf, boxOf, flagOf, onMark, onRetry, onPan, onOriginal,
+    onForceOriginal, onSelectCandidate, onCancelSelect, onContinueEdit,
+    candidatesOf, selectionOpen, readNotice,
+  }) {
     if (!el.multiSlots) return;
     el.multiSlots.dataset.slots = String(state.slotCount);
+    el.multiSlots.dataset.linked = state.linked ? "1" : "0";
     const focus = doc.activeElement;
     const oldSlot = focus?.closest?.("[data-compare-slot]")?.dataset.compareSlot;
     const oldControl = focus?.className;
     el.multiSlots.replaceChildren();
+    const dpr = window.devicePixelRatio || 1;
     state.slots.forEach((id, index) => {
       const slot = doc.createElement("div");
       slot.className = "compare-slot";
@@ -197,9 +229,11 @@ export function createCurationPanel({
       slot.setAttribute("role", "listitem");
       if (state.active === index) slot.dataset.active = "1";
       if (state.reference === index) slot.dataset.reference = "1";
+      const framing = state.framings?.[id];
       const box = doc.createElement("div");
       box.className = "compare-slot-image";
       const frame = frameOf?.(id);
+      const meta = frame?.meta ?? null;
       if (frame?.url) {
         const photo = doc.createElement("span");
         photo.className = "compare-photo";
@@ -207,27 +241,27 @@ export function createCurationPanel({
         img.src = frame.url;
         img.alt = "";
         img.addEventListener("load", () => {
-          if (frame.original) return;
-          const zoom = Math.min(box.clientWidth / img.naturalWidth, box.clientHeight / img.naturalHeight);
-          const w = img.naturalWidth * zoom;
-          const h = img.naturalHeight * zoom;
-          if (w > 0 && h > 0) {
+          const fitW = Math.min(box.clientWidth / img.naturalWidth, box.clientHeight / img.naturalHeight);
+          if (frame.original) {
+            // 100%：一物理像素对应一有效画面像素，按设备像素比换算 CSS 尺寸。
+            photo.style.width = `${img.naturalWidth / dpr}px`;
+            photo.style.height = `${img.naturalHeight / dpr}px`;
+          } else if (fitW > 0) {
+            const scale = framing?.scale ?? 1;
+            const w = img.naturalWidth * fitW * scale;
+            const h = img.naturalHeight * fitW * scale;
             photo.style.width = `${w}px`;
             photo.style.height = `${h}px`;
           }
         });
         if (frame.original) {
           img.classList.add("compare-original");
-          img.addEventListener("load", () => {
-            img.style.width = `${img.naturalWidth / (window.devicePixelRatio || 1)}px`;
-            img.style.height = `${img.naturalHeight / (window.devicePixelRatio || 1)}px`;
-          });
         } else {
           img.addEventListener("click", (event) => {
             const rect = img.getBoundingClientRect();
             onPan?.(index, (event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height);
           });
-          const boxStyle = boxOf?.(id);
+          const boxStyle = frame.showFaceBox ? boxOf?.(id) : null;
           if (boxStyle) {
             const marker = doc.createElement("span");
             marker.className = "compare-face-box";
@@ -241,13 +275,23 @@ export function createCurationPanel({
       } else {
         const ph = doc.createElement("span");
         ph.className = "thumb-placeholder";
-        ph.textContent = frame?.error ? "原片暂不可用" : id ? "载入中…" : "空位";
+        ph.textContent = frame?.error ? "此格暂不可用" : id ? "载入中…" : "空位";
         if (frame?.error) {
           ph.title = frame.error;
           const retry = doc.createElement("button");
+          retry.type = "button";
+          retry.className = "compare-retry";
           retry.textContent = "重试读取";
           retry.addEventListener("click", () => onRetry?.(id));
           ph.append(retry);
+          if (frame.archiveBlocked) {
+            const original = doc.createElement("button");
+            original.type = "button";
+            original.className = "compare-force-original";
+            original.textContent = "临时查看原片";
+            original.addEventListener("click", () => onForceOriginal?.(id));
+            ph.append(original);
+          }
         }
         box.append(ph);
       }
@@ -255,7 +299,8 @@ export function createCurationPanel({
       const label = doc.createElement("button");
       label.type = "button";
       label.className = "compare-slot-label";
-      label.textContent = id ? (nameOf?.(id) ?? id) : "空位";
+      const fmt = formatOf?.(id) === "raw" ? "RAW" : "JPEG";
+      label.textContent = id ? `${nameOf?.(id) ?? id} · ${fmt}` : "空位";
       label.setAttribute("aria-label", `第 ${index + 1} 格 ${id ? nameOf(id) : "空位"}`);
       label.setAttribute("aria-pressed", state.active === index ? "true" : "false");
       label.addEventListener("click", () => onActivate?.(index));
@@ -265,15 +310,25 @@ export function createCurationPanel({
       if (id) {
         const src = doc.createElement("span");
         src.className = "compare-slot-source";
-        src.textContent = sourceOf?.(id) ?? "";
+        const parts = [state.reference === index ? "参考格" : (state.active === index ? "当前格" : "")];
+        parts.push(compareSourceLabel(meta) || sourceOf?.(id) || "原始画面");
+        if (meta?.versionName) parts.push(`修订 ${meta.revisionToken ? "已核对" : "—"}`);
+        if (meta?.limitedReason) parts.push(meta.limitedReason);
+        parts.push(compareFramingLabel(framing?.mode, framing?.scale, dpr));
+        if (state.linked) parts.push("联动");
+        src.textContent = parts.filter(Boolean).join(" · ");
+        src.title = meta?.limitedReason ?? src.textContent;
         footer.append(src);
+
         const mark = doc.createElement("button");
+        mark.type = "button";
         mark.className = "compare-mark";
         mark.textContent = flagOf?.(id) ?? "标记";
         mark.setAttribute("aria-label", `标记 ${nameOf(id)}（当前 ${mark.textContent}）`);
         mark.disabled = !frame?.sha;
         mark.addEventListener("click", () => onMark?.(id));
         footer.append(mark);
+
         const ref = doc.createElement("button");
         ref.type = "button";
         ref.className = "compare-slot-ref";
@@ -284,19 +339,83 @@ export function createCurationPanel({
           onToggleReference?.(index);
         });
         footer.append(ref);
-        const prev = doc.createElement("button");
-        prev.type = "button";
-        prev.className = "compare-slot-prev";
-        prev.textContent = "‹ 换候选";
-        prev.addEventListener("click", (event) => {
+
+        const fit = doc.createElement("button");
+        fit.type = "button";
+        fit.className = "compare-slot-fit";
+        fit.textContent = "适窗";
+        fit.addEventListener("click", (event) => {
           event.stopPropagation();
-          onRotate?.(index, 1);
+          onActivate?.(index);
+          onCompareFraming?.({ mode: "fit" });
         });
-        if (state.reference !== index && state.candidates.length > state.slots.filter(Boolean).length) {
-          footer.append(prev);
+        footer.append(fit);
+
+        const original = doc.createElement("button");
+        original.type = "button";
+        original.className = "compare-slot-original";
+        original.textContent = "100%";
+        original.setAttribute("aria-pressed", framing?.mode === "original" ? "true" : "false");
+        original.disabled = !frame?.meta?.originalAvailable;
+        original.title = frame?.meta?.originalAvailable ? "按有效画面一像素对一物理像素" : "当前画面来源不支持原尺寸";
+        original.addEventListener("click", (event) => {
+          event.stopPropagation();
+          onOriginal?.(index);
+        });
+        footer.append(original);
+
+        if (state.reference !== index && !state.candidatesHidden) {
+          const choose = doc.createElement("button");
+          choose.type = "button";
+          choose.className = "compare-slot-prev";
+          choose.textContent = "换候选";
+          choose.addEventListener("click", (event) => {
+            event.stopPropagation();
+            onSelectCandidate?.(index);
+          });
+          footer.append(choose);
         }
-        const framing = state.framings?.[id];
+
+        const edit = doc.createElement("button");
+        edit.type = "button";
+        edit.className = "compare-slot-continue";
+        edit.textContent = "用这张续修";
+        edit.addEventListener("click", (event) => {
+          event.stopPropagation();
+          onContinueEdit?.(index);
+        });
+        footer.append(edit);
         if (framing) slot.dataset.frame = `${framing.mode}:${framing.scale.toFixed(2)}`;
+      }
+      if (selectionOpen === index) {
+        const picker = doc.createElement("div");
+        picker.className = "compare-candidate-picker";
+        const note = doc.createElement("span");
+        note.textContent = "从当前筛选结果选入本格（不改原勾选）";
+        picker.append(note);
+        const cancel = doc.createElement("button");
+        cancel.type = "button";
+        cancel.className = "compare-candidate-cancel";
+        cancel.textContent = "取消换图";
+        cancel.addEventListener("click", (event) => {
+          event.stopPropagation();
+          onCancelSelect?.();
+        });
+        picker.append(cancel);
+        const options = candidatesOf?.(index) ?? [];
+        for (const option of options) {
+          const button = doc.createElement("button");
+          button.type = "button";
+          button.className = "compare-candidate-option";
+          button.dataset.candidatePhoto = option.photoId;
+          button.textContent = option.name;
+          button.addEventListener("click", (event) => {
+            event.stopPropagation();
+            onRotate?.(index, option.photoId);
+          });
+          picker.append(button);
+        }
+        slot.append(picker);
       }
       slot.append(footer);
       el.multiSlots.append(slot);
@@ -306,7 +425,11 @@ export function createCurationPanel({
     }
     if (el.multiStatus) {
       const filled = state.slots.filter(Boolean).length;
-      el.multiStatus.textContent = state.slotCount === 1 ? "单张复核" : `比较 ${filled}/${state.slotCount} 格 · ${state.linked ? "联动" : "独立"}`;
+      const notice = readNotice?.();
+      const base = state.slotCount === 1
+        ? (state.reviewReason ? `单张复核 · ${state.reviewReason}` : "单张复核")
+        : `比较 ${filled}/${state.slotCount} 格 · ${state.linked ? "联动" : "独立"}`;
+      el.multiStatus.textContent = notice ? `${base} · ${notice}` : base;
     }
   }
 

@@ -36,6 +36,7 @@ export function createCullingView({
     models: doc.getElementById("culling-models"),
   };
   let shown = false;
+  const expandedReasons = new Set();
   const countChecks = () => Array.from(el.bar?.querySelectorAll(".culling-check") ?? []).some((input) => input.checked);
   let scopeCount = 0;
 
@@ -76,7 +77,9 @@ export function createCullingView({
     toggle.setAttribute("aria-expanded", "false");
     const panel = doc.createElement("span");
     panel.className = "culling-reason";
-    panel.hidden = true;
+    // V4-07/2.8：展开状态跟随照片 ID 而不是 DOM 节点，滚出视口再返回仍保持。
+    panel.hidden = !expandedReasons.has(photoId);
+    toggle.setAttribute("aria-expanded", panel.hidden ? "false" : "true");
     // V3-13/3.4：逐条提示可忽略/恢复，仅当前会话有效，不占改标撤回记录。
     if (stateText) panel.append(doc.createTextNode(stateText));
     for (const s of item.suggestions || []) {
@@ -107,6 +110,8 @@ export function createCullingView({
     }
     toggle.addEventListener("click", (event) => {
       event.stopPropagation(); // 点徽标不冒泡成「打开这张」
+      if (panel.hidden) expandedReasons.add(photoId);
+      else expandedReasons.delete(photoId);
       panel.hidden = !panel.hidden;
       toggle.setAttribute("aria-expanded", panel.hidden ? "false" : "true");
     });
@@ -130,6 +135,9 @@ export function createCullingView({
   /** 在现有卡片上覆盖建议，不重建网格、不动焦点与滚动。 */
   function project(state) {
     if (!el.gridSlot) return;
+    const focusedReason = doc.activeElement?.classList?.contains("culling-badge-toggle")
+      ? doc.activeElement.closest("[data-culling-for]")?.dataset.cullingFor
+      : null;
     // 先清旧徽标（只清自己的节点）。
     for (const old of el.gridSlot.querySelectorAll(".culling-badge")) old.remove();
     if (!state.visible) return;
@@ -139,6 +147,10 @@ export function createCullingView({
         const badge = badgeFor(id, state.suggestions?.[id], state);
         if (badge) (card.querySelector(".photo-card-actions") ?? card).prepend(badge);
       }
+    }
+    if (focusedReason) {
+      el.gridSlot.querySelector(`[data-culling-for="${CSS.escape(focusedReason)}"] .culling-badge-toggle`)
+        ?.focus({ preventScroll: true });
     }
   }
 

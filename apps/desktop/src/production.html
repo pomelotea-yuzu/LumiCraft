@@ -328,8 +328,7 @@
               </label>
             </div>
             <div class="grid-action-group" role="group" aria-label="照片比较">
-              <button id="grid-compare" aria-pressed="false">双图比较</button>
-              <button id="multi-compare" aria-pressed="false" title="多选照片进入并排比较">多图比较</button>
+              <button id="grid-compare" aria-pressed="false" title="按当前筛选与勾选进入只读双图或多图比较">比较所选</button>
             </div>
             <button id="culling-open" aria-pressed="false" title="按当前组图给出可忽略的选片建议">辅助选片</button>
             <button id="grid-sync-open" type="button">同步所选…</button>
@@ -431,9 +430,7 @@
           </div>
         </section>
         <div id="grid-compare-bar" hidden aria-live="polite">
-          <span id="grid-compare-status">请选择两张不同照片</span>
-          <button id="grid-compare-view" disabled>查看比较</button>
-          <button id="grid-compare-cancel">取消</button>
+          <span id="grid-compare-status">请勾选至少两张照片</span>
         </div>
         <p id="culling-empty" hidden>没有符合当前筛选条件的照片。</p>
         <div id="grid-slot" role="list" aria-label="照片网格"></div>

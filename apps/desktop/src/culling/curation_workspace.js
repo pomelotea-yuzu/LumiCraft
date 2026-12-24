@@ -26,6 +26,8 @@ import {
   closeCompare,
   createCompareState,
   activeSlotId,
+  requestTargets,
+  rotateCandidate,
   setActiveSlot,
   setLinked,
   stepCandidate,
@@ -33,7 +35,6 @@ import {
 } from "./curation_compare.js";
 import {
   classifyCullingKey,
-  gridColumnsFromTops,
   gridFocusStep,
   singleReviewStep,
 } from "./culling_keys.js";
@@ -60,20 +61,25 @@ import {
   createCullingState,
   defaultCullingScope,
   hideSuggestions,
+  isIgnored,
   markStarted,
   markStopped,
+  reasonFor,
+  REASON_TEXT,
+  STATE_TEXT,
 } from "./culling_controller.js";
 import { createCullingView } from "./culling_view.js";
 import { buildReviewCandidates, faceBoxOverlay } from "./culling_review.js";
 import { formatOfName, projectCurationEntries } from "./curation_projection.js";
 import { resolvePairConfirm } from "./pair_confirm.js";
 import { createPairConfirmDialog } from "./pair_confirm_dialog.js";
+import { compareShortageText, resolveCompareCandidates } from "./compare_candidates.js";
 
 export function createCurationWorkspace({
   document, window, invoke, openTopLayer, closeTopLayer, readWorkspace,
   readPairs, readGridOpen, readActivation, view, tasks,
   setGridOpen, openModels, adoptOpened, adoptVariantReceipt, openNamedSetSync, openNamedSetExport, mayLeave, status, fail,
-  refreshPairs, onQueryChange,
+  refreshPairs, onQueryChange, onContinueFromCompare,
 }) {
   const state = {
     // C28：辅助选片只读状态（建议、意图、视图版本），与编辑/出片状态分离。
@@ -90,6 +96,7 @@ export function createCurationWorkspace({
     curationResult: { visible: [], resultRevision: "" },
     curationMeta: { devices: {}, times: {}, edited: {}, pending: 0 },
     multiCompare: createCompareState([]),
+    compareReturn: null,
     photoSet: createSetState(null),
     returnToSet: null,
   };
@@ -181,17 +188,37 @@ export function createCurationWorkspace({
     },
   });
 
+  /** V4-07/2.8：把本轮检查理由整理成复核视图可读的简短中文说明。 */
+  function reviewReasonText(photoId, item) {
+    if (!item) return null;
+    const suggestions = (item.suggestions ?? []).filter((s) => !isIgnored(state.culling, photoId, s));
+    const group = { ...readWorkspace(), starred: readWorkspace()?.stars };
+    const filter = document.getElementById("grid-filter")?.getAttribute("aria-pressed") === "true" ? "starred" : "all";
+    const info = reasonFor({ ...item, suggestions }, group, filter);
+    const undecidable = (item.states || []).filter(([, s]) =>
+      s === "undecidable" || s === "unavailable" || s === "failed");
+    const stateText = undecidable.map(([, s]) => STATE_TEXT[s] || s).join("、");
+    const parts = [info.text, stateText].filter(Boolean);
+    if (parts.length) return parts.join("；");
+    const first = suggestions[0]?.kind;
+    return first ? REASON_TEXT[suggestions[0]?.reason] || first : null;
+  }
+
   /**
-   * V3-13/3.5：从相似提示进入复核。候选来自该照片的直接命中，按浏览顺序，
-   * 跳过被筛选隐藏的对端；无候选时走单张只读大图；不借用也不改写网格勾选。
+   * V3-13/3.5 · V4-07/2.8：从相似提示进入统一比较或单张复核。
+   * 候选来自该照片的直接命中，按浏览顺序，跳过被筛选隐藏的对端；
+   * 保留发起提示作为返回焦点，并带上本轮检查理由与检查轮次。
    */
   async function reviewFromSuggestion(photoId, item) {
     const plan = buildReviewCandidates(photoId, item, cullingResultIds());
+    const ret = captureCompareReturn();
+    state.compareReturn = { ...ret, anchor: photoId, anchorIndex: Math.max(0, ret.anchorIndex) };
     state.cullingReviewAnchor = photoId;
     clearCompareFrames();
     const candidates = [photoId, ...plan.candidates];
     state.multiCompare = { ...createCompareState(candidates, Math.min(4, candidates.length)),
-      reference: 0, reviewRun: state.culling.runId };
+      reference: 0, reviewRun: state.culling.runId,
+      reviewReason: reviewReasonText(photoId, item) };
     curationPanel.setCompareVisible(true);
     renderMultiCompare();
     document.getElementById("multi-compare-close").focus({ preventScroll: true });
@@ -361,11 +388,14 @@ export function createCurationWorkspace({
     if (isSingleReview()) {
       if (activeSlotId(state.multiCompare) === targetId) return;
       const anchor = state.cullingReviewAnchor;
+      const ret = state.compareReturn;
       clearCompareFrames();
-      state.multiCompare = { ...createCompareState([targetId], 1), reviewRun: null };
+      // V4-07/2.8：导航到未检查项时清除旧检查身份、理由和眼部框。
+      state.multiCompare = { ...createCompareState([targetId], 1), reviewRun: null, reviewReason: null };
       curationPanel.setCompareVisible(true);
       renderMultiCompare();
       state.cullingReviewAnchor = anchor;
+      state.compareReturn = ret;
       return;
     }
     focusGridCard(targetId);
@@ -484,6 +514,9 @@ export function createCurationWorkspace({
     onEnterCompare: () => { void enterMultiCompare(); },
     onExitCompare: () => { void exitMultiCompare(); },
     onCompareFraming: (op) => { void applyCompareFraming(op); },
+    onCompareAction: (action) => {
+      if (action?.kind === "undo") void undoMarks();
+    },
     onNotice: (text) => status(text),
   });
   curationPanel.setAutoAdvance?.(autoAdvance);
@@ -626,58 +659,128 @@ export function createCurationWorkspace({
     const exists = state.curationResult.visible.some((e) => e.photoId === photoId)
       || curationEntriesProjection().some((e) => e.photoId === photoId);
     if (!exists) return;
-    clearCompareFrames();
+    const ret = captureCompareReturn();
+    state.compareReturn = anchor ? { ...ret, anchor } : ret;
     state.cullingReviewAnchor = anchor ?? photoId;
-    state.multiCompare = { ...createCompareState([photoId], 1), reviewRun: null };
+    clearCompareFrames();
+    state.multiCompare = { ...createCompareState([photoId], 1), reviewRun: null, reviewReason: null };
     curationPanel.setCompareVisible(true);
     renderMultiCompare();
     document.getElementById("multi-compare-close").focus({ preventScroll: true });
     status(`单张复核：${singleReviewLabel(photoId)}`);
   }
 
-  /** 单张复核左右浏览：按当前结果排序，首尾停在当前项，保留返回锚点。 */
+  /** 单张复核左右浏览：按当前结果排序，首尾停在当前项，保留返回锚点与检查身份隔离。 */
   function stepSingleReview(direction) {
     const current = activeSlotId(state.multiCompare);
     const ids = state.curationResult.visible.map((e) => e.photoId);
     const next = singleReviewStep(ids, current, direction);
     if (!next || next === current) return;
     const anchor = state.cullingReviewAnchor;
+    const ret = state.compareReturn;
     clearCompareFrames();
-    state.multiCompare = { ...createCompareState([next], 1), reviewRun: null };
+    state.multiCompare = { ...createCompareState([next], 1), reviewRun: null, reviewReason: null };
     curationPanel.setCompareVisible(true);
     renderMultiCompare();
     state.cullingReviewAnchor = anchor;
+    state.compareReturn = ret;
     status(`单张复核：${singleReviewLabel(next)}`);
   }
 
-  /** 从勾选照片进入多图比较（纯浏览，不建编辑会话）。 */
+  /** V4-07/2.1：按当前查询与实际成员投影计算「比较所选」的范围与隐藏勾选。 */
+  function comparePlan() {
+    const ws = readWorkspace();
+    return resolveCompareCandidates({
+      entries: state.curationResult.visible,
+      query: state.curationQuery,
+      selectedFiles: new Set(ws?.selected ?? []),
+      selectedPairCards: state.selectedPairCards,
+    });
+  }
+
+  /** 进入比较前保存来源、查询顺序、可见锚点、滚动偏移与触发控件。 */
+  function captureCompareReturn() {
+    const ws = readWorkspace();
+    const gridSlot = document.getElementById("grid-slot");
+    const trigger = document.activeElement;
+    const anchor = trigger?.closest?.("[data-photo-card]")?.dataset.photoCard
+      ?? activeGridFocusId()
+      ?? state.curationResult.visible[0]?.photoId
+      ?? null;
+    const anchorIndex = state.curationResult.visible.findIndex((entry) =>
+      entry.photoId === anchor || (entry.members ?? []).some((member) => member.photoId === anchor));
+    return {
+      workspaceId: ws?.workspaceId ?? null,
+      bindingGeneration: ws?.bindingGeneration ?? 0,
+      scrollTop: gridSlot?.scrollTop ?? 0,
+      anchor,
+      anchorIndex: Math.max(0, anchorIndex),
+      trigger: trigger && trigger !== document.body ? trigger : null,
+    };
+  }
+
+  /** 从网格「比较所选」进入只读双图或多图比较（纯浏览，不建编辑会话）。 */
   async function enterMultiCompare() {
-    const selected = selectedPhotoIds();
-    if (selected.size < 2) {
-      status("请勾选至少两张照片再进入比较");
+    const plan = comparePlan();
+    if (plan.candidates.length < 2) {
+      const msg = compareShortageText(plan);
+      status(msg);
+      curationPanel.setNotice(msg);
       return;
     }
-    const ordered = curationEntriesProjection()
-      .filter((e) => selected.has(e.photoId))
-      .map((e) => e.photoId);
+    const ret = captureCompareReturn();
     clearCompareFrames();
+    state.compareReturn = ret;
     state.cullingReviewAnchor = null;
-    state.multiCompare = createCompareState(ordered, Math.min(4, Math.max(2, ordered.length)));
+    const slots = Math.min(4, Math.max(2, plan.candidates.length));
+    state.multiCompare = {
+      ...createCompareState(plan.candidates, slots),
+      reviewRun: null,
+      reviewReason: null,
+      selectionOpen: null,
+    };
     curationPanel.setCompareVisible(true);
     renderMultiCompare();
     document.getElementById("multi-compare-close").focus({ preventScroll: true });
-    status(`已比较 ${ordered.length} 张 · 固定参考后可换候选`);
+    status(`已比较 ${plan.candidates.length} 张 · 固定参考后可换候选`);
   }
 
   const compareFrames = new Map();
   const comparePending = new Map();
   let compareEpoch = 0;
+  let compareSource = null;
 
   function clearCompareFrames() {
     compareEpoch += 1;
+    compareSource = null;
     for (const frame of compareFrames.values()) if (frame.url) URL.revokeObjectURL(frame.url);
     compareFrames.clear();
     comparePending.clear();
+  }
+
+  function compareBounds() {
+    const bounds = {};
+    for (const [id, frame] of compareFrames) {
+      bounds[id] = { originalAvailable: frame?.meta?.originalAvailable === true };
+    }
+    return bounds;
+  }
+
+  function compareCandidatesOf(index) {
+    const occupied = new Set(state.multiCompare.slots.filter(Boolean));
+    const out = [];
+    const seen = new Set();
+    for (const entry of state.curationResult.visible) {
+      const matches = matchedMembers(entry, state.curationQuery);
+      const preferred = matches.find((member) => member.primary) ?? matches[0];
+      for (const member of [...(preferred ? [preferred] : []), ...matches]) {
+        if (occupied.has(member.photoId) || seen.has(member.photoId)) continue;
+        seen.add(member.photoId);
+        out.push({ photoId: member.photoId, name: member.name });
+      }
+    }
+    const _ = index;
+    return out;
   }
 
   function renderMultiCompare() {
@@ -686,22 +789,72 @@ export function createCurationWorkspace({
     curationPanel.renderCompare(state.multiCompare, {
       nameOf: names,
       sourceOf,
+      formatOf: (id) => formatOfName(names(id)),
       frameOf: (id) => compareFrames.get(id) ?? null,
       flagOf: (id) => MARK_LABEL[flagOf(markCoordinator.currentMarks, id)] ?? "未标记",
       boxOf: (id) => state.multiCompare.framings[id]?.mode === "zoom" ? null
         : faceBoxOverlay(state.culling?.suggestions?.[id]),
-      onToggleReference: (i) => { state.multiCompare = toggleReference(state.multiCompare, i); renderMultiCompare(); },
-      onRotate: (i, dir) => {
-        state.multiCompare = stepCandidate(setActiveSlot(state.multiCompare, i), dir);
+      onToggleReference: (i) => {
+        state.multiCompare = { ...toggleReference(state.multiCompare, i), selectionOpen: null };
         renderMultiCompare();
+      },
+      onRotate: (i, arg) => {
+        const base = setActiveSlot(state.multiCompare, i);
+        const next = typeof arg === "string"
+          ? rotateCandidate(base, i, arg)
+          : stepCandidate(base, arg);
+        if (next !== base) {
+          state.multiCompare = { ...next, selectionOpen: null };
+          renderMultiCompare();
+        }
       },
       onActivate: (i) => { state.multiCompare = setActiveSlot(state.multiCompare, i); renderMultiCompare(); },
       onMark: (id) => markComparedPhoto(id),
-      onRetry: (id) => { compareFrames.delete(id); renderMultiCompare(); },
-      onPan: (i, cx, cy) => {
-        state.multiCompare = applyFraming(setActiveSlot(state.multiCompare, i), { cx, cy });
+      onRetry: (id) => {
+        const prev = compareFrames.get(id);
+        if (prev?.url) URL.revokeObjectURL(prev.url);
+        compareFrames.delete(id);
         renderMultiCompare();
       },
+      onForceOriginal: (id) => { void loadCompareFrame(id, true); },
+      onSelectCandidate: (i) => {
+        state.multiCompare = {
+          ...setActiveSlot(state.multiCompare, i),
+          selectionOpen: state.multiCompare.selectionOpen === i ? null : i,
+        };
+        renderMultiCompare();
+        document.querySelector(".compare-candidate-cancel")?.focus({ preventScroll: true });
+      },
+      onCancelSelect: () => {
+        const slot = state.multiCompare.selectionOpen;
+        state.multiCompare = { ...state.multiCompare, selectionOpen: null };
+        renderMultiCompare();
+        document.querySelector(`[data-compare-slot="${slot ?? 0}"] .compare-slot-prev`)
+          ?.focus({ preventScroll: true });
+      },
+      onContinueEdit: async (i) => {
+        const id = state.multiCompare.slots[i];
+        if (!id) return;
+        const ok = await onContinueFromCompare?.(id, compareFrames.get(id)?.meta ?? null);
+        if (ok !== true) return;
+        clearCompareFrames();
+        state.multiCompare = closeCompare(state.multiCompare);
+        state.compareReturn = null;
+        state.cullingReviewAnchor = null;
+        curationPanel.setCompareVisible(false);
+      },
+      candidatesOf: compareCandidatesOf,
+      selectionOpen: state.multiCompare.selectionOpen,
+      readNotice: () => state.multiCompare.notice ?? null,
+      onPan: (i, cx, cy) => {
+        state.multiCompare = applyFraming(
+          setActiveSlot(state.multiCompare, i),
+          { cx, cy },
+          compareBounds(),
+        );
+        renderMultiCompare();
+      },
+      onOriginal: (i) => applyCompareFraming({ mode: "original", index: i }),
     });
     loadCompareFrames();
   }
@@ -713,73 +866,138 @@ export function createCurationWorkspace({
     void markOnePhoto(id, flag, [id, frame.sha], { allowAdvance: false });
   }
 
-  async function loadCompareFrames() {
+  /** 解包 `[4B JSON 长度 LE][JSON 元信息][PNG]`。 */
+  function parseComparePacket(bytes) {
+    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    if (data.byteLength < 4) return null;
+    const len = view.getUint32(0, true);
+    if (data.byteLength < 4 + len) return null;
+    const meta = JSON.parse(new TextDecoder().decode(data.subarray(4, 4 + len)));
+    return { meta, png: data.subarray(4 + len) };
+  }
+
+  async function loadCompareFrame(id, forceOriginal = false) {
     const ws = readWorkspace();
-    if (!ws?.workspaceId || !state.multiCompare.open) return;
+    if (!ws?.workspaceId || !state.multiCompare.open || comparePending.has(id)) return;
     const epoch = compareEpoch;
     const stateNow = state.multiCompare;
-    const slots = new Set(stateNow.slots.filter(Boolean));
+    const framing = stateNow.framings[id];
+    const dpr = window.devicePixelRatio || 1;
+    const slotIndex = stateNow.slots.indexOf(id);
+    const box = document.querySelector(`[data-compare-slot="${slotIndex}"] .compare-slot-image`);
+    const mode = framing?.mode === "original" ? "full100" : "fit";
+    const width = Math.max(1, Math.round((box?.clientWidth || 560) * dpr));
+    const height = Math.max(1, Math.round((box?.clientHeight || 320) * dpr));
+    const key = JSON.stringify({ mode, cx: framing?.cx, cy: framing?.cy, width, height, forceOriginal,
+      runId: stateNow.reviewRun ?? null });
+    if (compareFrames.get(id)?.key === key) return;
+    comparePending.set(id, key);
+    const current = () => epoch === compareEpoch && state.multiCompare.open
+      && readWorkspace()?.workspaceId === ws.workspaceId
+      && readWorkspace()?.bindingGeneration === ws.bindingGeneration
+      && state.multiCompare.slots.includes(id) && state.multiCompare.framings[id] === framing;
+    try {
+      const entry = readWorkspace()?.entries?.find((e) => e.photoId === id);
+      const bytes = await invoke("prod_curation_compare_frame", { req: {
+        workspaceId: ws.workspaceId,
+        bindingGeneration: ws.bindingGeneration,
+        photoId: id,
+        expectedSha256: entry?.expectedBinding?.sha256 ?? null,
+        expectedRunId: stateNow.reviewRun ?? null,
+        variantId: null,
+        revisionToken: null,
+        mode,
+        cx: framing?.cx ?? 0.5,
+        cy: framing?.cy ?? 0.5,
+        width,
+        height,
+        forceOriginal,
+      } });
+      if (!current()) return;
+      const packet = parseComparePacket(bytes);
+      if (!packet) throw new Error("比较画面回执不完整");
+      const old = compareFrames.get(id)?.url;
+      if (old) URL.revokeObjectURL(old);
+      compareFrames.set(id, {
+        key,
+        sha: packet.meta.sha256,
+        meta: packet.meta,
+        original: mode === "full100" && packet.meta.originalAvailable === true,
+        showFaceBox: Boolean(stateNow.reviewReason && mode !== "full100"),
+        url: URL.createObjectURL(new Blob([packet.png], { type: "image/png" })),
+      });
+      state.multiCompare = { ...state.multiCompare, notice: null };
+    } catch (error) {
+      if (current()) {
+        const old = compareFrames.get(id)?.url;
+        if (old) URL.revokeObjectURL(old);
+        const message = error?.message ?? String(error);
+        compareFrames.set(id, {
+          key,
+          error: message,
+          archiveBlocked: /compare\.archive|archive\./i.test(message),
+        });
+        if (!forceOriginal) void cullingFetchVisible();
+      }
+    } finally {
+      if (comparePending.get(id) === key) comparePending.delete(id);
+      if (epoch === compareEpoch && state.multiCompare.open) renderMultiCompare();
+    }
+  }
+
+  function loadCompareFrames() {
+    const ws = readWorkspace();
+    if (!ws?.workspaceId || !state.multiCompare.open) return;
+    const source = `${ws.workspaceId}|${ws.bindingGeneration ?? 0}`;
+    if (compareSource !== null && compareSource !== source) {
+      // 换来源或换绑：旧建议、旧复核帧与旧检查身份一律作废。
+      clearCompareFrames();
+      state.multiCompare = { ...state.multiCompare, reviewRun: null, reviewReason: null };
+      state.cullingReviewAnchor = null;
+    }
+    compareSource = source;
+    const slots = new Set(state.multiCompare.slots.filter(Boolean));
     for (const [id, frame] of compareFrames) {
       if (slots.has(id)) continue;
       if (frame.url) URL.revokeObjectURL(frame.url);
       compareFrames.delete(id);
     }
-    // 同一时刻只准备一格，前台可继续选择或关闭。换格后的旧图不会回填。
-    if (comparePending.size > 0) return;
-    const active = stateNow.slots[stateNow.active];
-    const ordered = [...new Set([active, ...slots].filter(Boolean))];
-    for (const id of ordered) {
-      const framing = stateNow.framings[id];
-      const dpr = window.devicePixelRatio || 1;
-      const slotIndex = stateNow.slots.indexOf(id);
-      const box = document.querySelector(`[data-compare-slot="${slotIndex}"] .compare-slot-image`);
-      const region = framing?.mode === "zoom" ? [framing.cx, framing.cy,
-        Math.max(1, (box?.clientWidth || 560) * dpr), Math.max(1, (box?.clientHeight || 320) * dpr)] : null;
-      const key = JSON.stringify(region);
-      if (compareFrames.get(id)?.key === key) continue;
-      comparePending.set(id, epoch);
-      const current = () => epoch === compareEpoch && state.multiCompare.open
-        && readWorkspace()?.workspaceId === ws.workspaceId
-        && readWorkspace()?.bindingGeneration === ws.bindingGeneration
-        && state.multiCompare.slots.includes(id) && state.multiCompare.framings[id] === framing;
-      try {
-        const bytes = await invoke("prod_culling_review", { req: {
-          workspaceId: ws.workspaceId, bindingGeneration: ws.bindingGeneration,
-          runId: stateNow.reviewRun ?? null, photoId: id, region,
-        } });
-        if (!current()) return;
-        const data = new Uint8Array(bytes);
-        const sha = new TextDecoder().decode(data.subarray(0, 64));
-        const old = compareFrames.get(id)?.url;
-        if (old) URL.revokeObjectURL(old);
-        compareFrames.set(id, { key, sha, original: region !== null,
-          url: URL.createObjectURL(new Blob([data.subarray(64)], { type: "image/png" })) });
-      } catch (error) {
-        if (current()) {
-          const old = compareFrames.get(id)?.url;
-          if (old) URL.revokeObjectURL(old);
-          compareFrames.set(id, { key, error: error?.message ?? String(error) });
-          void cullingFetchVisible();
-        }
-      } finally {
-        if (comparePending.get(id) === epoch) comparePending.delete(id);
-        if (epoch === compareEpoch && state.multiCompare.open) renderMultiCompare();
-      }
-      return;
+    for (const target of requestTargets(state.multiCompare)) {
+      void loadCompareFrame(target.photoId);
     }
   }
 
   function exitMultiCompare() {
-    const anchor = state.cullingReviewAnchor;
+    const ret = state.compareReturn ?? (state.cullingReviewAnchor
+      ? { anchor: state.cullingReviewAnchor, trigger: document.activeElement, scrollTop: null }
+      : null);
     clearCompareFrames();
     state.multiCompare = closeCompare(state.multiCompare);
     state.cullingReviewAnchor = null;
+    state.compareReturn = null;
     curationPanel.setCompareVisible(false);
-    if (anchor) {
-      const pair = readPairs()?.anchorOf?.get(anchor);
-      const id = state.expandedPairs.has(pair) ? anchor : pair ?? anchor;
-      const target = document.querySelector(`#grid-slot [data-open-photo="${CSS.escape(id)}"]`);
-      (target ?? cullingView.el.open)?.focus({ preventScroll: true });
+    if (!ret || ret.workspaceId !== readWorkspace()?.workspaceId
+      || ret.bindingGeneration !== (readWorkspace()?.bindingGeneration ?? 0)) return;
+    const gridSlot = document.getElementById("grid-slot");
+    const visible = state.curationResult.visible;
+    let anchor = ret.anchor;
+    if (anchor && !visible.some((entry) => entry.photoId === anchor
+      || (entry.members ?? []).some((member) => member.photoId === anchor))) {
+      // 改标使锚点离开结果时按原位置就近落到仍匹配的照片。
+      anchor = visible[Math.min(ret.anchorIndex, visible.length - 1)]?.photoId ?? null;
+    }
+    const pair = anchor ? readPairs()?.anchorOf?.get(anchor) : null;
+    const id = anchor && state.expandedPairs.has(pair) ? anchor : pair ?? anchor;
+    const target = id ? gridSlot?.querySelector(`[data-open-photo="${CSS.escape(id)}"]`) : null;
+    if (gridSlot && ret.scrollTop != null) gridSlot.scrollTop = ret.scrollTop;
+    if (target) {
+      target.focus({ preventScroll: true });
+      target.scrollIntoView?.({ block: "nearest" });
+    } else if (ret.trigger?.isConnected && ret.trigger !== document.body) {
+      ret.trigger.focus({ preventScroll: true });
+    } else if (visible.length) {
+      document.getElementById("grid-filter")?.focus({ preventScroll: true });
     }
   }
 
@@ -787,12 +1005,16 @@ export function createCurationWorkspace({
     if (op.linked !== undefined) {
       state.multiCompare = setLinked(state.multiCompare, op.linked);
     } else if (op.mode === "fit") {
-      state.multiCompare = applyFraming(state.multiCompare, { cx: 0.5, cy: 0.5, scale: 1 });
+      state.multiCompare = applyFraming(state.multiCompare, { cx: 0.5, cy: 0.5, scale: 1 }, compareBounds());
     } else if (op.mode === "original") {
-      const face = state.culling.suggestions[state.multiCompare.slots[state.multiCompare.active]]?.suggestions
+      const base = op.index !== undefined
+        ? setActiveSlot(state.multiCompare, op.index)
+        : state.multiCompare;
+      const id = activeSlotId(base);
+      const face = state.culling.suggestions[id]?.suggestions
         ?.find((suggestion) => suggestion.faceBox)?.faceBox;
       const center = face ? { cx: face[0] + face[2] / 2, cy: 1 - face[1] - face[3] / 2 } : {};
-      state.multiCompare = applyFraming(state.multiCompare, { ...center, scale: 2 });
+      state.multiCompare = applyFraming(base, { ...center, scale: 1, mode: "original" }, compareBounds());
     }
     renderMultiCompare();
   }
@@ -847,6 +1069,7 @@ export function createCurationWorkspace({
   // V4-04/2.2：网格方向键与 1/2/X/D、⌘Z（照片快捷键只作用于网格浏览区，输入控件自行处理）。
   const gridSlotEl = document.getElementById("grid-slot");
   function focusGridCard(photoId) {
+    if (view().focusCard?.(photoId)) return;
     const target = gridSlotEl?.querySelector(`[data-photo-card="${CSS.escape(photoId)}"] [data-open-photo]`);
     if (!target) return;
     target.focus({ preventScroll: true });
@@ -872,10 +1095,10 @@ export function createCurationWorkspace({
       return;
     }
     if (intent.kind === "focus") {
-      const cards = [...(gridSlotEl?.querySelectorAll("[data-photo-card]") ?? [])];
-      if (!cards.length) return;
-      const ids = cards.map((node) => node.dataset.photoCard);
-      const columns = gridColumnsFromTops(cards.map((node) => node.getBoundingClientRect?.().top ?? 0));
+      // V4-07/3.2：跨未挂载行导航按完整结果序列计算，再滚到目标行挂载。
+      const ids = state.curationResult.visible.map((entry) => entry.photoId);
+      if (!ids.length) return;
+      const columns = view().gridColumns?.() ?? 1;
       const nextId = gridFocusStep(ids, focusedId, intent.direction, columns);
       if (!nextId) return;
       event.preventDefault();
@@ -1210,6 +1433,11 @@ export function createCurationWorkspace({
       if (adopted === state.culling) return;
       state.culling = { ...adopted, visible: cullingView.shown && state.culling.visible };
       state.cullingRequest = request;
+      if (state.multiCompare.open && state.multiCompare.reviewRun !== receipt.runId) {
+        clearCompareFrames();
+        state.multiCompare = { ...state.multiCompare, reviewRun: null, reviewReason: null };
+        renderMultiCompare();
+      }
       if (oldRun !== null) tasks().dropAux("culling", oldRun);
       void cullingPollLoop(receipt.runId);
     } catch (error) {
@@ -1323,6 +1551,8 @@ export function createCurationWorkspace({
     setVisible: setCurationBarsVisible,
     openNamedSetById,
     exitCompare: exitMultiCompare,
+    enterMultiCompare: () => enterMultiCompare(),
+    comparePlan,
     openPairConfirm,
     openSingleReview,
     markPhoto: (photoId) => markOnePhoto(photoId),

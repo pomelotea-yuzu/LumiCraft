@@ -153,6 +153,7 @@ pub mod save;
 /// C32 · 三类任务统一准入与生命周期。
 pub mod scheduler;
 mod session_flow;
+pub use session_flow::ExpectedBrowseVariant;
 pub mod skin;
 mod style_catalog_service;
 mod style_preflight;
@@ -240,7 +241,7 @@ use block_cache::BlockCacheStats;
 pub use block_cache::BlockCacheStats as TileCacheStats;
 pub use budget::{BudgetSnapshot as ResourceSnapshot, LeaseSource};
 pub use cache::CacheStats as WorkCacheStats;
-pub use compare_flow::{CompareOpen, CompareViewInfo};
+pub use compare_flow::{BrowseCompareFrame, BrowseCompareFrameReq, CompareOpen, CompareViewInfo};
 pub use composition::{CompositionWire, CropWire, FramingWire, SizeWire};
 pub use error::ServiceError;
 pub use error::ServiceError as Error;

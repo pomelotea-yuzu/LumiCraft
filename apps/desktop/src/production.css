@@ -1116,14 +1116,25 @@
 }
 #multi-compare-slots[data-slots="1"] { grid-template-columns: minmax(0, 1fr); }
 .compare-slot {
+  position: relative;
   min-width: 0; min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) auto;
   padding: 6px; gap: 6px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface);
 }
 .compare-slot[data-active="1"] { border-color: var(--accent); }
 .compare-photo-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .compare-slot-label { max-width: 100%; font-weight: 600; text-align: left; overflow: hidden; text-overflow: ellipsis; }
-.compare-slot-source { color: var(--muted); font-size: 11px; margin-right: auto; }
+.compare-slot-source { color: var(--muted); font-size: 11px; margin-right: auto; max-width: 100%; overflow-wrap: anywhere; }
 .compare-slot-ref[aria-pressed="true"] { color: var(--gold-text); }
+.compare-retry, .compare-force-original { margin-left: 6px; }
+.compare-candidate-picker {
+  position: absolute; inset: 6px; z-index: 3; overflow: auto;
+  display: flex; flex-wrap: wrap; align-content: flex-start; align-items: flex-start; gap: 4px;
+  padding: 8px; border: 1px solid var(--line); border-radius: 5px;
+  background: var(--bg); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+}
+.compare-candidate-picker > span { color: var(--muted); font-size: 11px; flex: 1 1 100%; }
+.compare-candidate-cancel { margin-left: auto; }
+.compare-candidate-option { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 #photo-set-dialog .dlg-card, #photo-set-edit-dialog .dlg-card { width: 460px; max-height: 82vh; overflow: auto; }
 .photo-set-card, .photo-set-member {
   display: flex; align-items: center; gap: 6px; padding: 4px 2px;
@@ -1157,6 +1168,9 @@
   min-height: 0; flex: 1; align-items: start; padding: 2px;
   grid-auto-rows: max-content;
 }
+/* V4-07/3.2-3.3：按需窗口的上下/左右占位；不接收事件、不参与卡片交互。 */
+#grid-slot .grid-spacer { grid-column: 1 / -1; pointer-events: none; }
+#strip-slot .strip-spacer { flex: none; pointer-events: none; }
 #grid-slot .photo-card { padding: 6px; font-size: 12px; border-radius: 8px; }
 #grid-slot .photo-card-media { width: 100%; }
 #grid-slot .photo-card .photo-open {
