@@ -23,10 +23,14 @@ import {
   pickForCompare,
   sideOf,
 } from "./photo_compare.js";
+import {
+  THUMB_DEFAULT,
+  clampThumbSize,
+  loadThumbSize,
+  saveThumbSize,
+} from "./thumb_size_prefs.js";
 
-const THUMB_MIN = 120;
-const THUMB_MAX = 320;
-const THUMB_DEFAULT = 180;
+const prefStorage = () => win?.localStorage ?? doc.defaultView?.localStorage ?? null;
 
 export function createWorkspaceView({
   document: doc,
@@ -128,7 +132,7 @@ export function createWorkspaceView({
   }
   // C22：网格仅显示筛选；只影响可视卡片，不改组范围、星标或勾选。
   let gridFilter = "all";
-  let thumbSize = THUMB_DEFAULT;
+  let thumbSize = loadThumbSize(prefStorage());
   // C22 D2：双图选取模式；left/right 由点选顺序决定，独立于星标与勾选。
   let compareSel = createPhotoCompareState();
   let measureCtx = null;
@@ -183,7 +187,7 @@ export function createWorkspaceView({
     if (refitTimer) { clearTimeout(refitTimer); refitTimer = null; }
     if (thumbTimer) { clearTimeout(thumbTimer); thumbTimer = null; }
     gridFilter = "all";
-    thumbSize = THUMB_DEFAULT;
+    thumbSize = loadThumbSize(prefStorage());
     compareSel = createPhotoCompareState();
     cards.length = 0;
     if (el.gridSlot?.style?.setProperty) {
@@ -666,8 +670,9 @@ export function createWorkspaceView({
   });
   // V4-04/2.1：缩略图大小替换「几张/屏」；只改 CSS 网格与重测名称，不重建卡片、保留焦点与滚动。
   el.gridThumbSize?.addEventListener("input", () => {
-    const next = Math.max(THUMB_MIN, Math.min(THUMB_MAX, Number(el.gridThumbSize.value) || THUMB_DEFAULT));
+    const next = clampThumbSize(Number(el.gridThumbSize.value) || THUMB_DEFAULT);
     thumbSize = next;
+    saveThumbSize(prefStorage(), next);
     el.gridSlot.style?.setProperty?.("--thumb-size", `${thumbSize}px`);
     el.gridThumbSize.setAttribute("aria-valuetext", `缩略图大小 ${thumbSize} 像素`);
     scheduleRefit();
@@ -716,6 +721,19 @@ export function createWorkspaceView({
     clear, reset, refreshThumbs, render, setGridEnabled, syncCards, refitNames, focusFirstResult,
     gridEl: el.grid, returnFromCompareView,
     thumbStats: () => thumbLoader.stats(),
+    /** V4-06/3.2：设置面板修改缩略图大小时即时同步网格与本机偏好。 */
+    setThumbSize: (value) => {
+      thumbSize = clampThumbSize(Number(value) || THUMB_DEFAULT);
+      saveThumbSize(prefStorage(), thumbSize);
+      el.gridSlot.style?.setProperty?.("--thumb-size", `${thumbSize}px`);
+      if (el.gridThumbSize) {
+        el.gridThumbSize.value = String(thumbSize);
+        el.gridThumbSize.setAttribute("aria-valuetext", `缩略图大小 ${thumbSize} 像素`);
+      }
+      scheduleRefit();
+      scheduleThumbRefresh(120);
+    },
+    thumbSize: () => thumbSize,
     dispose: () => {
       clear();
       if (refitTimer) clearTimeout(refitTimer);

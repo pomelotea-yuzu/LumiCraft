@@ -73,7 +73,7 @@ export function createCurationWorkspace({
   document, window, invoke, openTopLayer, closeTopLayer, readWorkspace,
   readPairs, readGridOpen, readActivation, view, tasks,
   setGridOpen, openModels, adoptOpened, adoptVariantReceipt, openNamedSetSync, openNamedSetExport, mayLeave, status, fail,
-  refreshPairs,
+  refreshPairs, onQueryChange,
 }) {
   const state = {
     // C28：辅助选片只读状态（建议、意图、视图版本），与编辑/出片状态分离。
@@ -421,6 +421,7 @@ export function createCurationWorkspace({
       },
     );
     updateMarkBar();
+    if (previous !== state.curationResult.resultRevision) onQueryChange?.();
   }
 
   function selectedPhotoIds() {
@@ -935,13 +936,19 @@ export function createCurationWorkspace({
     }
     if (!arg.setId) return;
     try {
-      const detail = await invoke("prod_photo_set_detail", { setId: arg.setId });
-      state.photoSet = createSetState(detail);
-      photoSetDialog.openEdit();
-      renderPhotoSetEdit();
+      await openNamedSetById(arg.setId);
     } catch (error) {
       photoSetDialog.setListNote(`${error?.message || error}：组图未打开`);
     }
+  }
+
+  /** V4-06/2.3：按 setId 进入现有组图编辑视图，冷启动与列表入口共用。 */
+  async function openNamedSetById(setId) {
+    const detail = await invoke("prod_photo_set_detail", { setId });
+    state.photoSet = createSetState(detail);
+    photoSetDialog.openEdit();
+    renderPhotoSetEdit();
+    return detail;
   }
 
   function renderPhotoSetEdit() {
@@ -1314,6 +1321,7 @@ export function createCurationWorkspace({
     loadMarks: loadCurationMarks,
     refreshSets: refreshGridSets,
     setVisible: setCurationBarsVisible,
+    openNamedSetById,
     exitCompare: exitMultiCompare,
     openPairConfirm,
     openSingleReview,
@@ -1333,6 +1341,28 @@ export function createCurationWorkspace({
       };
     },
     sortView: () => ({ key: state.curationQuery.sort, reverse: state.curationQuery.reverse }),
+    /** V4-06/2.2：浏览查询的恢复与写回，供最近文件夹续接使用。 */
+    /** V4-06/3.2：设置面板与选片工具栏共享自动前进偏好。 */
+    setAutoAdvance: (on) => {
+      autoAdvance = Boolean(on);
+      saveAutoAdvance(prefStorage, autoAdvance);
+      curationPanel.setAutoAdvance?.(autoAdvance);
+    },
+    queryView: () => ({ ...state.curationQuery }),
+    restoreQuery: (saved) => {
+      if (!saved || typeof saved !== "object") return;
+      state.curationQuery = createCurationQuery({
+        ...(typeof saved.search === "string" ? { search: saved.search } : {}),
+        ...(Array.isArray(saved.flags) ? { flags: saved.flags } : {}),
+        ...(Array.isArray(saved.formats) ? { formats: saved.formats } : {}),
+        ...(Array.isArray(saved.devices) ? { devices: saved.devices } : {}),
+        ...(Array.isArray(saved.edited) ? { edited: saved.edited } : {}),
+        ...(saved.sort === "time" || saved.sort === "name" ? { sort: saved.sort } : {}),
+        ...(typeof saved.reverse === "boolean" ? { reverse: saved.reverse } : {}),
+        ...(typeof saved.starredOnly === "boolean" ? { starredOnly: saved.starredOnly } : {}),
+      });
+      refreshCurationQuery();
+    },
     ensureMarksLoaded: () => {
       const snap = markCoordinator.snapshot();
       if (snap.readState !== "ready" && snap.readState !== "loading") void loadCurationMarks();

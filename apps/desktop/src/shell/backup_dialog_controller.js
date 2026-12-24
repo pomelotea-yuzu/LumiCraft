@@ -191,7 +191,6 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
   }
 
   document.getElementById("backup-open")?.addEventListener("click", () => backupMenuOpen());
-  document.getElementById("blank-backup-open")?.addEventListener("click", () => backupMenuOpen());
   backupEls.close?.addEventListener("click", () => backupMenuClose());
   backupEls.create?.addEventListener("click", async () => {
     try {

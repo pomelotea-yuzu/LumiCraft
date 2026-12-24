@@ -1,28 +1,10 @@
-const THEME_KEY = "lumicraft.theme";
+import { createThemeController } from "./theme_prefs.js";
 
-export function bindDesktopShell(doc, { onSelectCulling, onSelectEditor, onSelectLayout, onThemeChange, onDirectJpeg }) {
+export function bindDesktopShell(doc, { onSelectCulling, onSelectEditor, onSelectLayout, onThemeChange, onDirectJpeg, themeController }) {
   const get = (id) => doc.getElementById(id);
-  const themeButton = get("theme");
-  function applyTheme(theme) {
-    const dark = theme === "dark";
-    doc.body.dataset.theme = dark ? "dark" : "light";
-    themeButton.textContent = dark ? "切换亮色" : "切换暗色";
-  }
-  try {
-    applyTheme(doc.defaultView.localStorage.getItem(THEME_KEY));
-  } catch {
-    applyTheme("light");
-  }
-  themeButton.addEventListener("click", () => {
-    const theme = doc.body.dataset.theme === "dark" ? "light" : "dark";
-    applyTheme(theme);
-    onThemeChange();
-    try {
-      doc.defaultView.localStorage.setItem(THEME_KEY, theme);
-    } catch {
-      // 本机存储不可用时，当前窗口仍应用所选主题。
-    }
-  });
+  // V4-06/3.1：外观偏好统一由 theme_prefs 管理；文件菜单与设置面板共用同一份状态。
+  const theme = themeController ?? createThemeController({ document: doc, onThemeChange });
+  get("theme").addEventListener("click", () => theme.toggle());
 
   const file = get("file-menu-wrap");
   const toggle = get("file-menu-btn");
@@ -72,4 +54,5 @@ export function bindDesktopShell(doc, { onSelectCulling, onSelectEditor, onSelec
   get("ws-edit").addEventListener("click", onSelectEditor);
   get("ws-layout").addEventListener("click", onSelectLayout);
   get("view-direct").addEventListener("click", onDirectJpeg);
+  return { theme };
 }

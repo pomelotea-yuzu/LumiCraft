@@ -622,3 +622,107 @@ fn save_point_right_after_variant_save_as() {
     assert!(view.current.is_some(), "新版本应有当前历史步");
     service.close_archive().unwrap();
 }
+
+/// V4-06/2.1：指定版本续接走隔离查档，核对实际修订 token；失败不封档、原会话可继续保存。
+#[test]
+fn recent_variant_open_checks_revision_and_keeps_session_on_failure() {
+    let dir = temp_dir("recent-variant");
+    let src = dir.join("photo.png");
+    png(&src);
+    let ws = dir.join("workspace");
+    let service = EditorService::new();
+    service.attach_archive(&ws).unwrap();
+    service.open(&src).unwrap();
+    apply(&service, "exposure.ev", 0.3);
+    let _ = service.flush_saves(Duration::from_secs(30));
+    let first = service.recent_saved().unwrap().into_iter().next().unwrap();
+
+    // 保存头推进：同一版本产生新修订。
+    apply(&service, "exposure.ev", 0.5);
+    let _ = service.flush_saves(Duration::from_secs(30));
+    let current = service.recent_saved().unwrap().into_iter().next().unwrap();
+    assert_ne!(first.revision_token, current.revision_token);
+
+    let err = service
+        .open_recent_variant(
+            &src,
+            &current.variant_id,
+            Some(&first.revision_token),
+            Some(&first.sha256),
+        )
+        .unwrap_err();
+    assert_eq!(err.stable_code(), "service.external.recent.variant_updated");
+    assert!(service.document().is_some(), "失败后原会话必须保留");
+    apply(&service, "exposure.ev", 0.6);
+    let _ = service.flush_saves(Duration::from_secs(30));
+
+    let err = service
+        .open_recent_variant(&src, "missing-variant", None, Some(&current.sha256))
+        .unwrap_err();
+    assert_eq!(err.stable_code(), "service.external.recent.variant_missing");
+
+    let latest = service.recent_saved().unwrap().into_iter().next().unwrap();
+    service
+        .open_recent_variant(
+            &src,
+            &latest.variant_id,
+            Some(&latest.revision_token),
+            Some(&latest.sha256),
+        )
+        .unwrap();
+    assert_eq!(
+        service.variant_info().unwrap().variant_id,
+        latest.variant_id
+    );
+    service.close_archive().unwrap();
+}
+
+/// V4-06/2.4：重连按稳定 `source_id` 与已保存版本找回新路径；同内容独立副本不得误认。
+#[test]
+fn recent_photo_relocation_uses_stable_source_identity() {
+    let dir = temp_dir("recent-reloc");
+    let old = dir.join("old.png");
+    let new = dir.join("new.png");
+    png(&old);
+    png(&new);
+    let decoy_dir = dir.join("decoy");
+    std::fs::create_dir_all(&decoy_dir).unwrap();
+    let decoy = decoy_dir.join("old.png");
+    png(&decoy);
+    let ws = dir.join("workspace");
+
+    let service = EditorService::new();
+    service.attach_archive(&ws).unwrap();
+    service.open(&old).unwrap();
+    apply(&service, "exposure.ev", 0.3);
+    let _ = service.flush_saves(Duration::from_secs(30));
+    let saved = service.recent_saved().unwrap().into_iter().next().unwrap();
+    let source_id = saved.source_id;
+    assert!(source_id > 0);
+    let old_sha = saved.sha256.clone();
+
+    let plan = service
+        .commit_recent_photo_relocation(&old, &old_sha, source_id, Some(&saved.variant_id), &new)
+        .unwrap();
+    assert_eq!(plan["kind"], "relink");
+
+    // 即使本机路径写回中断，也能凭 source_id 与版本 ID 从档库取回新绑定。
+    let binding = service
+        .recent_source_binding(source_id, Some(&saved.variant_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.canonical_path, new.canonicalize().unwrap());
+    assert_eq!(binding.sha256, old_sha);
+
+    // 同内容的独立副本不得被误认成同一来源。
+    let err = service
+        .plan_recent_photo_relocation(&old, &old_sha, source_id, Some(&saved.variant_id), &decoy)
+        .unwrap_err();
+    assert!(err.stable_code().contains("relocate.stale_local"));
+
+    let plan = service
+        .plan_recent_photo_relocation(&old, &old_sha, source_id, Some(&saved.variant_id), &new)
+        .unwrap();
+    assert_eq!(plan["kind"], "sync_only");
+    service.close_archive().unwrap();
+}

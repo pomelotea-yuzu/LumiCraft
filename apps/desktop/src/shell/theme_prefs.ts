@@ -1,0 +1,130 @@
+// V4-06/3.1 · 外观偏好（浅色／深色／跟随系统）与系统外观订阅。
+// 沿用 `lumicraft.theme` 的 light/dark 值，新增 system；新档或无有效值跟随系统。
+// 本机存储不可用时本次切换仍生效，并返回失败让设置面板就地说明。
+
+export const THEME_KEY = "lumicraft.theme";
+export type ThemeMode = "light" | "dark" | "system";
+export type ResolvedTheme = "light" | "dark";
+
+export interface ThemeStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+export interface ThemeController {
+  readonly mode: ThemeMode;
+  readonly warning: string;
+  readonly resolved: ResolvedTheme;
+  setMode: (mode: ThemeMode) => boolean;
+  toggle: () => boolean;
+  setSystemDark: (dark: boolean) => void;
+  refresh: () => void;
+}
+
+export const THEME_STORAGE_WARNING =
+  "本机存储不可用，本次外观已生效，但下次启动可能恢复旧值";
+
+export function loadThemeMode(storage: ThemeStorage | null | undefined): ThemeMode {
+  try {
+    const raw = storage?.getItem(THEME_KEY);
+    if (raw === "light" || raw === "dark" || raw === "system") return raw;
+  } catch {
+    // 存储不可用按新档处理。
+  }
+  return "system";
+}
+
+export function saveThemeMode(
+  storage: ThemeStorage | null | undefined,
+  mode: ThemeMode,
+): boolean {
+  try {
+    storage?.setItem(THEME_KEY, mode);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveTheme(mode: ThemeMode, systemDark: boolean): ResolvedTheme {
+  if (mode === "system") return systemDark ? "dark" : "light";
+  return mode;
+}
+
+function systemPrefersDark(view: Window | null): boolean {
+  try {
+    return Boolean(view?.matchMedia?.("(prefers-color-scheme: dark)").matches);
+  } catch {
+    return false;
+  }
+}
+
+export function createThemeController({
+  document,
+  onThemeChange,
+}: {
+  document: Document;
+  onThemeChange?: (resolved: ResolvedTheme) => void;
+}): ThemeController {
+  const view = document.defaultView;
+  const storage = (): ThemeStorage | null => {
+    try {
+      return view?.localStorage ?? null;
+    } catch {
+      return null;
+    }
+  };
+  let mode = loadThemeMode(storage());
+  let systemDark = systemPrefersDark(view);
+  let warning = "";
+
+  function apply() {
+    const resolved = resolveTheme(mode, systemDark);
+    if (document.body.dataset.theme !== resolved) {
+      document.body.dataset.theme = resolved;
+    }
+    const button = document.getElementById("theme");
+    if (button) button.textContent = resolved === "dark" ? "切换亮色" : "切换暗色";
+    onThemeChange?.(resolved);
+  }
+
+  function setMode(next: ThemeMode): boolean {
+    const ok = saveThemeMode(storage(), next);
+    warning = ok ? "" : THEME_STORAGE_WARNING;
+    const changed = resolveTheme(mode, systemDark) !== resolveTheme(next, systemDark);
+    mode = next;
+    if (changed) apply();
+    return ok;
+  }
+
+  function toggle(): boolean {
+    return setMode(resolveTheme(mode, systemDark) === "dark" ? "light" : "dark");
+  }
+
+  function setSystemDark(dark: boolean) {
+    if (systemDark === dark) return;
+    systemDark = dark;
+    if (mode === "system") apply();
+  }
+
+  try {
+    const media = view?.matchMedia?.("(prefers-color-scheme: dark)");
+    media?.addEventListener?.("change", (event: MediaQueryListEvent) => {
+      systemDark = event.matches;
+      if (mode === "system") apply();
+    });
+  } catch {
+    // WebView 不支持 matchMedia 时仍可由原生主题事件驱动。
+  }
+
+  apply();
+  return {
+    get mode() { return mode; },
+    get warning() { return warning; },
+    get resolved() { return resolveTheme(mode, systemDark); },
+    setMode,
+    toggle,
+    setSystemDark,
+    refresh: apply,
+  };
+}

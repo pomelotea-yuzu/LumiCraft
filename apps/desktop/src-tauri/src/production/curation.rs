@@ -208,6 +208,11 @@ pub fn prod_photo_set_detail(
     state: State<'_, ProdState>,
     set_id: String,
 ) -> Result<serde_json::Value, String> {
+    // V4-06/2.3：冷启动直接打开组图也走受保护接库；库受阻与组图不存在分别反馈。
+    state.ensure_archive();
+    if let Some(code) = state.archive_attach_error() {
+        return Err(format!("archive.blocked:{code}"));
+    }
     state
         .service
         .photo_set_detail(&set_id)

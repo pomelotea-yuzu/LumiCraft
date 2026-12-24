@@ -321,9 +321,8 @@ export function bindProjectDialogs({ document, invoke, openTopLayer, closeTopLay
   }
 
   document.getElementById("project-open").addEventListener("click", () => void showProjectList());
-  document.getElementById("blank-project-open").addEventListener("click", () => void showProjectList());
-  document.getElementById("blank-reconnect").addEventListener("click", () => void showReconnect());
-  document.getElementById("blank-recent").addEventListener("click", () => void showRecentSaved());
+  document.getElementById("menu-reconnect").addEventListener("click", () => void showReconnect());
+  document.getElementById("menu-recent-saved").addEventListener("click", () => void showRecentSaved());
   document.getElementById("recent-cancel").addEventListener("click", () => {
     projectDialogClose(document.getElementById("recent-dialog"));
   });

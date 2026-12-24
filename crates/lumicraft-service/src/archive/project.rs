@@ -597,6 +597,43 @@ impl Archive {
         .map_err(|_| ArchiveError::Write("source_id_probe"))
     }
 
+    /// V4-06/2.4：按重连不变的 `source_id` 读取档库当前绑定，并核对同属该来源的已保存版本 ID。
+    /// 用于档库重连已提交但本机最近记录尚未写回时凭稳定身份找回新路径。
+    pub fn source_binding_for_id(
+        &self,
+        source_id: i64,
+        expected_variant_id: Option<&str>,
+    ) -> Result<Option<SourceBinding>, ArchiveError> {
+        let conn = self.connection()?;
+        let row: Option<(Vec<u8>, String)> = conn
+            .query_row(
+                "SELECT source_path, source_sha256 FROM photo_source WHERE source_id = ?1",
+                params![source_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("source_binding_probe"))?;
+        let Some((path, sha)) = row else {
+            return Ok(None);
+        };
+        if let Some(variant_id) = expected_variant_id.filter(|s| !s.is_empty()) {
+            let hit: Option<String> = conn
+                .query_row(
+                    "SELECT variant_id FROM photo_edit
+                      WHERE source_id = ?1 AND variant_id = ?2 AND revision > 0 AND revision_token != ''
+                      LIMIT 1",
+                    params![source_id, variant_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ArchiveError::Write("source_binding_variant"))?;
+            if hit.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(SourceBinding::new(path_from_bytes(&path), sha)))
+    }
+
     /// 列出所有已存编辑的源绑定，供无项目重连挑选旧身份。有界分页，只返回展示所需字段。
     pub fn known_sources(
         &self,

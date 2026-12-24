@@ -70,6 +70,39 @@ pub fn prod_variant_switch(
     }))
 }
 
+/// V4-06/2.1：最近工作续接指定已保存版本。指定版本走隔离只读查档，
+/// 在接纳前核对实际绑定、版本 ID 与适用的修订 token；未首存时按原片正常打开。
+#[tauri::command]
+pub fn prod_recent_open_variant(
+    state: State<'_, ProdState>,
+    path: String,
+    variant_id: Option<String>,
+    revision_token: Option<String>,
+    expected_sha256: Option<String>,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    if let Some(id) = variant_id.as_deref().filter(|s| !s.is_empty()) {
+        state
+            .service
+            .open_recent_variant(
+                std::path::Path::new(&path),
+                id,
+                revision_token.as_deref(),
+                expected_sha256.as_deref(),
+            )
+            .map_err(|e| state.fail(e))?;
+    } else {
+        state
+            .service
+            .open(std::path::Path::new(&path))
+            .map_err(|e| state.fail(e))?;
+    }
+    Ok(super::workspace::open_json(
+        &state,
+        std::path::Path::new(&path),
+    ))
+}
+
 /// 最近一次完整保存列表（异常退出恢复用）。
 #[tauri::command]
 pub fn prod_recent_saved(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {

@@ -598,6 +598,121 @@ impl EditorService {
         }))
     }
 
+    /// V4-06/2.4：按重连不变的 `source_id` 查档库当前绑定，并核对已保存版本 ID。
+    pub fn recent_source_binding(
+        &self,
+        source_id: i64,
+        expected_variant_id: Option<&str>,
+    ) -> Result<Option<SourceBinding>, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("project.archive"))?;
+        Ok(archive.source_binding_for_id(source_id, expected_variant_id)?)
+    }
+
+    /// V4-06/2.4：核验照片重新定位候选。
+    /// `kind` 为 `relink`（档库换绑）、`sync_only`（档库已重连，仅补写本机）或 `local_only`。
+    pub fn plan_recent_photo_relocation(
+        &self,
+        old_path: &Path,
+        old_sha256: &str,
+        source_id: i64,
+        expected_variant_id: Option<&str>,
+        candidate: &Path,
+    ) -> Result<serde_json::Value, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("project.archive"))?;
+        let max_bytes = self.budget.config().max_source_bytes;
+        let still_current = || true;
+        let expected_binding =
+            SourceBinding::new(old_path.to_path_buf(), old_sha256.to_ascii_lowercase());
+        let verify::Verification::Verified(new_binding) = verify::verify_source(
+            candidate,
+            None,
+            Some(&expected_binding),
+            max_bytes,
+            &still_current,
+        ) else {
+            return Err(ServiceError::Fault("relocate.verify"));
+        };
+        let new_path = new_binding.canonical_path.to_string_lossy().to_string();
+        let kind = if source_id > 0 {
+            let Some(current) = archive.source_binding_for_id(source_id, expected_variant_id)?
+            else {
+                return Err(ServiceError::Fault("relocate.source"));
+            };
+            if current.canonical_path == new_binding.canonical_path
+                && current.sha256 == new_binding.sha256
+            {
+                "sync_only"
+            } else if current.canonical_path
+                == old_path.canonicalize().map_err(|_| {
+                    ServiceError::Io(lumicraft_io::IoError::new(
+                        lumicraft_io::Stage::Open,
+                        lumicraft_io::IoErrorCode::NotFound,
+                    ))
+                })?
+            {
+                if new_binding.sha256 != old_sha256.to_ascii_lowercase() {
+                    return Err(ServiceError::Fault("relocate.content_mismatch"));
+                }
+                if let Some(owner) = archive.source_id_for(&new_binding)?
+                    && owner != source_id
+                {
+                    return Err(ServiceError::Fault("relocate.occupied"));
+                }
+                "relink"
+            } else {
+                // 档库已重连到别处：只认档库当前绑定，避免同内容独立副本被误认成同一来源。
+                return Err(ServiceError::Fault("relocate.stale_local"));
+            }
+        } else {
+            if new_binding.sha256 != old_sha256.to_ascii_lowercase() {
+                return Err(ServiceError::Fault("relocate.content_mismatch"));
+            }
+            if archive.source_id_for(&new_binding)?.is_some() {
+                return Err(ServiceError::Fault("relocate.occupied"));
+            }
+            "local_only"
+        };
+        Ok(serde_json::json!({
+            "kind": kind,
+            "newPath": new_path,
+            "newSha256": new_binding.sha256,
+            "sourceId": source_id,
+        }))
+    }
+
+    /// V4-06/2.4：确认时再次复核候选内容，按稳定身份提交档库换绑。
+    pub fn commit_recent_photo_relocation(
+        &self,
+        old_path: &Path,
+        old_sha256: &str,
+        source_id: i64,
+        expected_variant_id: Option<&str>,
+        candidate: &Path,
+    ) -> Result<serde_json::Value, ServiceError> {
+        let plan = self.plan_recent_photo_relocation(
+            old_path,
+            old_sha256,
+            source_id,
+            expected_variant_id,
+            candidate,
+        )?;
+        if plan["kind"] == "relink" {
+            let canonical_old = old_path.canonicalize().map_err(|_| {
+                ServiceError::Io(lumicraft_io::IoError::new(
+                    lumicraft_io::Stage::Open,
+                    lumicraft_io::IoErrorCode::NotFound,
+                ))
+            })?;
+            let old_binding = SourceBinding::new(canonical_old, old_sha256.to_ascii_lowercase());
+            self.reconnect_source(&old_binding, candidate)?;
+        }
+        Ok(plan)
+    }
+
     /// 列出本机已存编辑的原片旧身份，供无项目重连挑选（有界分页）。
     pub fn known_sources(
         &self,

@@ -158,11 +158,11 @@ pub fn recent_saved_from_db(workspace_dir: &Path) -> Result<Vec<RecentSaved>, Ar
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
     )
     .map_err(|_| ArchiveError::Unavailable("recent_saved_open"))?;
-    let rows: Vec<(Vec<u8>, String, String, i64, i64)> = conn
+    let rows: Vec<RecentSavedRow> = conn
         .prepare(
-            "SELECT source_path, source_sha256, variant_name, revision, updated_at
+            "SELECT source_path, source_sha256, source_id, variant_id, variant_name, revision_token, revision, updated_at
               FROM photo_edit WHERE revision > 0 AND revision_token != ''
-              ORDER BY updated_at DESC, photo_id DESC LIMIT 50",
+              ORDER BY updated_at DESC, photo_id DESC LIMIT 200",
         )
         .and_then(|mut statement| {
             statement
@@ -173,27 +173,39 @@ pub fn recent_saved_from_db(workspace_dir: &Path) -> Result<Vec<RecentSaved>, Ar
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
                     ))
                 })
                 .map(|rows| rows.filter_map(Result::ok).collect())
         })
         .map_err(|_| ArchiveError::Write("recent_saved_read"))?;
-    Ok(rows
-        .into_iter()
-        .map(|(path, sha, name, revision, updated_at)| RecentSaved {
-            file_name: Path::new(std::ffi::OsStr::from_bytes(&path))
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            source_path: PathBuf::from(std::ffi::OsStr::from_bytes(&path))
-                .to_string_lossy()
-                .to_string(),
-            sha256: sha,
-            variant_name: name,
-            revision: u64::try_from(revision).unwrap_or(u64::MAX),
-            updated_at,
-        })
-        .collect())
+    Ok(rows.into_iter().map(recent_saved_row).collect())
+}
+
+/// `recent_saved` 冷启动与联机共用的原始行类型。
+pub(crate) type RecentSavedRow = (Vec<u8>, String, i64, String, String, String, i64, i64);
+
+pub(crate) fn recent_saved_row(
+    (path, sha, source_id, variant_id, variant_name, revision_token, revision, updated_at): RecentSavedRow,
+) -> RecentSaved {
+    RecentSaved {
+        file_name: Path::new(std::ffi::OsStr::from_bytes(&path))
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        source_path: PathBuf::from(std::ffi::OsStr::from_bytes(&path))
+            .to_string_lossy()
+            .to_string(),
+        sha256: sha,
+        source_id,
+        variant_id,
+        variant_name,
+        revision_token,
+        revision: u64::try_from(revision).unwrap_or(u64::MAX),
+        updated_at,
+    }
 }
 
 /// 最近一次完整保存的展示条目（异常退出恢复列表用）。
@@ -204,7 +216,11 @@ pub struct RecentSaved {
     /// 档库记录的规范路径，供「继续」直接打开。
     pub source_path: String,
     pub sha256: String,
+    /// 档库内重连不变的来源身份。
+    pub source_id: i64,
+    pub variant_id: String,
     pub variant_name: String,
+    pub revision_token: String,
     pub revision: u64,
     pub updated_at: i64,
 }

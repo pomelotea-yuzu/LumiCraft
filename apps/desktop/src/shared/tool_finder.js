@@ -1,5 +1,6 @@
 import { buildCatalog, toolEntries, searchCatalog, locateResult } from "./tool_catalog.js";
 import {
+  TOOL_PREFS_KEY,
   loadPrefs,
   toggleFavorite,
   pushRecent,
@@ -11,7 +12,6 @@ import {
 
 export function createToolFinder({ document, openTopLayer, closeTopLayer, locateTool, status, fail, readPanelModel, readDocument, canLocate }) {
   // V3-08：工具偏好的本机持久化（失败时退回内存状态，不影响编辑）。
-  const TOOL_PREFS_KEY = "lumicraft.toolPrefs.v1";
   function safeReadPrefs() {
     try {
       const text = document.defaultView.localStorage.getItem(TOOL_PREFS_KEY);

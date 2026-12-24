@@ -141,6 +141,8 @@ pub struct ProdState {
     pub photo_stage: Arc<photo::PhotoStage>,
     /// V4-05：主画布预览调度（一个执行槽 + 一个可替换待办）。
     pub preview_scheduler: Arc<preview::PreviewScheduler>,
+    /// V4-06/1.2：本机最近工作记录仓库（串行读写与隐藏状态）。
+    pub recent_store: Arc<recent::RecentStore>,
 }
 
 impl ProdState {
@@ -174,6 +176,7 @@ impl ProdState {
             edr_frame: edr::PendingFrame::default(),
             photo_layer: Mutex::new(None),
             photo_stage,
+            recent_store: Arc::new(recent::RecentStore::new()),
         }
     }
 
@@ -244,6 +247,7 @@ impl ProdState {
     pub fn set_data_dir(&self, dir: PathBuf) {
         self.service.set_model_root(dir.clone());
         self.service.set_data_root(dir.clone());
+        self.recent_store.set_path(dir.join(recent::RECENT_FILE));
         if let Ok(mut slot) = self.data_dir.lock() {
             *slot = Some(dir);
         }
@@ -1002,6 +1006,11 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             {
                 let _ = window.emit("prod-display-change", json!({ "scaleFactorChanged": true }));
             }
+        }
+        // V4-06/3.1：跟随系统外观时由原生窗口层捕获系统主题变化。
+        tauri::WindowEvent::ThemeChanged(theme) => {
+            let dark = matches!(theme, tauri::Theme::Dark);
+            let _ = window.emit("prod-system-theme", json!({ "dark": dark }));
         }
         _ => {}
     }

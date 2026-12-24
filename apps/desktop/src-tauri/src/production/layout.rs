@@ -126,6 +126,9 @@ pub fn prod_layout_open(
     asset_id: String,
 ) -> Result<serde_json::Value, String> {
     state.ensure_archive();
+    if let Some(code) = state.archive_attach_error() {
+        return Err(format!("archive.blocked:{code}"));
+    }
     state
         .service
         .layout_open(&asset_id)

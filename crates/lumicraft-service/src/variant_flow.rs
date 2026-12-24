@@ -143,7 +143,7 @@ impl EditorService {
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;
-        archive.recent_saved(50).map_err(Into::into)
+        archive.recent_saved(200).map_err(Into::into)
     }
 
     /// 指定工作区目录的冷启动恢复列表（桌面壳尚未接档时传入应用数据目录）。

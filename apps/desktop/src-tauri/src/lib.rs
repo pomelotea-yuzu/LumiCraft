@@ -941,9 +941,18 @@ pub fn run() {
             production::history::prod_history_preview,
             production::variant::prod_variant_from_step,
             production::variant::prod_recent_saved,
+            production::variant::prod_recent_open_variant,
             production::recent::prod_recent_record,
+            production::recent::prod_recent_record_work,
+            production::recent::prod_recent_work,
+            production::recent::prod_recent_thumbnail,
+            production::recent::prod_recent_browse_state,
+            production::recent::prod_recent_update_fingerprint,
+            production::recent::prod_recent_relocate_photo_plan,
+            production::recent::prod_recent_relocate_photo_commit,
             production::recent::prod_recent_list,
             production::recent::prod_recent_remove,
+            production::recent::prod_recent_hide,
             production::recent::prod_recent_relink,
             production::folder_reconnect::prod_folder_fingerprint,
             production::folder_reconnect::prod_folder_reconnect_plan,
@@ -1015,6 +1024,14 @@ pub fn run() {
             if let Some(tauri::menu::MenuItemKind::Submenu(app_menu)) = menu.items()?.first() {
                 let last = app_menu.items()?.len().saturating_sub(1);
                 app_menu.remove_at(last)?;
+                // V4-06/1.1：全局应用菜单的统一设置入口。
+                app_menu.append(&tauri::menu::MenuItem::with_id(
+                    app,
+                    "lumicraft-settings",
+                    "设置…",
+                    true,
+                    Some("Cmd+,"),
+                )?)?;
                 app_menu.append(&tauri::menu::MenuItem::with_id(
                     app,
                     "lumicraft-quit",
@@ -1025,12 +1042,19 @@ pub fn run() {
             }
             Ok(menu)
         })
-        .on_menu_event(|app, event| {
-            if event.id().as_ref() == "lumicraft-quit"
-                && let Some(state) = app.try_state::<production::ProdState>()
-            {
-                production::exit::request_app_exit(app, &state);
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "lumicraft-quit" => {
+                if let Some(state) = app.try_state::<production::ProdState>() {
+                    production::exit::request_app_exit(app, &state);
+                }
             }
+            "lumicraft-settings" => {
+                use tauri::Emitter;
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.emit("prod-open-settings", ());
+                }
+            }
+            _ => {}
         })
         .on_window_event(production::on_window_event)
         .build(tauri::generate_context!())

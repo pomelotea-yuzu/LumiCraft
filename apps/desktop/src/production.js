@@ -114,6 +114,11 @@ import {
 } from "./shared/display_mode.js";
 import { createDialogLayers } from "./shared/dialog_layers.js";
 import { bindDesktopShell } from "./shell/desktop_shell.js";
+import { createStartPage } from "./shell/start_page.js";
+import { createRecentWork } from "./shell/recent_work.js";
+import { createThemeController } from "./shell/theme_prefs.js";
+import { createSettingsDialog } from "./shell/settings_dialog.js";
+import { ZH, errorContextZh } from "./shell/i18n_zh.js";
 import { createToolNavigation } from "./shared/tool_navigation.js";
 import { createAdjustmentActions } from "./develop/adjustment_actions.js";
 import { acceptsResult, projectBatch, projectSync } from "./shell/task_panel.js";
@@ -484,6 +489,7 @@ function syncProjectSaveButton() {
 }
 
 function setBlank(on) {
+  if (on && state.browseMode && state.gridOpen) void saveBrowseState();
   blankEl.hidden = !on;
   document.body.dataset.blank = on ? "1" : "0";
   if (on) void refreshRecentList();
@@ -527,6 +533,8 @@ const state = {
   gridOpen: false,
   // V3-05/2.1：纯浏览态——已接纳清单但尚未激活任何照片（无会话、无大图）。
   browseMode: false,
+  // V4-06/2.2：当前纯浏览目录路径，供浏览位置独立写回。
+  browsePath: "",
   browseScanGeneration: 0,
   // V3-05/3.1：浏览清单的配对合并视图（只读投影，不改清单/勾选/编辑来源）。
   browsePairs: createPairView({ pairs: [] }, []),
@@ -873,7 +881,7 @@ const migrationPanel = bindMigrationPanel({
   openTopLayer,
   closeTopLayer,
   status,
-  openReconnect: () => document.getElementById("blank-reconnect")?.click(),
+  openReconnect: () => document.getElementById("menu-reconnect")?.click(),
 });
 const taskController = createTaskController({
   document, invoke, status, fail,
@@ -6824,13 +6832,20 @@ async function pickAndOpen() {
 }
 
 /** 真正的开图流程。面板与自动化入口共用同一条路径，不另设绕过校验的后门。 */
-async function openPath(path) {
+async function openPath(path, opts = {}) {
   const hadSession = Boolean(state.sourceId);
   const previousPath = state.sourcePath;
   const seq = openSequence.next();
   try {
     await settleBeforeContextChange();
-    const info = await invoke("prod_open", { path });
+    const info = opts.variantId
+      ? await invoke("prod_recent_open_variant", {
+          path,
+          variantId: opts.variantId,
+          revisionToken: opts.revisionToken ?? null,
+          expectedSha256: opts.expectedSha256 ?? null,
+        })
+      : await invoke("prod_open", { path });
     // R1：过期的打开回执直接丢弃——快速连开 A、B 时 A 的慢回执不得把会话改回旧图。
     if (!openSequence.isCurrent(seq)) return;
     // R1：路径与会话一起接替——只有打开成功才让候选路径替换原路径。此前先改路径再开图，
@@ -6842,6 +6857,7 @@ async function openPath(path) {
     if (!openSequence.isCurrent(seq)) return;
     // 空白态失败仍是空白态；已开图失败才说"仍在使用原来的照片"
     state.sourcePath = sourcePathAfterOpen(previousPath, { ok: false });
+    if (opts.rethrow) throw error;
     fail(`${error?.message || error}：开图失败${hadSession ? "，仍在使用原来的照片" : ""}`);
     await keepCurrentSession();
   }
@@ -6853,7 +6869,10 @@ async function adoptOpenInfo(info, path) {
     const previousWorkspaceId = state.workspaceState?.workspaceId;
     if (state.gridOpen) gridScrollTop = gridSlotEl.scrollTop;
     // V3-05/2.1：一旦正式激活某张，就退出纯浏览态（进入修图会话）。
+    // V4-06/2.2：离页前先写回该目录的浏览查询与位置。
+    if (state.browseMode && state.gridOpen) void saveBrowseState();
     state.browseMode = false;
+    state.browsePath = "";
     // 新激活的失败凭据与新激活无关：先作废旧投影与旧查询。
     leaveController.close();
     saveStatus.invalidate("activation");
@@ -6991,6 +7010,8 @@ async function adoptOpenInfo(info, path) {
     await requestPreview();
     void workspaceView.refreshThumbs();
     comparison.syncViewDirectButton();
+    // V4-06/2.1：正式接纳单张或切到另一版本后，记录已核验的原片绑定与实际版本。
+    void recordRecentWork(path, info.fileName, info);
 }
 
 let gridScrollTop = 0;
@@ -7074,71 +7095,157 @@ async function pickGroup(directory) {
  */
 async function recordRecent(path, kind, name, lastPhotoId = null) {
   if (!path) return;
-  // V3-05/4.2：文件夹入口记录成员指纹，供目录搬移后按内容身份重连。
-  let members = null;
-  if (kind === "folder") {
-    try { members = await invoke("prod_folder_fingerprint", { path }); } catch { /* 指纹失败不挡记录 */ }
-  }
   try {
     await invoke("prod_recent_record", {
       path, kind, name: name || String(path).split("/").pop() || String(path),
-      lastPhotoId, members,
+      lastPhotoId, members: null,
     });
   } catch { /* 最近使用是辅助信息，失败不打断主流程 */ }
+  // V4-06/2.2：成员指纹补采走后台；迟到结果只更新仍有效的记录，不改动活动时间。
+  if (kind === "folder") {
+    void invoke("prod_folder_fingerprint", { path })
+      .then((members) => invoke("prod_recent_update_fingerprint", { path, members }))
+      .catch(() => {});
+  }
 }
 
-/** 刷新空白态的「最近使用」列表（只读入口，点选走与面板相同的打开流程）。 */
-async function refreshRecentList() {
-  const box = document.getElementById("recent-open-items");
-  const wrap = document.getElementById("recent-open-list");
-  if (!box || !wrap) return;
-  let entries = [];
+/**
+ * V4-06/2.2：写回当前文件夹浏览状态（筛选、排序、滚动与焦点锚点）。
+ * 仅在正式选片浏览态记录，重复刷新与缩略图加载不改变活动时间。
+ */
+async function saveBrowseState() {
+  const path = state.browsePath;
+  if (!path || !state.browseMode || !state.gridOpen) return;
   try {
-    const list = await invoke("prod_recent_list");
-    entries = Array.isArray(list) ? list : [];
-  } catch { entries = []; }
-  box.replaceChildren();
-  wrap.hidden = entries.length === 0;
-  for (const e of entries) {
-    const row = docCreateRecentRow(e);
-    box.append(row);
-  }
+    const q = curation.queryView();
+    await invoke("prod_recent_browse_state", {
+      update: {
+        path,
+        name: String(path).split("/").filter(Boolean).pop() || path,
+        query: JSON.stringify(q),
+        sort: q.sort,
+        reverse: q.reverse,
+        filter: q.starredOnly ? "starred" : null,
+        scrollTop: gridSlotEl?.scrollTop ?? 0,
+        anchorPhotoId: workspaceView.focusedPhotoId?.() || state.workspaceState?.currentId || "",
+        anchorRelPath: "",
+      },
+    });
+  } catch { /* 浏览状态是辅助信息，失败不打断当前浏览 */ }
 }
 
-function docCreateRecentRow(entry) {
-  const row = document.createElement("div");
-  row.className = "recent-open-row";
-  const open = document.createElement("button");
-  open.type = "button";
-  open.className = "recent-open-item";
-  open.setAttribute("aria-label", `打开最近使用 ${entry.name}`);
-  open.textContent = `${entry.kind === "folder" ? "📁" : "▧"} ${entry.name}`;
-  open.addEventListener("click", () => {
-    void (entry.kind === "folder"
-      ? openBrowse([entry.path], "directory")
-      : openPath(entry.path));
+/** V4-06/2.2：从已保存浏览信息恢复查询；缺字段时沿用默认浏览状态。 */
+function restoreBrowseQuery(browse) {
+  if (!browse) return;
+  try {
+    const q = typeof browse.query === "string" ? JSON.parse(browse.query) : null;
+    if (q && typeof q === "object") curation.restoreQuery(q);
+    else if (browse.sort) curation.restoreQuery({ sort: browse.sort, reverse: browse.reverse });
+  } catch { /* 旧记录或坏查询一律回退默认浏览状态 */ }
+}
+
+/** V4-06/2.2：在选片结果就绪后恢复滚动与焦点锚点；锚点失效时落到当前结果可用项。 */
+function restoreBrowsePosition(browse) {
+  if (!browse) return;
+  requestAnimationFrame(() => {
+    if (gridSlotEl && Number.isFinite(browse.scrollTop)) {
+      gridSlotEl.scrollTop = browse.scrollTop;
+    }
+    const anchor = browse.anchorPhotoId;
+    const card = anchor && state.gridOpen
+      ? gridSlotEl?.querySelector(`[data-photo-card="${CSS.escape(anchor)}"] [data-open-photo]`)
+      : null;
+    if (card) card.focus?.({ preventScroll: true });
+    else workspaceView.focusFirstResult();
   });
-  const remove = document.createElement("button");
-  remove.type = "button";
-  remove.className = "recent-open-remove";
-  remove.textContent = "×";
-  remove.setAttribute("aria-label", `从最近使用移除 ${entry.name}`);
-  remove.addEventListener("click", () => {
-    void invoke("prod_recent_remove", { path: entry.path })
-      .then(() => refreshRecentList())
-      .catch((err) => fail(`${err?.message || err}：移除最近使用失败`));
-  });
-  row.append(open, remove);
-  if (entry.kind === "folder") {
-    const relink = document.createElement("button");
-    relink.type = "button";
-    relink.className = "recent-open-relink";
-    relink.textContent = "定位文件夹…";
-    relink.setAttribute("aria-label", `重连 ${entry.name} 到新位置`);
-    relink.addEventListener("click", () => void relinkRecentFolder(entry));
-    row.append(relink);
+}
+
+/**
+ * V4-06/2.1：接纳具体照片或切到另一版本后，写已核验的最近工作记录。
+ * 时间取成功接纳时刻；重复刷新、缩略图加载与失败打开不走这里。
+ */
+async function recordRecentWork(path, name, info, opts = {}) {
+  if (!path) return;
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const sourceId = Number(info?.sourceId);
+    const variant = info?.variant ?? state.variant ?? {};
+    await invoke("prod_recent_record_work", {
+      entry: {
+        path,
+        kind: "photo",
+        name: name || info?.fileName || String(path).split("/").pop() || String(path),
+        lastPhotoId: info?.currentPhotoId || "",
+        openedAt: now,
+        activityAt: now,
+        sourceSha256: info?.sourceSha256 || "",
+        sourceId: Number.isFinite(sourceId) ? sourceId : 0,
+        variantId: opts.variantId || variant.variantId || "",
+        revisionToken: opts.revisionToken || variant.revisionToken || "",
+        displayPath: opts.displayPath || String(path),
+      },
+    });
+  } catch { /* 最近记录写入失败不影响当前会话 */ }
+}
+
+/** V4-06/2.3：记录成功打开的命名组图或排版作品。 */
+async function recordRecentObject(entry) {
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    await invoke("prod_recent_record_work", {
+      entry: {
+        sourceSha256: "",
+        sourceId: 0,
+        variantId: "",
+        revisionToken: "",
+        ...entry,
+        openedAt: now,
+        activityAt: now,
+      },
+    });
+  } catch { /* 最近记录失败不影响当前工作区 */ }
+}
+
+/** 刷新启动页「最近工作」合并视图。 */
+async function refreshRecentList() {
+  return recentWork?.refresh();
+}
+
+/** V4-06/2.4：照片卡片上的原片重新定位（核验 → 显示影响 → 确认时复核提交）。 */
+async function relinkRecentPhoto(card) {
+  const req = {
+    key: card.key,
+    path: card.primaryPath,
+    expectedSha256: card.sourceSha256 || "",
+    sourceId: card.sourceId || 0,
+    variantId: card.primaryVariantId || "",
+    candidate: "",
+  };
+  try {
+    const chosen = boot?.relinkPhoto
+      || await invoke("plugin:dialog|open", { options: { multiple: false, filters: photoDialogFilter() } });
+    if (!chosen) return;
+    req.candidate = String(chosen);
+    const plan = await invoke("prod_recent_relocate_photo_plan", { req });
+    const kind = plan?.kind || "";
+    const newPath = plan?.newPath || req.candidate;
+    const impact = kind === "relink"
+      ? ZH.relocate.photoDifferent
+      : kind === "sync_only"
+        ? ZH.relocate.photoSyncOnly
+        : ZH.relocate.photoLocalOnly;
+    const ok = document.defaultView.confirm?.(
+      `${ZH.relocate.photoConfirmTitle}：${newPath}\n${impact}\n${ZH.relocate.photoConfirmNext}`,
+    );
+    if (!ok) return;
+    const receipt = await invoke("prod_recent_relocate_photo_commit", { req });
+    await refreshRecentList();
+    status(receipt?.kind === "relink"
+      ? `${ZH.relocate.photoUpdated}：${receipt.newPath}`
+      : `${ZH.relocate.photoLocalUpdated}：${receipt?.newPath || newPath}`);
+  } catch (err) {
+    status(errorContextZh(String(err?.message || err), ZH.relocate.photoConfirmTitle));
   }
-  return row;
 }
 
 /**
@@ -7151,26 +7258,43 @@ async function relinkRecentFolder(entry) {
     const chosen = boot?.relinkRoot
       || await invoke("plugin:dialog|open", { options: { multiple: false, directory: true } });
     if (!chosen) return;
+    const members = entry.members ?? [];
+    if (!members.length) {
+      status(ZH.relocate.folderNoMembers);
+      return;
+    }
     const plan = await invoke("prod_folder_reconnect_plan", {
-      members: entry.members ?? [], newRoot: chosen,
+      members, newRoot: chosen,
     });
     const total = plan.total ?? 0;
     const matched = plan.matched ?? 0;
-    if (total > 0 && matched === total) {
-      await invoke("prod_recent_relink", { oldPath: entry.path, newPath: chosen });
-      await refreshRecentList();
-      status(`已重连到新位置：${matched}/${total} 张原片内容一致`);
-    } else {
-      // 保守拒绝：逐项结果里只接回全部可核实的，部分匹配留用户重新定位。
+    if (total <= 0 || matched !== total) {
       const detail = (plan.results ?? [])
         .filter((r) => r.outcome !== "match")
         .map((r) => `${r.rel}:${r.outcome}`)
         .slice(0, 5)
         .join("，");
-      status(`未重连：仅 ${matched}/${total} 张一致（${detail || "无可用成员"}），请确认目录后重试`);
+      status(`${ZH.relocate.folderRejected}（${matched}/${total}，${detail || "无可用成员"}）`);
+      return;
     }
+    const ok = document.defaultView.confirm?.(
+      `${ZH.relocate.photoConfirmTitle}：${chosen}\n${matched}/${total}。\n`
+      + `${ZH.relocate.folderImpact}\n${ZH.relocate.folderConfirmNext}`,
+    );
+    if (!ok) return;
+    // V4-06/2.5：确认时复核以前记录的成员，防止候选文件在核验后被替换。
+    const recheck = await invoke("prod_folder_reconnect_plan", {
+      members, newRoot: chosen,
+    });
+    if ((recheck.total ?? 0) <= 0 || recheck.matched !== recheck.total) {
+      status(ZH.relocate.folderRecheckFailed);
+      return;
+    }
+    await invoke("prod_recent_relink", { oldPath: entry.path, newPath: chosen });
+    await refreshRecentList();
+    status(`${ZH.relocate.folderUpdated}（${matched}/${total}）`);
   } catch (err) {
-    fail(`${err?.message || err}：目录重连未完成`);
+    fail(`${err?.message || err}：${ZH.relocate.folderFailed}`);
   }
 }
 
@@ -7192,7 +7316,7 @@ async function expandCurrentFolder() {
  * V3-05/2.1：接纳浏览清单进入选片，不激活首张、不建编辑会话。
  * 显示覆盖在空白画布上的选片网格；点某张卡片才正式进修图。
  */
-async function openBrowse(paths, source) {
+async function openBrowse(paths, source, opts = {}) {
   const seq = openSequence.next();
   const info = await invoke("prod_browse_open", { paths, source });
   if (!openSequence.isCurrent(seq)) return;
@@ -7224,21 +7348,26 @@ async function openBrowse(paths, source) {
   workspaceView.setGridEnabled(false);
   // V3-06：浏览入口直接进入网格，显示查询/标记条并加载初始结果与已存标记。
   curation.setVisible(true);
+  const browsePath = source === "directory" && paths.length === 1 ? paths[0] : "";
+  state.browsePath = browsePath;
+  restoreBrowseQuery(opts.browse);
   curation.refresh();
   void curation.loadMarks();
   syncWorkspaceNavigation();
-  const sourceName = paths.length === 1 && source === "directory"
-    ? String(paths[0]).split("/").filter(Boolean).pop() : "所打开的照片";
+  const sourceName = browsePath
+    ? String(browsePath).split("/").filter(Boolean).pop() : "所打开的照片";
   const gridSource = document.getElementById("grid-source");
   gridSource.textContent = sourceName;
   gridSource.title = sourceName;
-  // V4-04/2.2：进入选片后焦点落在第一个可浏览的结果。
-  workspaceView.focusFirstResult();
+  // V4-04/2.2 / V4-06/2.2：有已存位置时恢复滚动与锚点，否则落在第一个可用结果。
+  if (browsePath && opts.browse) restoreBrowsePosition(opts.browse);
+  else workspaceView.focusFirstResult();
   void curation.refreshSets();
   status(`选片：${info.fileCount ?? info.workspace?.entries?.length ?? 0} 张照片`);
   comparison.syncViewDirectButton();
-  if (source === "directory" && paths.length === 1) {
-    recordRecent(paths[0], "folder", String(paths[0]).split("/").filter(Boolean).pop());
+  if (browsePath) {
+    recordRecent(browsePath, "folder", sourceName);
+    void saveBrowseState();
   }
 }
 
@@ -7416,7 +7545,7 @@ document.getElementById("open").addEventListener("click", pickAndOpen);
 document.getElementById("blank-open").addEventListener("click", pickAndOpen);
 document.getElementById("open-group").addEventListener("click", () => pickGroup(false));
 document.getElementById("open-folder").addEventListener("click", () => pickGroup(true));
-document.getElementById("blank-open-group").addEventListener("click", () => pickGroup(false));
+document.getElementById("open-group").addEventListener("click", () => pickGroup(false));
 document.getElementById("blank-open-folder").addEventListener("click", () => pickGroup(true));
 // V3-23/1.2：启动页新建排版——从空白画布直接进排版工作区，不依赖先打开照片。
 document.getElementById("blank-new-layout").addEventListener("click", () => {
@@ -7859,11 +7988,101 @@ refreshDisplayEnvironment();
 new ResizeObserver(scheduleViewportRefresh).observe(canvas);
 
 // 空白态启动；dev 证据（原型跳转、诊断）只在 LUMICRAFT_DEV=1 时出现（UI01 D1）。
+// V4-06/1.4：先建立最近工作视图再进入空白态，避免 setBlank 触发的首次刷新遇到未初始化引用。
+let settingsDialog = null;
+const startPage = createStartPage({
+  document, openTopLayer, closeTopLayer,
+  onOpenSettings: () => settingsDialog?.sync(),
+});
+startPage.setHasRecent(false);
+void listen("prod-open-settings", () => startPage.openSettings());
+const recentWork = createRecentWork({
+  document,
+  invoke,
+  status,
+  fail,
+  canLeave: () => mayLeaveWithSettle("switch"),
+  onStartPageChange: (hasRecent, showEmpty) => startPage.setHasRecent(hasRecent, showEmpty),
+  onOpen: async (action) => {
+    if (action.kind === "folder") {
+      await openBrowse([action.path], "directory", { browse: action.card.browse });
+      return;
+    }
+    if (action.kind === "set") {
+      const detail = await curation.openNamedSetById(action.setId);
+      const name = detail?.displayName || detail?.name || action.card.name;
+      await recordRecentObject({
+        path: `set:${action.setId}`,
+        kind: "set",
+        name,
+        setId: action.setId,
+        displayPath: `命名组图 · ${name}`,
+      });
+      return;
+    }
+    if (action.kind === "layout") {
+      const opened = await invoke("prod_layout_open", { assetId: action.assetId });
+      openLayoutPanel();
+      layoutRenderCurrent();
+      void layoutPanel.refreshList("work").then(layoutRenderLists);
+      const name = opened?.name || action.card.name;
+      await recordRecentObject({
+        path: `layout:${action.assetId}`,
+        kind: "layout",
+        name,
+        assetId: action.assetId,
+        displayPath: `排版作品 · ${name}`,
+      });
+      return;
+    }
+    try {
+      await openPath(action.path, {
+        variantId: action.variantId,
+        revisionToken: action.revisionToken,
+        expectedSha256: action.sourceSha256,
+        rethrow: true,
+      });
+    } catch (e) {
+      const code = String(e?.message || e);
+      if (code.includes("recent.variant_updated")) {
+        void recentWork.refresh();
+        status(ZH.errors.variantUpdated);
+        return;
+      }
+      throw e;
+    }
+  },
+  onRelocatePhoto: (card) => relinkRecentPhoto(card),
+  onRelocateFolder: (card) => relinkRecentFolder({ path: card.primaryPath, name: card.name, members: card.members }),
+});
+let browseSaveTimer;
+gridSlotEl?.addEventListener("scroll", () => {
+  clearTimeout(browseSaveTimer);
+  browseSaveTimer = setTimeout(() => void saveBrowseState(), 400);
+});
 setBlank(true);
 syncWorkspaceNavigation();
 setActiveToolAction("view");
 // V3-03/1.2：顶栏文件菜单与选片入口接线（在所有初始态之后绑定，确保不被覆盖）。
+
+const theme = createThemeController({
+  document,
+  onThemeChange: () => {
+    showHistogram({ histogram: state.lastHistogram });
+    scheduleViewportRefresh();
+  },
+});
+void listen("prod-system-theme", (event) => theme.setSystemDark(Boolean(event?.payload?.dark)));
+settingsDialog = createSettingsDialog({
+  document,
+  theme,
+  readPanelModel: () => state.panelModel,
+  readWorkspaceView: () => workspaceView,
+  readCuration: () => curation,
+  onOpen: () => {},
+});
 bindDesktopShell(document, {
+  themeController: theme,
   onSelectCulling: () => {
     if (isGroup(state.workspaceState)) setGridOpen(true);
     else document.getElementById("open-folder").click();
@@ -7907,6 +8126,7 @@ const curation = createCurationWorkspace({
   openNamedSetExport: (named, returnToSet) => exportController.openExportDialog(named, returnToSet),
   openNamedSetSync,
   mayLeave: (resume) => mayLeaveWithSettle("switch", resume),
+  onQueryChange: () => void saveBrowseState(),
   adoptOpened: async (info, path) => {
     state.sourcePath = path;
     await adoptOpenInfo(info, path);
@@ -7932,9 +8152,9 @@ const curation = createCurationWorkspace({
 const bootGateEl = document.getElementById("boot-gate");
 const bootGateText = document.getElementById("boot-gate-text");
 function bootGateStageText(stage) {
-  if (stage === "restore") return "恢复裁决";
-  if (stage === "upgrade") return "档库升级";
-  return "数据目录";
+  if (stage === "restore") return ZH.errors.bootStageRestore;
+  if (stage === "upgrade") return ZH.errors.bootStageUpgrade;
+  return ZH.errors.bootStageData;
 }
 async function refreshBootGate() {
   const st = await invoke("prod_boot_status").catch(() => ({}));
@@ -7945,7 +8165,7 @@ async function refreshBootGate() {
       ? `；涉及位置：${st.locations.join("、")}`
       : "";
     bootGateEl.hidden = false;
-    bootGateText.textContent = `启动检查未通过（${bootGateStageText(st.stage)}：${st.code}${reason}）${locations}。旧档库与队列保持原样，本次未接库；可重试启动检查，或在「备份与恢复」中从已验证副本恢复。`;
+    bootGateText.textContent = `${ZH.errors.bootReason}（${bootGateStageText(st.stage)}：${st.code}${reason}）${locations}。${ZH.errors.bootNext}`;
   } else {
     bootGateEl.hidden = true;
     bootGateText.textContent = "";

@@ -63,6 +63,8 @@
       --canvas-ctl-active: rgba(255, 255, 255, 0.22);
     }
     * { box-sizing: border-box; }
+    /* V4-06：默认隐藏属性不能被 flex/grid 布局覆盖；开发入口用更高特异性单独放开 */
+    [hidden] { display: none !important; }
     body {
       margin: 0; height: 100vh; display: flex; flex-direction: column; overflow: hidden;
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif;
@@ -333,20 +335,64 @@
     body[data-blank="1"] #view-canvas { visibility: hidden; }
     #blank {
       position: absolute; inset: 0; display: flex; flex-direction: column; overflow: auto;
-      align-items: center; justify-content: safe center; padding: 32px 16px;
-      gap: 16px; background: var(--bg); color: var(--text);
+      align-items: center; justify-content: safe center; padding: 28px 20px;
+      gap: 14px; background: var(--bg); color: var(--text);
     }
     #blank[hidden] { display: none; }
-    .blank-title { margin: 0 0 3px; font-size: clamp(20px, 3vw, 30px); font-weight: 650; }
-    .blank-hint { margin: 0; font-size: 11px; color: var(--muted); text-align: center; }
+    body[data-recent="has"] #blank { justify-content: flex-start; gap: 12px; }
+    .start-brand { display: flex; align-items: center; gap: 8px; line-height: 1; }
+    .start-brand .brand-mark { font-size: 26px; color: var(--gold-text); }
+    .start-brand-name { font-size: clamp(22px, 3vw, 30px); font-weight: 650; letter-spacing: -0.02em; }
+    .start-brand-name span { color: var(--gold-text); font-weight: 500; }
+    .start-head { display: flex; flex-direction: column; align-items: center; gap: 4px; text-align: center; max-width: 620px; }
+    .blank-title { margin: 0; font-size: clamp(18px, 2.4vw, 24px); font-weight: 600; }
+    .blank-hint { margin: 0; font-size: 11px; color: var(--muted); }
     /* V3-27：启动裁决／升级受阻提示与重试 */
-    .blank-gate { display: flex; gap: 8px; align-items: center; justify-content: center; flex-wrap: wrap; max-width: min(560px, 92%); padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--raised); font-size: 12px; }
+    .blank-gate { display: flex; gap: 8px; align-items: center; justify-content: center; flex-wrap: wrap; max-width: min(640px, 96%); padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--raised); font-size: 12px; }
     .blank-gate[hidden] { display: none; }
-    .blank-group, .blank-primary { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
-    .blank-group button { height: 30px; background: transparent; }
-    .blank-primary button { height: 36px; padding: 0 18px; font-weight: 600; }
-    /* V3-05/4.1：最近使用入口列表 */
-    #recent-open-list { width: min(460px, 90%); max-height: 160px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; background: var(--raised); }
+    .blank-primary { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+    .blank-primary button { height: 36px; padding: 0 16px; font-size: 12px; font-weight: 600; border: 1px solid var(--line); border-radius: 6px; background: var(--raised); color: var(--text); cursor: pointer; }
+    .blank-primary button:hover { background: var(--hover); }
+    .blank-primary button:focus-visible, #recent-work button:focus-visible, .settings-card button:focus-visible, .settings-card input:focus-visible, .settings-card select:focus-visible { outline: 2px solid var(--gold-text); outline-offset: 1px; }
+    #blank-open {
+      border-color: var(--accent);
+      background: var(--accent); color: var(--accent-text);
+    }
+    #blank-open:hover { background: var(--accent); filter: brightness(0.96); }
+    /* V4-06/1.1：最近工作占主要区域，窄窗让标题与元数据自然换行 */
+    #recent-work { width: min(860px, 96%); display: flex; flex-direction: column; gap: 8px; min-height: 0; flex: 1 1 auto; }
+    #recent-work[hidden] { display: none; }
+    .recent-work-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; font-size: 12px; }
+    .recent-work-head strong { font-size: 13px; }
+    .recent-work-head #recent-work-status { color: var(--muted); font-size: 11px; }
+    .recent-work-head #recent-work-retry { margin-left: auto; height: 24px; font-size: 11px; }
+    #recent-work-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; align-content: start; }
+    .recent-card { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); overflow: hidden; min-width: 0; }
+    .recent-card-thumb { height: 116px; display: flex; align-items: center; justify-content: center; background: var(--inset); overflow: hidden; position: relative; }
+    .recent-card-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .recent-thumb-placeholder { display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); }
+    .recent-thumb-badge { position: absolute; left: 6px; top: 6px; padding: 1px 6px; border-radius: 3px; font-size: 10px; background: rgba(0, 0, 0, 0.58); color: #fff; }
+    .recent-card-body { display: flex; flex-direction: column; gap: 3px; padding: 8px 10px; min-width: 0; }
+    .recent-card-name { font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+    .recent-card-meta { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+    .recent-card-versions { display: flex; flex-direction: column; gap: 2px; }
+    .recent-card-versions button { height: 22px; padding: 0 6px; font-size: 11px; text-align: left; border: 1px solid var(--line-soft); border-radius: 4px; background: transparent; color: var(--text-2); cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .recent-card-versions button:hover { background: var(--hover); }
+    .recent-card-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 0 10px 8px; }
+    .recent-card-actions .recent-primary { flex: 1; min-width: 90px; height: 26px; font-size: 11px; font-weight: 600; border: 1px solid var(--accent); border-radius: 4px; background: var(--accent); color: var(--accent-text); cursor: pointer; }
+    .recent-card-actions button:not(.recent-primary) { height: 26px; padding: 0 6px; font-size: 11px; border: 1px solid var(--line); border-radius: 4px; background: transparent; color: var(--text-2); cursor: pointer; }
+    .recent-card-note { padding: 0 10px 8px; font-size: 11px; color: var(--warn); overflow-wrap: anywhere; }
+    .recent-menu { position: relative; }
+    .recent-menu > summary { list-style: none; display: flex; align-items: center; justify-content: center; width: 26px; height: 26px; border: 1px solid var(--line); border-radius: 4px; cursor: pointer; }
+    .recent-menu > summary::-webkit-details-marker { display: none; }
+    .recent-menu-items { position: absolute; right: 0; bottom: calc(100% + 4px); z-index: 20; display: flex; flex-direction: column; gap: 2px; min-width: 132px; padding: 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--raised); box-shadow: var(--shadow-lg); }
+    .recent-menu-items button { height: 26px; padding: 0 8px; text-align: left; font-size: 11px; border: 0; border-radius: 4px; background: transparent; color: var(--text); cursor: pointer; }
+    .recent-menu-items button:hover { background: var(--hover); }
+    .recent-work-error { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); font-size: 11px; color: var(--warn); }
+    .recent-work-error button { height: 22px; padding: 0 8px; font-size: 11px; }
+    .recent-work-empty { margin: 0; padding: 18px; text-align: center; font-size: 12px; color: var(--muted); border: 1px dashed var(--line); border-radius: 8px; }
+    /* V3-05/4.1：最近使用入口列表（旧记录兼容） */
+    #recent-open-list { width: 100%; max-height: 160px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; background: var(--raised); }
     #recent-open-list[hidden] { display: none; }
     .recent-open-head { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 4px; }
     .recent-open-row { display: flex; align-items: center; gap: 4px; }
@@ -354,10 +400,23 @@
     .recent-open-item:hover { background: var(--bg); }
     .recent-open-remove { width: 20px; height: 20px; padding: 0; font-size: 13px; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
     .recent-open-relink { height: 20px; padding: 0 6px; font-size: 10px; white-space: nowrap; border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer; }
-    #blank-open {
-      height: 30px; padding: 0 22px; font-size: 13px; border-color: var(--accent);
-      background: var(--accent); color: var(--accent-text);
-    }
+    /* V4-06/3.1：统一设置对话框 */
+    .settings-card { width: min(620px, 96vw); max-height: 86vh; display: flex; flex-direction: column; }
+    .settings-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .settings-head h2 { margin: 0; font-size: 15px; }
+    .settings-body { display: flex; flex-direction: column; gap: 14px; overflow: auto; padding: 4px 0; }
+    .settings-section { display: flex; flex-direction: column; gap: 8px; padding: 10px 0; border-top: 1px solid var(--line-soft); }
+    .settings-section h3 { margin: 0; font-size: 12px; }
+    .settings-help { margin: 0; font-size: 11px; color: var(--muted); }
+    .settings-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .settings-row button, .settings-check input, .settings-range input { accent-color: var(--gold-text); }
+    .settings-row button[aria-checked="true"] { border-color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+    .settings-check { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+    .settings-range { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+    .settings-range input { flex: 1; }
+    .settings-shortcut-list, .settings-favorite-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 4px; max-height: 150px; overflow: auto; font-size: 11px; color: var(--text-2); }
+    .settings-shortcut-item, .settings-favorite-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 3px 6px; border: 1px solid var(--line-soft); border-radius: 4px; }
+    .settings-shortcut-item button, .settings-favorite-item button { height: 20px; padding: 0 6px; font-size: 10px; }
 
     /* ---- UI05/3.1 右栏：图标工具竖栏 + 参数区分离，共用布局、亮暗同构 ---- */
     #panel {

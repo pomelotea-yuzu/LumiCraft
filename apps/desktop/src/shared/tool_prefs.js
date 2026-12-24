@@ -3,6 +3,7 @@
 // 本机偏好，不进照片历史、不影响成像。
 
 const RECENT_LIMIT = 12;
+export const TOOL_PREFS_KEY = "lumicraft.toolPrefs.v1";
 
 /** 空偏好。 */
 export function emptyPrefs() {

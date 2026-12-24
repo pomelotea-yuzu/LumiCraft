@@ -52,6 +52,68 @@ impl EditorService {
         self.accept(prepared, None)
     }
 
+    /// V4-06/2.1：从最近工作续接指定已保存版本。
+    /// 指定版本使用隔离只读查档（不封档、不降级到基线）；接纳前核对实际绑定、
+    /// 版本 ID 与适用的修订 token。任一不符都作为候选错误保留当前会话与保存能力。
+    ///
+    /// # Errors
+    ///
+    /// 原片打不开、档库不可用、目标版本缺失/不兼容/保存头变化或预算不足时返回稳定码。
+    pub fn open_recent_variant(
+        &self,
+        path: &Path,
+        variant_id: &str,
+        expected_revision_token: Option<&str>,
+        expected_sha256: Option<&str>,
+    ) -> Result<OpenInfo, ServiceError> {
+        if variant_id.is_empty() {
+            return Err(ServiceError::External("recent.variant_missing".into()));
+        }
+        let expected = expected_sha256
+            .filter(|s| !s.is_empty())
+            .map(|sha| SourceBinding {
+                canonical_path: path.to_path_buf(),
+                sha256: sha.to_ascii_lowercase(),
+            });
+        let source = self.prepare_source_expected(path, expected.as_ref())?;
+        let archive = self
+            .archive_handle()
+            .ok_or_else(|| ServiceError::External("recent.archive_unavailable".into()))?;
+        match archive.lookup_variant(
+            &source.binding,
+            Some(variant_id),
+            source.info.source_kind,
+            source.info.effective_size,
+            true,
+        ) {
+            Ok(Lookup::Matched(record)) => {
+                if record.variant_id != variant_id {
+                    return Err(ServiceError::External("recent.variant_missing".into()));
+                }
+                if let Some(token) = expected_revision_token.filter(|t| !t.is_empty())
+                    && record.revision_token != token
+                {
+                    return Err(ServiceError::External("recent.variant_updated".into()));
+                }
+            }
+            Ok(Lookup::Incompatible(_)) => {
+                return Err(ServiceError::External("recent.variant_incompatible".into()));
+            }
+            _ => return Err(ServiceError::External("recent.variant_missing".into())),
+        }
+        let prepared =
+            self.prepare_variant_with_expected(path, true, Some(variant_id), expected.as_ref())?;
+        if prepared.identity.variant_id != variant_id {
+            return Err(ServiceError::External("recent.variant_missing".into()));
+        }
+        if let Some(token) = expected_revision_token.filter(|t| !t.is_empty())
+            && prepared.identity.revision_token != token
+        {
+            return Err(ServiceError::External("recent.variant_updated".into()));
+        }
+        self.accept(prepared, None)
+    }
+
     /// 只读准备一段源：规范路径、身份、预算与会话对象。
     /// 不查档、不分配激活代次、不改会话，供 C10 同步的非活动目标复用。
     ///
@@ -897,6 +959,46 @@ impl EditorService {
         let input = ReadOnlyInput::open(&path, max_bytes).map_err(ServiceError::Io)?;
         let verified = VerifiedBytes::establish(input);
         let bytes = lumicraft_io::thumbnail_png_from_verified(&verified, &path)?;
+        let lease = self.budget.try_acquire(
+            BudgetKind::IpcCopy,
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        )?;
+        Ok((bytes, lease))
+    }
+
+    /// V4-06/1.4：冷启动最近工作小图。按记录核验原片并用同一份输入字节生成小图，
+    /// 与活动工作区无关：不接纳会话、不写档、不改当前画布。
+    ///
+    /// # Errors
+    ///
+    /// 原片缺失、核验不符、格式不可生成小图或预算不足时返回稳定错误码。
+    pub fn recent_thumbnail(
+        &self,
+        path: &Path,
+        expected_sha256: Option<&str>,
+    ) -> Result<(Vec<u8>, BudgetLease), ServiceError> {
+        let max_bytes = self.budget.config().max_source_bytes;
+        let canonical = path.canonicalize().map_err(|_| {
+            ServiceError::Io(lumicraft_io::IoError::new(
+                lumicraft_io::Stage::Open,
+                lumicraft_io::IoErrorCode::NotFound,
+            ))
+        })?;
+        if let Some(sha) = expected_sha256.filter(|s| !s.is_empty()) {
+            let expected = SourceBinding {
+                canonical_path: canonical.clone(),
+                sha256: sha.to_ascii_lowercase(),
+            };
+            let yes = || true;
+            match verify::verify_source(&canonical, None, Some(&expected), max_bytes, &yes) {
+                verify::Verification::Verified(_) => {}
+                verify::Verification::Retryable(e) => return Err(e),
+                _ => return Err(ServiceError::Fault("source.identity_mismatch")),
+            }
+        }
+        let input = ReadOnlyInput::open(&canonical, max_bytes).map_err(ServiceError::Io)?;
+        let verified = VerifiedBytes::establish(input);
+        let bytes = lumicraft_io::thumbnail_png_from_verified(&verified, &canonical)?;
         let lease = self.budget.try_acquire(
             BudgetKind::IpcCopy,
             u64::try_from(bytes.len()).unwrap_or(u64::MAX),
