@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V4-08 · 修图工作区、曲线与历史](2026-12-24-refine-photo-editing-workspace/proposal.md) · 统一右栏和布局，放大后直接拖动并保持取景，逐项核对基础光色，接通兼容旧曲线的平滑编辑，拆分版本、历史与临时对照。
+（当前没有活动提案。）
 
 ## 已归档
+
+- [V4-08 · 修图工作区、曲线与历史](archive/2026-12-24-refine-photo-editing-workspace/proposal.md) · 已交付主要实现与自动验证：共用参数行与构图换算、右栏项目固定与工作区偏好、视口锚点/直接拖动/临时抓手、构图双视图与求解队列、保形平滑曲线（CPU/GPU/成片共用 LUT，schema v28/engine 0.32.0，旧折线保持旧语义）、曲线参考直方图、版本/历史/对照入口拆分、对照按侧成片边界与自定倍率、ACK 键修正与原生层展示代次交接、续修按所见修订 token 核对、工具导航最新意图与预览解耦。全量 `./scripts/check.sh` 绿（856 项 node 测试、136 份测试文件与全部 Rust 门禁）。隔离候选安装版 GUI 走查、叠加性能复测与长时运行采样未完成，限制见[任务](archive/2026-12-24-refine-photo-editing-workspace/tasks.md#实际结果与限制)。
 
 - [V4-07 · 大批照片浏览与比较](archive/2026-12-24-unify-photo-comparison-and-large-list-browsing/proposal.md) · 已交付：正式网格合并为「比较所选」，按实际匹配成员解析合并卡候选，从选片网格直接进只读双图/多图比较并原位返回；新增无活动修图会话的只读比较备图（逐格真实来源、有效尺寸、取样区、100% 与受限原因），共用格视图接通参考格、换候选、联动、改标撤回、临时查看原片与「用这张续修」服务端核对；辅助选片理由进入同一复核视图并隔离检查身份；网格与精选照片带按可见窗口挂载，判定次数与对象 URL 保留受控。全量 `./scripts/check.sh` 绿（826 项 node 测试、128 份测试文件与全部 Rust 门禁）；隔离候选 `.app` 正式入口走查 33/33 通过，冷热与 5 轮往返无节点积累。能力增量合入[文件夹选片与双格式照片](../specs/folder-photo-workspace/spec.md)与[单张修图工作区](../specs/photo-editing-workspace/spec.md)；真实 RAW/已保存版本 GUI 逐格对照、故障注入与 RSS/分段耗时限制见[交接](archive/2026-12-24-unify-photo-comparison-and-large-list-browsing/HANDOFF.md)与[任务](archive/2026-12-24-unify-photo-comparison-and-large-list-browsing/tasks.md)。
 
