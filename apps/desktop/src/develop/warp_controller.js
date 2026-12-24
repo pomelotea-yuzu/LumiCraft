@@ -43,6 +43,9 @@ export function createWarpController({
   let slot = null;
   let busy = false;
   const pending = new Map();
+  // V4-5.5/3.2：形变滑杆连续输入走正式草稿手势，松手一次确认。
+  let draftGesture = null;
+  let draftPending = Promise.resolve();
   let candidateActivation;
   let mode = null;
   let partsKey = null;
@@ -124,6 +127,80 @@ export function createWarpController({
       });
       el.strokes.append(item);
     });
+  }
+
+  function ensureWarpGesture() {
+    if (!draftGesture) {
+      draftGesture = invoke("prod_warp_gesture_begin").then((token) => ({
+        token: { session: token.session, gesture: token.gesture },
+      }));
+    }
+    return draftGesture;
+  }
+
+  function sendWarpDraft() {
+    if (!slot?.enabled) return;
+    const activation = context().activationId;
+    const next = clone(slot);
+    next.controls = controls();
+    const run = async () => {
+      const gesture = await ensureWarpGesture();
+      if (context().activationId !== activation) return;
+      await invoke("prod_warp_gesture_draft", {
+        req: { token: gesture.token, slot: next, activation },
+      });
+      requestPreview?.();
+    };
+    draftPending = draftPending.then(run, run).catch((error) => {
+      draftGesture = null;
+      fail?.(error?.message || String(error));
+    });
+  }
+
+  function finishWarpGesture(note) {
+    if (!draftGesture) return;
+    const gesture = draftGesture;
+    draftGesture = null;
+    const activation = context().activationId;
+    const run = async () => {
+      try {
+        const out = await invoke("prod_warp_gesture_commit", { req: { token: gesture.token } });
+        if (applyRevision?.(out, activation) === false) return;
+        slot = clone(out.document.warp);
+        pending.clear();
+        if (note) status?.(note);
+        clearError?.();
+        refreshStatus?.();
+        requestPreview?.();
+        syncControls();
+      } catch (error) {
+        fail?.(error?.message || String(error));
+        pending.clear();
+        syncControls();
+      }
+    };
+    draftPending = draftPending.then(run, run);
+    void draftPending;
+  }
+
+  function cancelWarpGesture() {
+    if (!draftGesture) return;
+    const gesture = draftGesture;
+    draftGesture = null;
+    const activation = context().activationId;
+    draftPending = draftPending.then(async () => {
+      try {
+        await invoke("prod_warp_gesture_cancel", { req: { token: gesture.token } });
+      } catch {
+        // 令牌可能已失效
+      }
+      if (activation === context().activationId) {
+        pending.clear();
+        syncControls();
+        requestPreview?.();
+      }
+    });
+    void draftPending;
   }
 
   async function commitSlot(next, note) {
@@ -248,13 +325,19 @@ export function createWarpController({
       const value = Number(slider.value);
       pending.set(i, value);
       if (el.outs[i]) el.outs[i].textContent = value.toFixed(0);
+      if (slot?.enabled && available.has(name)) sendWarpDraft();
     });
     slider.addEventListener("change", () => {
       if (!slot?.enabled || !available.has(name)) return;
+      if (draftGesture) {
+        finishWarpGesture(`${partLabels[i]}已更新`);
+        return;
+      }
       const next = clone(slot);
       next.controls = controls();
       void commitSlot(next, `${partLabels[i]}已更新`);
     });
+    slider.addEventListener("pointercancel", () => cancelWarpGesture());
   });
 
   el.detect?.addEventListener("click", () => void detect());

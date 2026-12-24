@@ -40,6 +40,9 @@ export function createRawDevelopController({
   let spec = null;
   let values = {};
   let bound = false;
+  // V4-5.5/3.2：RAW 显影滑杆连续输入走正式草稿手势，松手一次确认。
+  let draftGesture = null;
+  let draftPending = Promise.resolve();
 
   function isBool(key) {
     return key === "highlightRecovery" || key === "distortionCorrection" || key === "lateralCa";
@@ -128,13 +131,92 @@ export function createRawDevelopController({
     }
   }
 
+  function ensureRawGesture() {
+    if (!draftGesture) {
+      draftGesture = invoke("prod_raw_develop_gesture_begin").then((token) => ({
+        token: { session: token.session, gesture: token.gesture },
+      }));
+    }
+    return draftGesture;
+  }
+
+  function sendRawDraft() {
+    const activationId = readContext()?.activationId;
+    const req = developRequest(currentValues(), activationId);
+    const run = async () => {
+      const gesture = await ensureRawGesture();
+      if (readContext()?.activationId !== activationId) return;
+      await invoke("prod_raw_develop_gesture_draft", { req: { token: gesture.token, req } });
+      requestPreview?.();
+    };
+    draftPending = draftPending.then(run, run).catch((error) => {
+      draftGesture = null;
+      fail?.(error?.message || String(error));
+      syncFromContext();
+    });
+  }
+
+  function finishRawGesture() {
+    if (!draftGesture) return;
+    const gesture = draftGesture;
+    draftGesture = null;
+    const run = async () => {
+      try {
+        const out = await invoke("prod_raw_develop_gesture_commit", {
+          req: { token: gesture.token },
+        });
+        if (out?.document) applyRevision(out);
+        status?.("显影设置已更新");
+        syncFromContext();
+        await refreshStatus?.();
+        await requestPreview?.();
+      } catch (error) {
+        fail?.(error?.message || String(error));
+        syncFromContext();
+      }
+    };
+    draftPending = draftPending.then(run, run);
+    void draftPending;
+  }
+
+  function cancelRawGesture() {
+    if (!draftGesture) return;
+    const gesture = draftGesture;
+    draftGesture = null;
+    draftPending = draftPending.then(async () => {
+      try {
+        await invoke("prod_raw_develop_gesture_cancel", { req: { token: gesture.token } });
+      } catch {
+        // 令牌可能已因切图/提交失效
+      }
+      syncFromContext();
+      requestPreview?.();
+    });
+    void draftPending;
+  }
+
   function bind() {
     if (bound || !box) return;
     bound = true;
     for (const [key, r] of rows) {
       if (!r.input) continue;
+      if (!isBool(key)) {
+        r.input.addEventListener("input", () => {
+          const value = Number(r.input.value);
+          values[key] = value;
+          if (r.output) r.output.textContent = String(value);
+          if (r.number) r.number.value = String(value);
+          sendRawDraft();
+        });
+        r.input.addEventListener("pointercancel", () => cancelRawGesture());
+      }
       // 滑杆/数值用 change（松手/回车一次），复选框用 change；都记一步。
       r.input.addEventListener("change", () => {
+        if (!isBool(key) && draftGesture) {
+          values[key] = Number(r.input.value);
+          finishRawGesture();
+          return;
+        }
         const value = isBool(key)
           ? Boolean(r.input.checked)
           : Number(r.input.value);

@@ -1,16 +1,18 @@
 //! V4-5.5/1.4 · 原生照片层命令与暂存帧（位于 WebView 下方呈现、按需取色）。
 //!
-//! 仅在 `LUMICRAFT_PHOTO_LAYER=1` 时启用：预览成帧时把已接纳帧的 RGBA8 暂存一份，
-//! 前端接纳并请求呈现后上传到原生层；取色按帧身份从当前呈现纹理读小区域。
-//! 默认关闭（关闭时行为与旧路径完全一致）。
+//! 默认启用；`LUMICRAFT_PHOTO_LAYER=0` 可退回网页画布路径（诊断/兼容）。
+//! 预览成帧时把已接纳帧的 GPU 显示纹理或 RGBA8 暂存一份，前端接纳并请求呈现后
+//! 由原生层直接呈现；取色按帧身份从当前呈现纹理读小区域。
 
 use super::*;
 use lumicraft_service::photo_layer::{PhotoLayer, SampleError};
+use lumicraft_service::preview_metal::NativeTexture;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// 是否启用原生照片层（诊断/原型开关）。
+/// 是否启用原生照片层（默认启用；显式设 `0` 关闭）。
 pub(crate) fn photo_layer_enabled() -> bool {
-    std::env::var("LUMICRAFT_PHOTO_LAYER").as_deref() == Ok("1")
+    std::env::var("LUMICRAFT_PHOTO_LAYER").as_deref() != Ok("0")
 }
 
 /// 是否启用按需取色探针（随原生照片层在正式页取样并写 fix02 `sample` 行）。
@@ -28,9 +30,25 @@ pub(crate) struct StagedFrame {
     pub rgba: Vec<u8>,
 }
 
+/// 原生 GPU 显示纹理暂存（设备侧已完成 sRGB/P3 转换，不携带 CPU 字节）。
+#[derive(Debug)]
+pub(crate) struct StagedNative {
+    pub key: String,
+    pub texture: NativeTexture,
+}
+
+/// 暂存帧：CPU RGBA8（首帧/回退/非快路）或 GPU 显示纹理（直出）。
+#[derive(Debug)]
+pub(crate) enum StagedPhoto {
+    Bytes(StagedFrame),
+    Native(StagedNative),
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct PhotoStage {
-    frame: Mutex<Option<StagedFrame>>,
+    frame: Mutex<Option<StagedPhoto>>,
+    /// 原生层已成功呈现过至少一帧（之后预览改走 GPU 直出元数据帧）。
+    native_ready: AtomicBool,
 }
 
 impl PhotoStage {
@@ -39,32 +57,51 @@ impl PhotoStage {
         Self::default()
     }
 
-    /// 暂存最新已接纳帧（替换旧帧；有界一份）。
+    /// 原生层已就绪（至少成功呈现过一次）。
+    #[must_use]
+    pub fn native_ready(&self) -> bool {
+        self.native_ready.load(Ordering::Acquire)
+    }
+
+    pub fn mark_native_ready(&self, ready: bool) {
+        self.native_ready.store(ready, Ordering::Release);
+    }
+
+    /// 暂存最新已接纳帧（CPU RGBA8；替换旧帧；有界一份）。
     pub fn stage(&self, key: String, width: u32, height: u32, color_space: String, rgba: Vec<u8>) {
         if let Ok(mut slot) = self.frame.lock() {
-            *slot = Some(StagedFrame {
+            *slot = Some(StagedPhoto::Bytes(StagedFrame {
                 key,
                 width,
                 height,
                 color_space,
                 rgba,
-            });
+            }));
         }
     }
 
-    fn take(&self, key: &str) -> Option<StagedFrame> {
+    /// 暂存最新 GPU 显示纹理帧（原生直出）。
+    pub fn stage_native(&self, key: String, texture: NativeTexture) {
+        if let Ok(mut slot) = self.frame.lock() {
+            *slot = Some(StagedPhoto::Native(StagedNative { key, texture }));
+        }
+    }
+
+    fn take(&self, key: &str) -> Option<StagedPhoto> {
         let mut slot = self.frame.lock().ok()?;
-        if slot.as_ref().is_some_and(|frame| frame.key == key) {
-            slot.take()
-        } else {
-            None
-        }
+        let matches = match slot.as_ref() {
+            Some(StagedPhoto::Bytes(frame)) => frame.key == key,
+            Some(StagedPhoto::Native(frame)) => frame.key == key,
+            None => false,
+        };
+        if matches { slot.take() } else { None }
     }
 
-    fn clear(&self) {
+    pub fn clear(&self) {
         if let Ok(mut slot) = self.frame.lock() {
             *slot = None;
         }
+        self.native_ready.store(false, Ordering::Release);
     }
 }
 
@@ -118,7 +155,7 @@ pub fn prod_photo_present(
     }
     let host = window.ns_view().map_err(|error| error.to_string())?;
     let stage = Arc::clone(&state.photo_stage);
-    let Some(frame) = stage.take(&req.key) else {
+    let Some(staged) = stage.take(&req.key) else {
         return Ok(false);
     };
     let mut slot = state
@@ -139,28 +176,32 @@ pub fn prod_photo_present(
         return Ok(false);
     };
     layer.place(req.rect.x, req.rect.y, req.rect.width, req.rect.height);
-    let ok = layer
-        .present(
-            &frame.key,
-            &frame.rgba,
-            frame.width,
-            frame.height,
-            &frame.color_space,
-        )
-        .is_ok();
+    let ok = match staged {
+        StagedPhoto::Bytes(frame) => layer
+            .present(
+                &frame.key,
+                &frame.rgba,
+                frame.width,
+                frame.height,
+                &frame.color_space,
+            )
+            .is_ok(),
+        StagedPhoto::Native(frame) => layer.present_gpu(&frame.key, &frame.texture).is_ok(),
+    };
+    stage.mark_native_ready(ok);
     Ok(ok)
 }
 
 /// 隐藏原生照片层（切到无照片界面/离开修图时调用）。
 #[tauri::command]
 pub fn prod_photo_hide(state: State<'_, ProdState>) -> bool {
+    state.photo_stage.clear();
     if let Ok(slot) = state.photo_layer.lock()
         && let Some(layer) = slot.as_ref()
     {
         layer.set_hidden(true);
         return true;
     }
-    state.photo_stage.clear();
     false
 }
 

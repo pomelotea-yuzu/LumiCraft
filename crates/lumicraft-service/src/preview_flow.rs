@@ -63,6 +63,15 @@ impl EditorService {
         crate::frame::encode_leased(meta, rgba, &self.budget)
     }
 
+    /// 原生 GPU 直出帧的元数据-only 封包（不携带 RGBA8 像素）。
+    ///
+    /// # Errors
+    ///
+    /// 元数据编码失败或 IPC 预算拒绝。
+    pub fn encode_meta_frame(&self, meta: &FrameMeta) -> Result<FramePacket, ServiceError> {
+        crate::frame::encode_leased_meta(meta, &self.budget)
+    }
+
     /// 按确认文档渲染成片预览，沿用成片配方与 sRGB 变换。
     ///
     /// # Errors
@@ -219,6 +228,8 @@ impl EditorService {
             &ranges,
             false,
             false,
+            None,
+            None,
         )?;
         Ok((rendered, snapshot.hdr.is_some(), permit))
     }
@@ -372,13 +383,14 @@ impl EditorService {
             }
         }
         let person = crate::person::resolve_person_attachment(self, &snapshot)?;
-        let document = self.document();
-        // C17：滑杆草稿随候选文档进入预览，确认头不动但照片像素必须变。
-        let makeup_document = self.candidate_document();
+        // C15/C17：滑杆草稿随候选文档进入预览，确认头不动但照片像素必须变。
+        let candidate_document = self.candidate_document();
         let skin = crate::skin::resolve_skin_attachment(
             self,
             &snapshot,
-            document.as_ref().and_then(|doc| doc.skin.as_ref()),
+            candidate_document
+                .as_ref()
+                .and_then(|doc| doc.skin.as_ref()),
             person.as_ref(),
         )?;
         let warp = crate::warp::resolve_warp_attachment(
@@ -390,7 +402,9 @@ impl EditorService {
         let makeup = crate::makeup::resolve_makeup_attachment(
             self,
             &snapshot,
-            makeup_document.as_ref().and_then(|doc| doc.makeup.as_ref()),
+            candidate_document
+                .as_ref()
+                .and_then(|doc| doc.makeup.as_ref()),
             person.as_ref(),
         )?;
         // 最终入队复核：慢准备／编译期间代次若已推进，旧准备一律作废。
@@ -695,13 +709,14 @@ impl EditorService {
             }
         }
         let person = crate::person::resolve_person_attachment(self, &snapshot)?;
-        let document = self.document();
-        // C17：滑杆草稿随候选文档进入预览，确认头不动但照片像素必须变。
-        let makeup_document = self.candidate_document();
+        // C15/C17：滑杆草稿随候选文档进入预览，确认头不动但照片像素必须变。
+        let candidate_document = self.candidate_document();
         let skin = crate::skin::resolve_skin_attachment(
             self,
             &snapshot,
-            document.as_ref().and_then(|doc| doc.skin.as_ref()),
+            candidate_document
+                .as_ref()
+                .and_then(|doc| doc.skin.as_ref()),
             person.as_ref(),
         )?;
         let warp = crate::warp::resolve_warp_attachment(
@@ -713,7 +728,9 @@ impl EditorService {
         let makeup = crate::makeup::resolve_makeup_attachment(
             self,
             &snapshot,
-            makeup_document.as_ref().and_then(|doc| doc.makeup.as_ref()),
+            candidate_document
+                .as_ref()
+                .and_then(|doc| doc.makeup.as_ref()),
             person.as_ref(),
         )?;
         // 最终入队复核：慢准备／编译期间代次若已推进，旧准备一律作废。
@@ -921,6 +938,10 @@ impl EditorService {
                 },
             )
         });
+        let hdr_headroom = headroom.filter(|value| value.is_finite() && *value > 1.0);
+        let hdr_fast = task.snapshot.hdr.is_some()
+            && hdr_headroom.is_some()
+            && task.native_color_space.is_some();
         let (delivered, core) = LensTrace::capture(trace.as_ref(), || {
             self.render(
                 &session.source,
@@ -941,12 +962,18 @@ impl EditorService {
                 task.lens.as_ref(),
                 &task.ranges,
                 task.identity.gesture.is_some(),
-                task.display_target == crate::frame::DisplayTarget::Srgb
-                    && task.snapshot.hdr.is_none(),
+                task.snapshot.hdr.is_none()
+                    && (task.display_target == crate::frame::DisplayTarget::Srgb
+                        || task.native_color_space.is_some())
+                    || hdr_fast,
+                task.native_color_space,
+                hdr_headroom,
             )
         });
         let mut delivered = delivered?;
-        let fast = delivered.fast.take();
+        let mut fast = delivered.fast.take();
+        let native = fast.as_mut().and_then(|fast| fast.native.take());
+        let edr_native = fast.as_mut().and_then(|fast| fast.edr_native.take());
         let frame_w = fast
             .as_ref()
             .map_or(delivered.image.width(), |fast| fast.width);
@@ -969,9 +996,11 @@ impl EditorService {
             .checked_mul(u64::from(frame_h))
             .and_then(|pixels| pixels.checked_mul(4))
             .ok_or(ServiceError::Fault("frame_size_overflow"))?;
+        // 原生直出帧不在 CPU 保存整幅 RGBA8，只保留有界元数据租约。
+        let lease_bytes = if native.is_some() { 64 } else { expected };
         let lease = self
             .budget
-            .try_acquire(BudgetKind::PreviewFrame, expected)?;
+            .try_acquire(BudgetKind::PreviewFrame, lease_bytes)?;
         // V3-01 诊断：把送显变换从 render 分开计时，定位帧耗时大头（默认关闭零开销）。
         // V3-03/3.4：按发起时冻结的送显目标选末端变换；两目标共用同一浮点工作图和
         // encode_rgba8 路径，只是 RGB 目标不同。sRGB 仍是默认/回退目标。
@@ -1021,7 +1050,7 @@ impl EditorService {
         };
         drop(encode_span);
         drop(delivered);
-        if u64::try_from(pixels.rgba.len()).unwrap_or(u64::MAX) != expected {
+        if native.is_none() && u64::try_from(pixels.rgba.len()).unwrap_or(u64::MAX) != expected {
             return Err(ServiceError::Fault("frame_length"));
         }
         Ok(PreviewFrame {
@@ -1036,6 +1065,8 @@ impl EditorService {
             display_generation: task.display_generation,
             histogram,
             edr_pixels,
+            native,
+            edr_native,
         })
     }
 

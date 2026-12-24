@@ -305,6 +305,35 @@ pub fn encode_leased(
     Ok(FramePacket { bytes: out, lease })
 }
 
+/// 元数据-only 帧封包（原生 GPU 直出模式：像素不经 IPC，仅传帧身份与构图/直方图元数据）。
+///
+/// # Errors
+///
+/// 元数据编码失败、尺寸非法或 IPC 预算拒绝。
+pub fn encode_leased_meta(
+    meta: &FrameMeta,
+    budget: &ResourceBudget,
+) -> Result<FramePacket, ServiceError> {
+    if meta.width == 0 || meta.height == 0 {
+        return Err(ServiceError::Fault("frame_dimension"));
+    }
+    let meta_bytes = serde_json::to_vec(meta).map_err(|_| ServiceError::Fault("frame_meta"))?;
+    if meta_bytes.is_empty() || meta_bytes.len() > MAX_META_BYTES {
+        return Err(ServiceError::Fault("frame_meta_size"));
+    }
+    let meta_len =
+        u32::try_from(meta_bytes.len()).map_err(|_| ServiceError::Fault("frame_meta_size"))?;
+    let total = HEADER_LEN + meta_bytes.len();
+    let lease = budget.try_acquire(
+        BudgetKind::IpcCopy,
+        u64::try_from(total).unwrap_or(u64::MAX),
+    )?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&meta_len.to_le_bytes());
+    out.extend_from_slice(&meta_bytes);
+    Ok(FramePacket { bytes: out, lease })
+}
+
 /// 解码并校验一帧。**只做协议校验**，帧是否上画布还要由视图代次与序号判定。
 ///
 /// # Errors

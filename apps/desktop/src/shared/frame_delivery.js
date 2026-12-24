@@ -18,11 +18,11 @@ export function resizeSurfaces(canvas, overlay, devicePixelRatio = 1) {
 }
 
 // 二进制帧：4B LE 元数据长度 + JSON + 紧凑 RGBA8。逐项验长度与口径。
-export function decodeFrame(buf, canvas) {
+export function decodeFrame(buf, canvas, allowMetaOnly = false) {
   const view = new DataView(buf);
   if (buf.byteLength < 4) throw new Error("frame_truncated_header");
   const metaLen = view.getUint32(0, true);
-  if (metaLen === 0 || metaLen > 64 * 1024 || 4 + metaLen >= buf.byteLength) {
+  if (metaLen === 0 || metaLen > 64 * 1024 || 4 + metaLen > buf.byteLength) {
     throw new Error("frame_meta_size");
   }
   const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, metaLen)));
@@ -39,6 +39,11 @@ export function decodeFrame(buf, canvas) {
     throw new Error(
       `frame_exceeds_canvas 帧=${meta.width}×${meta.height} 画布=${canvas.width}×${canvas.height}`,
     );
+  }
+  // V4-5.5/3.1：原生照片层直出模式允许元数据-only 帧（像素由 GPU 纹理直接呈现）。
+  if (buf.byteLength === 4 + metaLen) {
+    if (!allowMetaOnly) throw new Error("frame_pixel_length");
+    return { meta, imageData: null };
   }
   if (buf.byteLength !== 4 + metaLen + need) throw new Error("frame_pixel_length");
   const rgba = new Uint8ClampedArray(buf, 4 + metaLen, need);
@@ -108,6 +113,7 @@ export function createFrameProbe(invoke) {
     const entry = frozen.get(key);
     if (!entry) return;
     frozen.delete(key);
+    if (!imageData) return;
     const { x, y, width, height } = entry.roi;
     const localX = x - entry.outputRegion.x;
     const localY = y - entry.outputRegion.y;

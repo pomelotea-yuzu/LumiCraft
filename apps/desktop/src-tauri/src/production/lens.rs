@@ -120,3 +120,74 @@ pub fn prod_lens_cancel(state: State<'_, ProdState>) -> Result<(), String> {
         .cancel_depth_candidate()
         .map_err(|e| state.fail(e))
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LensGestureDraftReq {
+    pub token: GestureToken,
+    pub enabled: bool,
+    pub strength_percent: u8,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LensGestureTokenReq {
+    pub token: GestureToken,
+}
+
+/// V4-5.5/3.2：镜头虚化滑杆手势登记。
+#[tauri::command]
+pub fn prod_lens_gesture_begin(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let token = state.service.begin_gesture().map_err(|e| state.fail(e))?;
+    Ok(json!({ "session": token.session, "gesture": token.gesture }))
+}
+
+#[tauri::command]
+pub fn prod_lens_gesture_draft(
+    state: State<'_, ProdState>,
+    req: LensGestureDraftReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    state
+        .service
+        .draft_depth_settings(req.token, req.enabled, req.strength_percent)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "draft": "lens" }))
+}
+
+#[tauri::command]
+pub fn prod_lens_gesture_commit(
+    state: State<'_, ProdState>,
+    req: LensGestureTokenReq,
+) -> Result<serde_json::Value, String> {
+    let outcome = state
+        .service
+        .draft_commit(req.token)
+        .map_err(|e| state.fail(e))?;
+    let document = match &outcome {
+        lumicraft_service::CommitOutcome::Committed { document, .. }
+        | lumicraft_service::CommitOutcome::Unchanged { document, .. } => document,
+    };
+    Ok(json!({
+        "revision": outcome.revision(),
+        "changed": outcome.changed(),
+        "document": document_json(document),
+        "renderGeneration": state.service.render_generation(),
+    }))
+}
+
+#[tauri::command]
+pub fn prod_lens_gesture_cancel(
+    state: State<'_, ProdState>,
+    req: LensGestureTokenReq,
+) -> Result<serde_json::Value, String> {
+    let restored = state
+        .service
+        .draft_cancel(req.token)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "document": document_json(&restored) }))
+}

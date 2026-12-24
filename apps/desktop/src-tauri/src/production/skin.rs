@@ -2,6 +2,7 @@
 use super::*;
 
 use lumicraft_core::{SkinParams, SkinSlot, SkinSpot, SkinStroke};
+use lumicraft_service::{EditPatch, GestureToken, ServiceError};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -134,4 +135,69 @@ pub fn prod_skin_capabilities() -> serde_json::Value {
         "provider": lumicraft_service::skin::vision_version(),
         "available": lumicraft_service::skin::vision_available(),
     })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkinGestureReq {
+    pub token: GestureToken,
+    #[serde(default)]
+    pub slot: Option<SkinSlot>,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkinTokenReq {
+    pub token: GestureToken,
+}
+
+/// V4-5.5/3.2：精修滑杆手势登记（拖动中草稿 → 松手一次确认）。
+#[tauri::command]
+pub fn prod_skin_gesture_begin(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let token = state.service.begin_gesture().map_err(|e| state.fail(e))?;
+    Ok(json!({ "session": token.session, "gesture": token.gesture }))
+}
+
+#[tauri::command]
+pub fn prod_skin_gesture_draft(
+    state: State<'_, ProdState>,
+    req: SkinGestureReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let slot = req
+        .slot
+        .ok_or_else(|| state.fail(ServiceError::Fault("skin.slot_missing")))?;
+    state
+        .service
+        .draft_apply(req.token, &[EditPatch::Skin(Some(slot))])
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "draft": "skin" }))
+}
+
+#[tauri::command]
+pub fn prod_skin_gesture_commit(
+    state: State<'_, ProdState>,
+    req: SkinTokenReq,
+) -> Result<serde_json::Value, String> {
+    let outcome = state
+        .service
+        .draft_commit(req.token)
+        .map_err(|e| state.fail(e))?;
+    Ok(skin_edit_json(&state, &outcome))
+}
+
+#[tauri::command]
+pub fn prod_skin_gesture_cancel(
+    state: State<'_, ProdState>,
+    req: SkinTokenReq,
+) -> Result<serde_json::Value, String> {
+    let restored = state
+        .service
+        .draft_cancel(req.token)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "document": document_json(&restored) }))
 }

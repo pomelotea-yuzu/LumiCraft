@@ -24,7 +24,7 @@ export function createCanvasPreview({
   }
 
   function decodeFrame(buf) {
-    return decodeFrameBuffer(buf, canvas);
+    return decodeFrameBuffer(buf, canvas, Boolean(state.nativePhoto));
   }
 
   /** V3-03/3.4：发起取帧时固定的送显目标与显示代次（主画布与比较帧共用）。 */
@@ -90,7 +90,7 @@ export function createCanvasPreview({
         fix02("sample", { phase: "error", seq: meta.seq, x: px, y: py, error: String(error?.message || error).slice(0, 40) });
       }
     }
-    if (state.prevPresentedKey && state.prevPresentedKey !== presented.key) {
+    if (state.presentedFrame?.key === presented.key && state.prevPresentedKey && state.prevPresentedKey !== presented.key) {
       try {
         const late = await invoke("prod_photo_sample", { req: { key: state.prevPresentedKey, x: 4, y: 4, width: 1, height: 1 } });
         fix02("sample", {
@@ -101,7 +101,7 @@ export function createCanvasPreview({
         // 迟到/过期取样失败同理不影响画面。
       }
     }
-    state.prevPresentedKey = presented.key;
+    if (state.presentedFrame?.key === presented.key) state.prevPresentedKey = presented.key;
   }
 
   function frameDigest() {
@@ -258,32 +258,37 @@ export function createCanvasPreview({
     return { mode: "fit", observe, composition, grid: output, origin: { x: 0, y: 0 } };
   }
 
-  // FIX02：一在途一待办的槽由前端持有。在途记成 Promise，确认帧才能等它收尾后再取新票。
-  let previewInFlight = null;
+  // FIX02/V4-5.5/3.3：前端最多保留三个在途任务（渲染/待办/呈现准备），
+  // 输入只覆盖最新待办，不在指针事件里等待。后端调度器保证同一时刻只执行一帧，
+  // 呈现（解码/绘制/原生层提交）与下一帧渲染可并行推进。
+  const previewInFlight = new Set();
   let previewQueued = false;
 
-  async function requestPreview() {
-    if (!state.sourceId || !canvas.clientWidth || !canvas.clientHeight) return;
-    // 一次只让一帧在飞：拖动时后到的请求只替换待办，不在指针事件里等待
-    if (previewInFlight) {
+  function requestPreview() {
+    if (!state.sourceId || !canvas.clientWidth || !canvas.clientHeight) return Promise.resolve();
+    if (previewInFlight.size >= 3) {
       previewQueued = true;
-      return;
+      return Promise.resolve();
     }
-    previewInFlight = (async () => {
+    previewQueued = false;
+    let task;
+    task = (async () => {
       try {
-        do {
-          previewQueued = false;
-          await withPreviewDeadline(once, () => {
-            // V3-01 / R2：超时不再直接隔离实例。后台排队／慢计算时帧包还没交给
-            // 传输层，服务端 probe 只对已登记且确已到期的帧仲裁；普通慢帧可重试恢复。
-            void invoke("prod_frame_probe", {}).catch(() => {});
-          });
-        } while (previewQueued);
+        await withPreviewDeadline(once, () => {
+          // V3-01 / R2：超时不再直接隔离实例。后台排队／慢计算时帧包还没交给
+          // 传输层，服务端 probe 只对已登记且确已到期的帧仲裁；普通慢帧可重试恢复。
+          void invoke("prod_frame_probe", {}).catch(() => {});
+        });
       } finally {
-        previewInFlight = null;
+        previewInFlight.delete(task);
+        if (previewQueued && state.sourceId) {
+          previewQueued = false;
+          void requestPreview().catch(() => {});
+        }
       }
     })();
-    return previewInFlight;
+    previewInFlight.add(task);
+    return task;
 
     async function once(deadline) {
       if (!state.sourceId || !canvas.clientWidth || !canvas.clientHeight) return;
@@ -361,6 +366,11 @@ export function createCanvasPreview({
           return;
         }
         const { meta, imageData } = decodeFrame(buf);
+        const stillCurrent = () => !deadline.expired
+          && requestedActivation === state.activationId
+          && requestedView === state.viewGeneration
+          && requestedDisplay.displayGeneration === state.displayMode.snapshot().generation
+          && seq > state.lastFrameSeq;
         const rejection = frameRejection(
           meta,
           {
@@ -388,6 +398,7 @@ export function createCanvasPreview({
         if (rejection === "unsupported_version") throw new Error("帧协议版本不受支持");
         if (rejection === "missing_composition") throw new Error("帧缺少构图回执");
 
+        if (!stillCurrent()) return;
         // V3-03/3.4：按接纳帧的色域确保画布上下文匹配，再绘制。P3 帧落 display-p3 上下文，
         // 由系统做最后一次屏幕适配；sRGB 回退落 sRGB 上下文。覆盖层坐标系不变。
         ensureCanvasColorSpace(meta.colorSpace);
@@ -408,14 +419,20 @@ export function createCanvasPreview({
               background,
             },
           }).catch(() => false));
+          if (!stillCurrent()) return;
           if (nativePresented) {
             state.presentedFrame = {
               key: `preview:${meta.seq}`, width: meta.width, height: meta.height,
               colorSpace: meta.colorSpace, seq: meta.seq,
             };
-            if (state.canvasProbe) void runCanvasProbe(meta, imageData);
+            if (state.canvasProbe && imageData) void runCanvasProbe(meta, imageData);
           }
           void cssToPhysical;
+          if (!nativePresented && !imageData) {
+            // GPU 直出帧呈现失败（如窗口暂不可见）：原生层已标记需回退，重新取一帧像素回退路径。
+            scheduleViewportRefresh();
+            return;
+          }
         }
         if (!nativePresented) {
           ctx.fillStyle = doc.defaultView.getComputedStyle(doc.body).getPropertyValue("--canvas-bg").trim();
@@ -441,7 +458,9 @@ export function createCanvasPreview({
             width: meta.width * scale,
             height: meta.height * scale,
           }, edrHeadroom);
+          if (!stillCurrent()) return;
         }
+        if (!stillCurrent()) return;
         state.frame = { width: meta.width, height: meta.height };
         if (plan.mode === "fit" && state.view === "fit") syncFitZoom(plan.grid, vp);
         state.composition = plan.composition;
@@ -482,14 +501,14 @@ export function createCanvasPreview({
         // 帧尺寸、序号与耗时只写 production.jsonl（ipc/draw 行），不占用户状态区
         // 请求形状与帧尺寸写进同一条 ipc 行：100% 切「前」是否仍取同一块裁片，
         // 只有落盘的取景＋观察＋尺寸＋原点说得住，事后截图说不清（B04）。
-        await recordFrontend(
+        void recordFrontend(
           "ipc",
           state.sourceId,
           seq,
           Math.round(tBytes - tSent),
           `bytes ${req.mode}+${req.observe} ${req.width}x${req.height}@${req.x},${req.y} frame ${meta.width}x${meta.height}`,
         );
-        await recordFrontend("draw", state.sourceId, seq, Math.round(tDrawn - tBytes), "putImageData");
+        void recordFrontend("draw", state.sourceId, seq, Math.round(tDrawn - tBytes), "putImageData");
       } catch (error) {
         if (deadline.expired) return;
         // V4-05/3.2：被更新待办替换的请求由调度回传受控作废结果，安静忽略。
@@ -517,7 +536,10 @@ export function createCanvasPreview({
    */
   async function requestPreviewFinal() {
     if (!state.sourceId) return;
-    while (previewInFlight) await previewInFlight.catch(() => {});
+    previewQueued = false;
+    while (previewInFlight.size) {
+      await Promise.allSettled([...previewInFlight]);
+    }
     await requestPreview();
   }
 

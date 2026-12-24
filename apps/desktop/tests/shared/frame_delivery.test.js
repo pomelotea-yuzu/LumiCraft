@@ -45,3 +45,14 @@ test("未知色彩空间与其它协议错误一样被拒绝", () => {
   assert.throws(() => decodeFrame(frame("adobergb"), canvas), /frame_color_space/);
   assert.throws(() => decodeFrame(frame("srgb", 3), canvas), /frame_version/);
 });
+test("原生直出模式允许元数据-only 帧，普通模式仍拒绝缺像素", () => {
+  const meta = { version: 4, colorSpace: "srgb", width: 2, height: 2, seq: 9 };
+  const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
+  const buf = new Uint8Array(4 + metaBytes.length);
+  new DataView(buf.buffer).setUint32(0, metaBytes.length, true);
+  buf.set(metaBytes, 4);
+  assert.throws(() => decodeFrame(buf.buffer, canvas), /frame_pixel_length/);
+  const out = decodeFrame(buf.buffer, canvas, true);
+  assert.equal(out.imageData, null);
+  assert.equal(out.meta.seq, 9);
+});

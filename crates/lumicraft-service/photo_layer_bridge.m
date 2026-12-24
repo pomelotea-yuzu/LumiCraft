@@ -260,3 +260,56 @@ const char *lc_photo_view_current_key(void *handle) {
     if (view.textureKey == nil) return "";
     return [view.textureKey UTF8String];
 }
+
+extern void *lc_preview_texture_mtl_retain(void *tex_handle);
+extern void lc_preview_texture_mtl_release(void *ref);
+
+/// 直接呈现 GPU 显示纹理（RGBA8Unorm，已在设备侧完成 sRGB/P3 转换），不经 CPU 上传。
+int lc_photo_view_present_gpu(void *handle, const char *key, void *preview_tex_handle,
+                              uint32_t w, uint32_t h, int color_space_kind) {
+    if (handle == NULL || key == NULL || preview_tex_handle == NULL || w == 0 || h == 0) return LC_PHOTO_BAD_ARG;
+    LCPhotoView *view = (__bridge LCPhotoView *)handle;
+    if (view.device == nil || view.pipeline == nil) return LC_PHOTO_PIPELINE_FAIL;
+    if (view.window == nil) return LC_PHOTO_VIEW_FAIL;
+    void *ref = lc_preview_texture_mtl_retain(preview_tex_handle);
+    if (ref == NULL) return LC_PHOTO_UPLOAD_FAIL;
+    id<MTLTexture> tex = (__bridge id<MTLTexture>)ref;
+    if (tex.width != w || tex.height != h) {
+        lc_preview_texture_mtl_release(ref);
+        return LC_PHOTO_BAD_ARG;
+    }
+    view.texture = tex;
+    view.texWidth = w;
+    view.texHeight = h;
+    view.textureKey = [NSString stringWithUTF8String:key];
+    view.colorSpaceKind = color_space_kind;
+    CAMetalLayer *layer = (CAMetalLayer *)[view layer];
+    layer.colorspace = (color_space_kind == 1) ? CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3)
+                                                : CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    view.hidden = NO;
+    id<CAMetalDrawable> drawable = [layer nextDrawable];
+    if (drawable == nil) {
+        lc_preview_texture_mtl_release(ref);
+        return LC_PHOTO_UPLOAD_FAIL;
+    }
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = drawable.texture;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [view.queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (enc == nil) {
+        lc_preview_texture_mtl_release(ref);
+        return LC_PHOTO_UPLOAD_FAIL;
+    }
+    [enc setRenderPipelineState:view.pipeline];
+    [enc setFragmentTexture:view.texture atIndex:0];
+    [enc setFragmentSamplerState:view.sampler atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    [cb presentDrawable:drawable];
+    [cb commit];
+    lc_preview_texture_mtl_release(ref);
+    return LC_PHOTO_OK;
+}

@@ -2,6 +2,7 @@
 use super::*;
 
 use lumicraft_core::{WARP_FEATURE_COUNT, WarpSlot};
+use lumicraft_service::{EditPatch, GestureToken, ServiceError};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -173,4 +174,69 @@ fn warp_edit_json(state: &ProdState, outcome: &CommitOutcome) -> serde_json::Val
         "document": document_json(document),
         "renderGeneration": state.service.render_generation(),
     })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarpGestureReq {
+    pub token: GestureToken,
+    #[serde(default)]
+    pub slot: Option<WarpSlot>,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarpTokenReq {
+    pub token: GestureToken,
+}
+
+/// V4-5.5/3.2：形变滑杆手势登记（拖动中草稿 → 松手一次确认）。
+#[tauri::command]
+pub fn prod_warp_gesture_begin(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let token = state.service.begin_gesture().map_err(|e| state.fail(e))?;
+    Ok(json!({ "session": token.session, "gesture": token.gesture }))
+}
+
+#[tauri::command]
+pub fn prod_warp_gesture_draft(
+    state: State<'_, ProdState>,
+    req: WarpGestureReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let slot = req
+        .slot
+        .ok_or_else(|| state.fail(ServiceError::Fault("warp.slot_missing")))?;
+    state
+        .service
+        .draft_apply(req.token, &[EditPatch::Warp(Some(slot))])
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "draft": "warp" }))
+}
+
+#[tauri::command]
+pub fn prod_warp_gesture_commit(
+    state: State<'_, ProdState>,
+    req: WarpTokenReq,
+) -> Result<serde_json::Value, String> {
+    let outcome = state
+        .service
+        .draft_commit(req.token)
+        .map_err(|e| state.fail(e))?;
+    Ok(warp_edit_json(&state, &outcome))
+}
+
+#[tauri::command]
+pub fn prod_warp_gesture_cancel(
+    state: State<'_, ProdState>,
+    req: WarpTokenReq,
+) -> Result<serde_json::Value, String> {
+    let restored = state
+        .service
+        .draft_cancel(req.token)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "document": document_json(&restored) }))
 }

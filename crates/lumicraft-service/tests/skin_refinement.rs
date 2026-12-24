@@ -725,3 +725,87 @@ fn real_skin_range_object_on_group_photo() {
         detected.provider, confirmed.object_id
     );
 }
+
+#[test]
+fn skin_draft_updates_preview_without_confirm_and_cancel_restores() {
+    let root = dir("draft-preview");
+    let (service, _source) = fixture_service(&root);
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    service.request_skin_candidates().unwrap();
+    service
+        .confirm_skin(
+            SkinParams {
+                smooth: 0.1,
+                ..SkinParams::identity()
+            },
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+    let viewport = lumicraft_service::ViewportSignature {
+        width: 64,
+        height: 64,
+        dpr_milli: 1000,
+        pan_x: 0,
+        pan_y: 0,
+    };
+    let target = RenderTarget::Fit {
+        width: 64,
+        height: 64,
+    };
+    let request = |intent: Option<u64>, seq: u64| {
+        let decision = service
+            .request_preview_observed_scoped(
+                seq,
+                viewport,
+                target,
+                lumicraft_service::Observation::After,
+                intent,
+            )
+            .unwrap();
+        let task = match decision {
+            lumicraft_service::PreviewDecision::Start(task)
+            | lumicraft_service::PreviewDecision::Queue(task) => task,
+        };
+        let outcome = service.execute_preview(&task);
+        let completion = match outcome {
+            Ok(frame) => service.complete_preview(task.token, Ok(frame)),
+            Err(error) => service.complete_preview(task.token, Err(error)),
+        };
+        completion
+            .events
+            .into_iter()
+            .find_map(|event| match event {
+                lumicraft_service::PreviewEvent::FrameAccepted(frame) => Some(frame.pixels.rgba),
+                _ => None,
+            })
+            .expect("帧应被接纳")
+    };
+    let base_bytes = request(None, 1);
+    let slug = service.document().unwrap().skin.unwrap();
+    let draft = SkinSlot {
+        params: SkinParams {
+            smooth: 1.0,
+            ..slug.params
+        },
+        ..slug
+    };
+    let token = service.begin_gesture().unwrap();
+    service
+        .draft_apply(token, &[lumicraft_service::EditPatch::Skin(Some(draft))])
+        .unwrap();
+    assert_eq!(
+        service.document().unwrap().skin.unwrap().params.smooth,
+        0.1,
+        "draft 不应改写确认文档"
+    );
+    let draft_bytes = request(None, 2);
+    assert_ne!(
+        draft_bytes, base_bytes,
+        "同一预览票应读取草稿文档里的肤质参数"
+    );
+    service.draft_cancel(token).unwrap();
+    let restored = request(None, 3);
+    assert_eq!(restored, base_bytes, "取消后预览回到确认值");
+}

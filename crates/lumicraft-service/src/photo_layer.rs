@@ -67,6 +67,14 @@ unsafe extern "C" {
         h: u32,
         color_space_kind: i32,
     ) -> i32;
+    fn lc_photo_view_present_gpu(
+        handle: *mut core::ffi::c_void,
+        key: *const core::ffi::c_char,
+        preview_tex_handle: *mut core::ffi::c_void,
+        w: u32,
+        h: u32,
+        color_space_kind: i32,
+    ) -> i32;
     fn lc_photo_view_sample(
         handle: *mut core::ffi::c_void,
         key: *const core::ffi::c_char,
@@ -216,6 +224,37 @@ impl PhotoLayer {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (key, rgba, width, height, color_space);
+            Err(1)
+        }
+    }
+
+    /// 直接呈现 GPU 显示纹理（RGBA8Unorm，设备侧已完成 sRGB/P3 转换），不经 CPU 上传。
+    ///
+    /// # Errors
+    /// 参数不符、设备或 drawable 失败时返回错误码。
+    pub fn present_gpu(
+        &self,
+        key: &str,
+        texture: &crate::preview_metal::NativeTexture,
+    ) -> Result<(), i32> {
+        #[cfg(target_os = "macos")]
+        {
+            let key = std::ffi::CString::new(key).map_err(|_| 4_i32)?;
+            let rc = unsafe {
+                lc_photo_view_present_gpu(
+                    self.handle,
+                    key.as_ptr(),
+                    texture.raw_handle(),
+                    texture.width,
+                    texture.height,
+                    texture.color_space,
+                )
+            };
+            if rc == 0 { Ok(()) } else { Err(rc) }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (key, texture);
             Err(1)
         }
     }

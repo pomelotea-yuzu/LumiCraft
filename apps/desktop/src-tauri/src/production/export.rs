@@ -261,7 +261,9 @@ pub async fn prod_export_row_preview(
     .map_err(|error| error.to_string())?
     .map_err(|error| state.fail(error))?;
     if let (Some(key), Some(pixels)) = (native_key, native) {
-        state.edr_frame.store(key, pixels);
+        state
+            .edr_frame
+            .store(key, super::edr::EdrFrame::Pixels(pixels));
     }
     Ok(tauri::ipc::Response::new(packet))
 }

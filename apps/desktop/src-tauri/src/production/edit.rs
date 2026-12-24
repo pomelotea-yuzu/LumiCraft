@@ -676,6 +676,91 @@ pub fn prod_set_raw_develop(
     }))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawDevelopGestureDraftReq {
+    pub token: GestureToken,
+    pub req: RawDevelopReq,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawDevelopGestureTokenReq {
+    pub token: GestureToken,
+}
+
+/// V4-5.5/3.2：RAW 显影滑杆手势登记（拖动中草稿 → 松手一次确认）。
+#[tauri::command]
+pub fn prod_raw_develop_gesture_begin(
+    state: State<'_, ProdState>,
+) -> Result<serde_json::Value, String> {
+    let token = state.service.begin_gesture().map_err(|e| state.fail(e))?;
+    Ok(json!({ "session": token.session, "gesture": token.gesture }))
+}
+
+#[tauri::command]
+pub fn prod_raw_develop_gesture_draft(
+    state: State<'_, ProdState>,
+    req: RawDevelopGestureDraftReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.req.activation)
+        .map_err(|e| state.fail(e))?;
+    let overrides = lumicraft_core::RawOverrides {
+        highlight_recovery: req.req.highlight_recovery,
+        luminance_denoise: req.req.luminance_denoise,
+        color_denoise: req.req.color_denoise,
+        sharpen: req.req.sharpen,
+    };
+    let lens = lumicraft_core::LensManuals {
+        distortion_correction: req.req.distortion_correction,
+        lateral_ca: req.req.lateral_ca,
+        vignette: req.req.vignette,
+        defringe: req.req.defringe,
+    };
+    state
+        .service
+        .draft_raw_develop(req.token, overrides, lens)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "draft": "raw_develop" }))
+}
+
+#[tauri::command]
+pub fn prod_raw_develop_gesture_commit(
+    state: State<'_, ProdState>,
+    req: RawDevelopGestureTokenReq,
+) -> Result<serde_json::Value, String> {
+    let outcome = state
+        .service
+        .draft_commit(req.token)
+        .map_err(|e| state.fail(e))?;
+    let snapshot = state
+        .service
+        .committed()
+        .ok_or_else(|| state.fail(ServiceError::NotCommitted))?;
+    let document = state.service.document();
+    Ok(json!({
+        "draft": "raw_develop",
+        "changed": outcome.changed(),
+        "revision": snapshot.revision,
+        "imagingId": snapshot.imaging_id(),
+        "renderGeneration": state.service.render_generation(),
+        "document": document.as_ref().map(document_json),
+    }))
+}
+
+#[tauri::command]
+pub fn prod_raw_develop_gesture_cancel(
+    state: State<'_, ProdState>,
+    req: RawDevelopGestureTokenReq,
+) -> Result<serde_json::Value, String> {
+    let restored = state
+        .service
+        .draft_cancel(req.token)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "document": document_json(&restored) }))
+}
+
 /// 6.1：写草稿参数。三个 key 都是 C03 冻结的稳定标识。
 #[tauri::command]
 pub fn prod_set_params(

@@ -2259,3 +2259,315 @@ int lc_preview_raw_postprocess(void *session_handle, void *src_tex_handle, const
         return LC_PM_OK;
     }
 }
+
+typedef struct {
+    uint32_t src_x;
+    uint32_t src_y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t color_space; // 0 sRGB, 1 Display P3
+    uint32_t hdr_mode; // 0 none, 1 SDR shoulder
+    float headroom;
+    float m[9];
+} LcrDisplayTextureParams;
+
+static const char *kDisplayTextureKernelSource =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct LcrDisplayTextureParams {\n"
+    "    uint src_x; uint src_y; uint width; uint height; uint color_space; uint hdr_mode; float headroom; float m[9];\n"
+    "};\n"
+    "static inline float srgb_inverse2(float y) {\n"
+    "  y = clamp(y, 0.0f, 1.0f);\n"
+    "  return (y <= 0.0031308f) ? (y * 12.92f) : (1.055f * powr(y, 1.0f / 2.4f) - 0.055f);\n"
+    "}\n"
+    "static inline float u8f(float linear) {\n"
+    "  float s = srgb_inverse2(linear);\n"
+    "  return floor(clamp(s * 255.0f + 0.5f, 0.0f, 255.0f)) / 255.0f;\n"
+    "}\n"
+    "static inline float d_luma(float3 rgb) { return 0.2126f * rgb.r + 0.7152f * rgb.g + 0.0722f * rgb.b; }\n"
+    "static inline float d_shoulder(float y, float k, float h) {\n"
+    "  if (!isfinite(y) || y <= k) return y;\n"
+    "  float span = h - k;\n"
+    "  if (span <= 0.0f) return y;\n"
+    "  float d = y - k;\n"
+    "  return k + span * d / (span + d);\n"
+    "}\n"
+    "static inline float3 d_gamut(float3 rgb, float y, float ceiling) {\n"
+    "  if (!isfinite(y) || !isfinite(rgb.x) || !isfinite(rgb.y) || !isfinite(rgb.z)) return float3(0.0f);\n"
+    "  ceiling = max(ceiling, 0.0f);\n"
+    "  float neutral = clamp(y, 0.0f, ceiling);\n"
+    "  float t = 1.0f;\n"
+    "  float3 d = rgb - float3(neutral);\n"
+    "  if (d.x > 0.0f) t = min(t, (ceiling - neutral) / d.x);\n"
+    "  else if (d.x < 0.0f) t = min(t, (0.0f - neutral) / d.x);\n"
+    "  if (d.y > 0.0f) t = min(t, (ceiling - neutral) / d.y);\n"
+    "  else if (d.y < 0.0f) t = min(t, (0.0f - neutral) / d.y);\n"
+    "  if (d.z > 0.0f) t = min(t, (ceiling - neutral) / d.z);\n"
+    "  else if (d.z < 0.0f) t = min(t, (0.0f - neutral) / d.z);\n"
+    "  t = clamp(t, 0.0f, 1.0f);\n"
+    "  return float3(neutral) + t * d;\n"
+    "}\n"
+    "static inline float3 d_map_hdr(float3 rgb, float3x3 m, uint color_space, float headroom) {\n"
+    "  if (!isfinite(rgb.x) || !isfinite(rgb.y) || !isfinite(rgb.z)) return float3(0.0f);\n"
+    "  float y = d_luma(rgb);\n"
+    "  float mapped = d_shoulder(y, 0.75f, 1.0f);\n"
+    "  float ceiling = 1.0f;\n"
+    "  float scale = y > 0.0f ? mapped / y : 1.0f;\n"
+    "  float3 scaled = rgb * scale;\n"
+    "  if (color_space == 1u) {\n"
+    "    float3 destination = m * scaled;\n"
+    "    float neutral = clamp(mapped, 0.0f, ceiling);\n"
+    "    float3 bounded = d_gamut(destination, neutral, ceiling);\n"
+    "    float3 diff = destination - float3(neutral);\n"
+    "    uint axis = 0u; float best = fabs(diff.x);\n"
+    "    if (fabs(diff.y) > best) { axis = 1u; best = fabs(diff.y); }\n"
+    "    if (fabs(diff.z) > best) { axis = 2u; }\n"
+    "    float delta = diff[axis];\n"
+    "    float chroma = fabs(delta) < 1e-6f ? 1.0f : (bounded[axis] - neutral) / delta;\n"
+    "    return float3(neutral) + chroma * (scaled - float3(neutral));\n"
+    "  }\n"
+    "  return d_gamut(scaled, mapped, ceiling);\n"
+    "}\n"
+    "static inline float3 d_map_edr(float3 rgb, float headroom) {\n"
+    "  if (!isfinite(rgb.x) || !isfinite(rgb.y) || !isfinite(rgb.z)) return float3(0.0f);\n"
+    "  float h = max(headroom, 1.0f);\n"
+    "  float k = 1.0f + 0.75f * (h - 1.0f);\n"
+    "  float y = d_luma(rgb);\n"
+    "  float mapped = d_shoulder(y, k, h);\n"
+    "  float scale = y > 0.0f ? mapped / y : 1.0f;\n"
+    "  return d_gamut(rgb * scale, mapped, h);\n"
+    "}\n"
+    "kernel void lc_preview_display_texture(texture2d<float, access::read> src [[texture(0)]],\n"
+    "                                       texture2d<float, access::write> dst [[texture(1)]],\n"
+    "                                       constant LcrDisplayTextureParams &p [[buffer(0)]],\n"
+    "                                       uint2 gid [[thread_position_in_grid]]) {\n"
+    "    if (gid.x >= p.width || gid.y >= p.height) return;\n"
+    "    float4 px = src.read(uint2(p.src_x + gid.x, p.src_y + gid.y));\n"
+    "    float a = clamp(px.a, 0.0f, 1.0f);\n"
+    "    if (a == 0.0f) { dst.write(float4(0.0f), gid); return; }\n"
+    "    float3x3 mat = float3x3(float3(p.m[0], p.m[3], p.m[6]), float3(p.m[1], p.m[4], p.m[7]), float3(p.m[2], p.m[5], p.m[8]));\n"
+    "    float3 rgb = px.rgb;\n"
+    "    if (p.hdr_mode == 1u) {\n"
+    "        rgb = d_map_hdr(rgb, mat, p.color_space, p.headroom);\n"
+    "        if (p.color_space == 1u) rgb = mat * rgb;\n"
+    "    } else if (p.color_space == 1u) {\n"
+    "        rgb = mat * rgb;\n"
+    "    }\n"
+    "    float alpha = floor(clamp(a * 255.0f + 0.5f, 0.0f, 255.0f)) / 255.0f;\n"
+    "    dst.write(float4(u8f(rgb.r), u8f(rgb.g), u8f(rgb.b), alpha), gid);\n"
+    "}\n"
+    "kernel void lc_preview_edr_texture(texture2d<float, access::read> src [[texture(0)]],\n"
+    "                                   texture2d<float, access::write> dst [[texture(1)]],\n"
+    "                                   constant LcrDisplayTextureParams &p [[buffer(0)]],\n"
+    "                                   uint2 gid [[thread_position_in_grid]]) {\n"
+    "    if (gid.x >= p.width || gid.y >= p.height) return;\n"
+    "    float4 px = src.read(uint2(p.src_x + gid.x, p.src_y + gid.y));\n"
+    "    float a = clamp(px.a, 0.0f, 1.0f);\n"
+    "    if (a == 0.0f) { dst.write(float4(0.0f), gid); return; }\n"
+    "    float3 rgb = d_map_edr(px.rgb, p.headroom);\n"
+    "    dst.write(float4(rgb * a, a), gid);\n"
+    "}\n";
+
+static id<MTLComputePipelineState> LCGetDisplayTexturePipeline(LCPreviewSession *session) {
+    static void *assocKey = &assocKey;
+    id<MTLComputePipelineState> pipe = objc_getAssociatedObject(session, assocKey);
+    if (pipe != nil) return pipe;
+    NSError *err = nil;
+    NSString *src = [NSString stringWithUTF8String:kDisplayTextureKernelSource];
+    id<MTLLibrary> lib = [session.device newLibraryWithSource:src options:nil error:&err];
+    if (lib == nil) {
+        if (err != nil) fprintf(stderr, "lc_display_tex lib: %s\n", [[err localizedDescription] UTF8String]);
+        return nil;
+    }
+    id<MTLFunction> fn = [lib newFunctionWithName:@"lc_preview_display_texture"];
+    if (fn == nil) return nil;
+    pipe = [session.device newComputePipelineStateWithFunction:fn error:&err];
+    if (pipe == nil && err != nil) fprintf(stderr, "lc_display_tex pipe: %s\n", [[err localizedDescription] UTF8String]);
+    if (pipe != nil) objc_setAssociatedObject(session, assocKey, pipe, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return pipe;
+}
+
+static id<MTLComputePipelineState> LCGetEdrTexturePipeline(LCPreviewSession *session) {
+    static void *assocKey = &assocKey;
+    id<MTLComputePipelineState> pipe = objc_getAssociatedObject(session, assocKey);
+    if (pipe != nil) return pipe;
+    NSError *err = nil;
+    NSString *src = [NSString stringWithUTF8String:kDisplayTextureKernelSource];
+    id<MTLLibrary> lib = [session.device newLibraryWithSource:src options:nil error:&err];
+    if (lib == nil) return nil;
+    id<MTLFunction> fn = [lib newFunctionWithName:@"lc_preview_edr_texture"];
+    if (fn == nil) return nil;
+    pipe = [session.device newComputePipelineStateWithFunction:fn error:&err];
+    if (pipe == nil && err != nil) fprintf(stderr, "lc_edr_tex pipe: %s\n", [[err localizedDescription] UTF8String]);
+    if (pipe != nil) objc_setAssociatedObject(session, assocKey, pipe, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return pipe;
+}
+
+static void LCFillDisplayParams(LcrDisplayTextureParams *params, uint32_t src_x, uint32_t src_y,
+                                uint32_t width, uint32_t height, uint32_t color_space,
+                                uint32_t hdr_mode, float headroom, const float *p3_matrix) {
+    memset(params, 0, sizeof(*params));
+    params->src_x = src_x;
+    params->src_y = src_y;
+    params->width = width;
+    params->height = height;
+    params->color_space = color_space;
+    params->hdr_mode = hdr_mode;
+    params->headroom = headroom;
+    params->m[0] = 1.0f; params->m[4] = 1.0f; params->m[8] = 1.0f;
+    if (p3_matrix != NULL) {
+        for (int i = 0; i < 9; ++i) params->m[i] = p3_matrix[i];
+    }
+}
+
+/// 把线性 f32 纹理子区转换为 RGBA8Unorm 显示纹理（sRGB / Display P3；hdr_mode=1 时先做 SDR 软肩），不读回 CPU。
+int lc_preview_display_texture(void *session_handle, void *src_tex_handle, uint32_t color_space,
+                               uint32_t src_x, uint32_t src_y, uint32_t width, uint32_t height,
+                               uint32_t hdr_mode, float headroom,
+                               const float *p3_matrix, void **out_tex_handle) {
+    if (session_handle == NULL || src_tex_handle == NULL || out_tex_handle == NULL || width == 0 || height == 0) {
+        return LC_PM_BAD_ARG;
+    }
+    @autoreleasepool {
+        LCPreviewSession *session = (__bridge LCPreviewSession *)session_handle;
+        LCPreviewTextureBox *srcBox = (__bridge LCPreviewTextureBox *)src_tex_handle;
+        id<MTLTexture> srcTex = srcBox.texture;
+        if (srcTex == nil) return LC_PM_BAD_ARG;
+        if ((uint64_t)src_x + width > (uint64_t)srcTex.width || (uint64_t)src_y + height > (uint64_t)srcTex.height) {
+            return LC_PM_BAD_ARG;
+        }
+        id<MTLComputePipelineState> pipe = LCGetDisplayTexturePipeline(session);
+        if (pipe == nil) return LC_PM_PIPELINE_FAIL;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:width height:height mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> dstTex = [session.device newTextureWithDescriptor:td];
+        if (dstTex == nil) return LC_PM_TEXTURE_FAIL;
+        LcrDisplayTextureParams params;
+        LCFillDisplayParams(&params, src_x, src_y, width, height, color_space, hdr_mode, headroom, p3_matrix);
+        id<MTLCommandBuffer> cb = [session.queue commandBuffer];
+        if (cb == nil) return LC_PM_RENDER_FAIL;
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) return LC_PM_RENDER_FAIL;
+        [enc setComputePipelineState:pipe];
+        [enc setTexture:srcTex atIndex:0];
+        [enc setTexture:dstTex atIndex:1];
+        [enc setBytes:&params length:sizeof(params) atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(width, height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            if (cb.error != nil) fprintf(stderr, "lc_display_tex cb: %s\n", [[cb.error localizedDescription] UTF8String]);
+            return LC_PM_RENDER_FAIL;
+        }
+        LCPreviewTextureBox *box = [[LCPreviewTextureBox alloc] init];
+        box.texture = dstTex;
+        box.width = width;
+        box.height = height;
+        box.isFloat = NO;
+        *out_tex_handle = (__bridge_retained void *)box;
+        return LC_PM_OK;
+    }
+}
+
+/// 把线性 f32 纹理子区按 headroom 映射成扩展线性 RGBA16Float 纹理（alpha 预乘），供原生 EDR 直接呈现。
+int lc_preview_display_edr_texture(void *session_handle, void *src_tex_handle,
+                                   uint32_t src_x, uint32_t src_y, uint32_t width, uint32_t height,
+                                   float headroom, void **out_tex_handle) {
+    if (session_handle == NULL || src_tex_handle == NULL || out_tex_handle == NULL || width == 0 || height == 0) {
+        return LC_PM_BAD_ARG;
+    }
+    if (!isfinite(headroom) || headroom <= 1.0f) return LC_PM_BAD_ARG;
+    @autoreleasepool {
+        LCPreviewSession *session = (__bridge LCPreviewSession *)session_handle;
+        LCPreviewTextureBox *srcBox = (__bridge LCPreviewTextureBox *)src_tex_handle;
+        id<MTLTexture> srcTex = srcBox.texture;
+        if (srcTex == nil) return LC_PM_BAD_ARG;
+        if ((uint64_t)src_x + width > (uint64_t)srcTex.width || (uint64_t)src_y + height > (uint64_t)srcTex.height) {
+            return LC_PM_BAD_ARG;
+        }
+        id<MTLComputePipelineState> pipe = LCGetEdrTexturePipeline(session);
+        if (pipe == nil) return LC_PM_PIPELINE_FAIL;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                      width:width height:height mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> dstTex = [session.device newTextureWithDescriptor:td];
+        if (dstTex == nil) return LC_PM_TEXTURE_FAIL;
+        LcrDisplayTextureParams params;
+        LCFillDisplayParams(&params, src_x, src_y, width, height, 0u, 2u, headroom, NULL);
+        id<MTLCommandBuffer> cb = [session.queue commandBuffer];
+        if (cb == nil) return LC_PM_RENDER_FAIL;
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) return LC_PM_RENDER_FAIL;
+        [enc setComputePipelineState:pipe];
+        [enc setTexture:srcTex atIndex:0];
+        [enc setTexture:dstTex atIndex:1];
+        [enc setBytes:&params length:sizeof(params) atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(width, height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            if (cb.error != nil) fprintf(stderr, "lc_edr_tex cb: %s\n", [[cb.error localizedDescription] UTF8String]);
+            return LC_PM_RENDER_FAIL;
+        }
+        LCPreviewTextureBox *box = [[LCPreviewTextureBox alloc] init];
+        box.texture = dstTex;
+        box.width = width;
+        box.height = height;
+        box.isFloat = YES;
+        *out_tex_handle = (__bridge_retained void *)box;
+        return LC_PM_OK;
+    }
+}
+
+/// 保留一份 MTLTexture 引用（供原生照片层直接呈现，不经过 CPU 字节）。
+void *lc_preview_texture_mtl_retain(void *tex_handle) {
+    if (tex_handle == NULL) return NULL;
+    LCPreviewTextureBox *box = (__bridge LCPreviewTextureBox *)tex_handle;
+    id<MTLTexture> tex = box.texture;
+    if (tex == nil) return NULL;
+    return (void *)CFBridgingRetain(tex);
+}
+
+void lc_preview_texture_mtl_release(void *ref) {
+    if (ref == NULL) return;
+    (void)CFBridgingRelease(ref);
+}
+
+/// 复制纹理盒（同一 MTLTexture 的独立持有者，供帧事件克隆/暂存）。
+void *lc_preview_texture_clone(void *tex_handle) {
+    if (tex_handle == NULL) return NULL;
+    LCPreviewTextureBox *box = (__bridge LCPreviewTextureBox *)tex_handle;
+    if (box.texture == nil) return NULL;
+    LCPreviewTextureBox *copy = [[LCPreviewTextureBox alloc] init];
+    copy.texture = box.texture;
+    copy.width = box.width;
+    copy.height = box.height;
+    copy.isFloat = box.isFloat;
+    return (__bridge_retained void *)copy;
+}
+
+/// 回读 RGBA8 显示纹理（核对/诊断用，非 f32 纹理）。
+int lc_preview_texture_read_rgba8(void *tex_handle, uint8_t *out) {
+    if (tex_handle == NULL || out == NULL) return LC_PM_BAD_ARG;
+    LCPreviewTextureBox *box = (__bridge LCPreviewTextureBox *)tex_handle;
+    if (box.texture == nil || box.isFloat) return LC_PM_BAD_ARG;
+    [box.texture getBytes:out bytesPerRow:(NSUInteger)box.width * 4
+               fromRegion:MTLRegionMake2D(0, 0, box.width, box.height) mipmapLevel:0];
+    return LC_PM_OK;
+}
+
+/// 回读 RGBA16Float 显示纹理（核对/诊断用）。
+int lc_preview_texture_read_u16(void *tex_handle, uint16_t *out) {
+    if (tex_handle == NULL || out == NULL) return LC_PM_BAD_ARG;
+    LCPreviewTextureBox *box = (__bridge LCPreviewTextureBox *)tex_handle;
+    if (box.texture == nil || !box.isFloat) return LC_PM_BAD_ARG;
+    [box.texture getBytes:out bytesPerRow:(NSUInteger)box.width * 8
+               fromRegion:MTLRegionMake2D(0, 0, box.width, box.height) mipmapLevel:0];
+    return LC_PM_OK;
+}

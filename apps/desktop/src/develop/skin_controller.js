@@ -41,6 +41,9 @@ export function createSkinController({
   let activeSpot = null;
   let pendingSpot = null;
   let busy = false;
+  // V4-5.5/3.2：精修滑杆连续输入走正式草稿手势，松手一次确认。
+  let draftGesture = null;
+  let draftPending = Promise.resolve();
 
   function context() {
     return readContext();
@@ -277,6 +280,79 @@ export function createSkinController({
     else pendingSpot = null;
   }
 
+  function ensureSkinGesture() {
+    if (!draftGesture) {
+      draftGesture = invoke("prod_skin_gesture_begin").then((token) => ({
+        token: { session: token.session, gesture: token.gesture },
+      }));
+    }
+    return draftGesture;
+  }
+
+  function sendSkinDraft() {
+    if (!slot) return;
+    const activation = context().activationId;
+    const next = nextSlot();
+    const run = async () => {
+      const gesture = await ensureSkinGesture();
+      if (context().activationId !== activation) return;
+      await invoke("prod_skin_gesture_draft", {
+        req: { token: gesture.token, slot: next, activation },
+      });
+      requestPreview?.();
+    };
+    draftPending = draftPending.then(run, run).catch((error) => {
+      draftGesture = null;
+      fail?.(error?.message || String(error));
+    });
+  }
+
+  function finishSkinGesture(note) {
+    if (!draftGesture) return;
+    const gesture = draftGesture;
+    draftGesture = null;
+    const activation = context().activationId;
+    const run = async () => {
+      try {
+        const out = await invoke("prod_skin_gesture_commit", { req: { token: gesture.token } });
+        if (applyRevision?.(out, activation) === false) return;
+        slot = cloneSlot(out.document.skin);
+        status(note || "精修参数已更新");
+        clearError();
+        refreshStatus?.();
+        requestPreview?.();
+        syncControls();
+      } catch (error) {
+        if (activation === context().activationId) {
+          syncFromDocument();
+          fail?.(error?.message || String(error));
+        }
+      }
+    };
+    draftPending = draftPending.then(run, run);
+    void draftPending;
+  }
+
+  function cancelSkinGesture() {
+    if (!draftGesture) return;
+    const gesture = draftGesture;
+    draftGesture = null;
+    const activation = context().activationId;
+    draftPending = draftPending.then(async () => {
+      try {
+        await invoke("prod_skin_gesture_cancel", { req: { token: gesture.token } });
+      } catch {
+        // 令牌可能已因切图/提交失效
+      }
+      if (activation === context().activationId) {
+        slot = cloneSlot(documentSkin());
+        syncControls();
+        requestPreview?.();
+      }
+    });
+    void draftPending;
+  }
+
   el.detect?.addEventListener("click", detect);
   el.apply?.addEventListener("click", apply);
   el.disable?.addEventListener("click", disable);
@@ -284,10 +360,14 @@ export function createSkinController({
     input?.addEventListener("input", () => {
       const out = input === el.smooth ? el.smoothOut : input === el.warm ? el.warmOut : el.redOut;
       out.textContent = Number(input.value).toFixed(2);
+      if (slot) sendSkinDraft();
     });
     input?.addEventListener("change", () => {
-      if (slot) void commitSlot(nextSlot(), "精修参数已更新");
+      if (!slot) return;
+      if (draftGesture) finishSkinGesture("精修参数已更新");
+      else void commitSlot(nextSlot(), "精修参数已更新");
     });
+    input?.addEventListener("pointercancel", () => cancelSkinGesture());
   }
   el.radius?.addEventListener("input", () => {
     el.radiusOut.textContent = el.radius.value;

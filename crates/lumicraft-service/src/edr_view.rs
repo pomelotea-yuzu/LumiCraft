@@ -91,6 +91,10 @@ unsafe extern "C-unwind" {
         w: u32,
         h: u32,
     ) -> i32;
+    fn lc_edr_view_present_texture(
+        handle: *mut core::ffi::c_void,
+        preview_tex_handle: *mut core::ffi::c_void,
+    ) -> i32;
 }
 
 /// Read the actual or potential EDR capability of the calling window's current screen.
@@ -185,6 +189,33 @@ impl EdrView {
             Err(EdrStatus::NoDevice)
         }
     }
+    /// Present a GPU-converted EDR display texture directly (no per-frame CPU upload).
+    ///
+    /// # Errors
+    /// The view cannot allocate or present a drawable.
+    pub fn present_native(
+        &self,
+        texture: &crate::preview_metal::NativeTexture,
+    ) -> Result<(), EdrStatus> {
+        #[cfg(target_os = "macos")]
+        {
+            let code = unsafe { lc_edr_view_present_texture(self.handle, texture.raw_handle()) };
+            match code {
+                0 => Ok(()),
+                1 => Err(EdrStatus::NoDevice),
+                2 => Err(EdrStatus::ViewFailed),
+                3 => Err(EdrStatus::PipelineFailed),
+                4 => Err(EdrStatus::BadArgument),
+                _ => Err(EdrStatus::UploadFailed),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = texture;
+            Err(EdrStatus::NoDevice)
+        }
+    }
+
     /// 创建视图；`scale` 为 backing scale factor（DPR）。平台不支持或设备失败返回 `None`。
     #[must_use]
     pub fn create(scale: f32) -> Option<Self> {

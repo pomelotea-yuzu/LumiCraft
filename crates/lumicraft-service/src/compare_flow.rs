@@ -913,6 +913,8 @@ impl EditorService {
                 &ranges,
                 false,
                 false,
+                None,
+                None,
             )
         });
         let mut delivered = delivered.map_err(|error| match error {

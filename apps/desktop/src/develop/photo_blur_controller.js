@@ -76,6 +76,9 @@ export function createPhotoBlurController({
   let busy = false;
   let bound = false;
   let holding = null; // 按住对照时保存的段快照
+  // V4-5.5/3.2：滑杆连续输入走正式草稿手势，松手一次确认。
+  let draftGesture = null;
+  let draftPending = Promise.resolve();
 
   const blocked = () => busy || (typeof isTrialActive === "function" && isTrialActive());
 
@@ -170,16 +173,106 @@ export function createPhotoBlurController({
     }
   }
 
-  function mutateDof(patch) {
+  function dofSegment(patch) {
     const dof = { ...currentDof(), ...patch };
-    const next = { version: segment?.version ?? 1, motion: segment?.motion ?? null, depth: dof };
-    void commit(next);
+    return { version: segment?.version ?? 1, motion: segment?.motion ?? null, depth: dof };
+  }
+
+  function motionSegment(patch) {
+    const motion = { ...currentMotion(), ...patch };
+    return { version: segment?.version ?? 1, depth: segment?.depth ?? null, motion };
+  }
+
+  function mutateDof(patch) {
+    void commit(dofSegment(patch));
   }
 
   function mutateMotion(patch) {
-    const motion = { ...currentMotion(), ...patch };
-    const next = { version: segment?.version ?? 1, depth: segment?.depth ?? null, motion };
-    void commit(next);
+    void commit(motionSegment(patch));
+  }
+
+  function ensureBlurGesture() {
+    if (!draftGesture) {
+      draftGesture = invoke("prod_photo_blur_gesture_begin").then((token) => ({
+        token: { session: token.session, gesture: token.gesture },
+      }));
+    }
+    return draftGesture;
+  }
+
+  function sendBlurDraft(nextSegment) {
+    if (!segment || blocked()) return;
+    const activationId = activationValue();
+    const run = async () => {
+      const gesture = await ensureBlurGesture();
+      if (activationId !== activationValue()) return;
+      await invoke("prod_photo_blur_gesture_draft", {
+        req: { token: gesture.token, segment: nextSegment, activation: activationId },
+      });
+      requestPreview?.();
+    };
+    draftPending = draftPending.then(run, run).catch((error) => {
+      draftGesture = null;
+      if (typeof fail === "function") fail(error);
+    });
+  }
+
+  function finishBlurGesture(nextSegment) {
+    if (!draftGesture) {
+      void commit(nextSegment);
+      return;
+    }
+    const gesture = draftGesture;
+    draftGesture = null;
+    const activationId = activationValue();
+    const run = async () => {
+      busy = true;
+      paint();
+      try {
+        const result = await invoke("prod_photo_blur_gesture_commit", {
+          req: { token: gesture.token, activation: activationId },
+        });
+        if (typeof applyRevision === "function") applyRevision(result);
+        await refresh();
+        if (typeof requestPreview === "function") requestPreview();
+      } catch (error) {
+        if (typeof fail === "function") fail(error);
+        await refresh();
+      } finally {
+        busy = false;
+        paint();
+      }
+    };
+    draftPending = draftPending.then(run, run);
+    void draftPending;
+  }
+
+  function cancelBlurGesture() {
+    if (!draftGesture) return;
+    const gesture = draftGesture;
+    draftGesture = null;
+    draftPending = draftPending.then(async () => {
+      try {
+        await invoke("prod_photo_blur_gesture_cancel", { req: { token: gesture.token } });
+      } catch {
+        // 令牌可能已因切图/提交失效
+      }
+      await refresh();
+      requestPreview?.();
+    });
+    void draftPending;
+  }
+
+  function bindSlider(input, makeDraft, makeSegment) {
+    input?.addEventListener("input", () => {
+      const out = input.parentElement?.querySelector("output");
+      if (out) out.textContent = String(input.value);
+      if (segment) sendBlurDraft(makeDraft(input.value));
+    });
+    input?.addEventListener("change", () => {
+      finishBlurGesture(makeSegment(input.value));
+    });
+    input?.addEventListener("pointercancel", () => cancelBlurGesture());
   }
 
   // 按住对照：设计要求查看过程不增加历史，需预览专用覆盖段路径。
@@ -290,16 +383,28 @@ export function createPhotoBlurController({
       [dofBg, (v) => ({ background_strength: pct(v, 50) })],
     ];
     for (const [input, make] of rangeBind) {
-      input?.addEventListener("change", () => mutateDof(make(input.value)));
+      bindSlider(input, (v) => dofSegment(make(v)), (v) => dofSegment(make(v)));
     }
     dofBokeh?.addEventListener("change", () => mutateDof({ bokeh_shape: dofBokeh.value === "hexagon" ? "hexagon" : "circle" }));
     dofReset?.addEventListener("click", () => void commit({ version: segment?.version ?? 1, depth: null, motion: segment?.motion ?? null }));
 
     motionOn?.addEventListener("change", () => mutateMotion({ enabled: motionOn.checked }));
     motionMode?.addEventListener("change", () => mutateMotion({ mode: motionMode.value === "radial" ? "radial" : "directional" }));
-    motionAngle?.addEventListener("change", () => mutateMotion({ angle_degrees: clamp(motionAngle.value, -180, 180, 0) }));
-    motionLength?.addEventListener("change", () => mutateMotion({ length: pct(motionLength.value, 0) * 10 }));
-    motionFalloff?.addEventListener("change", () => mutateMotion({ falloff: pct(motionFalloff.value, 0) * 10 }));
+    bindSlider(
+      motionAngle,
+      (v) => motionSegment({ angle_degrees: clamp(v, -180, 180, 0) }),
+      (v) => motionSegment({ angle_degrees: clamp(v, -180, 180, 0) }),
+    );
+    bindSlider(
+      motionLength,
+      (v) => motionSegment({ length: pct(v, 0) * 10 }),
+      (v) => motionSegment({ length: pct(v, 0) * 10 }),
+    );
+    bindSlider(
+      motionFalloff,
+      (v) => motionSegment({ falloff: pct(v, 0) * 10 }),
+      (v) => motionSegment({ falloff: pct(v, 0) * 10 }),
+    );
     motionReset?.addEventListener("click", () => void commit({ version: segment?.version ?? 1, depth: segment?.depth ?? null, motion: null }));
 
     el("dof-estimate")?.addEventListener("click", () => void estimate());

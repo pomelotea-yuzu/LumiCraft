@@ -2,25 +2,33 @@
 
 use super::*;
 use lumicraft_service::edr_view::{EdrPixels, EdrView, window_headroom};
+use lumicraft_service::preview_metal::NativeTexture;
+
+/// 待呈现的 EDR 帧：GPU 纹理直达优先，CPU 半精度回退仍保留。
+#[derive(Debug)]
+pub(crate) enum EdrFrame {
+    Pixels(EdrPixels),
+    Native(NativeTexture),
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct PendingFrame {
-    value: Mutex<Option<(String, EdrPixels)>>,
+    value: Mutex<Option<(String, EdrFrame)>>,
 }
 
 impl PendingFrame {
-    pub(crate) fn store(&self, key: String, pixels: EdrPixels) {
+    pub(crate) fn store(&self, key: String, frame: EdrFrame) {
         if let Ok(mut value) = self.value.lock() {
-            *value = Some((key, pixels));
+            *value = Some((key, frame));
         }
     }
 
-    fn take(&self, key: &str) -> Option<EdrPixels> {
+    fn take(&self, key: &str) -> Option<EdrFrame> {
         let mut value = self.value.lock().ok()?;
         if value.as_ref()?.0 != key {
             return None;
         }
-        value.take().map(|(_, pixels)| pixels)
+        value.take().map(|(_, frame)| frame)
     }
 }
 
@@ -91,7 +99,10 @@ pub fn prod_edr_present(
         return false;
     }
     view.place(rect.x, rect.y, rect.width, rect.height);
-    view.present(&frame).is_ok()
+    match &frame {
+        EdrFrame::Pixels(pixels) => view.present(pixels).is_ok(),
+        EdrFrame::Native(texture) => view.present_native(texture).is_ok(),
+    }
 }
 
 #[tauri::command]

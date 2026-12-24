@@ -1595,6 +1595,78 @@ impl EditorService {
         Ok(())
     }
 
+    /// V4-5.5/3.2：RAW 显影滑杆手势草稿；参数与校验同 [`Self::set_raw_develop`]，
+    /// 拖动期间不推进修订，松手后由 `draft_commit` 一次确认。
+    ///
+    /// # Errors
+    ///
+    /// 无会话、非 RAW、坏段、畸变冲突、冻结或令牌失效。
+    pub fn draft_raw_develop(
+        &self,
+        token: crate::gesture::GestureToken,
+        overrides: lumicraft_core::RawOverrides,
+        lens: lumicraft_core::LensManuals,
+    ) -> Result<EditDocument, ServiceError> {
+        use lumicraft_core::RawDevelopSegment;
+        self.invalidate_trial();
+        let draft = {
+            let mut state = lock(&self.state)?;
+            let raw = state
+                .session
+                .as_ref()
+                .ok_or(ServiceError::NoSession)?
+                .source
+                .raw
+                .clone()
+                .ok_or(ServiceError::Fault("raw_develop.not_raw"))?;
+            let caps = raw.develop_caps;
+            let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+            let baseline = ledger.confirmed().raw_develop.as_ref().map_or_else(
+                || lumicraft_core::RawBaseline {
+                    version: lumicraft_core::RAW_DEVELOP_SEGMENT_VERSION,
+                    decoder_id: format!("{}|{}", raw.uti, raw.decoder_version),
+                    wb_basis: raw.wb_basis,
+                    neutral_temperature: raw.neutral.temperature,
+                    neutral_tint: raw.neutral.tint,
+                    highlight_recovery: caps.highlight_recovery_default,
+                    luminance_denoise: caps.luminance_denoise_default,
+                    color_denoise: caps.color_denoise_default,
+                    sharpen: caps.sharpen_default,
+                    lens_state: lumicraft_core::LensCorrectionState::NoData,
+                },
+                |seg| seg.baseline.clone(),
+            );
+            let segment = RawDevelopSegment {
+                version: lumicraft_core::RAW_DEVELOP_SEGMENT_VERSION,
+                baseline,
+                overrides,
+                lens,
+            }
+            .normalized();
+            segment
+                .validate()
+                .map_err(|_| ServiceError::Fault("raw_develop.invalid"))?;
+            let before = ledger
+                .confirmed()
+                .raw_develop
+                .as_ref()
+                .is_some_and(|seg| seg.effective().distortion_correction);
+            let after = segment.effective().distortion_correction;
+            if before != after && has_position_bound_edits(ledger.confirmed()) {
+                return Err(ServiceError::Fault(
+                    "raw_develop.distortion_conflicts_with_edits",
+                ));
+            }
+            let draft = ledger.apply(token, &[EditPatch::RawDevelop(Some(segment))])?;
+            if draft.content_key() != ledger.confirmed().content_key() {
+                state.draft = draft.global.clone();
+            }
+            draft
+        };
+        self.sync_preview_generations();
+        Ok(draft)
+    }
+
     /// 当前已确认的成像快照（导出与预览的唯一入口）。
     #[must_use]
     pub fn committed(&self) -> Option<ImagingSnapshot> {
@@ -2530,6 +2602,8 @@ impl EditorService {
         ranges: &[lumicraft_core::RangeBinding],
         interactive: bool,
         fast_display: bool,
+        native_color_space: Option<i32>,
+        hdr_headroom: Option<f32>,
     ) -> Result<RenderedWork, ServiceError> {
         self.render_with(
             source,
@@ -2552,6 +2626,8 @@ impl EditorService {
             &mut None,
             interactive,
             fast_display,
+            native_color_space,
+            hdr_headroom,
         )
     }
 
@@ -2580,6 +2656,8 @@ impl EditorService {
         lease: &mut Option<&mut LeaseSource<'_>>,
         interactive: bool,
         fast_display: bool,
+        native_color_space: Option<i32>,
+        hdr_headroom: Option<f32>,
     ) -> Result<RenderedWork, ServiceError> {
         // C19：合成绑定只从这份快照（已冻结的方案内容）解析，主体消费者复用同一次
         // 已核对的 C18 附件；未启用合成或空栈时解析为 None，下面全部走旧链。
@@ -2711,21 +2789,30 @@ impl EditorService {
                 fast: None,
             });
         }
-        // V3-01/T02：RAW 适窗按视口出图（曝光仍在显影里生效一次，小图不进工作图缓存）。
-        if let Some(fast) = self.try_raw_fit_fast(source, bytes, &plan)? {
-            return Ok(fast);
-        }
-        // V3-01/T01：纯曝光适窗快路径——缓存适窗 0 EV 底图，每帧只施加一次增益，
-        // 跳过对全尺寸工作图的重复面积采样（trace 实测 119ms 大头）。仅在判据完全
-        // 满足时生效；任何失败回退下面既有完整路径。
-        if let Some(fast) = self.try_fit_exposure_fast(source, bytes, &plan)? {
-            return Ok(fast);
+        if hdr_headroom.is_none() {
+            // V3-01/T02：RAW 适窗按视口出图（曝光仍在显影里生效一次，小图不进工作图缓存）。
+            if let Some(fast) = self.try_raw_fit_fast(source, bytes, &plan)? {
+                return Ok(fast);
+            }
+            // V3-01/T01：纯曝光适窗快路径——缓存适窗 0 EV 底图，每帧只施加一次增益，
+            // 跳过对全尺寸工作图的重复面积采样（trace 实测 119ms 大头）。仅在判据完全
+            // 满足时生效；任何失败回退下面既有完整路径。
+            if let Some(fast) = self.try_fit_exposure_fast(source, bytes, &plan)? {
+                return Ok(fast);
+            }
         }
         // V4-05/T3.4：全局手势候选（仅适窗、仅逐像素步骤）在同一配方与算子下于适窗分辨率
         // 求值：省去每帧全尺寸显影与全图面积采样。确认帧、100% 与其他请求仍走完整正式路径。
         if interactive
-            && let Some(fast) =
-                self.try_interactive_fit_candidate(source, bytes, &plan, cancel, fast_display)?
+            && let Some(fast) = self.try_interactive_fit_candidate(
+                source,
+                bytes,
+                &plan,
+                cancel,
+                fast_display,
+                native_color_space,
+                hdr_headroom,
+            )?
         {
             return Ok(fast);
         }
@@ -2733,15 +2820,28 @@ impl EditorService {
         // 普通图从底图取区域、RAW 由区域显影适配器只出该区域；含扩展步骤时由 GPU 链在
         // 源坐标附近邻域（含 halo）求值，结果与完整正式路径一致（浮点/显示舍入级），
         // 因此确认帧也复用此路径。导出仍走完整正式路径。
-        if let Some(fast) =
-            self.try_interactive_region_candidate(source, bytes, &plan, cancel, fast_display)?
-        {
+        if let Some(fast) = self.try_interactive_region_candidate(
+            source,
+            bytes,
+            &plan,
+            cancel,
+            fast_display,
+            native_color_space,
+            hdr_headroom,
+        )? {
             return Ok(fast);
         }
         // V4-5.5/2.3：正式适窗帧（非手势）也复用 GPU 全分辨率链 + 面积缩放，避免松手补清
         // 回退 CPU 整幅求值（重邻域下可达秒级）。
         if !interactive
-            && let Some(full) = self.try_formal_fit_gpu(source, bytes, &plan, fast_display)?
+            && let Some(full) = self.try_formal_fit_gpu(
+                source,
+                bytes,
+                &plan,
+                fast_display,
+                native_color_space,
+                hdr_headroom,
+            )?
         {
             return Ok(full);
         }
@@ -3418,7 +3518,39 @@ impl EditorService {
             return Ok(Some(hit));
         }
         if source.is_hdr() {
-            return Ok(lock(&self.cache)?.get(base_key));
+            if let Some(hit) = lock(&self.cache)?.get(base_key) {
+                return Ok(Some(hit));
+            }
+            if let Some(hit) = lock(&self.base_cache)?.get(base_key) {
+                return Ok(Some(hit));
+            }
+            let peak = self.work_peak_bytes(source)?;
+            self.reclaim_work_for(peak)?;
+            let mut base = lock(&self.base_cache)?;
+            if let Some(hit) = base.get(base_key) {
+                return Ok(Some(hit));
+            }
+            let zero = exposure_plan(source, 0.0)?;
+            let needed = ResourceBudget::estimate_work_bytes(
+                source.effective_size.0,
+                source.effective_size.1,
+            )?;
+            let Ok(lease) = self.budget.try_acquire(BudgetKind::Work, needed) else {
+                return Ok(None);
+            };
+            let Ok(_samples) = self.budget.try_acquire(BudgetKind::Work, peak - needed) else {
+                return Ok(None);
+            };
+            let Ok(image) = working_with_axes(
+                source,
+                bytes,
+                &limits_from(self.budget.config()),
+                &zero,
+                RawAxes::default(),
+            ) else {
+                return Ok(None);
+            };
+            return base.insert_with_lease(base_key, image, lease).map(Some);
         }
         let peak = self.work_peak_bytes(source)?;
         self.reclaim_work_for(peak)?;
@@ -3670,12 +3802,20 @@ impl EditorService {
         }))
     }
 
+    /// V4-5.5/2.4：GPU 快路前按源像素估算纹理工作字节，先淘汰可重建的 CPU 空闲缓存腾出 Work 租约；
+    /// 预算已足够时不驱逐，保持热缓存。
+    fn reclaim_gpu_headroom(&self, source_pixels: u64) {
+        let estimate = source_pixels.saturating_mul(32).min(800 * 1024 * 1024);
+        let _ = self.reclaim_work_for(estimate);
+    }
+
     /// V4-5.5/2.3：正式适窗帧（确认/松手补清）在完整源分辨率上执行 GPU 颜色链/邻域后面积缩放到适窗尺寸。
     ///
     /// 与 CPU 正式路径同一语义（邻域/颜色/局部均在源坐标全尺寸求值，再按面积权重缩放，
     /// 不对适窗小图近似）；只对可由颜色链完整表达、非 HDR 且源像素有界的计划启用，
     /// 超出阈值或含其他效果仍回退 CPU 完整求值。
     #[allow(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
         clippy::collapsible_if,
         clippy::cast_precision_loss,
@@ -3687,12 +3827,14 @@ impl EditorService {
         bytes: &VerifiedBytes,
         plan: &lumicraft_core::RenderPlan,
         fast_display: bool,
+        native_color_space: Option<i32>,
+        hdr_headroom: Option<f32>,
     ) -> Result<Option<RenderedWork>, ServiceError> {
         const FULL_GPU_MAX_PIXELS: u64 = 24_000_000;
         let lumicraft_core::RenderTarget::Fit { width, height } = plan.target else {
             return Ok(None);
         };
-        if width == 0 || height == 0 || source.is_hdr() {
+        if width == 0 || height == 0 || (source.is_hdr() && hdr_headroom.is_none()) {
             return Ok(None);
         }
         if plan.has_lens() || plan.placed_photo() || plan.has_generative() || plan.has_photo_blur()
@@ -3721,6 +3863,7 @@ impl EditorService {
                 let Some(base) = self.ensure_ordinary_base(source, bytes, &base_key)? else {
                     return Ok(None);
                 };
+                self.reclaim_gpu_headroom(pixels);
                 let window = (0, 0, base.image.width(), base.image.height());
                 if fast_display {
                     if let Some(fast) = self.preview_gpu.preview_on_region_scaled(
@@ -3731,6 +3874,8 @@ impl EditorService {
                         out_w,
                         out_h,
                         &chain,
+                        native_color_space,
+                        hdr_headroom,
                     ) {
                         if let Some(work) = fast_rendered_work(fast, Some(out_lease)) {
                             return Ok(Some(work));
@@ -3780,6 +3925,7 @@ impl EditorService {
                     exif_orientation,
                 };
                 let window = (0, 0, ew, eh);
+                self.reclaim_gpu_headroom(pixels);
                 if fast_display {
                     if let Some(fast) = self.preview_gpu.preview_on_raw_scaled(
                         &filter_key,
@@ -3792,6 +3938,8 @@ impl EditorService {
                         window,
                         out_w,
                         out_h,
+                        native_color_space,
+                        hdr_headroom,
                     ) {
                         if let Some(work) = fast_rendered_work(fast, Some(out_lease)) {
                             return Ok(Some(work));
@@ -3825,6 +3973,7 @@ impl EditorService {
     /// 与 CPU 路径同一显影设置/尺度/方向；滤镜按内容身份跨帧复用。仅当源为 RAW、
     /// 计划可由颜色链完整表达且缩放结果达到 GPU 最小像素门槛时启用。
     #[allow(
+        clippy::too_many_arguments,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_precision_loss,
@@ -3838,6 +3987,8 @@ impl EditorService {
         plan: &lumicraft_core::RenderPlan,
         chain: &lumicraft_core::ColorChain,
         fast_display: bool,
+        native_color_space: Option<i32>,
+        hdr_headroom: Option<f32>,
     ) -> Result<Option<RenderedWork>, ServiceError> {
         const GPU_MIN_PIXELS: u64 = 300_000;
         const BASE_CACHE_MIN_PIXELS: u64 = 1_000_000;
@@ -3902,6 +4053,8 @@ impl EditorService {
                 (0.0, 0.0),
                 (sw, sh),
                 None,
+                native_color_space,
+                hdr_headroom,
             ) else {
                 return Ok(None);
             };
@@ -3957,6 +4110,7 @@ impl EditorService {
     /// 与正式路径的唯一差异是缩放与非线性逐像素步骤的先后（交互近似，已记录）；
     /// 松手后的确认帧不再带手势范围，回到完整正式求值，100% 保持真实细节。
     #[allow(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
         clippy::collapsible_if,
         reason = "两类源（RAW 缩放显影 / 普通图适窗底图）共用同一白名单与预算退回分支；快/慢输出选择显式分层"
@@ -3968,6 +4122,8 @@ impl EditorService {
         plan: &lumicraft_core::RenderPlan,
         cancel: Option<&dyn Fn() -> bool>,
         fast_display: bool,
+        native_color_space: Option<i32>,
+        hdr_headroom: Option<f32>,
     ) -> Result<Option<RenderedWork>, ServiceError> {
         use lumicraft_core::PlanStep;
         // V4-05：全局逐像素链在 GPU 上按同一配方求值（仅够大的适窗画面与可完整表达的链）；
@@ -3976,7 +4132,7 @@ impl EditorService {
         let lumicraft_core::RenderTarget::Fit { width, height } = plan.target else {
             return Ok(None);
         };
-        if width == 0 || height == 0 || source.is_hdr() {
+        if width == 0 || height == 0 || (source.is_hdr() && hdr_headroom.is_none()) {
             return Ok(None);
         }
         if plan.has_lens() || plan.placed_photo() || plan.has_generative() || plan.has_photo_blur()
@@ -4028,8 +4184,15 @@ impl EditorService {
         match source.source_kind() {
             lumicraft_core::SourceKind::Raw => {
                 if let Some(chain) = chain_gpu
-                    && let Some(fast) =
-                        self.gpu_raw_fit_chain(source, bytes, plan, chain, fast_display)?
+                    && let Some(fast) = self.gpu_raw_fit_chain(
+                        source,
+                        bytes,
+                        plan,
+                        chain,
+                        fast_display,
+                        native_color_space,
+                        hdr_headroom,
+                    )?
                 {
                     return Ok(Some(fast));
                 }
@@ -4148,6 +4311,8 @@ impl EditorService {
                             Some(&fit_key),
                             &fit_base.image,
                             chain,
+                            native_color_space,
+                            hdr_headroom,
                         ) {
                             if let Some(work) = fast_rendered_work(fast, Some(out_lease)) {
                                 return Ok(Some(work));
@@ -4226,6 +4391,7 @@ impl EditorService {
     ///
     /// 只省掉视口以外的全尺寸工作图派生/显影与逐像素计算，不改任何像素值。
     #[allow(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
         clippy::collapsible_if,
         clippy::cast_precision_loss,
@@ -4238,6 +4404,8 @@ impl EditorService {
         plan: &lumicraft_core::RenderPlan,
         cancel: Option<&dyn Fn() -> bool>,
         fast_display: bool,
+        native_color_space: Option<i32>,
+        hdr_headroom: Option<f32>,
     ) -> Result<Option<RenderedWork>, ServiceError> {
         use lumicraft_core::RenderTarget;
         let direct_region = matches!(plan.target, RenderTarget::Region(_));
@@ -4271,7 +4439,7 @@ impl EditorService {
             }
             _ => return Ok(None),
         };
-        if region.width == 0 || region.height == 0 || source.is_hdr() {
+        if region.width == 0 || region.height == 0 || (source.is_hdr() && hdr_headroom.is_none()) {
             return Ok(None);
         }
         let color_chain = plan.color_chain();
@@ -4319,6 +4487,7 @@ impl EditorService {
         let roi_len = row_samples
             .checked_mul(usize::try_from(rh).map_err(|_| ServiceError::Budget("work_overflow"))?)
             .ok_or(ServiceError::Budget("work_overflow"))?;
+        self.reclaim_gpu_headroom(u64::from(rw) * u64::from(rh));
         match source.source_kind() {
             lumicraft_core::SourceKind::Ordinary => {
                 let base_key = plan.snapshot.base_develop_key();
@@ -4341,6 +4510,8 @@ impl EditorService {
                             expanded,
                             chain,
                             visible,
+                            native_color_space,
+                            hdr_headroom,
                         ) {
                             if let Some(work) = fast_rendered_work(fast, Some(out_lease)) {
                                 return Ok(Some(work));
@@ -4381,6 +4552,8 @@ impl EditorService {
                             out_w,
                             out_h,
                             chain,
+                            native_color_space,
+                            hdr_headroom,
                         ) {
                             if let Some(work) = fast_rendered_work(fast, Some(out_lease)) {
                                 return Ok(Some(work));
@@ -4493,6 +4666,8 @@ impl EditorService {
                             (expanded.0 as f32, expanded.1 as f32),
                             (source.effective_size.0, source.effective_size.1),
                             visible,
+                            native_color_space,
+                            hdr_headroom,
                         ) {
                             if let Some(work) = fast_rendered_work(fast, Some(out_lease)) {
                                 return Ok(Some(work));
@@ -4539,6 +4714,8 @@ impl EditorService {
                             (region.x - expanded.0, region.y - expanded.1, rw, rh),
                             out_w,
                             out_h,
+                            native_color_space,
+                            hdr_headroom,
                         ) {
                             if let Some(work) = fast_rendered_work(fast, Some(out_lease)) {
                                 return Ok(Some(work));

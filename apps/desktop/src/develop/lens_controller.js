@@ -41,6 +41,9 @@ export function createLensController({
   let replacement = false;
   let bound = false;
   let busy = false;
+  // V4-5.5/3.2：强度滑杆连续输入走正式草稿手势，松手一次确认。
+  let draftGesture = null;
+  let draftPending = Promise.resolve();
 
   function activation() {
     const ctx = typeof readContext === "function" ? readContext() : null;
@@ -193,6 +196,75 @@ export function createLensController({
     }
   }
 
+  function ensureLensGesture() {
+    if (!draftGesture) {
+      draftGesture = invoke("prod_lens_gesture_begin").then((token) => ({
+        token: { session: token.session, gesture: token.gesture },
+      }));
+    }
+    return draftGesture;
+  }
+
+  function sendLensDraft(enabled, percent) {
+    if (!confirmed || trialBlocking()) return;
+    const activationId = activation();
+    const strengthPercent = clampPercent(percent, 50);
+    const run = async () => {
+      const gesture = await ensureLensGesture();
+      if (activationId !== activation()) return;
+      await invoke("prod_lens_gesture_draft", {
+        req: { token: gesture.token, enabled, strengthPercent, activation: activationId },
+      });
+      requestPreview?.();
+    };
+    draftPending = draftPending.then(run, run).catch((error) => {
+      draftGesture = null;
+      fail?.(error?.message || String(error));
+    });
+  }
+
+  function finishLensGesture() {
+    if (!draftGesture) return;
+    const gesture = draftGesture;
+    draftGesture = null;
+    const run = async () => {
+      busy = true;
+      paint();
+      try {
+        const result = await invoke("prod_lens_gesture_commit", { req: { token: gesture.token } });
+        if (typeof applyRevision === "function") applyRevision(result);
+        setHint("");
+        await refresh();
+        if (typeof refreshStatus === "function") await refreshStatus();
+        if (typeof requestPreview === "function") requestPreview();
+      } catch (error) {
+        if (typeof fail === "function") fail(error);
+        await refresh();
+      } finally {
+        busy = false;
+        paint();
+      }
+    };
+    draftPending = draftPending.then(run, run);
+    void draftPending;
+  }
+
+  function cancelLensGesture() {
+    if (!draftGesture) return;
+    const gesture = draftGesture;
+    draftGesture = null;
+    draftPending = draftPending.then(async () => {
+      try {
+        await invoke("prod_lens_gesture_cancel", { req: { token: gesture.token } });
+      } catch {
+        // 令牌可能已因切图/提交失效
+      }
+      await refresh();
+      requestPreview?.();
+    });
+    void draftPending;
+  }
+
   function bind() {
     if (bound) return;
     bound = true;
@@ -206,12 +278,18 @@ export function createLensController({
       });
     }
     if (slider) {
+      slider.addEventListener("input", () => {
+        if (output) output.textContent = String(clampPercent(slider.value, 50));
+        if (confirmed) sendLensDraft(Boolean(toggle?.checked), Number(slider.value));
+      });
       slider.addEventListener("change", () => {
-        // C23 D3：强度滑杆只在松手时提交；这里记末有效输入的绝对时刻与目标值，
+        // C23 D3：强度滑杆松手一次提交；这里记末有效输入的绝对时刻与目标值，
         // 供「末输入→同确认修订 putImageData」复算；只写受控标签与数值。
         fix02?.("target", { label: "虚化强度", value: clampPercent(slider.value, 50) });
-        setSettings(Boolean(toggle?.checked), Number(slider.value));
+        if (draftGesture) finishLensGesture();
+        else setSettings(Boolean(toggle?.checked), Number(slider.value));
       });
+      slider.addEventListener("pointercancel", () => cancelLensGesture());
     }
     refresh();
   }

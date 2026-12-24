@@ -148,6 +148,9 @@ unsafe extern "C" {
         status: *mut Status,
     ) -> *mut core::ffi::c_void;
     fn lc_preview_texture_destroy(handle: *mut core::ffi::c_void);
+    fn lc_preview_texture_clone(handle: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn lc_preview_texture_read_rgba8(handle: *mut core::ffi::c_void, out: *mut u8) -> i32;
+    fn lc_preview_texture_read_u16(handle: *mut core::ffi::c_void, out: *mut u16) -> i32;
     fn lc_preview_texture_read_f32(
         handle: *mut core::ffi::c_void,
         x: u32,
@@ -201,6 +204,29 @@ unsafe extern "C" {
         session: *mut core::ffi::c_void,
         src_tex: *mut core::ffi::c_void,
         params: *const RawPostParams,
+        out_tex: *mut *mut core::ffi::c_void,
+    ) -> i32;
+    fn lc_preview_display_texture(
+        session: *mut core::ffi::c_void,
+        src_tex: *mut core::ffi::c_void,
+        color_space: u32,
+        src_x: u32,
+        src_y: u32,
+        width: u32,
+        height: u32,
+        hdr_mode: u32,
+        headroom: f32,
+        p3_matrix: *const f32,
+        out_tex: *mut *mut core::ffi::c_void,
+    ) -> i32;
+    fn lc_preview_display_edr_texture(
+        session: *mut core::ffi::c_void,
+        src_tex: *mut core::ffi::c_void,
+        src_x: u32,
+        src_y: u32,
+        width: u32,
+        height: u32,
+        headroom: f32,
         out_tex: *mut *mut core::ffi::c_void,
     ) -> i32;
     fn lc_preview_neighborhood_chain(
@@ -915,7 +941,121 @@ fn build_color_ops(ops: &[ColorChainColorOp]) -> Option<(Vec<ColorOp>, Vec<f32>)
 }
 
 /// GPU 已完成 sRGB 显示编码与有界直方图采样的小结果（不回读整幅线性 f32）。
-#[derive(Debug, Clone)]
+/// GPU 显示纹理句柄（RGBA8Unorm，sRGB 或 Display P3），供原生照片层直接呈现，
+/// 不经 CPU 回读；Drop 时释放底层纹理盒。
+pub struct NativeTexture {
+    #[cfg(target_os = "macos")]
+    handle: *mut core::ffi::c_void,
+    #[cfg(not(target_os = "macos"))]
+    handle: core::marker::PhantomData<()>,
+    pub width: u32,
+    pub height: u32,
+    /// 0 = sRGB, 1 = Display P3, 2 = EDR（RGBA16Float 扩展线性）。
+    pub color_space: i32,
+    /// 显示纹理占用的 Work 租约；随纹理释放归还。
+    lease: Option<std::sync::Arc<BudgetLease>>,
+}
+
+#[allow(unsafe_code, reason = "GPU 纹理句柄只在创建它的会话/呈现层之间转移")]
+unsafe impl Send for NativeTexture {}
+#[allow(unsafe_code, reason = "GPU 纹理句柄只在创建它的会话/呈现层之间转移")]
+unsafe impl Sync for NativeTexture {}
+
+impl core::fmt::Debug for NativeTexture {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NativeTexture")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("color_space", &self.color_space)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for NativeTexture {
+    #[allow(
+        unsafe_code,
+        reason = "纹理盒由 lc_preview_display_texture 返回的 retained 指针持有"
+    )]
+    fn drop(&mut self) {
+        unsafe { lc_preview_texture_destroy(self.handle) };
+    }
+}
+
+impl Clone for NativeTexture {
+    fn clone(&self) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            let handle = unsafe { lc_preview_texture_clone(self.handle) };
+            Self {
+                handle,
+                width: self.width,
+                height: self.height,
+                color_space: self.color_space,
+                lease: self.lease.clone(),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self {
+                handle: core::marker::PhantomData,
+                width: self.width,
+                height: self.height,
+                color_space: self.color_space,
+                lease: self.lease.clone(),
+            }
+        }
+    }
+}
+
+impl NativeTexture {
+    /// 回读 RGBA8 显示纹理字节（核对/诊断用）。
+    #[must_use]
+    pub fn read_rgba(&self) -> Option<Vec<u8>> {
+        #[cfg(target_os = "macos")]
+        {
+            let len = usize::try_from(u64::from(self.width) * u64::from(self.height) * 4).ok()?;
+            let mut out = vec![0u8; len];
+            let rc = unsafe { lc_preview_texture_read_rgba8(self.handle, out.as_mut_ptr()) };
+            if rc == 0 { Some(out) } else { None }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
+    /// 回读 RGBA16Float 显示纹理半精度位（EDR 核对/诊断用）。
+    #[must_use]
+    pub fn read_u16(&self) -> Option<Vec<u16>> {
+        #[cfg(target_os = "macos")]
+        {
+            let len = usize::try_from(u64::from(self.width) * u64::from(self.height) * 4).ok()?;
+            let mut out = vec![0u16; len];
+            let rc = unsafe { lc_preview_texture_read_u16(self.handle, out.as_mut_ptr()) };
+            if rc == 0 { Some(out) } else { None }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
+    /// 底层预览纹理盒指针（供原生照片层桥接直接呈现）。
+    #[must_use]
+    pub fn raw_handle(&self) -> *mut core::ffi::c_void {
+        #[cfg(target_os = "macos")]
+        {
+            self.handle
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            core::ptr::null_mut()
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct FastPreview {
     pub width: u32,
     pub height: u32,
@@ -923,6 +1063,10 @@ pub struct FastPreview {
     pub rgba: Vec<u8>,
     pub opaque: bool,
     pub histogram: lumicraft_core::HistogramStats,
+    /// 原生直出显示纹理；请求了原生交付时非空且 `rgba` 为空。
+    pub native: Option<NativeTexture>,
+    /// HDR 快路的原生 EDR 纹理（RGBA16Float）；与 SDR 回退像素可同时存在。
+    pub edr_native: Option<NativeTexture>,
 }
 
 #[allow(
@@ -1196,7 +1340,7 @@ impl PreviewGpu {
         {
             self.with_session(|session| {
                 let tex = final_texture_image(session, cache_key, src, chain)?;
-                match finish_output(session.handle, tex, false, None)? {
+                match finish_output(session, tex, false, None, None, None)? {
                     PreviewOutput::Image(image) => Some(image),
                     PreviewOutput::Fast(_) => None,
                 }
@@ -1211,17 +1355,24 @@ impl PreviewGpu {
         cache_key: Option<&str>,
         src: &WorkingImage,
         chain: &ColorChain,
+        native_color_space: Option<i32>,
+        hdr_headroom: Option<f32>,
     ) -> Option<FastPreview> {
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (cache_key, src, chain);
+            let _ = (cache_key, src, chain, native_color_space, hdr_headroom);
             None
         }
         #[cfg(target_os = "macos")]
         {
             self.with_session(|session| {
+                let Ok(_transient) =
+                    strict_gpu_lease(session, texture_pixels_bytes(src.width(), src.height()))
+                else {
+                    return None;
+                };
                 let tex = final_texture_image(session, cache_key, src, chain)?;
-                match finish_output(session.handle, tex, true, None)? {
+                match finish_output(session, tex, true, None, native_color_space, hdr_headroom)? {
                     PreviewOutput::Fast(fast) => Some(fast),
                     PreviewOutput::Image(_) => None,
                 }
@@ -1249,7 +1400,7 @@ impl PreviewGpu {
         {
             self.with_session(|session| {
                 let tex = final_texture_region(session, base_key, base, region, chain)?;
-                match finish_output(session.handle, tex, false, None)? {
+                match finish_output(session, tex, false, None, None, None)? {
                     PreviewOutput::Image(image) => Some(image),
                     PreviewOutput::Fast(_) => None,
                 }
@@ -1259,6 +1410,10 @@ impl PreviewGpu {
 
     /// 同 [`Self::chain_on_region`]，但返回 GPU 完成的 sRGB RGBA8 与直方图小结果。
     #[must_use]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "源区域/可见子区/链与显示/EDR 上下文一次传入"
+    )]
     pub fn preview_on_region(
         &self,
         base_key: &str,
@@ -1266,17 +1421,39 @@ impl PreviewGpu {
         region: (u32, u32, u32, u32),
         chain: &ColorChain,
         visible: Option<(u32, u32, u32, u32)>,
+        native_color_space: Option<i32>,
+        hdr_headroom: Option<f32>,
     ) -> Option<FastPreview> {
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (base_key, base, region, chain, visible);
+            let _ = (
+                base_key,
+                base,
+                region,
+                chain,
+                visible,
+                native_color_space,
+                hdr_headroom,
+            );
             None
         }
         #[cfg(target_os = "macos")]
         {
             self.with_session(|session| {
+                let Ok(_transient) =
+                    strict_gpu_lease(session, texture_pixels_bytes(region.2, region.3))
+                else {
+                    return None;
+                };
                 let tex = final_texture_region(session, base_key, base, region, chain)?;
-                match finish_output(session.handle, tex, true, visible)? {
+                match finish_output(
+                    session,
+                    tex,
+                    true,
+                    visible,
+                    native_color_space,
+                    hdr_headroom,
+                )? {
                     PreviewOutput::Fast(fast) => Some(fast),
                     PreviewOutput::Image(_) => None,
                 }
@@ -1328,7 +1505,7 @@ impl PreviewGpu {
                     coord_offset,
                     full_size,
                 )?;
-                match finish_output(session.handle, tex, false, None)? {
+                match finish_output(session, tex, false, None, None, None)? {
                     PreviewOutput::Image(image) => Some(image),
                     PreviewOutput::Fast(_) => None,
                 }
@@ -1352,6 +1529,8 @@ impl PreviewGpu {
         coord_offset: (f32, f32),
         full_size: (u32, u32),
         visible: Option<(u32, u32, u32, u32)>,
+        native_color_space: Option<i32>,
+        hdr_headroom: Option<f32>,
     ) -> Option<FastPreview> {
         #[cfg(not(target_os = "macos"))]
         {
@@ -1364,12 +1543,20 @@ impl PreviewGpu {
                 coord_offset,
                 full_size,
                 visible,
+                native_color_space,
+                hdr_headroom,
             );
             None
         }
         #[cfg(target_os = "macos")]
         {
             self.with_session(|session| {
+                let (rw, rh) = request
+                    .region
+                    .map_or(full_size, |region| (region.2, region.3));
+                let Ok(_transient) = strict_gpu_lease(session, texture_pixels_bytes(rw, rh)) else {
+                    return None;
+                };
                 let tex = final_texture_raw(
                     session,
                     filter_key,
@@ -1380,7 +1567,14 @@ impl PreviewGpu {
                     coord_offset,
                     full_size,
                 )?;
-                match finish_output(session.handle, tex, true, visible)? {
+                match finish_output(
+                    session,
+                    tex,
+                    true,
+                    visible,
+                    native_color_space,
+                    hdr_headroom,
+                )? {
                     PreviewOutput::Fast(fast) => Some(fast),
                     PreviewOutput::Image(_) => None,
                 }
@@ -1416,7 +1610,7 @@ impl PreviewGpu {
                 let tex = final_texture_region_scaled(
                     session, base_key, base, expanded, window, out_w, out_h, chain,
                 )?;
-                match finish_output(session.handle, tex, false, None)? {
+                match finish_output(session, tex, false, None, None, None)? {
                     PreviewOutput::Image(image) => Some(image),
                     PreviewOutput::Fast(_) => None,
                 }
@@ -1439,19 +1633,36 @@ impl PreviewGpu {
         out_w: u32,
         out_h: u32,
         chain: &ColorChain,
+        native_color_space: Option<i32>,
+        hdr_headroom: Option<f32>,
     ) -> Option<FastPreview> {
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (base_key, base, expanded, window, out_w, out_h, chain);
+            let _ = (
+                base_key,
+                base,
+                expanded,
+                window,
+                out_w,
+                out_h,
+                chain,
+                native_color_space,
+                hdr_headroom,
+            );
             None
         }
         #[cfg(target_os = "macos")]
         {
             self.with_session(|session| {
+                let transient_bytes = texture_pixels_bytes(expanded.2, expanded.3)
+                    .saturating_add(texture_pixels_bytes(out_w, out_h));
+                let Ok(_transient) = strict_gpu_lease(session, transient_bytes) else {
+                    return None;
+                };
                 let tex = final_texture_region_scaled(
                     session, base_key, base, expanded, window, out_w, out_h, chain,
                 )?;
-                match finish_output(session.handle, tex, true, None)? {
+                match finish_output(session, tex, true, None, native_color_space, hdr_headroom)? {
                     PreviewOutput::Fast(fast) => Some(fast),
                     PreviewOutput::Image(_) => None,
                 }
@@ -1510,7 +1721,7 @@ impl PreviewGpu {
                     out_w,
                     out_h,
                 )?;
-                match finish_output(session.handle, tex, false, None)? {
+                match finish_output(session, tex, false, None, None, None)? {
                     PreviewOutput::Image(image) => Some(image),
                     PreviewOutput::Fast(_) => None,
                 }
@@ -1536,6 +1747,8 @@ impl PreviewGpu {
         window: (u32, u32, u32, u32),
         out_w: u32,
         out_h: u32,
+        native_color_space: Option<i32>,
+        hdr_headroom: Option<f32>,
     ) -> Option<FastPreview> {
         #[cfg(not(target_os = "macos"))]
         {
@@ -1550,12 +1763,29 @@ impl PreviewGpu {
                 window,
                 out_w,
                 out_h,
+                native_color_space,
+                hdr_headroom,
             );
             None
         }
         #[cfg(target_os = "macos")]
         {
             self.with_session(|session| {
+                let (rw, rh) = request.region.map_or_else(
+                    || {
+                        let scale = f64::from(request.scale.max(0.0));
+                        (
+                            (f64::from(full_size.0) * scale).ceil() as u32,
+                            (f64::from(full_size.1) * scale).ceil() as u32,
+                        )
+                    },
+                    |region| (region.2, region.3),
+                );
+                let transient_bytes =
+                    texture_pixels_bytes(rw, rh).saturating_add(texture_pixels_bytes(out_w, out_h));
+                let Ok(_transient) = strict_gpu_lease(session, transient_bytes) else {
+                    return None;
+                };
                 let tex = final_texture_raw_scaled(
                     session,
                     filter_key,
@@ -1569,7 +1799,7 @@ impl PreviewGpu {
                     out_w,
                     out_h,
                 )?;
-                match finish_output(session.handle, tex, true, None)? {
+                match finish_output(session, tex, true, None, native_color_space, hdr_headroom)? {
                     PreviewOutput::Fast(fast) => Some(fast),
                     PreviewOutput::Image(_) => None,
                 }
@@ -1587,6 +1817,31 @@ fn reserve_gpu_bytes(session: &Session, bytes: u64) -> Option<BudgetLease> {
         .and_then(|budget| budget.try_acquire(BudgetKind::Work, bytes).ok())
 }
 
+/// 严格申请过渡/显示纹理租约：有预算但不足时返回 Err，调用方回退 CPU。
+#[cfg(target_os = "macos")]
+fn strict_gpu_lease(session: &Session, bytes: u64) -> Result<Option<BudgetLease>, ()> {
+    match session.budget.as_ref() {
+        None => Ok(None),
+        Some(budget) => budget
+            .try_acquire(BudgetKind::Work, bytes)
+            .map(Some)
+            .map_err(|_| ()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn strict_native_lease(
+    session: &Session,
+    bytes: u64,
+) -> Result<Option<std::sync::Arc<BudgetLease>>, ()> {
+    strict_gpu_lease(session, bytes).map(|lease| lease.map(std::sync::Arc::new))
+}
+
+#[cfg(target_os = "macos")]
+fn texture_pixels_bytes(width: u32, height: u32) -> u64 {
+    u64::from(width) * u64::from(height) * 16
+}
+
 #[cfg(target_os = "macos")]
 fn acquire_cached_texture(
     session: &mut Session,
@@ -1599,7 +1854,7 @@ fn acquire_cached_texture(
         return Some(session.textures[pos].1.handle);
     }
     let bytes = u64::from(image.width()) * u64::from(image.height()) * 16;
-    let lease = reserve_gpu_bytes(session, bytes);
+    let lease = strict_gpu_lease(session, bytes).ok()?;
     let tex = upload_texture(session.handle, image)?;
     let mut total: u64 = session
         .textures
@@ -1672,7 +1927,7 @@ fn acquire_developed_texture(
     )?;
     let developed = apply_raw_postprocess(session.handle, developed, request, origin, full_size)?;
     let bytes = u64::from(developed.width) * u64::from(developed.height) * 16;
-    let lease = reserve_gpu_bytes(session, bytes);
+    let lease = strict_gpu_lease(session, bytes).ok()?;
     while session.developed.len() >= 2 {
         session.developed.remove(0);
     }
@@ -1703,10 +1958,29 @@ fn acquire_raw_filter(
 }
 
 #[cfg(target_os = "macos")]
+fn p3_display_matrix() -> &'static [f32; 9] {
+    static MATRIX: std::sync::OnceLock<[f32; 9]> = std::sync::OnceLock::new();
+    MATRIX.get_or_init(|| {
+        let c0 = lumicraft_io::icc::linear_srgb_to_linear_p3([1.0, 0.0, 0.0]);
+        let c1 = lumicraft_io::icc::linear_srgb_to_linear_p3([0.0, 1.0, 0.0]);
+        let c2 = lumicraft_io::icc::linear_srgb_to_linear_p3([0.0, 0.0, 1.0]);
+        [
+            c0[0], c1[0], c2[0], c0[1], c1[1], c2[1], c0[2], c1[2], c2[2],
+        ]
+    })
+}
+
+#[cfg(target_os = "macos")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "CPU 字节与原生 GPU 显示纹理共用同一可见区与直方图采样"
+)]
 fn finalize_fast(
-    session_handle: *mut core::ffi::c_void,
+    session: &Session,
     texture: &GpuTexture,
     crop: Option<(u32, u32, u32, u32)>,
+    native_color_space: Option<i32>,
+    hdr_headroom: Option<f32>,
 ) -> Option<FastPreview> {
     let (tw, th) = (texture.width, texture.height);
     let (cx, cy, cw, ch) = crop.unwrap_or((0, 0, tw, th));
@@ -1717,10 +1991,159 @@ fn finalize_fast(
     {
         return None;
     }
+    let limit = lumicraft_core::histogram::DEFAULT_SAMPLE_LIMIT;
+    let limit_u32 = u32::try_from(limit).ok()?;
+    let pixels = u64::from(cw) * u64::from(ch);
+    let stride = (pixels / limit.max(1) + 1).max(1);
+    let slots = pixels.div_ceil(stride);
+    let slots_usize = usize::try_from(slots).ok()?;
+    let mut samples = vec![0f32; slots_usize.checked_mul(4)?];
+    let out_len = u32::try_from(samples.len()).ok()?;
+    let mut out_slots = 0u32;
+    let rc = unsafe {
+        lc_preview_sample_pixels(
+            session.handle,
+            texture.handle,
+            cx,
+            cy,
+            cw,
+            ch,
+            limit_u32,
+            samples.as_mut_ptr(),
+            out_len,
+            &raw mut out_slots,
+        )
+    };
+    if rc != 0 || usize::try_from(out_slots).ok()? != slots_usize {
+        return None;
+    }
+    let histogram = lumicraft_core::histogram::accumulate_compacted(cw, ch, limit, &samples);
+    if let Some(kind) = native_color_space {
+        let matrix = if kind == 1 {
+            p3_display_matrix()
+        } else {
+            &[0.0; 9]
+        };
+        let matrix_ptr = if kind == 1 {
+            matrix.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let mut out_handle: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            lc_preview_display_texture(
+                session.handle,
+                texture.handle,
+                u32::try_from(kind).ok()?,
+                cx,
+                cy,
+                cw,
+                ch,
+                u32::from(hdr_headroom.is_some()),
+                hdr_headroom.unwrap_or(1.0),
+                matrix_ptr,
+                &raw mut out_handle,
+            )
+        };
+        if rc != 0 || out_handle.is_null() {
+            if !out_handle.is_null() {
+                unsafe { lc_preview_texture_destroy(out_handle) };
+            }
+            return None;
+        }
+        let target_box = NativeTexture {
+            handle: out_handle,
+            width: cw,
+            height: ch,
+            color_space: kind,
+            lease: None,
+        };
+        return if let Some(headroom) = hdr_headroom {
+            let mut edr_handle: *mut core::ffi::c_void = std::ptr::null_mut();
+            let rc = unsafe {
+                lc_preview_display_edr_texture(
+                    session.handle,
+                    texture.handle,
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    headroom,
+                    &raw mut edr_handle,
+                )
+            };
+            if rc != 0 || edr_handle.is_null() {
+                if !edr_handle.is_null() {
+                    unsafe { lc_preview_texture_destroy(edr_handle) };
+                }
+                return None;
+            }
+            let Ok(sdr_lease) = strict_native_lease(session, u64::from(cw) * u64::from(ch) * 4)
+            else {
+                unsafe {
+                    lc_preview_texture_destroy(target_box.handle);
+                    lc_preview_texture_destroy(edr_handle);
+                }
+                return None;
+            };
+            let Ok(edr_lease) = strict_native_lease(session, u64::from(cw) * u64::from(ch) * 8)
+            else {
+                unsafe {
+                    lc_preview_texture_destroy(target_box.handle);
+                    lc_preview_texture_destroy(edr_handle);
+                }
+                return None;
+            };
+            let mut target_box = target_box;
+            target_box.lease = sdr_lease;
+            let mut rgba = Vec::new();
+            let len = usize::try_from(u64::from(cw) * u64::from(ch) * 4).ok()?;
+            rgba.resize(len, 0u8);
+            let read_rc =
+                unsafe { lc_preview_texture_read_rgba8(target_box.handle, rgba.as_mut_ptr()) };
+            drop(target_box);
+            if read_rc != 0 {
+                unsafe { lc_preview_texture_destroy(edr_handle) };
+                return None;
+            }
+            let opaque = rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
+            Some(FastPreview {
+                width: cw,
+                height: ch,
+                rgba,
+                opaque,
+                histogram,
+                native: None,
+                edr_native: Some(NativeTexture {
+                    handle: edr_handle,
+                    width: cw,
+                    height: ch,
+                    color_space: 2,
+                    lease: edr_lease,
+                }),
+            })
+        } else {
+            let Ok(lease) = strict_native_lease(session, u64::from(cw) * u64::from(ch) * 4) else {
+                unsafe { lc_preview_texture_destroy(target_box.handle) };
+                return None;
+            };
+            let mut target_box = target_box;
+            target_box.lease = lease;
+            Some(FastPreview {
+                width: cw,
+                height: ch,
+                rgba: Vec::new(),
+                opaque: false,
+                histogram,
+                native: Some(target_box),
+                edr_native: None,
+            })
+        };
+    }
     let full_count = usize::try_from(u64::from(tw) * u64::from(th) * 4).ok()?;
     let mut full = vec![0u8; full_count];
     let rc =
-        unsafe { lc_preview_texture_to_srgb8(session_handle, texture.handle, full.as_mut_ptr()) };
+        unsafe { lc_preview_texture_to_srgb8(session.handle, texture.handle, full.as_mut_ptr()) };
     if rc != 0 {
         return None;
     }
@@ -1738,51 +2161,28 @@ fn finalize_fast(
         out
     };
     let opaque = rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
-    let limit = lumicraft_core::histogram::DEFAULT_SAMPLE_LIMIT;
-    let limit_u32 = u32::try_from(limit).ok()?;
-    let pixels = u64::from(cw) * u64::from(ch);
-    let stride = (pixels / limit.max(1) + 1).max(1);
-    let slots = pixels.div_ceil(stride);
-    let slots_usize = usize::try_from(slots).ok()?;
-    let mut samples = vec![0f32; slots_usize.checked_mul(4)?];
-    let out_len = u32::try_from(samples.len()).ok()?;
-    let mut out_slots = 0u32;
-    let rc = unsafe {
-        lc_preview_sample_pixels(
-            session_handle,
-            texture.handle,
-            cx,
-            cy,
-            cw,
-            ch,
-            limit_u32,
-            samples.as_mut_ptr(),
-            out_len,
-            &raw mut out_slots,
-        )
-    };
-    if rc != 0 || usize::try_from(out_slots).ok()? != slots_usize {
-        return None;
-    }
-    let histogram = lumicraft_core::histogram::accumulate_compacted(cw, ch, limit, &samples);
     Some(FastPreview {
         width: cw,
         height: ch,
         rgba,
         opaque,
         histogram,
+        native: None,
+        edr_native: None,
     })
 }
 
 #[cfg(target_os = "macos")]
 fn finish_output(
-    session_handle: *mut core::ffi::c_void,
+    session: &Session,
     texture: GpuTexture,
     fast: bool,
     crop: Option<(u32, u32, u32, u32)>,
+    native_color_space: Option<i32>,
+    hdr_headroom: Option<f32>,
 ) -> Option<PreviewOutput> {
     if fast {
-        let out = finalize_fast(session_handle, &texture, crop)?;
+        let out = finalize_fast(session, &texture, crop, native_color_space, hdr_headroom)?;
         drop(texture);
         Some(PreviewOutput::Fast(out))
     } else {
@@ -2527,16 +2927,18 @@ fn run_chain_staged_texture(
         height: dst_h,
     };
     if let Some(key) = cache_key {
-        STAGE_CACHE_RUNS.fetch_add(1, Ordering::Relaxed);
         let bytes = u64::from(dst_w) * u64::from(dst_h) * 16;
-        let lease = reserve_gpu_bytes(session, bytes);
-        while session.stages.len() >= 2 {
-            session.stages.remove(0);
+        if let Ok(lease) = strict_gpu_lease(session, bytes) {
+            STAGE_CACHE_RUNS.fetch_add(1, Ordering::Relaxed);
+            while session.stages.len() >= 2 {
+                session.stages.remove(0);
+            }
+            session.stages.push((key, nb_tex, lease));
+            let nb_ref = session.stages.last()?.1.handle;
+            let tex = color_from_nb(nb_ref)?;
+            return apply_chain_finish(session_handle, tex, chain.finish.as_ref(), origin, full);
         }
-        session.stages.push((key, nb_tex, lease));
-        let nb_ref = session.stages.last()?.1.handle;
-        let tex = color_from_nb(nb_ref)?;
-        return apply_chain_finish(session_handle, tex, chain.finish.as_ref(), origin, full);
+        // 预算不足以驻留阶段结果时仍用本次临时纹理完成当前帧，不因缓存记账失败回退 CPU。
     }
     let tex = color_from_nb(nb_tex.handle);
     drop(nb_tex);

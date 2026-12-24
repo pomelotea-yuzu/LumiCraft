@@ -7978,7 +7978,7 @@ if (boot?.diagnostics && !state.switchDiagnostics.enabled) {
 }
 void anchorClock();
 setTimeout(() => void anchorClock(), 2000);
-// V4-5.5/1.4：原生照片层（`LUMICRAFT_PHOTO_LAYER=1`）在 WebView 下方呈现照片，网页照片区透明。
+// V4-5.5/1.4：原生照片层（默认启用，`LUMICRAFT_PHOTO_LAYER=0` 可关闭）在 WebView 下方呈现照片，网页照片区透明。
 if (boot?.photoLayer) {
   state.nativePhoto = true;
   document.body.dataset.nativePhoto = "1";

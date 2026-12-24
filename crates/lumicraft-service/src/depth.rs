@@ -1041,6 +1041,25 @@ impl EditorService {
         self.draft_commit(token)
     }
 
+    /// V4-5.5/3.2：镜头虚化强度/开关草稿；拖动期间只更新草稿，松手一次确认。
+    ///
+    /// # Errors
+    /// 无段、坏段、令牌失效或冻结。
+    pub fn draft_depth_settings(
+        &self,
+        token: crate::GestureToken,
+        enabled: bool,
+        strength_percent: u8,
+    ) -> Result<lumicraft_core::EditDocument, ServiceError> {
+        let current = self.document().and_then(|doc| doc.lens_blur);
+        let mut slot = current.ok_or(ServiceError::Stale("depth.no_confirmation"))?;
+        slot.enabled = enabled;
+        slot.strength_percent = strength_percent;
+        slot.validate()
+            .map_err(|_| ServiceError::Fault("depth.segment"))?;
+        self.draft_apply(token, &[crate::EditPatch::LensBlur(Some(slot))])
+    }
+
     /// V3-14 · 2.4：把当前深度候选按相对逆深度区间确认成**自动选区覆盖对象**
     /// （`auto_depth`），供调用方挂到 `ComponentGeometry::Automatic`，不改文档。
     ///

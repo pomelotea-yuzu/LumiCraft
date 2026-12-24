@@ -56,7 +56,11 @@ double lc_edr_window_headroom(void *handle, BOOL potential) {
 @property (nonatomic, strong) id<MTLRenderPipelineState> pipeline;
 @property (nonatomic, strong) id<MTLSamplerState> sampler;
 @property (nonatomic, strong) id<MTLCommandBuffer> pending;
+@property (nonatomic, strong) id<MTLTexture> texture;
 @end
+
+// 预览桥：取得（retained）MTLTexture 引用；同库链接。
+void *lc_preview_texture_mtl_retain(void *tex_handle);
 
 @implementation LCEdrView
 
@@ -119,19 +123,12 @@ double lc_edr_window_headroom(void *handle, BOOL potential) {
     return self;
 }
 
-- (BOOL)uploadRGBA16Float:(const uint16_t *)bytes width:(NSUInteger)w height:(NSUInteger)h {
+- (BOOL)presentTexture:(id<MTLTexture>)tex width:(NSUInteger)w height:(NSUInteger)h {
     if (self.device == nil || self.pipeline == nil || self.window == nil) return NO;
-    if (w == 0 || h == 0 || bytes == NULL) return NO;
+    if (w == 0 || h == 0 || tex == nil) return NO;
     CAMetalLayer *layer = (CAMetalLayer *)self.layer;
     if (self.pending != nil && self.pending.status < MTLCommandBufferStatusCompleted) return NO;
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
-                                                                                  width:w height:h mipmapped:NO];
-    td.usage = MTLTextureUsageShaderRead;
-    td.storageMode = MTLStorageModeShared;
-    id<MTLTexture> tex = [self.device newTextureWithDescriptor:td];
-    if (tex == nil) return NO;
-    [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:bytes bytesPerRow:w * 8];
-
+    self.texture = tex;
     self.hidden = NO;
     id<CAMetalDrawable> drawable = [layer nextDrawable];
     if (drawable == nil) return NO;
@@ -152,6 +149,19 @@ double lc_edr_window_headroom(void *handle, BOOL potential) {
     [cb commit];
     self.pending = cb;
     return YES;
+}
+
+- (BOOL)uploadRGBA16Float:(const uint16_t *)bytes width:(NSUInteger)w height:(NSUInteger)h {
+    if (self.device == nil || self.pipeline == nil || self.window == nil) return NO;
+    if (w == 0 || h == 0 || bytes == NULL) return NO;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                  width:w height:h mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [self.device newTextureWithDescriptor:td];
+    if (tex == nil) return NO;
+    [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:bytes bytesPerRow:w * 8];
+    return [self presentTexture:tex width:w height:h];
 }
 
 @end
@@ -210,6 +220,19 @@ int lc_edr_view_upload(void *handle, const uint16_t *samples, uint32_t w, uint32
     LCEdrView *view = (__bridge LCEdrView *)handle;
     if (view.device == nil || view.pipeline == nil) return LC_EDR_PIPELINE_FAIL;
     if ([view uploadRGBA16Float:samples width:w height:h]) return LC_EDR_OK;
+    [view setHidden:YES];
+    return LC_EDR_UPLOAD_FAIL;
+}
+
+/// 直接呈现预览桥输出的 RGBA16Float 纹理（不新建纹理、不逐帧上传 CPU 字节）。
+int lc_edr_view_present_texture(void *handle, void *preview_tex_handle) {
+    if (handle == NULL || preview_tex_handle == NULL) return LC_EDR_BAD_ARG;
+    void *retained = lc_preview_texture_mtl_retain(preview_tex_handle);
+    if (retained == NULL) return LC_EDR_BAD_ARG;
+    id<MTLTexture> tex = (__bridge_transfer id<MTLTexture>)retained;
+    LCEdrView *view = (__bridge LCEdrView *)handle;
+    if (view.device == nil || view.pipeline == nil) return LC_EDR_PIPELINE_FAIL;
+    if ([view presentTexture:tex width:tex.width height:tex.height]) return LC_EDR_OK;
     [view setHidden:YES];
     return LC_EDR_UPLOAD_FAIL;
 }

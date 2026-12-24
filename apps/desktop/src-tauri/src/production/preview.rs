@@ -426,10 +426,7 @@ pub fn prod_viewport_publish(
     }))
 }
 
-pub type PreviewResponse = (
-    Response,
-    Option<(u64, lumicraft_service::edr_view::EdrPixels)>,
-);
+pub type PreviewResponse = (Response, Option<(u64, super::edr::EdrFrame)>);
 
 struct QueuedPreview {
     req: PreviewReq,
@@ -702,6 +699,22 @@ fn prod_preview_blocking(
     let display = lumicraft_service::DisplayTarget::from_wire(&req.display_target);
     task.display_target = display;
     task.display_generation = req.display_generation;
+    // V4-5.5/3.1：原生照片层已就绪且 SDR 时走 GPU 显示纹理直出（元数据帧，不经 RGBA8 IPC）。
+    // HDR 查看带 headroom 时也告知目标色域，供 GPU 快路产出 SDR 回退像素与原生 EDR 纹理。
+    let hdr_edr_requested = task.snapshot.hdr.is_some()
+        && req
+            .edr_headroom
+            .is_some_and(|value| value.is_finite() && value > 1.0);
+    if hdr_edr_requested
+        || (super::photo::photo_layer_enabled()
+            && task.snapshot.hdr.is_none()
+            && photo_stage.native_ready())
+    {
+        task.native_color_space = Some(match display {
+            lumicraft_service::DisplayTarget::DisplayP3 => 1,
+            lumicraft_service::DisplayTarget::Srgb => 0,
+        });
+    }
     if observation == Observation::After && req.mode == "full100" {
         super::fix07_probe::record_ticket(&format!("ticket-{}", req.seq), || {
             let variant = service.variant_info();
@@ -744,6 +757,8 @@ fn prod_preview_blocking(
     // V3-08：直方图是帧自带的辅助统计，与帧同票取走。
     let histogram = result.histogram;
     let pixels = result.pixels;
+    let native = result.native;
+    let edr_native = result.edr_native;
     let accepted = task.identity.view_generation == req.view_generation;
     let source_id = service.open_info().map(|i| i.source_id).unwrap_or_default();
     // 帧携带**它自己那份**构图：从这次渲染的快照派生，而不是再读一次账本，
@@ -818,8 +833,13 @@ fn prod_preview_blocking(
         gesture_intent: task.identity.gesture.as_ref().map(|scope| scope.intent),
         gesture_patch_seq: task.identity.gesture.as_ref().map(|scope| scope.patch_seq),
     };
-    // V4-5.5/1.4：原生照片层模式暂存已接纳帧（有界一份）；默认关闭零开销。
-    if super::photo::photo_layer_enabled() {
+    // V4-5.5/1.4/3.1：原生照片层模式暂存已接纳帧（GPU 显示纹理优先，否则 RGBA8 回退）。
+    let direct_native = super::photo::photo_layer_enabled() && native.is_some();
+    if direct_native {
+        if let Some(texture) = native {
+            photo_stage.stage_native(format!("preview:{}", meta.seq), texture);
+        }
+    } else if super::photo::photo_layer_enabled() {
         photo_stage.stage(
             format!("preview:{}", meta.seq),
             meta.width,
@@ -829,7 +849,11 @@ fn prod_preview_blocking(
         );
     }
     let encode_started = Instant::now();
-    let packet = service.encode_frame(&meta, &pixels.rgba)?;
+    let packet = if direct_native {
+        service.encode_meta_frame(&meta)?
+    } else {
+        service.encode_frame(&meta, &pixels.rgba)?
+    };
     let encode_us = encode_started.elapsed().as_micros() as u64;
     // C31/T08：租约按请求身份登记到待确认表，前端原始 invoke Promise 收全包后
     // 调用 prod_frame_ack 才归还；命令返回不等于已消费（D3/R02）。帧格式不变。
@@ -863,8 +887,9 @@ fn prod_preview_blocking(
         );
     }
     // `packet` 的 IpcCopy 租约活到本函数返回之后；字节移交给 Tauri。
-    Ok((
-        Response::new(bytes),
-        result.edr_pixels.map(|frame| (req.seq, frame)),
-    ))
+    let edr = result
+        .edr_pixels
+        .map(|frame| (req.seq, super::edr::EdrFrame::Pixels(frame)))
+        .or_else(|| edr_native.map(|texture| (req.seq, super::edr::EdrFrame::Native(texture))));
+    Ok((Response::new(bytes), edr))
 }

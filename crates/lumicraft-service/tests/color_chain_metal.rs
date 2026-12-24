@@ -1220,7 +1220,7 @@ fn fast_preview_matches_working_image_display_and_histogram() {
         .chain_on_image(None, &src, &fx.chain)
         .expect("working image chain");
     let fast = gpu
-        .preview_on_image(None, &src, &fx.chain)
+        .preview_on_image(None, &src, &fx.chain, None, None)
         .expect("fast preview chain");
     assert_eq!((fast.width, fast.height), (width, height));
     let cpu8 = lumicraft_io::to_srgb8(&image, lumicraft_io::AlphaHandling::Keep);
@@ -1285,9 +1285,9 @@ fn preview_gpu_cache_respects_work_budget_and_releases() {
     ));
     let gpu = PreviewGpu::with_budget(Arc::clone(&tight));
     assert!(
-        gpu.preview_on_image(Some("budget-key"), &src, &fx.chain)
-            .is_some(),
-        "预算不足时 GPU 候选仍可运行"
+        gpu.preview_on_image(Some("budget-key"), &src, &fx.chain, None, None)
+            .is_none(),
+        "过渡/缓存纹理租约不足时 GPU 候选应回退，不得无账占用"
     );
     assert_eq!(tight.snapshot().work, 0, "预算不足时不留下超租记录");
     drop(gpu);
@@ -1301,13 +1301,13 @@ fn preview_gpu_cache_respects_work_budget_and_releases() {
     ));
     let gpu = PreviewGpu::with_budget(Arc::clone(&budget));
     let first = gpu
-        .preview_on_image(Some("budget-key"), &src, &fx.chain)
+        .preview_on_image(Some("budget-key"), &src, &fx.chain, None, None)
         .expect("预算足够时应成功");
     assert_eq!((first.width, first.height), (width, height));
     assert!(budget.snapshot().work >= texture_bytes);
     let held = budget.snapshot().work;
     let second = gpu
-        .preview_on_image(Some("budget-key"), &src, &fx.chain)
+        .preview_on_image(Some("budget-key"), &src, &fx.chain, None, None)
         .expect("缓存命中应成功");
     assert_eq!((second.width, second.height), (width, height));
     assert_eq!(budget.snapshot().work, held, "缓存命中不重复申请租约");
@@ -1951,4 +1951,317 @@ fn stage_cache_reuses_base_neighborhood_for_downstream_changes() {
         .chain_on_image(Some("stage-cache-base"), &src, &neighborhood)
         .expect("neighborhood change");
     assert!(lumicraft_service::preview_metal::stage_cache_runs() > runs_after);
+}
+
+#[test]
+fn native_display_texture_matches_cpu_srgb_and_p3() {
+    let _route_guard = GPU_ROUTE_LOCK.lock().unwrap();
+    if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let width = 160u32;
+    let height = 120u32;
+    let src = sample_image(width, height);
+    let fx = fixture(false);
+    let gpu = PreviewGpu::new();
+    let cpu_img = gpu
+        .chain_on_image(None, &src, &fx.chain)
+        .expect("CPU-chain GPU reference");
+    let cpu_hist = lumicraft_core::accumulate_histogram(&cpu_img);
+    for (kind, label) in [(0i32, "srgb"), (1i32, "display-p3")] {
+        let fast = gpu
+            .preview_on_image(None, &src, &fx.chain, Some(kind), None)
+            .expect("native preview");
+        assert_eq!((fast.width, fast.height), (width, height));
+        assert!(fast.rgba.is_empty(), "原生直出路径不应回读 CPU RGBA8");
+        let native = fast.native.expect("native texture");
+        assert_eq!((native.width, native.height), (width, height));
+        assert_eq!(native.color_space, kind);
+        let got = native.read_rgba().expect("read native texture");
+        let expected = match kind {
+            1 => lumicraft_io::to_display_p3_8(&cpu_img, lumicraft_io::AlphaHandling::Keep),
+            _ => lumicraft_io::to_srgb8(&cpu_img, lumicraft_io::AlphaHandling::Keep),
+        };
+        assert_eq!(got.len(), expected.rgba.len());
+        let mut max = 0u32;
+        let mut mismatches = 0u64;
+        for (a, b) in got.iter().zip(expected.rgba.iter()) {
+            let diff = u32::from(*a).abs_diff(u32::from(*b));
+            if diff > 0 {
+                mismatches += 1;
+                max = max.max(diff);
+            }
+        }
+        eprintln!(
+            "native display {label}: mismatches={mismatches}/{} max={max}",
+            got.len()
+        );
+        assert!(
+            max <= 1,
+            "显示纹理编码仅允许 1 LSB 舍入差（{label} max={max}）"
+        );
+        assert!(mismatches * 1000 <= got.len() as u64);
+        assert_eq!(fast.histogram.sampled, cpu_hist.sampled);
+        assert!((fast.histogram.sample_weight - cpu_hist.sample_weight).abs() < 1e-9);
+    }
+}
+
+fn half_to_f32(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = (bits >> 10) & 0x1f;
+    let mant = f32::from(bits & 0x3ff);
+    let value = if exp == 0 {
+        mant * 2f32.powi(-24)
+    } else if exp == 31 {
+        f32::INFINITY
+    } else {
+        (1.0 + mant / 1024.0) * 2f32.powi(i32::from(exp) - 15)
+    };
+    sign * value
+}
+
+#[test]
+#[allow(clippy::similar_names, reason = "SDR/EDR 两个对照差值命名对称")]
+fn hdr_gpu_display_matches_cpu_sdr_and_edr_mapping() {
+    let _route_guard = GPU_ROUTE_LOCK.lock().unwrap();
+    if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let width = 64u32;
+    let height = 40u32;
+    let mut src = sample_image(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            let peak = if (x + y) % 7 == 0 { 2.5 } else { 1.4 };
+            src.set_pixel(x, y, [peak, peak * 0.85, peak * 0.7, 1.0]);
+        }
+    }
+    src.set_pixel(0, 0, [2.5, 1.2, 0.4, 0.5]);
+    let fx = fixture(false);
+    let gpu = PreviewGpu::new();
+    let cpu_img = gpu
+        .chain_on_image(None, &src, &fx.chain)
+        .expect("CPU-chain GPU reference");
+    let headroom = 2.0f32;
+    let fast = gpu
+        .preview_on_image(None, &src, &fx.chain, Some(0), Some(headroom))
+        .expect("HDR fast preview");
+    assert_eq!((fast.width, fast.height), (width, height));
+    assert_eq!(fast.rgba.len(), (width * height * 4) as usize);
+    assert!(fast.native.is_none());
+    let edr = fast.edr_native.expect("EDR native texture");
+    assert_eq!(edr.color_space, 2);
+    assert_eq!((edr.width, edr.height), (width, height));
+
+    let mut sdr_ref = cpu_img.clone();
+    lumicraft_io::map_hdr_output(
+        &mut sdr_ref,
+        lumicraft_io::HdrOutput::Sdr(lumicraft_io::OutputColor::Srgb),
+    );
+    let sdr_expected = lumicraft_io::to_srgb8(&sdr_ref, lumicraft_io::AlphaHandling::Keep);
+    let mut max_sdr = 0u32;
+    let mut mismatch_sdr = 0u64;
+    for (got, want) in fast.rgba.iter().zip(sdr_expected.rgba.iter()) {
+        let diff = u32::from(*got).abs_diff(u32::from(*want));
+        if diff > 0 {
+            mismatch_sdr += 1;
+            max_sdr = max_sdr.max(diff);
+        }
+    }
+    eprintln!(
+        "hdr sdr gpu vs cpu: max={max_sdr} mismatches={mismatch_sdr}/{}",
+        fast.rgba.len()
+    );
+    assert!(
+        max_sdr <= 2,
+        "HDR SDR 回退像素只允许舍入差（max={max_sdr}）"
+    );
+
+    let mut edr_ref = cpu_img;
+    lumicraft_io::map_hdr_output(&mut edr_ref, lumicraft_io::HdrOutput::Edr(headroom));
+    let got_half = edr.read_u16().expect("read EDR texture");
+    assert_eq!(got_half.len(), (width * height * 4) as usize);
+    let mut max_edr = 0.0f32;
+    let stride = edr_ref.stride();
+    let data = edr_ref.as_slice();
+    for y in 0..height {
+        for x in 0..width {
+            let offset = y as usize * stride + x as usize * 4;
+            let pixel = [
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
+            ];
+            let a = pixel[3].clamp(0.0, 1.0);
+            let expected = [pixel[0] * a, pixel[1] * a, pixel[2] * a, a];
+            let idx = ((y * width + x) * 4) as usize;
+            for (channel, want) in expected.into_iter().enumerate() {
+                let got = half_to_f32(got_half[idx + channel]);
+                max_edr = max_edr.max((got - want).abs());
+            }
+        }
+    }
+    eprintln!("hdr edr gpu vs cpu: max_abs={max_edr}");
+    assert!(max_edr <= 0.01, "EDR 映射纹理容差内一致（max={max_edr}）");
+    let cpu_hist = lumicraft_core::accumulate_histogram(&sdr_ref);
+    assert_eq!(fast.histogram.sampled, cpu_hist.sampled);
+}
+
+#[test]
+fn service_hdr_preview_produces_native_edr_texture() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/v3-19/iso-staircase.heic");
+    if !path.exists() || !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: HDR fixture or Metal unavailable");
+        return;
+    }
+    let service = lumicraft_service::EditorService::new();
+    service.open(&path).expect("open HDR fixture");
+    let decision = service
+        .request_preview_observed_scoped(
+            1,
+            lumicraft_service::ViewportSignature {
+                width: 128,
+                height: 96,
+                dpr_milli: 1000,
+                pan_x: 0,
+                pan_y: 0,
+            },
+            lumicraft_core::RenderTarget::Fit {
+                width: 128,
+                height: 96,
+            },
+            lumicraft_service::Observation::After,
+            None,
+        )
+        .expect("preview decision");
+    let mut task = match decision {
+        lumicraft_service::PreviewDecision::Start(task)
+        | lumicraft_service::PreviewDecision::Queue(task) => task,
+    };
+    task.native_color_space = Some(0);
+    let frame = service
+        .execute_preview_with_edr(&task, Some(2.0))
+        .expect("HDR preview execution");
+    let completion = service.complete_preview(task.token, Ok(frame));
+    let frame = completion
+        .events
+        .into_iter()
+        .find_map(|event| match event {
+            lumicraft_service::PreviewEvent::FrameAccepted(frame) => Some(frame),
+            _ => None,
+        })
+        .expect("HDR frame accepted");
+    eprintln!(
+        "hdr service frame: native={} edr_native={} edr_pixels={} rgba={}",
+        frame.native.is_some(),
+        frame.edr_native.is_some(),
+        frame.edr_pixels.is_some(),
+        frame.pixels.rgba.len()
+    );
+    assert!(
+        frame.edr_native.is_some(),
+        "HDR 原生 EDR 帧应走 GPU 快路并携带 RGBA16Float 显示纹理"
+    );
+    assert!(
+        frame.edr_pixels.is_none(),
+        "GPU 直出时不再回读 CPU EDR 样本"
+    );
+    assert!(!frame.pixels.rgba.is_empty(), "SDR 回退像素仍随帧交付");
+    let edr = frame.edr_native.expect("EDR texture");
+    assert_eq!(edr.color_space, 2);
+    assert!(!edr.raw_handle().is_null());
+}
+
+#[test]
+fn native_display_texture_holds_and_releases_work_lease() {
+    let _route_guard = GPU_ROUTE_LOCK.lock().unwrap();
+    if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let width = 64u32;
+    let height = 48u32;
+    let src = sample_image(width, height);
+    let fx = fixture(false);
+    let pixel16 = u64::from(width) * u64::from(height) * 16;
+    let budget = Arc::new(lumicraft_service::budget::ResourceBudget::new(
+        lumicraft_service::budget::BudgetConfig {
+            max_work_bytes: pixel16 * 4,
+            ..lumicraft_service::budget::BudgetConfig::default()
+        },
+    ));
+    let gpu = PreviewGpu::with_budget(Arc::clone(&budget));
+    let fast = gpu
+        .preview_on_image(Some("native-lease"), &src, &fx.chain, Some(0), None)
+        .expect("native preview under budget");
+    let native = fast.native.expect("native texture");
+    let held = budget.snapshot().work;
+    let base_and_transient_floor = pixel16;
+    assert!(held >= base_and_transient_floor);
+    assert_eq!(
+        held,
+        pixel16 + u64::from(width) * u64::from(height) * 4,
+        "缓存底图与 RGBA8 显示纹理各持一份租约"
+    );
+    drop(native);
+    assert_eq!(budget.snapshot().work, pixel16, "显示纹理释放后归还其租约");
+    drop(gpu);
+    assert_eq!(budget.snapshot().work, 0, "会话释放后缓存租约全部归还");
+}
+
+#[test]
+fn failed_gpu_raw_develop_returns_none_without_lease_and_recovers() {
+    let _route_guard = GPU_ROUTE_LOCK.lock().unwrap();
+    if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let width = 96u32;
+    let height = 72u32;
+    let src = sample_image(width, height);
+    let fx = fixture(false);
+    let pixel16 = u64::from(width) * u64::from(height) * 16;
+    let budget = Arc::new(lumicraft_service::budget::ResourceBudget::new(
+        lumicraft_service::budget::BudgetConfig {
+            max_work_bytes: pixel16 * 4,
+            ..lumicraft_service::budget::BudgetConfig::default()
+        },
+    ));
+    let gpu = PreviewGpu::with_budget(Arc::clone(&budget));
+    let request = lumicraft_service::preview_metal::RawDevelopRequest {
+        settings: lumicraft_io::raw::RawSettings {
+            exposure_ev: 0.0,
+            temperature_offset: 0.0,
+            tint_offset: 0.0,
+            develop: None,
+        },
+        scale: 1.0,
+        region: None,
+        exif_orientation: None,
+    };
+    let failed = gpu.preview_on_raw(
+        "bad-raw-filter",
+        b"not a raw image",
+        "public.jpeg",
+        &request,
+        &fx.chain,
+        (0.0, 0.0),
+        (width, height),
+        None,
+        None,
+        None,
+    );
+    assert!(failed.is_none(), "非法 RAW 显影必须失败回退");
+    assert_eq!(budget.snapshot().work, 0, "GPU 失败不得留下未归还租约");
+    let recovered = gpu
+        .preview_on_image(Some("recovered"), &src, &fx.chain, None, None)
+        .expect("同一会话应能在失败后继续完成预览");
+    assert_eq!((recovered.width, recovered.height), (width, height));
+    assert!(budget.snapshot().work > 0);
+    drop(gpu);
+    assert_eq!(budget.snapshot().work, 0, "会话释放后租约全部归还");
 }

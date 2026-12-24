@@ -76,9 +76,14 @@ export function createPatchQueue<Batch = unknown, Result = unknown>({
         if (!pending && !pendingCommit) return lastCommit;
         continue;
       }
-      // 中间候选有一次真实出帧机会；松手／取消立刻打断等待，不等旧帧画完
-      await Promise.race([requestPreview(), waitForSettle()]);
-      // 预览等待期间的新输入或 finish()：回圈继续消费，直到完全静止
+      // V4-5.5/3.2-3.3：中间候选预览非阻塞发出，不在 drain 里等待整帧完成；
+      // 新输入可立即送下一批补丁，预览由画布帧门与后端调度合并/替换。
+      try {
+        void Promise.resolve(requestPreview()).catch(() => {});
+      } catch {
+        // 同步抛错不阻断后续输入；错误由画布预览内部通道上报。
+      }
+      // 预览在途期间的新输入或 finish()：回圈继续消费，直到完全静止
       if (!pending && !pendingCommit) return lastCommit;
     }
   }

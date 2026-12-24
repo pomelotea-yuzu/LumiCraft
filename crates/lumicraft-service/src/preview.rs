@@ -156,6 +156,8 @@ pub struct PreviewTask {
     /// 只决定出帧末端的 SDR 变换并写进帧元数据，供前端按代次接纳。
     pub display_target: crate::frame::DisplayTarget,
     pub display_generation: u64,
+    /// 原生直出显示色域（0=sRGB,1=Display P3）；None 时交付 RGBA8 字节。
+    pub native_color_space: Option<i32>,
 }
 
 impl PreviewTask {
@@ -213,6 +215,10 @@ pub struct PreviewFrame {
     /// V3-08：本帧工作图的直方图统计（有界采样）。辅助数据，缺失时前端显示待更新。
     pub histogram: Option<lumicraft_core::HistogramStats>,
     pub edr_pixels: Option<crate::edr_view::EdrPixels>,
+    /// 原生直出显示纹理（GPU，RGBA8Unorm）；存在时 `pixels.rgba` 为空。
+    pub native: Option<crate::preview_metal::NativeTexture>,
+    /// HDR 快路的原生 EDR 显示纹理（RGBA16Float，已按 headroom 映射并预乘 alpha）。
+    pub edr_native: Option<crate::preview_metal::NativeTexture>,
 }
 
 impl PartialEq for PreviewFrame {
@@ -511,6 +517,7 @@ impl PreviewGate {
             lens: None,
             display_target: crate::frame::DisplayTarget::Srgb,
             display_generation: 0,
+            native_color_space: None,
         };
         if self.in_flight.is_none() {
             self.in_flight = Some(task.clone());
@@ -810,6 +817,8 @@ mod tests {
             display_generation: task.display_generation,
             histogram: None,
             edr_pixels: None,
+            native: None,
+            edr_native: None,
         }
     }
 
