@@ -4,19 +4,20 @@
 //! 全程不激活目标、不分配活跃代次、不挂到当前 `SaveQueue`；批次只占用目标，其它照片照常编辑。
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lumicraft_core::{EditDocument, RenderPlan, RenderTarget, SourceKind};
-use lumicraft_io::SourceRef;
+use lumicraft_io::{SourceRef, thumbnail_png_from_verified};
 
 use crate::archive::{Lookup, SourceBinding, SyncWrite};
+use crate::budget::{BudgetKind, BudgetLease};
 use crate::error::ServiceError;
 use crate::patch::{self, AdjustmentPatch};
-use crate::workspace::MAX_GROUP_ITEMS;
-use crate::{EditorService, OpenInfo, Session};
+use crate::workspace::{MAX_GROUP_ITEMS, WorkspaceEntry};
+use crate::{EditorService, OpenInfo, ReadOnlyInput, Session, VerifiedBytes};
 
 /// 一次同步接纳的不可变请求。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -97,6 +98,10 @@ pub struct SyncPrecheckRow {
     pub name: String,
     /// 内容摘要，供正式请求固定绑定。
     pub binding_sha256: Option<String>,
+    /// 文件位置的显示标识（相对父目录或最近目录名），用于区分重名文件；不含完整路径。
+    pub location: String,
+    /// 文件身份键（规范路径摘要），用于合并重复组图引用并保留不同路径的同内容文件。
+    pub file_key: String,
     pub status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
@@ -277,6 +282,45 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, ServiceErro
     mutex.lock().map_err(|_| ServiceError::Fault("sync.lock"))
 }
 
+fn hex_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// 文件身份键取自规范路径摘要：同路径的重复组图引用明确合并，不同路径的同内容文件各自保留。
+fn sync_file_key(path: &Path) -> String {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    hex_sha256(canonical.to_string_lossy().as_bytes())
+}
+
+/// 只给出足够区分重名的位置：相对成员给出相对父目录，其它给出最近两级目录名。
+fn sync_location(entry: &WorkspaceEntry) -> String {
+    if let Some(rel) = &entry.rel_path {
+        return rel
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| parent.to_string_lossy().into_owned())
+            .unwrap_or_default();
+    }
+    let Some(parent) = entry.path.parent() else {
+        return String::new();
+    };
+    let mut parts: Vec<String> = parent
+        .iter()
+        .rev()
+        .take(2)
+        .map(|part| part.to_string_lossy().into_owned())
+        .collect();
+    parts.reverse();
+    parts.join("/")
+}
+
 impl EditorService {
     /// Project the exact saved named set into the sync dialog without changing the active workspace.
     ///
@@ -291,6 +335,40 @@ impl EditorService {
             .sync_scope(&format!("set-sync:{set_id}:{revision}"))?
             .0
             .wire())
+    }
+
+    /// V4-10/2：同步确认窗的目标小图；按当前工作区或保存的组图范围解析文件并核对绑定。
+    ///
+    /// # Errors
+    /// 范围或文件不存在、绑定不符、格式不可生成小图或预算不足时返回稳定错误码。
+    pub fn sync_thumbnail(
+        &self,
+        workspace_id: &str,
+        photo_id: &str,
+    ) -> Result<(Vec<u8>, BudgetLease), ServiceError> {
+        let (group, _) = self.sync_scope(workspace_id)?;
+        let entry = group
+            .find(photo_id)
+            .ok_or(ServiceError::Fault("workspace.photo"))?;
+        let path = entry.path.clone();
+        let expected = entry.expected_binding.clone();
+        let max_bytes = self.budget.config().max_source_bytes;
+        if let Some(expected) = expected {
+            let yes = || true;
+            match crate::verify::verify_source(&path, None, Some(&expected), max_bytes, &yes) {
+                crate::verify::Verification::Verified(_) => {}
+                crate::verify::Verification::Retryable(error) => return Err(error),
+                _ => return Err(ServiceError::Fault("source.identity_mismatch")),
+            }
+        }
+        let input = ReadOnlyInput::open(&path, max_bytes).map_err(ServiceError::Io)?;
+        let verified = VerifiedBytes::establish(input);
+        let bytes = thumbnail_png_from_verified(&verified, &path)?;
+        let lease = self.budget.try_acquire(
+            BudgetKind::IpcCopy,
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        )?;
+        Ok((bytes, lease))
     }
 
     fn sync_scope(
@@ -403,6 +481,8 @@ impl EditorService {
             let entry = group
                 .find(photo_id)
                 .ok_or(ServiceError::Fault("sync.target_shape"))?;
+            let location = sync_location(entry);
+            let file_key = sync_file_key(&entry.path);
             let always = || true;
             let Ok((canonical, sha)) =
                 crate::export_manifest::digest_bounded(&entry.path, max_bytes, &always)
@@ -411,6 +491,8 @@ impl EditorService {
                     photo_id: photo_id.clone(),
                     name: entry.name.clone(),
                     binding_sha256: None,
+                    location,
+                    file_key,
                     status: "unavailable",
                     reason: Some("source.unavailable"),
                     variants: Vec::new(),
@@ -429,6 +511,8 @@ impl EditorService {
                     photo_id: photo_id.clone(),
                     name: entry.name.clone(),
                     binding_sha256: None,
+                    location,
+                    file_key,
                     status: "unavailable",
                     reason: Some("source.changed"),
                     variants: Vec::new(),
@@ -455,6 +539,8 @@ impl EditorService {
                 photo_id: photo_id.clone(),
                 name: entry.name.clone(),
                 binding_sha256: Some(sha),
+                location,
+                file_key,
                 status,
                 reason,
                 variants: snapshot.variants,

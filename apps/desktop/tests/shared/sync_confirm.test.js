@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildFormalSyncRequest, captureSyncSource, presentTargets, syncMaskCandidates } from "../../src/shared/sync_confirm.js";
+import {
+  buildFormalSyncRequest,
+  captureSyncSource,
+  presentTargets,
+  syncFileType,
+  syncMaskCandidates,
+  syncUnavailableReason,
+} from "../../src/shared/sync_confirm.js";
 
 const context = {
   currentId: "p1",
@@ -19,7 +26,7 @@ test("capture source uses explicit no-record branch only when identity absent", 
   assert.equal(empty.noRecord, true);
 });
 
-test("present targets keeps unavailable rows and disables confirm", () => {
+test("present targets keeps unavailable rows with reasons and lets other valid targets confirm", () => {
   const precheck = {
     rows: [
       {
@@ -44,10 +51,15 @@ test("present targets keeps unavailable rows and disables confirm", () => {
     ],
   };
   const presented = presentTargets(precheck, null);
-  assert.equal(presented.confirmable, false);
+  assert.equal(presented.confirmable, true, "其它有效目标仍可确认");
   assert.equal(presented.rows.length, 2);
   assert.equal(presented.rows[0].chosen, "v2");
+  assert.deepEqual(presented.rows[1].chosenIds, [], "失联行默认不纳入写入");
+  assert.equal(presented.rows[1].reason, "archive.token_missing");
   assert.equal(presented.unavailable.length, 1);
+
+  const onlyUnavailable = presentTargets({ rows: [precheck.rows[1]] }, null);
+  assert.equal(onlyUnavailable.confirmable, false);
 
   const usable = {
     rows: [precheck.rows[0]],
@@ -277,4 +289,100 @@ test("组图目标默认采用成员引用版本；仅引用原片且有版本�
   );
   assert.deepEqual(excludedSource.rows[0].variants.map((v) => v.variantId), ["v1"]);
   assert.deepEqual(excludedSource.rows[0].chosenIds, [], "参考版本自身不进目标，同文件其它版本可选");
+});
+
+test("重复组图引用按文件键合并为一行，同文件不同版本分别列出，同内容不同文件各自保留", () => {
+  const variants = [
+    { variantId: "v1", name: "默认", revision: 2, revisionToken: "t1", current: true },
+    { variantId: "v2", name: "高光", revision: 1, revisionToken: "t2", current: false },
+  ];
+  const row = (photoId, fileKey, location, preferredVariantId) => ({
+    photoId,
+    name: "A.jpg",
+    location,
+    fileKey,
+    status: "ready",
+    bindingSha256: "s".repeat(64),
+    variants,
+    preferredVariantId,
+  });
+  const precheck = {
+    rows: [
+      row("m1", "file-a", "组一/子目录", "v1"),
+      row("m2", "file-a", "组一/子目录", "v1"),
+      row("m3", "file-b", "组二/别处", "v1"),
+    ],
+  };
+  const presented = presentTargets(precheck, null, null, { namedSet: true });
+  assert.equal(presented.rows.length, 2, "两个重复引用合并成一行，不同文件各自一行");
+  assert.equal(presented.rows[0].photoId, "m1");
+  assert.equal(presented.rows[0].location, "组一/子目录");
+  assert.equal(presented.rows[0].fileKey, "file-a");
+  assert.deepEqual(presented.rows[0].chosenIds, ["v1"]);
+  assert.equal(presented.rows[1].fileKey, "file-b");
+  assert.equal(presented.rows[1].location, "组二/别处");
+
+  const twoVersions = {
+    rows: [
+      row("m1", "file-a", "组一", "v1"),
+      row("m2", "file-a", "组一", "v2"),
+    ],
+  };
+  const merged = presentTargets(twoVersions, null, null, { namedSet: true });
+  assert.equal(merged.rows.length, 1);
+  assert.deepEqual(merged.rows[0].chosenIds, ["v1", "v2"], "同文件的两个版本分别列出");
+  const source = {
+    sourcePhotoId: "source", bindingSha256: "a".repeat(64), noRecord: false,
+    variantId: "s1", revision: 1, revisionToken: "st", activationId: 1, editContext: 1,
+  };
+  const request = buildFormalSyncRequest({ workspaceId: "w" }, source, merged.rows, {}, ["tone.contrast"]);
+  assert.deepEqual(request.targetIds, ["m1"], "重复引用只写一次");
+  assert.deepEqual(request.targetVariants.map((entry) => entry.expectation.variantId), ["v1", "v2"]);
+
+  const rawDuplicate = buildFormalSyncRequest({ workspaceId: "w" }, source, [
+    { ...row("m1", "file-a", "组一", "v1"), chosenIds: ["v1"] },
+    { ...row("m2", "file-a", "组一", "v1"), chosenIds: ["v1"] },
+    { ...row("m3", "file-b", "组二", "v1"), chosenIds: ["v1"] },
+  ], {}, ["tone.contrast"]);
+  assert.deepEqual(rawDuplicate.targetIds, ["m1", "m3"]);
+  assert.equal(rawDuplicate.targetVariants.length, 2, "同内容不同文件各自保留");
+});
+
+test("参考文件按文件键排除来源版本，同内容不同文件不会被误排除", () => {
+  const variants = [
+    { variantId: "v1", name: "默认", revision: 2, revisionToken: "t1", current: true },
+    { variantId: "v2", name: "高光", revision: 1, revisionToken: "t2", current: false },
+  ];
+  const row = (photoId, fileKey) => ({
+    photoId, name: "A.jpg", location: "目录", fileKey, status: "ready",
+    bindingSha256: "s".repeat(64), variants, preferredVariantId: "v1",
+  });
+  const precheck = {
+    rows: [
+      row("src", "file-a"),
+      row("dup", "file-a"),
+      row("other", "file-c"),
+    ],
+  };
+  const presented = presentTargets(
+    precheck,
+    null,
+    { sourcePhotoId: "src", variantId: "v1" },
+    { namedSet: true },
+  );
+  assert.equal(presented.rows.length, 2, "参考文件仅剩其它版本可显式选择；不同文件保留");
+  assert.deepEqual(presented.rows[0].variants.map((v) => v.variantId), ["v2"]);
+  assert.deepEqual(presented.rows[0].chosenIds, []);
+  assert.equal(presented.rows[1].photoId, "other");
+  assert.deepEqual(presented.rows[1].chosenIds, ["v1"]);
+});
+
+test("不可用原因与文件类型给出可读说明", () => {
+  assert.equal(syncUnavailableReason("source.changed"), "原片内容已变化");
+  assert.equal(syncUnavailableReason("archive.token_missing"), "版本缺少修订令牌");
+  assert.equal(syncUnavailableReason("service.fault.unknown"), "service.fault.unknown");
+  assert.equal(syncUnavailableReason(null), "档库不可用");
+  assert.equal(syncFileType("A.NEF"), "RAW");
+  assert.equal(syncFileType("B.jpg"), "JPEG");
+  assert.equal(syncFileType("C.heic"), "HEIC");
 });

@@ -752,3 +752,40 @@ fn undo_receipt_failure_rolls_back_target_and_reviewed_retry_uses_same_batch() {
     service.close_archive().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn precheck_exposes_location_file_key_and_sync_thumbnail_for_same_content_files() {
+    let dir = temp_dir("precheck-display");
+    // 同内容不同文件：摘要相同但文件键必须不同，各自保留为独立目标。
+    std::fs::write(dir.join("a.png"), png(20)).unwrap();
+    std::fs::write(dir.join("b.png"), png(20)).unwrap();
+    let service = group(&dir);
+    let workspace = service.workspace_snapshot().unwrap();
+    let ids = vec![photo_id(&service, 0), photo_id(&service, 1)];
+    let precheck = service
+        .sync_precheck(&SyncPrecheckRequest {
+            workspace_id: workspace.id.clone(),
+            target_ids: ids.clone(),
+        })
+        .unwrap();
+    assert_eq!(precheck.rows.len(), 2);
+    assert_eq!(
+        precheck.rows[0].binding_sha256, precheck.rows[1].binding_sha256,
+        "夹具为同内容文件"
+    );
+    assert_ne!(
+        precheck.rows[0].file_key, precheck.rows[1].file_key,
+        "不同路径必须保留各自文件键"
+    );
+    assert_ne!(precheck.rows[0].location, "");
+
+    let (bytes, lease) = service.sync_thumbnail(&workspace.id, &ids[0]).unwrap();
+    assert!(
+        bytes.starts_with(&[0x89, b'P', b'N', b'G']),
+        "同步小图应为 PNG"
+    );
+    drop(lease);
+    assert!(service.sync_thumbnail(&workspace.id, "missing").is_err());
+    service.close_archive().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

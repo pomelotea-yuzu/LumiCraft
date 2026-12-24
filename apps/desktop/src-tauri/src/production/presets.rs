@@ -443,6 +443,23 @@ pub fn prod_sync_precheck(
         .map_err(|_| state.fail(ServiceError::Fault("sync.precheck.wire")))
 }
 
+/// V4-10/2：同步确认窗的文件小图；工作区与保存组图范围共用同一解析。
+#[tauri::command]
+pub async fn prod_sync_thumbnail(
+    state: State<'_, ProdState>,
+    workspace_id: String,
+    photo_id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let service = Arc::clone(&state.service);
+    let (bytes, _lease) = tauri::async_runtime::spawn_blocking(move || {
+        service.sync_thumbnail(&workspace_id, &photo_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| state.fail(e))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 /// 先按目标准备只读效果预览，确认时只消费用户已看的结果。
 #[tauri::command]
 pub async fn prod_sync_preview(

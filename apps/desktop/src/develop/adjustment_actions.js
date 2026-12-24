@@ -2,7 +2,9 @@ import {
   buildFormalSyncRequest,
   captureSyncSource,
   presentTargets,
+  syncFileType,
   syncMaskCandidates,
+  syncUnavailableReason,
 } from "../shared/sync_confirm.js";
 import {
   buildCullingSyncScope,
@@ -39,6 +41,7 @@ export function createAdjustmentActions({
   const scopeHiddenCheck = document.getElementById("sync-scope-include-hidden");
   const scopeHiddenCount = document.getElementById("sync-scope-hidden-count");
   const scopeNote = document.getElementById("sync-scope-note");
+  const summaryEl = document.getElementById("sync-summary");
 
   const state = {
     c10Candidates: null,
@@ -50,6 +53,8 @@ export function createAdjustmentActions({
     syncPresented: null,
     syncMasks: [],
     reviewSync: null,
+    syncThumbs: new Map(),
+    syncThumbEpoch: 0,
   };
 
   // ---- C10：按项同步与「我的预设」----
@@ -103,6 +108,121 @@ export function createAdjustmentActions({
     if (preview) void invoke("prod_sync_discard_preview", { token: preview.token }).catch(() => {});
   }
 
+  function releaseSyncThumbs() {
+    state.syncThumbEpoch += 1;
+    for (const entry of state.syncThumbs.values()) {
+      if (entry?.url) URL.revokeObjectURL(entry.url);
+    }
+    state.syncThumbs.clear();
+  }
+
+  /** V4-10/2：来源与目标小图；同一文件缓存对象 URL，关闭对话框统一释放。 */
+  function syncThumb(workspaceId, photoId, name, options = {}) {
+    const wrap = document.createElement("span");
+    wrap.className = "sync-thumb";
+    const placeholder = document.createElement("span");
+    placeholder.className = "sync-thumb-placeholder";
+    placeholder.textContent = options.unavailable ? "不可用" : (syncFileType(name) || "图");
+    wrap.append(placeholder);
+    if (options.unavailable || !workspaceId || !photoId) return wrap;
+    const key = `${workspaceId}|${photoId}`;
+    wrap.dataset.syncThumb = key;
+    const apply = (el) => {
+      const ph = el.querySelector(".sync-thumb-placeholder");
+      if (ph) ph.hidden = true;
+      let img = el.querySelector("img");
+      if (!img) {
+        img = document.createElement("img");
+        img.alt = "";
+        img.draggable = false;
+        el.append(img);
+      }
+      return img;
+    };
+    const cached = state.syncThumbs.get(key);
+    if (cached?.url) {
+      apply(wrap).src = cached.url;
+      return wrap;
+    }
+    if (cached?.state === "failed") {
+      placeholder.textContent = "无小图";
+      return wrap;
+    }
+    if (!cached) {
+      state.syncThumbs.set(key, { state: "loading" });
+      const epoch = state.syncThumbEpoch;
+      void Promise.resolve(invoke("prod_sync_thumbnail", { workspaceId, photoId }))
+        .then((bytes) => {
+          if (state.syncThumbEpoch !== epoch) return;
+          const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          const url = URL.createObjectURL(new Blob([data], { type: "image/png" }));
+          state.syncThumbs.set(key, { url });
+          for (const el of document.querySelectorAll("[data-sync-thumb]")) {
+            if (el.dataset.syncThumb === key) apply(el).src = url;
+          }
+        })
+        .catch(() => {
+          if (state.syncThumbEpoch !== epoch) return;
+          state.syncThumbs.set(key, { state: "failed" });
+          for (const el of document.querySelectorAll("[data-sync-thumb]")) {
+            if (el.dataset.syncThumb !== key) continue;
+            const ph = el.querySelector(".sync-thumb-placeholder");
+            if (ph) {
+              ph.hidden = false;
+              ph.textContent = "无小图";
+            }
+          }
+        });
+    }
+    return wrap;
+  }
+
+  function duplicateNameSet(presented, sourceFile) {
+    const counts = new Map();
+    const add = (name) => {
+      if (!name) return;
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    };
+    for (const row of presented?.rows ?? []) add(row.name);
+    add(sourceFile?.name);
+    return new Set([...counts.entries()].filter(([, count]) => count > 1).map(([name]) => name));
+  }
+
+  function renderSyncSummary(presented) {
+    if (!summaryEl) return;
+    if (!presented?.rows) {
+      summaryEl.hidden = true;
+      summaryEl.textContent = "";
+      return;
+    }
+    let photos = 0;
+    let versions = 0;
+    for (const row of presented.rows) {
+      if (!row.chosenIds.length) continue;
+      photos += 1;
+      versions += row.chosenIds.length;
+    }
+    summaryEl.hidden = false;
+    summaryEl.textContent = `目标照片 ${photos} 张 · 目标版本 ${versions} 个（范围共 ${presented.rows.length} 张照片）`;
+  }
+
+  /** 无可写目标、需要显式选版或全部不可用时，说明如何继续。 */
+  function syncTargetGuide(presented, plan) {
+    if (!presented?.rows?.length) {
+      if (plan?.emptyReason) return plan.emptyReason;
+      if (plan?.hiddenCount && !plan.includeHidden) {
+        return `当前筛选隐藏了 ${plan.hiddenCount} 张已勾选照片，可勾选「带入隐藏勾选」加入。`;
+      }
+      return "所选范围没有可写入的目标：请增加目标照片、改选参考版本，或检查原片是否可用。";
+    }
+    if (presented.needsSelection) return "有成员只引用原片且文件已有版本：请在目标行显式选定一个目标版本。";
+    if (!presented.rows.some((row) => row.status !== "unavailable" && row.bindingSha256)) {
+      return "所选目标都不可用：请查看原因后调整目标范围、重新定位原片或改选参考版本。";
+    }
+    if (!presented.rows.some((row) => row.chosenIds.length)) return "请勾选要写入的目标版本，并选择要同步的调整。";
+    return null;
+  }
+
   function renderScope() {
     const review = state.reviewSync;
     const show = review?.entry === "culling" && Boolean(review.cullingInput) && Boolean(scopeEl);
@@ -131,12 +251,17 @@ export function createAdjustmentActions({
 
   function resetSyncReview() {
     discardSyncPreview(state.reviewSync?.preview);
+    releaseSyncThumbs();
     state.reviewSync = null;
     previewEl.replaceChildren();
     previewEl.hidden = true;
     previewMessage.textContent = "";
     previewMessage.hidden = true;
     if (scopeEl) scopeEl.hidden = true;
+    if (summaryEl) {
+      summaryEl.hidden = true;
+      summaryEl.textContent = "";
+    }
   }
 
   function closeItemDialog() {
@@ -501,9 +626,8 @@ export function createAdjustmentActions({
       rememberTargetNames(precheck);
       state.syncPresented = presentTargets(precheck, null, review.source, { namedSet: false });
       renderSyncTargets(document.getElementById("sync-targets"), state.syncPresented, review.source, review.referenceName, review.group);
-      previewMessage.textContent = state.syncPresented.rows.length
-        ? "核对目标版本并选择要同步的调整。未勾选的调整保持各版本原值。"
-        : "所选范围没有可同步的目标版本，可调整目标范围或改选参考。";
+      previewMessage.textContent = syncTargetGuide(state.syncPresented, snap.plan)
+        ?? "核对目标版本并选择要同步的调整。未勾选的调整保持各版本原值。";
     } catch (error) {
       if (state.reviewSync === review && seq === review.scopeGeneration) {
         previewMessage.textContent = error?.message || String(error);
@@ -529,6 +653,7 @@ export function createAdjustmentActions({
     }
     if (!chosen || state.reviewSync !== review) return;
     review.source = chosen.source;
+    review.sourceFile = chosen.file ?? review.sourceFile;
     review.sourceDocument = chosen.document;
     review.referenceName = chosen.name;
     const { items, filmItems, lightItems } = chosen.candidates ?? { items: [], filmItems: [], lightItems: [] };
@@ -537,8 +662,9 @@ export function createAdjustmentActions({
     state.c10Selection = createItemSelection(allItems);
     state.c10Selection.set(previousKeys);
     renderItemChecks(allItems);
+    const maskPanel = document.getElementById("sync-masks");
     state.syncMasks = syncMaskCandidates(chosen.document);
-    renderSyncMasks(document.getElementById("sync-masks"), state.syncMasks);
+    renderSyncMasks(maskPanel, state.syncMasks);
     const panel = document.getElementById("sync-targets");
     const choices = collectSyncChoices(panel);
     state.syncPresented = presentTargets(state.syncPrecheck, choices, chosen.source, {
@@ -546,20 +672,44 @@ export function createAdjustmentActions({
     });
     renderSyncTargets(panel, state.syncPresented, chosen.source, chosen.name, review.group);
     invalidateSyncReview(true);
+    previewMessage.textContent = syncTargetGuide(state.syncPresented, review.plan) ?? "请预览当前选择。";
     refreshSyncConfirm();
   }
 
-  /** UI03 D2/T06：把预查结果渲染成可核对的逐目标方案行。 */
+  /** UI03 D2/T06 · V4-10/2：把预查结果渲染成可核对的逐目标方案行（小图、类型、版本与数量）。 */
   function renderSyncTargets(panel, presented, source, variantName, group) {
     panel.hidden = false;
     panel.replaceChildren();
     const review = state.reviewSync;
-    const head = document.createElement("p");
+    const sourceEntry = (group.entries ?? []).find((e) => e.photoId === source.sourcePhotoId);
+    const sourceFile = review?.sourceFile ?? {
+      name: sourceEntry?.name ?? source.sourcePhotoId,
+      location: "",
+      fileKey: "",
+    };
+    const duplicateNames = duplicateNameSet(presented, sourceFile);
+    const head = document.createElement("div");
     head.className = "sync-source";
-    const sourceName = group.entries.find((e) => e.photoId === source.sourcePhotoId)?.name ?? source.sourcePhotoId;
-    head.append(document.createTextNode(
-      `来源：${sourceName}（${source.noRecord ? "默认方案（未首存）" : variantName || "当前版本"}）`,
-    ));
+    head.append(syncThumb(group.workspaceId, source.sourcePhotoId, sourceFile.name));
+    const sourceMeta = document.createElement("div");
+    sourceMeta.className = "sync-source-meta";
+    const sourceTitle = document.createElement("strong");
+    sourceTitle.className = "sync-file-name";
+    sourceTitle.textContent = `来源 · ${sourceFile.name || source.sourcePhotoId}`;
+    const sourceType = document.createElement("span");
+    sourceType.className = "sync-file-type";
+    sourceType.textContent = syncFileType(sourceFile.name);
+    const sourceVersion = document.createElement("span");
+    sourceVersion.className = "sync-version-name";
+    sourceVersion.textContent = source.noRecord ? "首次保存" : (variantName || "当前版本");
+    sourceMeta.append(sourceTitle, sourceType, sourceVersion);
+    if (sourceFile.location && duplicateNames.has(sourceFile.name)) {
+      const loc = document.createElement("span");
+      loc.className = "sync-location";
+      loc.textContent = `位置：${sourceFile.location}`;
+      sourceMeta.append(loc);
+    }
+    head.append(sourceMeta);
     if (review && review.entry !== "develop") {
       const change = document.createElement("button");
       change.type = "button";
@@ -570,44 +720,98 @@ export function createAdjustmentActions({
       head.append(change);
     }
     panel.append(head);
+    if (review?.entry === "culling" && review.plan) {
+      const seenPairs = new Set();
+      for (const item of review.plan.items) {
+        if (!item.sides || item.sides.length <= 1 || seenPairs.has(item.entryId)) continue;
+        seenPairs.add(item.entryId);
+        const chosen = review.plan.items
+          .filter((entryItem) => entryItem.entryId === item.entryId)
+          .map((entryItem) => entryItem.photoId);
+        const row = document.createElement("div");
+        row.className = "sync-pair-choice";
+        const label = document.createElement("span");
+        label.textContent = `双格式 ${item.name}：`;
+        row.append(label);
+        for (const side of item.sides) {
+          const itemLabel = document.createElement("label");
+          const box = document.createElement("input");
+          box.type = "checkbox";
+          box.checked = chosen.includes(side.photoId);
+          box.setAttribute("aria-label", `${item.name} · ${side.side}`);
+          box.addEventListener("change", () => {
+            const live = state.reviewSync;
+            if (!live || live.scopeBusy || !live.plan) return;
+            const ids = new Set(live.plan.items
+              .filter((entryItem) => entryItem.entryId === item.entryId)
+              .map((entryItem) => entryItem.photoId));
+            if (box.checked) ids.add(side.photoId);
+            else ids.delete(side.photoId);
+            const sideChoices = { ...(live.sideChoices ?? {}) };
+            if (ids.size) sideChoices[item.entryId] = [...ids];
+            else delete sideChoices[item.entryId];
+            live.sideChoices = sideChoices;
+            void applyCullingScopeChange({});
+          });
+          itemLabel.append(box, document.createTextNode(side.side));
+          row.append(itemLabel);
+        }
+        panel.append(row);
+      }
+    }
     const choose = (panelEl) => presentTargets(
       state.syncPrecheck,
       collectSyncChoices(panelEl),
       state.reviewSync?.source ?? source,
       { namedSet: state.reviewSync?.entry === "curation" },
     );
+    const applyChoice = () => {
+      state.syncPresented = choose(panel);
+      renderSyncSummary(state.syncPresented);
+      invalidateSyncReview(true);
+      const guide = syncTargetGuide(state.syncPresented, state.reviewSync?.plan);
+      if (guide) previewMessage.textContent = guide;
+    };
     for (const row of presented.rows) {
       const line = document.createElement("div");
       line.className = "sync-target-row";
       line.dataset.photo = row.photoId;
-      const label = document.createElement("span");
-      label.textContent = `${row.name}：`;
-      line.append(label);
-      if (row.status === "unavailable" || !row.bindingSha256) {
+      const unavailable = row.status === "unavailable" || !row.bindingSha256;
+      const file = document.createElement("div");
+      file.className = "sync-target-file";
+      file.append(syncThumb(group.workspaceId, row.photoId, row.name, { unavailable }));
+      const meta = document.createElement("div");
+      meta.className = "sync-target-meta";
+      const name = document.createElement("strong");
+      name.className = "sync-file-name";
+      name.textContent = row.name;
+      const type = document.createElement("span");
+      type.className = "sync-file-type";
+      type.textContent = syncFileType(row.name);
+      meta.append(name, type);
+      if (row.location && duplicateNames.has(row.name)) {
+        const loc = document.createElement("span");
+        loc.className = "sync-location";
+        loc.textContent = `位置：${row.location}`;
+        meta.append(loc);
+      }
+      file.append(meta);
+      line.append(file);
+      if (unavailable) {
         const reason = document.createElement("em");
         reason.className = "sync-unavailable";
-        reason.textContent = `不可用（${row.reason ?? "archive.unavailable"}）`;
+        reason.textContent = `不可用（${syncUnavailableReason(row.reason)}）· 不写入`;
         line.append(reason);
-        if (!row.chosenIds.length) {
-          const excluded = document.createElement("input");
-          excluded.type = "checkbox";
-          excluded.hidden = true;
-          excluded.dataset.syncVariant = row.photoId;
-          line.append(excluded);
-        }
       } else if (!row.variants.length) {
         const item = document.createElement("label");
         const box = document.createElement("input");
         box.type = "checkbox";
         box.value = "";
-        box.setAttribute("aria-label", `${row.name} · 默认方案（无存档）`);
+        box.setAttribute("aria-label", `${row.name} · 首次保存`);
         box.dataset.syncVariant = row.photoId;
         box.checked = row.chosenIds.includes(null);
-        box.addEventListener("change", () => {
-          state.syncPresented = choose(panel);
-          invalidateSyncReview(true);
-        });
-        item.append(box, document.createTextNode("默认方案（无存档）"));
+        box.addEventListener("change", applyChoice);
+        item.append(box, document.createTextNode("首次保存"));
         line.append(item);
       } else {
         const versions = document.createElement("div");
@@ -628,12 +832,11 @@ export function createAdjustmentActions({
           box.value = v.variantId;
           box.checked = row.chosenIds.includes(v.variantId);
           box.addEventListener("change", () => {
-            state.syncPresented = choose(panel);
+            applyChoice();
             if (hint) {
               const next = state.syncPresented.rows.find((entry) => entry.photoId === row.photoId);
               hint.hidden = Boolean(next?.chosenIds.length);
             }
-            invalidateSyncReview(true);
           });
           item.append(box, document.createTextNode(`${v.name || "默认方案"} · 第 ${v.revision} 版${v.current ? "（当前）" : ""}`));
           versions.append(item);
@@ -643,6 +846,7 @@ export function createAdjustmentActions({
       }
       panel.append(line);
     }
+    renderSyncSummary(presented);
   }
 
   function collectSyncChoices(panel) {
@@ -721,7 +925,8 @@ export function createAdjustmentActions({
       el.textContent = text;
       return el;
     };
-    photo.replaceChildren(option("", "请选择"), ...group.entries.map((entry) => option(entry.photoId, entry.name)));
+    photo.replaceChildren(option("", "请选择"), ...group.entries.map((entry) =>
+      option(entry.photoId, `${entry.name} · ${syncFileType(entry.name)}`)));
     version.replaceChildren();
     version.disabled = next.disabled = true;
     note.textContent = "可选择已保存的任一版本。浏览和确认都保持当前选片页面。";
@@ -783,6 +988,7 @@ export function createAdjustmentActions({
           finish({
             source: { ...source, activationId: saved.activationId },
             candidates: saved.candidates, document: saved.document, name: variant.name,
+            file: { name: row.name, location: row.location ?? "", fileKey: row.fileKey ?? "" },
           });
         } catch (error) {
           if (seq === generation) {
@@ -892,6 +1098,13 @@ export function createAdjustmentActions({
       }
       state.syncPrecheck = precheck;
       rememberTargetNames(precheck);
+      const sourceRow = precheck.rows.find((row) => row.photoId === source.sourcePhotoId);
+      const sourceEntry = (group.entries ?? []).find((item) => item.photoId === source.sourcePhotoId);
+      const sourceFile = {
+        name: reference.file?.name || sourceRow?.name || sourceEntry?.name || source.sourcePhotoId,
+        location: reference.file?.location || sourceRow?.location || "",
+        fileKey: reference.file?.fileKey || sourceRow?.fileKey || "",
+      };
       const namedSetTargets = entry === "curation";
       state.syncPresented = presentTargets(precheck, null, source, { namedSet: namedSetTargets });
       state.syncMasks = syncMaskCandidates(sourceDocument);
@@ -910,6 +1123,7 @@ export function createAdjustmentActions({
         entry,
         group,
         source,
+        sourceFile,
         sourceDocument,
         referenceName: reference.name,
         targets,
@@ -955,9 +1169,8 @@ export function createAdjustmentActions({
       previewMessage.hidden = false;
       renderSyncTargets(document.getElementById("sync-targets"), state.syncPresented, source, reference.name, group);
       renderSyncMasks(document.getElementById("sync-masks"), state.syncMasks);
-      previewMessage.textContent = state.syncPresented.rows.length
-        ? "选择要同步的调整和蒙版。"
-        : (cullingPlan?.emptyReason ?? "所选范围没有可同步的目标版本，可调整目标范围或改选参考。");
+      previewMessage.textContent = syncTargetGuide(state.syncPresented, cullingPlan)
+        ?? "选择要同步的调整和蒙版。";
       refreshSyncConfirm();
       review.onClose = returnToSet;
       returnToSet = null;
