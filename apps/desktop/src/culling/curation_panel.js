@@ -4,7 +4,6 @@
 // 并提供换候选、原尺寸、重试、查看原片与「用这张续修」。
 
 import { MARK_LABEL } from "./mark_controller.js";
-import { ASPECT_MODES } from "./curation_set.js";
 
 /** 后端 frame.meta.source 的中文标签；不把内嵌预览误标为已修版本。 */
 export function compareSourceLabel(meta) {

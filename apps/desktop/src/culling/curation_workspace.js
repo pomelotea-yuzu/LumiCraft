@@ -39,17 +39,35 @@ import {
   singleReviewStep,
 } from "./culling_keys.js";
 import {
+  applySaveReceipt,
+  contentSignature,
   createSetState,
+  discardDraft,
   focusMember,
+  isDirty,
   moveMember,
+  moveMemberBy,
+  moveToAdjacentPage,
+  moveToEdge,
+  pageCount,
+  pageForMember,
+  pageSize,
+  currentPageMembers,
   removeMember,
+  replaceMember,
+  addMemberFromCandidate,
   setLayout,
   setMemberVariant,
+  setPreviewMode,
+  setPreviewCenter,
   stepPage,
+  wireLayout,
   wireMembers,
-} from "./curation_set.js";
+} from "./photo_set_state.js";
+import { chooseCreateSide, buildCreatePlan, defaultCreateScope, sideLabelOf } from "./photo_set_create.js";
+import { createPhotoSetPreviewLoader, decodePreviewReply } from "./photo_set_preview_loader.js";
+import { createPhotoSetView } from "./photo_set_view.js";
 import { createCurationPanel } from "./curation_panel.js";
-import { createPhotoSetDialog } from "./photo_set_dialog.js";
 import {
   adoptAuthorized,
   adoptPage,
@@ -79,7 +97,7 @@ export function createCurationWorkspace({
   document, window, invoke, openTopLayer, closeTopLayer, readWorkspace,
   readPairs, readGridOpen, readActivation, view, tasks,
   setGridOpen, openModels, adoptOpened, adoptVariantReceipt, openNamedSetSync, openNamedSetExport, mayLeave, status, fail,
-  refreshPairs, onQueryChange, onContinueFromCompare,
+  refreshPairs, onQueryChange, onContinueFromCompare, layoutBridge,
 }) {
   const state = {
     // C28：辅助选片只读状态（建议、意图、视图版本），与编辑/出片状态分离。
@@ -99,6 +117,26 @@ export function createCurationWorkspace({
     compareReturn: null,
     photoSet: createSetState(null),
     returnToSet: null,
+    photoSetOpen: false,
+    photoSetSaving: false,
+    photoSetPreparing: null,
+    photoSetNote: "",
+    photoSetCreateScope: null,
+    photoSetCreateChoices: {},
+    photoSetCreateNote: "",
+    photoSetCreateBusy: false,
+    photoSetVersions: null,
+    photoSetInspect: null,
+    photoSetInspectMeta: null,
+    photoSetPreviewStates: {},
+    photoSetOriginalChoice: null,
+    photoSetLayoutPlan: null,
+    photoSetLayoutTarget: null,
+    photoSetLayoutAnchor: null,
+    photoSetDeleteOpen: false,
+    photoSetLeave: null,
+    photoSetConflict: false,
+    photoSetConflictDetail: null,
   };
 
   // V4-04/1.5：标记读写统一由严格 TS 协调器持有（单张、批量、撤回、确认共用）。
@@ -583,34 +621,6 @@ export function createCurationWorkspace({
     await loadCurationMarks();
     await refreshPairsSafe();
   }
-
-  const photoSetDialog = createPhotoSetDialog({
-    document,
-    openTopLayer,
-    closeTopLayer,
-    onList: () => { void refreshPhotoSetList(); },
-    onCreate: (name) => { void createPhotoSet(name); },
-    onOpen: (arg) => { void handlePhotoSetOpen(arg); },
-    onSave: (op) => { void handlePhotoSetSave(op); },
-    onDelete: () => { void deleteCurrentPhotoSet(); },
-    onSync: () => {
-      const { setId, revision } = state.photoSet;
-      if (!setId) return;
-      photoSetDialog.closeEdit();
-      photoSetDialog.closeList();
-      void openNamedSetSync({ setId, revision }, () => {
-        photoSetDialog.openEdit();
-      });
-    },
-    onExport: () => {
-      const { setId, revision, displayName, members } = state.photoSet;
-      if (!setId) return;
-      photoSetDialog.closeEdit();
-      photoSetDialog.closeList();
-      openNamedSetExport({ setId, revision, displayName, members }, () => photoSetDialog.openEdit());
-    },
-    onNotice: (text) => status(text),
-  });
 
   /** 批量改标：计划、冻结可写范围与回执计数由标记协调器统一处理。 */
   async function batchMark(flag) {
@@ -1107,14 +1117,239 @@ export function createCurationWorkspace({
     }
   });
 
-  // ---- 命名组图弹窗 ----
+  // ---- V4-09 命名组图：创建确认、编排与小屏预览 ----
+
+  const PHOTO_DIALOG_EXTENSIONS = [
+    "jpg", "jpeg", "png", "tif", "tiff", "heic", "webp", "avif",
+    "nef", "cr2", "cr3", "arw", "raf", "dng", "orf", "rw2", "nrw",
+  ];
+
+  const photoSetPreviewLoader = createPhotoSetPreviewLoader({
+    fetchFrame: async (payload) => decodePreviewReply(await invoke("prod_photo_set_preview_frame", { req: payload })),
+    createObjectUrl: (bytes) => URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "image/png" })),
+    revokeObjectUrl: (url) => URL.revokeObjectURL(url),
+    onState: (key, previewState) => {
+      state.photoSetPreviewStates = { ...state.photoSetPreviewStates, [key]: previewState };
+      if (key.startsWith("inspect:")) {
+        const memberId = key.slice("inspect:".length);
+        if (state.photoSetInspect?.memberId === memberId) {
+          const meta = previewState.status === "ready" ? previewState.meta : null;
+          state.photoSetInspectMeta = meta;
+          const member = state.photoSet.members.find((m) => m.memberId === memberId);
+          if (member && photoSetView) {
+            photoSetView.updateInspect(buildPhotoSetInspectModel(member), previewState, meta, state.photoSet);
+          }
+        }
+        return;
+      }
+      photoSetView?.applyPreviewState(key, previewState);
+    },
+    maxConcurrent: 2,
+    maxCache: 48,
+  });
+
+  let photoSetView = null;
+
+  function photoSetErrorCode(error) {
+    return String(error?.message || error);
+  }
+
+  function photoSetVersionsModel(entry) {
+    if (!entry) return null;
+    return {
+      memberId: entry.memberId,
+      memberName: entry.memberName,
+      variantId: entry.variantId,
+      verified: entry.verified,
+      reason: entry.reason,
+      variants: entry.variants ?? [],
+      loading: Boolean(entry.loading),
+      note: entry.note ?? "",
+    };
+  }
+
+  function buildPhotoSetInspectModel(member) {
+    const ins = state.photoSetInspect;
+    if (!ins || !member || ins.memberId !== member.memberId) return null;
+    return {
+      memberId: member.memberId,
+      memberName: member.displayName,
+      variantLabel: member.variantId ? `版本：${member.variantName || "未命名"}` : "原片",
+      originalMode: Boolean(ins.originalMode),
+      center: member.previewCenter,
+      note: ins.note || "",
+    };
+  }
+
+  function photoSetPreviewDescriptor(member, maxEdge, inspect = false) {
+    const variantId = member.variantId ?? "";
+    const token = member.variantToken || "";
+    const sourceKey = member.candidateRef
+      ? `ref:${member.candidateRef}`
+      : `set:${state.photoSet.setId}:${member.memberId}:${member.sha256 || member.path}`;
+    const payload = {
+      ...(member.candidateRef
+        ? { refId: member.candidateRef }
+        : { setId: state.photoSet.setId, memberId: member.memberId }),
+      variantId,
+      ...(token ? { expectedRevisionToken: token } : {}),
+      maxEdge,
+    };
+    return {
+      key: inspect ? `inspect:${member.memberId}` : member.memberId,
+      requestKey: `${inspect ? "inspect:" : ""}${sourceKey}|v:${variantId}|t:${token}|e:${maxEdge}`,
+      payload,
+    };
+  }
+
+  function syncPhotoSetPreviews() {
+    if (!state.photoSetOpen || !state.photoSet.setId) return;
+    const pageMembers = currentPageMembers(state.photoSet);
+    const visible = pageMembers.map((member) => photoSetPreviewDescriptor(member, 384, false));
+    const size = pageSize(state.photoSet);
+    const nextStart = (state.photoSet.page + 1) * size;
+    const prefetchMembers = state.photoSet.members.slice(nextStart, nextStart + 3);
+    const prefetch = prefetchMembers.map((member) => photoSetPreviewDescriptor(member, 384, false));
+    if (state.photoSetInspect) {
+      const member = state.photoSet.members.find((m) => m.memberId === state.photoSetInspect.memberId);
+      if (member) {
+        const inspectReq = photoSetPreviewDescriptor(member, 768, true);
+        photoSetPreviewLoader.setNeeds([inspectReq, ...visible], prefetch);
+        return;
+      }
+    }
+    photoSetPreviewLoader.setNeeds(visible, prefetch);
+  }
+
+  function focusPhotoSetCard(memberId) {
+    const gridEl = document.getElementById("photo-set-grid");
+    if (!gridEl) return;
+    const escaped = window?.CSS?.escape ? window.CSS.escape(memberId) : memberId.replace(/["\\]/g, "\\$&");
+    gridEl.querySelector(`[data-member-id="${escaped}"]`)?.focus({ preventScroll: true });
+  }
+
+  function renderPhotoSetEdit({ sync = true } = {}) {
+    if (!state.photoSetOpen || !state.photoSet.setId || !photoSetView) return;
+    const active = document.activeElement;
+    const activeId = active?.id && active.id !== "photo-set-edit-name" ? active.id : null;
+    const activeMember = active?.closest?.("[data-member-id]")?.dataset?.memberId ?? null;
+    const inspectMember = state.photoSetInspect
+      ? state.photoSet.members.find((m) => m.memberId === state.photoSetInspect.memberId)
+      : null;
+    const inspectKey = inspectMember ? `inspect:${inspectMember.memberId}` : null;
+    const inspectState = inspectKey ? (state.photoSetPreviewStates[inspectKey] ?? null) : null;
+    const inspectMeta = inspectState?.status === "ready" ? inspectState.meta : state.photoSetInspectMeta;
+    photoSetView.renderEdit({
+      state: state.photoSet,
+      previewStates: state.photoSetPreviewStates,
+      inspect: inspectMember ? buildPhotoSetInspectModel(inspectMember) : null,
+      inspectState,
+      inspectMeta,
+      versions: photoSetVersionsModel(state.photoSetVersions),
+      deleteOpen: state.photoSetDeleteOpen,
+      leaveOpen: Boolean(state.photoSetLeave),
+      originalChoice: Boolean(state.photoSetOriginalChoice),
+      conflict: Boolean(state.photoSetConflict),
+      dirty: isDirty(state.photoSet),
+      busy: state.photoSetSaving,
+      note: state.photoSetNote,
+    });
+    if (activeId) {
+      const node = document.getElementById(activeId);
+      if (node && !node.disabled && typeof node.focus === "function") node.focus({ preventScroll: true });
+      else if (activeMember || state.photoSet.lastMemberId) {
+        focusPhotoSetCard(activeMember ?? state.photoSet.lastMemberId);
+      }
+    }
+    if (sync) syncPhotoSetPreviews();
+  }
+
+  function photoSetSnapshotUi() {
+    const wrap = document.getElementById("photo-set-grid-wrap");
+    return {
+      setId: state.photoSet.setId,
+      revision: state.photoSet.revision,
+      displayName: state.photoSet.displayName,
+      memberId: state.photoSet.lastMemberId,
+      page: state.photoSet.page,
+      previewMode: state.photoSet.previewMode,
+      scrollTop: wrap?.scrollTop ?? 0,
+    };
+  }
+
+  function persistPhotoSetPosition() {
+    const setId = state.photoSet.setId;
+    if (!setId || !state.photoSetOpen) return;
+    const expectedRevision = state.photoSet.revision;
+    const lastMemberId = state.photoSet.lastMemberId;
+    void invoke("prod_photo_set_update_position", {
+      req: { setId, expectedRevision, lastMemberId },
+    }).catch(() => {
+      // 新草稿成员或并发修订变化时保持本地位置，不打断编排。
+    });
+  }
+
+  function cancelPendingPhotoSetOpen() {
+    if (!state.photoSetPreparing) return;
+    state.photoSetPreparing = null;
+    void invoke("prod_photo_set_cancel_open").catch(() => {});
+  }
+
+  // ---- 创建与列表 ----
+
+  function currentCreatePlan(scope) {
+    const ws = readWorkspace();
+    const snap = markCoordinator.snapshot();
+    return buildCreatePlan({
+      workspace: ws,
+      entries: curationEntriesProjection(),
+      query: state.curationQuery,
+      selectedFiles: new Set(ws?.selected ?? []),
+      selectedPairCards: new Set(state.selectedPairCards),
+      flags: snap.marks.flags ?? {},
+      confirmedPairs: snap.marks.confirmedPairs ?? [],
+      meta: { times: state.curationMeta.times, edited: state.curationMeta.edited },
+      scope,
+      sideChoices: state.photoSetCreateChoices,
+    });
+  }
+
+  function refreshPhotoSetCreate() {
+    if (!photoSetView) return;
+    const ws = readWorkspace();
+    const selectedFiles = new Set(ws?.selected ?? []);
+    const pairCards = new Set(state.selectedPairCards);
+    if (!state.photoSetCreateScope) {
+      state.photoSetCreateScope = defaultCreateScope(selectedFiles, pairCards);
+    }
+    const scope = state.photoSetCreateScope;
+    const selectedPlan = currentCreatePlan("selected");
+    const starredPlan = currentCreatePlan("starred");
+    const plan = scope === "selected" ? selectedPlan : starredPlan;
+    photoSetView.renderCreate({
+      scope,
+      items: plan.items,
+      count: plan.count,
+      hiddenCount: plan.hiddenCount,
+      hiddenNote: plan.hiddenNote,
+      emptyReason: plan.emptyReason,
+      selectedCount: selectedPlan.count,
+      starredCount: starredPlan.count,
+      choices: state.photoSetCreateChoices,
+      workspaceId: ws?.workspaceId ?? null,
+      note: state.photoSetCreateNote,
+      busy: state.photoSetCreateBusy,
+    });
+  }
 
   async function refreshPhotoSetList() {
     try {
       const payload = await invoke("prod_photo_set_list");
       renderPhotoSetSidebar(payload?.sets ?? []);
-      photoSetDialog.renderList(payload?.sets ?? []);
-      photoSetDialog.openList();
+      photoSetView.renderList(payload?.sets ?? []);
+      state.photoSetCreateNote = "";
+      photoSetView.openList();
+      refreshPhotoSetCreate();
     } catch (error) {
       fail(`${error?.message || error}：组图列表未加载`);
     }
@@ -1132,22 +1367,48 @@ export function createCurationWorkspace({
   }
 
   async function createPhotoSet(name) {
-    const workspace = readWorkspace();
-    const selected = selectedPhotoIds();
-    if (!workspace || !selected.size) {
-      photoSetDialog.setListNote("请先勾选照片再新建组图");
+    const ws = readWorkspace();
+    if (!ws?.workspaceId) {
+      state.photoSetCreateNote = "选片清单尚未就绪";
+      refreshPhotoSetCreate();
       return;
     }
-    const photoIds = workspace.entries.filter((entry) => selected.has(entry.photoId)).map((entry) => entry.photoId);
+    const scope = state.photoSetCreateScope ?? defaultCreateScope(
+      new Set(ws.selected ?? []),
+      new Set(state.selectedPairCards),
+    );
+    const plan = currentCreatePlan(scope);
+    if (!plan.photoIds.length) {
+      state.photoSetCreateNote = plan.emptyReason ?? "创建范围为空，请先勾选或标记精选";
+      refreshPhotoSetCreate();
+      return;
+    }
+    state.photoSetCreateBusy = true;
+    state.photoSetCreateNote = "正在核对成员并创建…";
+    refreshPhotoSetCreate();
     try {
-      await invoke("prod_photo_set_create", {
-        req: { workspaceId: workspace.workspaceId, displayName: name,
-          layout: { perPage: 9, aspectMode: "original", targetRatio: "1:1" }, photoIds },
+      const receipt = await invoke("prod_photo_set_create", {
+        req: {
+          workspaceId: ws.workspaceId,
+          bindingGeneration: ws.bindingGeneration ?? 0,
+          displayName: name,
+          layout: { perPage: 9, aspectMode: "original", targetRatio: "1:1", previewMode: "small_square" },
+          photoIds: plan.photoIds,
+        },
       });
-      photoSetDialog.setListNote(`已新建组图 ${name}`);
-      await refreshPhotoSetList();
+      state.photoSetCreateBusy = false;
+      state.photoSetCreateNote = "";
+      state.photoSetCreateScope = null;
+      state.photoSetCreateChoices = {};
+      const setId = receipt?.setId;
+      if (!setId) throw new Error("service.fault.photo_set");
+      await openNamedSetById(setId);
+      status(`已创建组图 ${name}`);
+      void refreshGridSets();
     } catch (error) {
-      photoSetDialog.setListNote(`${error?.message || error}`);
+      state.photoSetCreateBusy = false;
+      state.photoSetCreateNote = `创建失败：${photoSetErrorCode(error)}。选片范围或候选可能已变化，请核对后重新确认。`;
+      refreshPhotoSetCreate();
     }
   }
 
@@ -1155,130 +1416,1120 @@ export function createCurationWorkspace({
     if (arg.step !== undefined) {
       state.photoSet = stepPage(state.photoSet, arg.step);
       renderPhotoSetEdit();
+      persistPhotoSetPosition();
       return;
     }
     if (!arg.setId) return;
     try {
-      await openNamedSetById(arg.setId);
+      await openPhotoSetByIdFromList(arg.setId);
     } catch (error) {
-      photoSetDialog.setListNote(`${error?.message || error}：组图未打开`);
+      photoSetView.setListNote(`${error?.message || error}：组图未打开`);
     }
   }
 
-  /** V4-06/2.3：按 setId 进入现有组图编辑视图，冷启动与列表入口共用。 */
-  async function openNamedSetById(setId) {
-    const detail = await invoke("prod_photo_set_detail", { setId });
-    state.photoSet = createSetState(detail);
-    photoSetDialog.openEdit();
-    renderPhotoSetEdit();
+  async function openPhotoSetByIdFromList(setId) {
+    const detail = await openNamedSetById(setId);
+    void refreshGridSets();
     return detail;
   }
 
-  function renderPhotoSetEdit() {
-    photoSetDialog.renderEdit(state.photoSet, {
-      onSetVariant: (memberId) => {
-        // 版本选择当前固定为原片（空 variantId）；切版本走精修入口另建后再选。
-        state.photoSet = setMemberVariant(state.photoSet, memberId, "");
-        renderPhotoSetEdit();
-      },
-      onMove: (index, delta) => {
-        const target = index + delta;
-        if (target < 0 || target >= state.photoSet.members.length) return;
-        state.photoSet = moveMember(state.photoSet, index, target);
-        renderPhotoSetEdit();
-      },
-      onRemove: (memberId) => {
-        state.photoSet = removeMember(state.photoSet, memberId);
-        renderPhotoSetEdit();
-      },
-      onAdd: () => {},
-      onEditMember: (memberId) => { void beginSetMemberEdit(memberId); },
-    });
-  }
-
-  async function beginSetMemberEdit(memberId) {
-    const setId = state.photoSet.setId;
-    const open = () => editSetMember(setId, memberId);
-    try {
-      if (await mayLeave(open)) await open();
-    } catch (error) {
-      photoSetDialog.setEditNote(String(error));
+  /** V4-06/2.3 · V4-09：按 setId 进入现有组图编排视图，冷启动、列表与最近工作共用。 */
+  async function openNamedSetById(setId, opts = {}) {
+    cancelPendingPhotoSetOpen();
+    if (state.photoSetOpen && state.photoSet.setId && state.photoSet.setId !== setId && isDirty(state.photoSet)) {
+      state.photoSetNote = "当前组图有未保存修改：请先保存或返回后再切换组图";
+      renderPhotoSetEdit({ sync: false });
+      throw new Error("service.stale.photo_set.dirty");
     }
-  }
-
-  /** 从组图成员进入精修：先核对绑定，打开成功后才离开组图。 */
-  async function editSetMember(setId, memberId) {
-    try {
-      if (state.photoSet.setId !== setId) return;
-      const info = await invoke("prod_photo_set_member_edit", {
-        req: { setId, memberId },
-      });
-      const opened = await invoke("prod_open", { path: info.path });
-      state.photoSet = focusMember(state.photoSet, memberId);
-      photoSetDialog.closeEdit();
-      photoSetDialog.closeList();
-      await adoptOpened(opened, info.path);
-      if (info.variantId) {
-        await invoke("prod_variant_switch", {
-          req: {
-            workspaceId: opened.workspaceId || readWorkspace()?.workspaceId || "",
-            photoId: opened?.currentPhotoId ?? "",
-            activationId: readActivation(),
-            variantId: opened.variant?.variantId ?? null,
-            targetVariantId: info.variantId,
-          },
-        }).then(adoptVariantReceipt).catch(() => { status("引用的版本暂不可用，已按原片起点打开"); });
+    const detail = await invoke("prod_photo_set_detail", { setId });
+    cancelPendingPhotoSetOpen();
+    state.photoSet = createSetState(detail);
+    state.photoSetOpen = true;
+    state.photoSetSaving = false;
+    state.photoSetNote = "";
+    state.photoSetVersions = null;
+    state.photoSetInspect = null;
+    state.photoSetInspectMeta = null;
+    photoSetPreviewLoader.invalidateAll();
+    state.photoSetPreviewStates = {};
+    state.photoSetOriginalChoice = null;
+    state.photoSetLayoutPlan = null;
+    state.photoSetLayoutTarget = null;
+    state.photoSetDeleteOpen = false;
+    state.photoSetLeave = null;
+    state.photoSetConflict = false;
+    state.photoSetConflictDetail = null;
+    const anchor = opts.restore ?? null;
+    if (anchor) {
+      if (anchor.memberId && state.photoSet.members.some((m) => m.memberId === anchor.memberId)) {
+        state.photoSet = focusMember(state.photoSet, anchor.memberId);
+      } else if (Number.isFinite(anchor.page)) {
+        state.photoSet = { ...state.photoSet, page: Math.min(anchor.page, pageCount(state.photoSet) - 1) };
       }
-      state.returnToSet = { setId, memberId };
-      document.getElementById("photo-set-return").hidden = false;
-      status(`已进入组图成员精修${info.verified ? "" : "（原片未核验，按路径打开）"}`);
+    }
+    photoSetView.closeList();
+    photoSetView.openEdit();
+    renderPhotoSetEdit();
+    if (anchor?.scrollTop) {
+      const wrap = document.getElementById("photo-set-grid-wrap");
+      if (wrap) wrap.scrollTop = anchor.scrollTop;
+    }
+    return detail;
+  }
+
+  // ---- 编排操作 ----
+
+  function selectPhotoSetMember(memberId) {
+    if (state.photoSet.lastMemberId === memberId) return;
+    state.photoSet = focusMember(state.photoSet, memberId);
+    renderPhotoSetEdit();
+    persistPhotoSetPosition();
+  }
+
+  function openPhotoSetInspect(memberId) {
+    const member = state.photoSet.members.find((m) => m.memberId === memberId);
+    if (!member) return;
+    if (state.photoSet.lastMemberId !== memberId) {
+      state.photoSet = focusMember(state.photoSet, memberId);
+      persistPhotoSetPosition();
+    }
+    state.photoSetInspect = {
+      memberId,
+      originalMode: false,
+      originalCenter: member.previewCenter,
+      note: "",
+    };
+    state.photoSetInspectMeta = null;
+    renderPhotoSetEdit();
+  }
+
+  function updatePhotoSetInspectCenter(center) {
+    const ins = state.photoSetInspect;
+    if (!ins) return;
+    state.photoSet = setPreviewCenter(state.photoSet, ins.memberId, center);
+    const member = state.photoSet.members.find((m) => m.memberId === ins.memberId);
+    if (!member) return;
+    const key = `inspect:${ins.memberId}`;
+    const previewState = state.photoSetPreviewStates[key] ?? null;
+    const meta = previewState?.status === "ready" ? previewState.meta : state.photoSetInspectMeta;
+    state.photoSetInspect = { ...ins, note: "" };
+    photoSetView.updateInspect(buildPhotoSetInspectModel(member), previewState, meta, state.photoSet);
+    photoSetView.setDraftState(isDirty(state.photoSet));
+    const cardState = state.photoSetPreviewStates[ins.memberId];
+    if (cardState) photoSetView.applyPreviewState(ins.memberId, cardState);
+  }
+
+  function cancelPhotoSetInspect() {
+    const ins = state.photoSetInspect;
+    if (!ins) return;
+    state.photoSet = setPreviewCenter(state.photoSet, ins.memberId, ins.originalCenter);
+    state.photoSetInspect = null;
+    state.photoSetInspectMeta = null;
+    renderPhotoSetEdit();
+  }
+
+  function removePhotoSetMember(memberId) {
+    cancelPendingPhotoSetOpen();
+    if (state.photoSet.members.length <= 1) {
+      state.photoSetNote = "组图至少保留一张：可替换这张成员，或使用「删除整组…」。";
+      state.photoSet = focusMember(state.photoSet, memberId);
+      renderPhotoSetEdit({ sync: false });
+      return;
+    }
+    state.photoSet = removeMember(state.photoSet, memberId);
+    if (state.photoSetInspect?.memberId === memberId) {
+      state.photoSetInspect = null;
+      state.photoSetInspectMeta = null;
+    }
+    if (state.photoSetVersions?.memberId === memberId) {
+      state.photoSetVersions = null;
+      photoSetView.closeVersions();
+    }
+    state.photoSetNote = "已移出：原片、标记、版本与其他组图保持不变";
+    renderPhotoSetEdit();
+    persistPhotoSetPosition();
+  }
+
+  async function openPhotoSetVersions(memberId) {
+    const member = state.photoSet.members.find((m) => m.memberId === memberId);
+    if (!member) return;
+    state.photoSetVersions = {
+      memberId,
+      memberName: member.displayName,
+      variantId: member.variantId,
+      verified: Boolean(member.sha256 || member.candidateRef),
+      reason: null,
+      variants: [],
+      loading: true,
+      note: "",
+    };
+    photoSetView.openVersions(photoSetVersionsModel(state.photoSetVersions));
+    try {
+      const receipt = member.candidateRef
+        ? await invoke("prod_photo_set_ref_versions", { req: { refId: member.candidateRef } })
+        : await invoke("prod_photo_set_member_versions", { req: { setId: state.photoSet.setId, memberId } });
+      if (state.photoSetVersions?.memberId !== memberId) return;
+      let current = state.photoSet.members.find((m) => m.memberId === memberId) ?? member;
+      const variants = receipt?.variants ?? [];
+      const matched = variants.find((v) => v.variantId === current.variantId);
+      if (matched && (current.variantToken !== matched.revisionToken || current.variantName !== matched.name)) {
+        // 版头更新（如精修保存了新修订）：刷新当前引用的版本名与 token，并重新取小图。
+        state.photoSet = {
+          ...state.photoSet,
+          members: state.photoSet.members.map((m) => (m.memberId === memberId
+            ? { ...m, variantName: matched.name, variantToken: matched.revisionToken }
+            : m)),
+        };
+        current = state.photoSet.members.find((m) => m.memberId === memberId) ?? current;
+        delete state.photoSetPreviewStates[memberId];
+        delete state.photoSetPreviewStates[`inspect:${memberId}`];
+        state.photoSetInspectMeta = null;
+      }
+      state.photoSetVersions = {
+        memberId,
+        memberName: member.displayName,
+        variantId: current.variantId,
+        verified: receipt?.verified !== false,
+        reason: receipt?.reason ?? null,
+        variants,
+        loading: false,
+        note: "",
+      };
+      if (state.photoSetOpen) {
+        photoSetView.openVersions(photoSetVersionsModel(state.photoSetVersions));
+        renderPhotoSetEdit();
+      }
     } catch (error) {
-      photoSetDialog.setEditNote(`${error?.message || error}：无法进入该成员，当前位置未变`);
+      if (state.photoSetVersions?.memberId !== memberId) return;
+      state.photoSetVersions = {
+        memberId,
+        memberName: member.displayName,
+        variantId: member.variantId,
+        verified: false,
+        reason: null,
+        variants: [],
+        loading: false,
+        note: `版本清单读取失败：${photoSetErrorCode(error)}`,
+      };
+      photoSetView.openVersions(photoSetVersionsModel(state.photoSetVersions));
     }
   }
 
-  async function handlePhotoSetSave(op) {
-    if (op.name) state.photoSet = { ...state.photoSet, displayName: op.name };
-    if (op.perPage !== undefined) state.photoSet = setLayout(state.photoSet, { perPage: op.perPage });
-    if (op.cycleAspect) {
-      const nextMode = state.photoSet.aspectMode === "original" ? "target" : "original";
-      state.photoSet = setLayout(state.photoSet, { aspectMode: nextMode });
+  function choosePhotoSetVariant(memberId, variantId, meta) {
+    cancelPendingPhotoSetOpen();
+    const member = state.photoSet.members.find((m) => m.memberId === memberId);
+    if (!member) return;
+    state.photoSet = setMemberVariant(state.photoSet, memberId, variantId, {
+      name: variantId ? (meta?.name || "版本") : "原片",
+      token: variantId ? (meta?.token ?? "") : "",
+    });
+    state.photoSetVersions = null;
+    photoSetView.closeVersions();
+    if (state.photoSetInspect?.memberId === memberId) {
+      state.photoSetInspect = { ...state.photoSetInspect, originalCenter: null };
+      state.photoSetInspectMeta = null;
     }
+    delete state.photoSetPreviewStates[memberId];
+    delete state.photoSetPreviewStates[`inspect:${memberId}`];
+    state.photoSetNote = "已改选版本（草稿）：保存前按新版本备图，保存时核对版本仍可用";
     renderPhotoSetEdit();
+  }
+
+  function openPhotoSetCandidate(mode, memberId) {
+    const ws = readWorkspace();
+    const entries = state.curationResult.visible?.length
+      ? state.curationResult.visible
+      : curationEntriesProjection();
+    const options = [];
+    for (const entry of entries) {
+      const members = entry.members?.length ? entry.members : [entry];
+      for (const member of members) {
+        options.push({
+          key: `ws:${member.photoId}`,
+          source: "workspace",
+          photoId: member.photoId,
+          name: member.name,
+          side: sideLabelOf(member.name),
+        });
+        if (options.length >= 120) break;
+      }
+      if (options.length >= 120) break;
+    }
+    photoSetView.openCandidate(mode, memberId ?? null, options);
+    if (!ws?.workspaceId) {
+      photoSetView.setCandidateNote("选片清单尚未就绪，可用下方按钮从其他目录选择文件。");
+    }
+  }
+
+  async function pickPhotoSetExternalCandidates() {
     try {
-      await invoke("prod_photo_set_rewrite", {
-        req: {
-          setId: state.photoSet.setId,
-          expectedRevision: state.photoSet.revision,
-          displayName: state.photoSet.displayName,
-          layout: {
-            perPage: state.photoSet.perPage,
-            aspectMode: state.photoSet.aspectMode,
-            targetRatio: state.photoSet.targetRatio,
+      const chosen = await invoke("plugin:dialog|open", {
+        options: { multiple: true, filters: [{ name: "照片", extensions: PHOTO_DIALOG_EXTENSIONS }] },
+      });
+      const paths = (Array.isArray(chosen) ? chosen : [chosen]).filter((p) => typeof p === "string" && p);
+      if (!paths.length) return;
+      const receipt = await invoke("prod_photo_set_prepare_file_candidates", { req: { paths } });
+      const candidates = receipt?.candidates ?? [];
+      if (!candidates.length) {
+        photoSetView.setCandidateNote("所选文件没有可用候选");
+        return;
+      }
+      photoSetView.addCandidateOptions(candidates.map((c) => ({
+        key: `ext:${c.refId}`,
+        source: "external",
+        refId: c.refId,
+        path: c.path,
+        sha256: c.sha256,
+        relPath: c.relPath ?? null,
+        name: c.displayName,
+        side: sideLabelOf(c.displayName),
+      })));
+      photoSetView.setCandidateNote(`已从其他目录准备 ${candidates.length} 张候选，勾选后确认`);
+    } catch (error) {
+      photoSetView.setCandidateNote(`其他目录候选准备失败：${photoSetErrorCode(error)}`);
+    }
+  }
+
+  async function confirmPhotoSetCandidates(selected, context) {
+    cancelPendingPhotoSetOpen();
+    try {
+      const prepared = [];
+      const workspaceOptions = selected.filter((o) => o.source === "workspace");
+      const wsReceipt = workspaceOptions.length
+        ? await invoke("prod_photo_set_prepare_workspace_candidates", {
+          req: {
+            workspaceId: readWorkspace()?.workspaceId ?? "",
+            bindingGeneration: readWorkspace()?.bindingGeneration ?? 0,
+            photoIds: workspaceOptions.map((o) => o.photoId),
           },
+        })
+        : null;
+      const wsCandidates = [...(wsReceipt?.candidates ?? [])];
+      for (const option of selected) {
+        if (option.source === "external") {
+          if (!option.refId) throw new Error("service.fault.photo_set.candidate");
+          prepared.push({
+            refId: option.refId,
+            path: option.path ?? "",
+            sha256: option.sha256 ?? "",
+            displayName: option.name,
+            relPath: option.relPath ?? null,
+          });
+        } else {
+          let pick = wsCandidates.findIndex((c) => c.displayName === option.name);
+          if (pick < 0) pick = 0;
+          const candidate = wsCandidates.splice(pick, 1)[0];
+          if (!candidate) throw new Error("service.stale.photo_set.candidate");
+          prepared.push(candidate);
+        }
+      }
+      if (context.mode === "replace") {
+        if (!context.memberId || !prepared.length) throw new Error("service.fault.photo_set.candidate");
+        const result = replaceMember(state.photoSet, context.memberId, prepared[0]);
+        if (!result.replaced) {
+          photoSetView.setCandidateNote(result.reason || "未能替换该成员");
+          return;
+        }
+        state.photoSet = result.state;
+        if (state.photoSetInspect?.memberId === context.memberId) {
+          state.photoSetInspect = null;
+          state.photoSetInspectMeta = null;
+        }
+        delete state.photoSetPreviewStates[context.memberId];
+        state.photoSetNote = "已替换成员文件（保留位置与成员 ID，取景与版本重置）";
+      } else {
+        let note = "";
+        let added = 0;
+        for (const candidate of prepared) {
+          const receipt = await invoke("prod_photo_set_new_member_id");
+          const newId = receipt?.memberId;
+          const result = addMemberFromCandidate(state.photoSet, candidate, newId);
+          if (!result.added) {
+            note = result.reason || "有候选未加入";
+            continue;
+          }
+          state.photoSet = result.state;
+          added += 1;
+        }
+        if (!added) {
+          photoSetView.setCandidateNote(note || "没有候选被加入");
+          return;
+        }
+        state.photoSetNote = note ? `已追加 ${added} 张（${note}）` : `已追加 ${added} 张到组尾`;
+      }
+      photoSetView.closeCandidate();
+      renderPhotoSetEdit();
+    } catch (error) {
+      photoSetView.setCandidateNote(`候选确认失败：${photoSetErrorCode(error)}`);
+    }
+  }
+
+  // ---- 保存、冲突、离场与删除 ----
+
+  async function savePhotoSet() {
+    if (state.photoSetSaving || !state.photoSet.setId) return false;
+    if (!state.photoSet.members.length) {
+      state.photoSetNote = "组图至少需要一张照片";
+      renderPhotoSetEdit({ sync: false });
+      return false;
+    }
+    const name = state.photoSet.displayName.trim();
+    if (!name) {
+      state.photoSetNote = "名称不能为空";
+      renderPhotoSetEdit({ sync: false });
+      return false;
+    }
+    const setId = state.photoSet.setId;
+    const expectedRevision = state.photoSet.revision;
+    if (state.photoSet.displayName !== name) {
+      state.photoSet = { ...state.photoSet, displayName: name };
+    }
+    const intendedSignature = contentSignature(state.photoSet);
+    state.photoSetSaving = true;
+    state.photoSetConflict = false;
+    state.photoSetNote = "正在保存…";
+    renderPhotoSetEdit({ sync: false });
+    try {
+      const receipt = await invoke("prod_photo_set_rewrite", {
+        req: {
+          setId,
+          expectedRevision,
+          displayName: name,
+          layout: wireLayout(state.photoSet),
           lastMemberId: state.photoSet.lastMemberId,
           members: wireMembers(state.photoSet),
         },
       });
-      state.photoSet = { ...state.photoSet, revision: state.photoSet.revision + 1 };
-      photoSetDialog.setEditNote("已保存");
+      if (state.photoSet.setId !== setId) return false;
+      const revision = receipt?.revision ?? expectedRevision + 1;
+      state.photoSet = applySaveReceipt(state.photoSet, revision);
+      state.photoSetSaving = false;
+      state.photoSetConflict = false;
+      state.photoSetConflictDetail = null;
+      state.photoSetNote = "已保存";
+      photoSetPreviewLoader.invalidateAll();
+      state.photoSetPreviewStates = {};
+      renderPhotoSetEdit();
+      return true;
     } catch (error) {
-      photoSetDialog.setEditNote(`${error?.message || error}：保存失败，保留上次结构`);
+      if (state.photoSet.setId !== setId) return false;
+      const code = photoSetErrorCode(error);
+      if (/stale_write|stale\.photo_set\.revision/.test(code)) {
+        try {
+          const detail = await invoke("prod_photo_set_detail", { setId });
+          if (state.photoSet.setId !== setId) return false;
+          const reloaded = createSetState(detail);
+          if (reloaded.revision === expectedRevision + 1
+            && contentSignature(reloaded) === intendedSignature) {
+            state.photoSet = applySaveReceipt(state.photoSet, reloaded.revision);
+            state.photoSetSaving = false;
+            state.photoSetConflict = false;
+            state.photoSetConflictDetail = null;
+            state.photoSetNote = "已保存（回执丢失后按档库核对一致）";
+            photoSetPreviewLoader.invalidateAll();
+            state.photoSetPreviewStates = {};
+            renderPhotoSetEdit();
+            return true;
+          }
+          state.photoSetSaving = false;
+          state.photoSetConflict = true;
+          state.photoSetConflictDetail = detail;
+          state.photoSetNote = "组图已在别处变化：已读回最新修订。点击「重新载入组图」后重新应用本次修改再保存。";
+          renderPhotoSetEdit({ sync: false });
+          return false;
+        } catch (readError) {
+          state.photoSetSaving = false;
+          state.photoSetNote = `保存失败且无法读回档库：${photoSetErrorCode(readError)}；保留草稿与上一份完整保存，可重试`;
+          renderPhotoSetEdit({ sync: false });
+          return false;
+        }
+      }
+      state.photoSetSaving = false;
+      state.photoSetNote = `${code}：保存失败，保留草稿与上一份完整保存，可重试`;
+      renderPhotoSetEdit({ sync: false });
+      return false;
     }
   }
 
-  async function deleteCurrentPhotoSet() {
-    if (!state.photoSet.setId) return;
+  async function reloadPhotoSetConflict() {
+    const setId = state.photoSet.setId;
+    if (!setId) return;
     try {
-      await invoke("prod_photo_set_delete", {
-        req: { setId: state.photoSet.setId, expectedRevision: state.photoSet.revision },
-      });
-      photoSetDialog.closeEdit();
-      await refreshPhotoSetList();
+      const detail = state.photoSetConflictDetail ?? await invoke("prod_photo_set_detail", { setId });
+      if (state.photoSet.setId !== setId) return;
+      const draft = state.photoSet;
+      const base = createSetState(detail);
+      const members = [];
+      for (const dm of draft.members) {
+        const bm = base.members.find((m) => m.memberId === dm.memberId);
+        if (!bm) {
+          members.push({ ...dm });
+          continue;
+        }
+        let merged;
+        if (dm.candidateRef) {
+          merged = {
+            ...bm,
+            path: dm.path,
+            sha256: dm.sha256,
+            displayName: dm.displayName,
+            relPath: dm.relPath,
+            variantId: dm.variantId,
+            variantName: dm.variantName,
+            variantToken: dm.variantToken,
+            previewCenter: dm.previewCenter,
+            candidateRef: dm.candidateRef,
+            replaced: dm.replaced,
+            origin: dm.origin,
+          };
+        } else if (dm.variantId !== bm.variantId) {
+          merged = {
+            ...bm,
+            variantId: dm.variantId,
+            variantName: dm.variantName,
+            variantToken: dm.variantToken,
+            previewCenter: dm.previewCenter,
+          };
+        } else {
+          merged = { ...bm, previewCenter: dm.previewCenter };
+        }
+        merged.originalPath = bm.path;
+        merged.originalSha256 = bm.sha256;
+        merged.originalDisplayName = bm.displayName;
+        merged.originalVariantId = bm.variantId;
+        merged.originalPreviewCenter = bm.previewCenter;
+        members.push(merged);
+      }
+      const next = {
+        ...base,
+        displayName: draft.displayName,
+        perPage: draft.perPage,
+        aspectMode: draft.aspectMode,
+        targetRatio: draft.targetRatio,
+        previewMode: draft.previewMode,
+        members,
+        lastMemberId: draft.lastMemberId,
+      };
+      next.page = next.lastMemberId && members.some((m) => m.memberId === next.lastMemberId)
+        ? pageForMember(next, next.lastMemberId)
+        : Math.min(draft.page, pageCount(next) - 1);
+      state.photoSet = next;
+      state.photoSetConflict = false;
+      state.photoSetConflictDetail = null;
+      state.photoSetNote = "已重新载入最新组图并重新应用草稿，请核对后保存";
+      photoSetPreviewLoader.invalidateAll();
+      state.photoSetPreviewStates = {};
+      renderPhotoSetEdit();
     } catch (error) {
-      photoSetDialog.setEditNote(`${error?.message || error}：删除失败`);
+      state.photoSetNote = `重新载入失败：${photoSetErrorCode(error)}`;
+      renderPhotoSetEdit({ sync: false });
     }
   }
+
+  async function guardPhotoSetLeave(action) {
+    if (!state.photoSetOpen || !isDirty(state.photoSet)) {
+      await action();
+      return true;
+    }
+    state.photoSetLeave = { action };
+    photoSetView.openLeave();
+    renderPhotoSetEdit({ sync: false });
+    return false;
+  }
+
+  async function handlePhotoSetLeaveChoice(choice) {
+    const pending = state.photoSetLeave;
+    if (!pending) return;
+    if (choice === "stay") {
+      state.photoSetLeave = null;
+      photoSetView.closeLeave();
+      renderPhotoSetEdit({ sync: false });
+      return;
+    }
+    if (choice === "discard") {
+      state.photoSet = discardDraft(state.photoSet);
+      state.photoSetLeave = null;
+      photoSetView.closeLeave();
+      photoSetPreviewLoader.invalidateAll();
+      state.photoSetPreviewStates = {};
+      renderPhotoSetEdit();
+      await pending.action?.();
+      return;
+    }
+    state.photoSetLeave = null;
+    photoSetView.closeLeave();
+    const ok = await savePhotoSet();
+    if (ok) {
+      await pending.action?.();
+    } else {
+      state.photoSetNote = `${state.photoSetNote}（未继续离开）`;
+      renderPhotoSetEdit({ sync: false });
+    }
+  }
+
+  function performClosePhotoSet() {
+    cancelPendingPhotoSetOpen();
+    photoSetView.closeEdit();
+    photoSetPreviewLoader.releaseAll();
+    state.photoSetPreviewStates = {};
+    state.photoSet = createSetState(null);
+    state.photoSetOpen = false;
+    state.photoSetSaving = false;
+    state.photoSetVersions = null;
+    state.photoSetInspect = null;
+    state.photoSetInspectMeta = null;
+    state.photoSetNote = "";
+    state.photoSetDeleteOpen = false;
+    state.photoSetLeave = null;
+    state.photoSetOriginalChoice = null;
+    state.photoSetLayoutPlan = null;
+    state.photoSetLayoutTarget = null;
+    state.photoSetLayoutAnchor = null;
+    state.photoSetConflict = false;
+    state.photoSetConflictDetail = null;
+    layoutBridge?.clearPending?.();
+  }
+
+  function handlePhotoSetClose() {
+    if (state.photoSetPreparing) {
+      cancelPendingPhotoSetOpen();
+      state.photoSetNote = "已取消进入精修，当前位置未变";
+    }
+    void guardPhotoSetLeave(() => performClosePhotoSet());
+  }
+
+  async function deleteCurrentPhotoSet() {
+    const setId = state.photoSet.setId;
+    if (!setId) return;
+    const name = state.photoSet.displayName;
+    try {
+      await invoke("prod_photo_set_delete", {
+        req: { setId, expectedRevision: state.photoSet.revision },
+      });
+      state.photoSetDeleteOpen = false;
+      photoSetView.closeDeleteConfirm();
+      performClosePhotoSet();
+      await refreshPhotoSetList();
+      void refreshGridSets();
+      status(`已删除组图 ${name}`);
+    } catch (error) {
+      state.photoSetDeleteOpen = false;
+      photoSetView.closeDeleteConfirm();
+      state.photoSetNote = `${photoSetErrorCode(error)}：删除失败，原组保留`;
+      renderPhotoSetEdit({ sync: false });
+    }
+  }
+
+  // ---- 下游交接与返回 ----
+
+  async function resumePhotoSetFromExternal(anchor) {
+    try {
+      await openNamedSetById(anchor.setId, { restore: anchor });
+    } catch (error) {
+      state.photoSetNote = `返回组图时刷新失败：${photoSetErrorCode(error)}`;
+      photoSetView.resumeEdit();
+      renderPhotoSetEdit({ sync: false });
+    }
+  }
+
+  async function performSyncFromSet() {
+    const setId = state.photoSet.setId;
+    if (!setId) return;
+    const anchor = photoSetSnapshotUi();
+    const revision = state.photoSet.revision;
+    photoSetView.suspendEdit();
+    photoSetPreviewLoader.releaseAll();
+    state.photoSetPreviewStates = {};
+    try {
+      await openNamedSetSync({ setId, revision }, () => { void resumePhotoSetFromExternal(anchor); });
+    } catch (error) {
+      fail(photoSetErrorCode(error));
+      await resumePhotoSetFromExternal(anchor);
+    }
+  }
+
+  function performExportFromSet() {
+    const setId = state.photoSet.setId;
+    if (!setId) return;
+    const anchor = photoSetSnapshotUi();
+    const revision = state.photoSet.revision;
+    const displayName = state.photoSet.displayName;
+    const members = state.photoSet.members.map((m) => ({
+      memberId: m.memberId,
+      displayName: m.displayName,
+      variantId: m.variantId,
+    }));
+    photoSetView.suspendEdit();
+    photoSetPreviewLoader.releaseAll();
+    state.photoSetPreviewStates = {};
+    openNamedSetExport({ setId, revision, displayName, members }, () => {
+      void resumePhotoSetFromExternal(anchor);
+    });
+  }
+
+  function startPhotoSetLayoutHandoff() {
+    const setId = state.photoSet.setId;
+    if (!setId) return;
+    if (!layoutBridge?.openForSet) {
+      state.photoSetNote = "排版入口尚未就绪";
+      renderPhotoSetEdit({ sync: false });
+      return;
+    }
+    const anchor = photoSetSnapshotUi();
+    // 进入排版选择目标作品时先关闭编排对话框并保留返回锚点；核对时再按档库重开。
+    performClosePhotoSet();
+    state.photoSetLayoutAnchor = anchor;
+    layoutBridge.openForSet({
+      setId,
+      displayName: anchor.displayName ?? "",
+      onReady: (target) => { void beginPhotoSetLayoutPlan(anchor, target); },
+      onCancel: () => { void resumePhotoSetFromLayout(anchor); },
+    });
+    status("在排版中新建或打开作品后，点击「带入组图…」核对全组清单");
+  }
+
+  async function beginPhotoSetLayoutPlan(anchor, target) {
+    const setId = anchor.setId;
+    try {
+      const plan = await invoke("prod_photo_set_layout_plan", {
+        req: { setId, expectedRevision: anchor.revision, assetId: target?.assetId || null },
+      });
+      await openNamedSetById(setId, { restore: anchor });
+      state.photoSetLayoutAnchor = anchor;
+      state.photoSetLayoutTarget = {
+        assetId: plan.assetId,
+        revision: plan.assetRevision,
+        name: target?.name ?? "",
+      };
+      state.photoSetLayoutPlan = plan;
+      state.photoSetNote = "";
+      photoSetView.openLayoutPanel(plan);
+      renderPhotoSetEdit();
+    } catch (error) {
+      try {
+        await openNamedSetById(setId, { restore: anchor });
+      } catch {
+        // 组已不可读时保留原错误说明。
+      }
+      state.photoSetNote = `${photoSetErrorCode(error)}：无法核对组图与排版目标`;
+      renderPhotoSetEdit({ sync: false });
+    }
+  }
+
+  async function confirmPhotoSetLayoutHandoff(rows) {
+    const plan = state.photoSetLayoutPlan;
+    const target = state.photoSetLayoutTarget;
+    if (!plan || !target || !state.photoSet.setId) return;
+    const selections = rows.map((row) => ({
+      memberId: row.memberId,
+      variantId: row.variantId ?? "",
+      variantToken: row.variantToken ?? "",
+      revision: row.revision ?? 0,
+    }));
+    try {
+      const receipt = await invoke("prod_photo_set_layout_commit", {
+        req: {
+          setId: state.photoSet.setId,
+          expectedRevision: state.photoSet.revision,
+          assetId: target.assetId,
+          expectedAssetRevision: target.revision,
+          selections,
+        },
+      });
+      state.photoSetLayoutPlan = null;
+      state.photoSetLayoutTarget = null;
+      state.photoSetLayoutAnchor = null;
+      photoSetView.closeLayoutPanel();
+      layoutBridge?.clearPending?.();
+      layoutBridge?.refresh?.(target.assetId);
+      state.photoSetNote = `已带入 ${receipt?.imported ?? selections.length} 张到「${target.name || "排版作品"}」待放栏`;
+      renderPhotoSetEdit({ sync: false });
+      status(state.photoSetNote);
+    } catch (error) {
+      const code = photoSetErrorCode(error);
+      state.photoSetNote = `带入未完成（${code}）：已重新核对，请确认后重试`;
+      const setId = state.photoSet.setId;
+      try {
+        // 组修订或成员版本变化时先读回同组最新快照，再与当前作品重新核对。
+        if (/photo_set|member_version_changed/.test(code)) {
+          const detail = await invoke("prod_photo_set_detail", { setId });
+          if (state.photoSet.setId === setId) {
+            const reloaded = createSetState(detail);
+            const anchor = state.photoSetLayoutAnchor;
+            state.photoSet = anchor?.memberId && reloaded.members.some((m) => m.memberId === anchor.memberId)
+              ? focusMember(reloaded, anchor.memberId)
+              : reloaded;
+          }
+        }
+        const current = layoutBridge?.currentTarget?.();
+        if (current?.assetId) {
+          const planAgain = await invoke("prod_photo_set_layout_plan", {
+            req: { setId, expectedRevision: state.photoSet.revision, assetId: current.assetId },
+          });
+          state.photoSetLayoutTarget = {
+            assetId: planAgain.assetId,
+            revision: planAgain.assetRevision,
+            name: current.name ?? target.name,
+          };
+          state.photoSetLayoutPlan = planAgain;
+          photoSetView.openLayoutPanel(planAgain);
+        } else {
+          photoSetView.openLayoutPanel(plan, true);
+        }
+      } catch {
+        photoSetView.openLayoutPanel(plan, true);
+      }
+      renderPhotoSetEdit({ sync: false });
+    }
+  }
+
+  async function resumePhotoSetFromLayout(anchor) {
+    state.photoSetLayoutPlan = null;
+    state.photoSetLayoutTarget = null;
+    state.photoSetLayoutAnchor = null;
+    photoSetView.closeLayoutPanel();
+    if (!anchor?.setId) return;
+    try {
+      await openNamedSetById(anchor.setId, { restore: anchor });
+      state.photoSetNote = "已返回原组位置";
+      renderPhotoSetEdit({ sync: false });
+    } catch (error) {
+      fail(`${photoSetErrorCode(error)}：返回组图失败`);
+    }
+  }
+
+  function cancelPhotoSetLayoutHandoff() {
+    const anchor = state.photoSetLayoutAnchor;
+    state.photoSetLayoutPlan = null;
+    state.photoSetLayoutTarget = null;
+    state.photoSetLayoutAnchor = null;
+    photoSetView.closeLayoutPanel();
+    layoutBridge?.clearPending?.();
+    void resumePhotoSetFromLayout(anchor);
+  }
+
+  // ---- 精修与重连 ----
+
+  async function beginSetMemberEdit(memberId) {
+    const setId = state.photoSet.setId;
+    if (!setId) return;
+    await guardPhotoSetLeave(async () => {
+      if (state.photoSet.setId !== setId) return;
+      const open = () => enterSetMemberEditFlow(setId, memberId);
+      try {
+        if (await mayLeave(open)) await open();
+      } catch (error) {
+        state.photoSetNote = `${photoSetErrorCode(error)}：无法进入该成员，当前位置未变`;
+        renderPhotoSetEdit({ sync: false });
+      }
+    });
+  }
+
+  async function enterSetMemberEditFlow(setId, memberId) {
+    if (state.photoSetPreparing) return;
+    if (state.photoSet.setId !== setId) return;
+    state.photoSetPreparing = memberId;
+    state.photoSetNote = "正在核对成员绑定与所选版本…";
+    renderPhotoSetEdit({ sync: false });
+    let info;
+    try {
+      info = await invoke("prod_photo_set_member_edit", { req: { setId, memberId } });
+    } catch (error) {
+      if (state.photoSet.setId !== setId) return;
+      state.photoSetPreparing = null;
+      state.photoSetNote = `${photoSetErrorCode(error)}：无法进入该成员，当前位置未变`;
+      renderPhotoSetEdit({ sync: false });
+      return;
+    }
+    if (state.photoSet.setId !== setId) {
+      state.photoSetPreparing = null;
+      return;
+    }
+    if (info.needsOriginalChoice) {
+      state.photoSetPreparing = null;
+      state.photoSetOriginalChoice = memberId;
+      state.photoSetNote = "";
+      renderPhotoSetEdit({ sync: false });
+      return;
+    }
+    await openPhotoSetMemberInService({
+      setId,
+      memberId,
+      expectedToken: info.variantToken ?? "",
+      fromOriginal: false,
+    });
+  }
+
+  async function openPhotoSetMemberInService(opts) {
+    if (state.photoSet.setId !== opts.setId) return;
+    state.photoSetPreparing = opts.memberId;
+    state.photoSetOriginalChoice = null;
+    state.photoSetNote = opts.fromOriginal
+      ? "正在从原片另建版本并准备精修…"
+      : "正在准备所选版本精修…";
+    renderPhotoSetEdit({ sync: false });
+    const anchor = photoSetSnapshotUi();
+    try {
+      const response = await invoke("prod_photo_set_member_open", {
+        req: {
+          setId: opts.setId,
+          memberId: opts.memberId,
+          expectedRevision: state.photoSet.revision,
+          expectedVariantToken: opts.expectedToken || null,
+          fromOriginal: Boolean(opts.fromOriginal),
+          newVariantName: opts.fromOriginal ? "从原片另建" : null,
+        },
+      });
+      if (state.photoSet.setId !== opts.setId) return;
+      state.photoSetPreparing = null;
+      photoSetPreviewLoader.releaseAll();
+      state.photoSetPreviewStates = {};
+      photoSetView.closeEdit();
+      photoSetView.closeList();
+      state.photoSetOpen = false;
+      state.photoSetVersions = null;
+      state.photoSetInspect = null;
+      state.photoSetInspectMeta = null;
+      state.photoSetLayoutPlan = null;
+      state.photoSetDeleteOpen = false;
+      state.photoSetLeave = null;
+      state.photoSetNote = "";
+      await adoptOpened(response, response.path);
+      // adoptOpened 切换工作区时会重置选片/组图状态：返回锚点与入口在接纳后恢复。
+      state.returnToSet = { ...anchor, setId: opts.setId, memberId: opts.memberId };
+      document.getElementById("photo-set-return").hidden = false;
+      status(`已进入组图成员精修${response.setVariantName ? `（${response.setVariantName}）` : ""}`);
+    } catch (error) {
+      if (state.photoSet.setId !== opts.setId) return;
+      state.photoSetPreparing = null;
+      state.photoSetNote = `${photoSetErrorCode(error)}：无法进入该成员，当前位置未变`;
+      renderPhotoSetEdit({ sync: false });
+    }
+  }
+
+  function handlePhotoSetOriginalChoice(choice) {
+    const memberId = state.photoSetOriginalChoice;
+    const setId = state.photoSet.setId;
+    state.photoSetOriginalChoice = null;
+    if (!memberId || !setId) {
+      renderPhotoSetEdit({ sync: false });
+      return;
+    }
+    if (choice === "cancel") {
+      renderPhotoSetEdit({ sync: false });
+      return;
+    }
+    if (choice === "versions") {
+      renderPhotoSetEdit({ sync: false });
+      void openPhotoSetVersions(memberId);
+      return;
+    }
+    void openPhotoSetMemberInService({
+      setId,
+      memberId,
+      expectedToken: "",
+      fromOriginal: true,
+    });
+  }
+
+  function relinkErrorText(code) {
+    if (/source_mismatch/.test(code)) return "所选文件内容与原片不一致";
+    if (/target_occupied/.test(code)) return "目标位置已被其他组图或标记占用";
+    if (/photo_set\.revision|relink_conflict/.test(code)) return "组图已在别处变化，请刷新后重试";
+    if (/member_unverified/.test(code)) return "该旧成员没有可信内容身份，请替换该成员";
+    if (/source_missing/.test(code)) return "所选文件不可读取";
+    return code;
+  }
+
+  async function relinkPhotoSetMember(memberId) {
+    const setId = state.photoSet.setId;
+    if (!setId) return;
+    const member = state.photoSet.members.find((m) => m.memberId === memberId);
+    if (!member) return;
+    if (!member.sha256 && !member.candidateRef) {
+      state.photoSetNote = "该旧成员未核验，无法核对新位置；请替换该成员。";
+      renderPhotoSetEdit({ sync: false });
+      return;
+    }
+    if (isDirty(state.photoSet)) {
+      state.photoSetNote = "有未保存的修改：请先保存或放弃后再重新定位原片。";
+      renderPhotoSetEdit({ sync: false });
+      return;
+    }
+    try {
+      const chosen = await invoke("plugin:dialog|open", {
+        options: { multiple: false, filters: [{ name: "照片", extensions: PHOTO_DIALOG_EXTENSIONS }] },
+      });
+      const candidatePath = Array.isArray(chosen) ? chosen[0] : chosen;
+      if (!candidatePath || typeof candidatePath !== "string") return;
+      state.photoSetNote = "正在核对新位置与原片内容…";
+      renderPhotoSetEdit({ sync: false });
+      const req = { setId, memberId, expectedRevision: state.photoSet.revision, candidatePath };
+      await invoke("prod_photo_set_relink_plan", { req });
+      await invoke("prod_photo_set_relink_commit", { req });
+      const anchor = { ...photoSetSnapshotUi(), memberId };
+      await openNamedSetById(setId, { restore: anchor });
+      state.photoSetNote = "已重新定位；引用同一原片的其他组图与标记已一并接回";
+      renderPhotoSetEdit({ sync: false });
+    } catch (error) {
+      if (state.photoSet.setId !== setId) return;
+      state.photoSetNote = `${relinkErrorText(photoSetErrorCode(error))}：未能重新定位，原关联保持不变`;
+      renderPhotoSetEdit({ sync: false });
+    }
+  }
+
+  async function returnToPhotoSet() {
+    const anchor = state.returnToSet;
+    if (!anchor?.setId) return;
+    const openReturn = async () => {
+      try {
+        await openNamedSetById(anchor.setId, { restore: anchor });
+        state.photoSetNote = "已从档库刷新成员与所引用版本";
+        renderPhotoSetEdit({ sync: false });
+      } catch (error) {
+        fail(`${photoSetErrorCode(error)}：无法返回组图`);
+      }
+    };
+    try {
+      if (await mayLeave(openReturn)) await openReturn();
+    } catch (error) {
+      fail(`${photoSetErrorCode(error)}：无法返回组图`);
+    }
+  }
+
+  // ---- 绑定视图与事件 ----
+
+  photoSetView = createPhotoSetView({
+    document,
+    window,
+    invoke,
+    openTopLayer,
+    closeTopLayer,
+    onCreateScope: (scope) => {
+      state.photoSetCreateScope = scope;
+      state.photoSetCreateChoices = {};
+      state.photoSetCreateNote = "";
+      refreshPhotoSetCreate();
+    },
+    onCreateChooseSide: (key, photoId) => {
+      state.photoSetCreateChoices = { ...state.photoSetCreateChoices, [key]: photoId };
+      refreshPhotoSetCreate();
+    },
+    onCreate: (name) => { void createPhotoSet(name); },
+    onOpenSet: (setId) => { void handlePhotoSetOpen({ setId }); },
+    onCloseList: () => {},
+    onNameChange: (name) => {
+      state.photoSet = { ...state.photoSet, displayName: name };
+      renderPhotoSetEdit({ sync: false });
+    },
+    onPreviewMode: (mode) => {
+      state.photoSet = setPreviewMode(state.photoSet, mode);
+      state.photoSetNote = "";
+      renderPhotoSetEdit();
+      persistPhotoSetPosition();
+    },
+    onPageStep: (delta) => {
+      state.photoSet = stepPage(state.photoSet, delta);
+      state.photoSetNote = "";
+      renderPhotoSetEdit();
+      persistPhotoSetPosition();
+    },
+    onPageLayout: (op) => {
+      state.photoSet = op.cycleAspect
+        ? setLayout(state.photoSet, { aspectMode: state.photoSet.aspectMode === "original" ? "target" : "original" })
+        : setLayout(state.photoSet, { perPage: op.perPage });
+      state.photoSetNote = "";
+      renderPhotoSetEdit();
+    },
+    onSelectMember: (memberId) => { selectPhotoSetMember(memberId); },
+    onOpenInspect: (memberId) => { openPhotoSetInspect(memberId); },
+    onInspectOriginal: (original) => {
+      if (!state.photoSetInspect) return;
+      state.photoSetInspect = { ...state.photoSetInspect, originalMode: Boolean(original) };
+      renderPhotoSetEdit({ sync: false });
+    },
+    onInspectCenter: (center) => { updatePhotoSetInspectCenter(center); },
+    onInspectReset: () => { updatePhotoSetInspectCenter(null); },
+    onInspectCancel: () => { cancelPhotoSetInspect(); },
+    onInspectClose: () => { cancelPhotoSetInspect(); },
+    onMoveMember: (from, to) => {
+      const next = moveMember(state.photoSet, from, to);
+      if (next === state.photoSet) return;
+      state.photoSet = next;
+      state.photoSetNote = "";
+      renderPhotoSetEdit();
+      persistPhotoSetPosition();
+    },
+    onMoveBy: (memberId, delta) => {
+      const next = moveMemberBy(state.photoSet, memberId, delta);
+      if (next === state.photoSet) return;
+      state.photoSet = next;
+      state.photoSetNote = "";
+      renderPhotoSetEdit();
+      persistPhotoSetPosition();
+    },
+    onMovePage: (memberId, direction) => {
+      const next = moveToAdjacentPage(state.photoSet, memberId, direction);
+      if (next === state.photoSet) return;
+      state.photoSet = next;
+      state.photoSetNote = "";
+      renderPhotoSetEdit();
+      persistPhotoSetPosition();
+    },
+    onMoveEdge: (memberId, edge) => {
+      const next = moveToEdge(state.photoSet, memberId, edge);
+      if (next === state.photoSet) return;
+      state.photoSet = next;
+      state.photoSetNote = "";
+      renderPhotoSetEdit();
+      persistPhotoSetPosition();
+    },
+    onRemoveMember: (memberId) => { removePhotoSetMember(memberId); },
+    onOpenVersions: (memberId) => { void openPhotoSetVersions(memberId); },
+    onChooseVariant: (memberId, variantId, meta) => { choosePhotoSetVariant(memberId, variantId, meta); },
+    onCloseVersions: () => {
+      state.photoSetVersions = null;
+      photoSetView.closeVersions();
+      renderPhotoSetEdit({ sync: false });
+    },
+    onOpenCandidate: (mode, memberId) => { openPhotoSetCandidate(mode, memberId); },
+    onCandidateCancel: () => {},
+    onCandidateConfirm: (selected, context) => { void confirmPhotoSetCandidates(selected, context); },
+    onPickExternalFiles: () => { void pickPhotoSetExternalCandidates(); },
+    onSave: () => { void savePhotoSet(); },
+    onSync: () => { void guardPhotoSetLeave(() => performSyncFromSet()); },
+    onExport: () => { void guardPhotoSetLeave(() => performExportFromSet()); },
+    onLayout: () => { void guardPhotoSetLeave(() => startPhotoSetLayoutHandoff()); },
+    onEditMember: (memberId) => { void beginSetMemberEdit(memberId); },
+    onRelinkMember: (memberId) => { void relinkPhotoSetMember(memberId); },
+    onDeleteRequest: () => {
+      state.photoSetDeleteOpen = true;
+      photoSetView.openDeleteConfirm();
+      renderPhotoSetEdit({ sync: false });
+    },
+    onDeleteConfirm: () => { void deleteCurrentPhotoSet(); },
+    onDeleteCancel: () => {
+      state.photoSetDeleteOpen = false;
+      photoSetView.closeDeleteConfirm();
+      renderPhotoSetEdit({ sync: false });
+    },
+    onCloseEdit: () => { handlePhotoSetClose(); },
+    onLeaveChoice: (choice) => { void handlePhotoSetLeaveChoice(choice); },
+    onRetryPreview: (key) => {
+      photoSetPreviewLoader.retry(key);
+      if (state.photoSetInspect && key === `inspect:${state.photoSetInspect.memberId}`) {
+        const member = state.photoSet.members.find((m) => m.memberId === state.photoSetInspect.memberId);
+        if (member) {
+          renderPhotoSetEdit({ sync: false });
+          syncPhotoSetPreviews();
+        }
+      }
+    },
+    onLayoutConfirm: (rows) => { void confirmPhotoSetLayoutHandoff(rows); },
+    onLayoutCancel: () => { cancelPhotoSetLayoutHandoff(); },
+    onReloadConflict: () => { void reloadPhotoSetConflict(); },
+    onOriginalChoice: (choice) => { handlePhotoSetOriginalChoice(choice); },
+  });
 
   // ---- end V3-06 ----
 
@@ -1513,6 +2764,35 @@ export function createCurationWorkspace({
 
 
   function reset() {
+    cancelPendingPhotoSetOpen();
+    photoSetPreviewLoader.releaseAll();
+    photoSetView?.closeEdit();
+    photoSetView?.closeList();
+    photoSetView?.closeVersions();
+    photoSetView?.closeCandidate();
+    photoSetView?.closeLayoutPanel();
+    photoSetView?.closeDeleteConfirm();
+    photoSetView?.closeLeave();
+    state.photoSet = createSetState(null);
+    state.photoSetOpen = false;
+    state.photoSetSaving = false;
+    state.photoSetVersions = null;
+    state.photoSetInspect = null;
+    state.photoSetInspectMeta = null;
+    state.photoSetPreviewStates = {};
+    state.photoSetOriginalChoice = null;
+    state.photoSetLayoutPlan = null;
+    state.photoSetLayoutTarget = null;
+    state.photoSetLayoutAnchor = null;
+    state.photoSetDeleteOpen = false;
+    state.photoSetLeave = null;
+    state.photoSetConflict = false;
+    state.photoSetConflictDetail = null;
+    state.photoSetCreateScope = null;
+    state.photoSetCreateChoices = {};
+    state.photoSetCreateNote = "";
+    state.photoSetCreateBusy = false;
+    layoutBridge?.clearPending?.();
     state.returnToSet = null;
     document.getElementById("photo-set-return").hidden = true;
     pairConfirm = null;
@@ -1534,14 +2814,7 @@ export function createCurationWorkspace({
   }
 
   document.getElementById("photo-set-open").addEventListener("click", () => void refreshPhotoSetList());
-  document.getElementById("photo-set-return").addEventListener("click", () => {
-    const anchor = state.returnToSet;
-    if (!anchor || state.photoSet.setId !== anchor.setId) return;
-    renderPhotoSetEdit();
-    photoSetDialog.openEdit();
-    const members = Array.from(photoSetDialog.el.members.children);
-    members.find((row) => row.dataset.memberId === anchor.memberId)?.querySelector("button")?.focus();
-  });
+  document.getElementById("photo-set-return").addEventListener("click", () => { void returnToPhotoSet(); });
 
   return {
     reset,

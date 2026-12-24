@@ -56,6 +56,7 @@
       <button id="layout-open" type="button" title="打开最近作品">打开作品</button>
       <button id="layout-add-frame" type="button" title="加入空照片框">加画框</button>
       <button id="layout-bring" type="button" title="从当前选片/组图范围按确认顺序带入待放栏">从选片带入</button>
+      <button id="layout-bring-set" type="button" title="把刚发起的组图按确认顺序与版本带入待放栏" hidden>带入组图…</button>
       <button id="layout-add-text" type="button" title="加入文字（Core Text 装配）">加文字</button>
       <button id="layout-undo" type="button" title="撤销一步（⌘Z）">撤销</button>
       <button id="layout-redo" type="button" title="重做一步（⇧⌘Z）">重做</button>
@@ -1679,44 +1680,148 @@
   </div>
   <!-- C27 项目列表：本机项目只读列表，打开／定位／保存 -->
   <div id="photo-set-dialog" class="dialog-shell" hidden>
-    <div class="dlg-card" role="dialog" aria-modal="true" aria-labelledby="photo-set-title">
+    <div class="dlg-card ps-card" role="dialog" aria-modal="true" aria-labelledby="photo-set-title">
       <p class="dlg-title" id="photo-set-title">命名组图</p>
-      <div id="photo-set-list" role="list" aria-label="组图列表"></div>
-      <div class="dlg-row">
-        <label>名称 <input id="photo-set-name" maxlength="64" aria-label="组图名称" /></label>
-        <button id="photo-set-create">新建组图</button>
-      </div>
-      <p class="dlg-note" id="photo-set-note"></p>
+      <section id="photo-set-create-panel" aria-label="创建组图">
+        <div class="ps-create-head">
+          <label>名称 <input id="photo-set-name" maxlength="64" aria-label="组图名称" /></label>
+          <div class="ps-scope" role="group" aria-label="创建范围">
+            <button id="photo-set-scope-selected" type="button" aria-pressed="false">勾选 <span id="photo-set-selected-count">0</span></button>
+            <button id="photo-set-scope-starred" type="button" aria-pressed="false">精选 <span id="photo-set-starred-count">0</span></button>
+          </div>
+        </div>
+        <p class="dlg-note" id="photo-set-create-note" role="status"></p>
+        <div id="photo-set-create-preview" class="ps-create-preview" role="list" aria-label="将加入的照片"></div>
+        <p class="dlg-note" id="photo-set-create-count" aria-live="polite"></p>
+        <div class="ps-create-actions">
+          <button id="photo-set-create" type="button" class="ps-primary">创建组图</button>
+        </div>
+      </section>
+      <hr class="ps-sep" />
+      <section aria-label="已保存的组图">
+        <p class="dlg-subtitle">已保存的组图</p>
+        <div id="photo-set-list" role="list" aria-label="组图列表"></div>
+      </section>
+      <p class="dlg-note" id="photo-set-note" role="status"></p>
       <div class="dlg-actions">
-        <button id="photo-set-close">关闭</button>
+        <button id="photo-set-close" type="button">关闭</button>
       </div>
     </div>
   </div>
   <div id="photo-set-edit-dialog" class="dialog-shell" hidden>
-    <div class="dlg-card" role="dialog" aria-labelledby="photo-set-edit-title">
-      <p class="dlg-title" id="photo-set-edit-title">编排组图</p>
-      <div class="dlg-row">
+    <div class="dlg-card ps-edit-card" role="dialog" aria-modal="true" aria-labelledby="photo-set-edit-title">
+      <div class="ps-edit-head">
+        <p class="dlg-title" id="photo-set-edit-title">编排组图</p>
         <label>名称 <input id="photo-set-edit-name" maxlength="64" aria-label="组图名称" /></label>
+        <span id="photo-set-draft-state" class="ps-state" aria-live="polite"></span>
       </div>
-      <div id="photo-set-members" role="list" aria-label="组图成员"></div>
-      <div class="dlg-row">
-        <span>每页</span>
-        <button class="set-per-page" data-count="1">1</button>
-        <button class="set-per-page" data-count="4">4</button>
-        <button class="set-per-page" data-count="9">9</button>
-        <button class="set-per-page" data-count="16">16</button>
-        <button id="set-aspect">比例：原比例</button>
+      <div class="ps-edit-toolbar" role="toolbar" aria-label="组图预览与分页">
+        <div class="ps-modes" role="group" aria-label="预览模式">
+          <button id="set-preview-square" type="button" aria-pressed="false" title="小屏方形取景">小屏方形</button>
+          <button id="set-preview-original" type="button" aria-pressed="false" title="小屏原比例查看完整画幅">小屏原比例</button>
+          <button id="set-preview-pages" type="button" aria-pressed="false" title="既有分页与目标比例">分页预览</button>
+        </div>
+        <div class="ps-page-nav">
+          <button id="photo-set-edit-prev" type="button" aria-label="上一页">上一页</button>
+          <span id="photo-set-page" aria-live="polite"></span>
+          <button id="photo-set-edit-next" type="button" aria-label="下一页">下一页</button>
+        </div>
+        <div class="ps-pages-options" id="photo-set-pages-options" hidden>
+          <span>每页</span>
+          <button class="set-per-page" data-count="1" type="button">1</button>
+          <button class="set-per-page" data-count="4" type="button">4</button>
+          <button class="set-per-page" data-count="9" type="button">9</button>
+          <button class="set-per-page" data-count="16" type="button">16</button>
+          <button id="set-aspect" type="button">比例：原比例</button>
+        </div>
       </div>
-      <div id="photo-set-page" aria-live="polite"></div>
-      <p class="dlg-note" id="photo-set-edit-note"></p>
-      <div class="dlg-actions">
-        <button id="photo-set-edit-prev">上一页</button>
-        <button id="photo-set-edit-next">下一页</button>
-        <button id="photo-set-save">保存</button>
+      <div id="photo-set-grid-wrap" class="ps-grid-wrap">
+        <div id="photo-set-grid" class="ps-grid" role="list" aria-label="组图成员"></div>
+        <p id="photo-set-empty-hint" class="dlg-note" hidden>组图至少需要一张照片。</p>
+      </div>
+      <div id="photo-set-actions" class="ps-actions-bar" role="group" aria-label="选中成员操作"></div>
+      <div id="photo-set-inspect" class="ps-subpanel ps-inspect" hidden aria-label="取景检查">
+        <div class="ps-subpanel-head">
+          <strong id="photo-set-inspect-title">取景检查</strong>
+          <button id="photo-set-inspect-original" type="button" aria-pressed="false">原比例</button>
+          <button id="photo-set-inspect-reset" type="button">复位</button>
+          <button id="photo-set-inspect-close" type="button">取消</button>
+        </div>
+        <div class="ps-inspect-stage" id="photo-set-inspect-stage">
+          <img id="photo-set-inspect-img" alt="选中成员完整画幅" hidden />
+          <span id="photo-set-inspect-placeholder" class="thumb-placeholder"></span>
+          <div id="photo-set-inspect-frame" class="ps-square-frame" hidden></div>
+        </div>
+        <div class="ps-inspect-controls">
+          <label>水平 <input id="photo-set-inspect-x" type="range" min="0" max="1" step="0.001" /></label>
+          <label>垂直 <input id="photo-set-inspect-y" type="range" min="0" max="1" step="0.001" /></label>
+        </div>
+        <p id="photo-set-inspect-note" class="dlg-note" role="status"></p>
+        <p class="dlg-note">方形取景只用于组图预览，不改变照片原有构图与裁剪。</p>
+      </div>
+      <div id="photo-set-versions" class="ps-subpanel" hidden aria-label="选择版本">
+        <div class="ps-subpanel-head">
+          <strong id="photo-set-versions-title">选择版本</strong>
+          <button id="photo-set-versions-close" type="button">关闭</button>
+        </div>
+        <p id="photo-set-versions-note" class="dlg-note" role="status"></p>
+        <div id="photo-set-versions-list" role="list"></div>
+      </div>
+      <div id="photo-set-candidate-dialog" class="ps-subpanel" hidden aria-label="选择照片">
+        <div class="ps-subpanel-head">
+          <strong id="photo-set-candidate-title">选择照片</strong>
+          <button id="photo-set-candidate-cancel" type="button">取消</button>
+        </div>
+        <p id="photo-set-candidate-note" class="dlg-note" role="status"></p>
+        <div id="photo-set-candidate-list" role="list" aria-label="当前选片来源"></div>
+        <div class="ps-candidate-foot">
+          <button id="photo-set-candidate-pick" type="button">从其他目录选择文件…</button>
+          <button id="photo-set-candidate-confirm" type="button" class="ps-primary">确认选择</button>
+        </div>
+      </div>
+      <div id="photo-set-layout-panel" class="ps-subpanel" hidden aria-label="放入排版确认">
+        <div class="ps-subpanel-head">
+          <strong>放入排版</strong>
+          <button id="photo-set-layout-cancel" type="button">取消</button>
+        </div>
+        <p id="photo-set-layout-note" class="dlg-note" role="status"></p>
+        <div id="photo-set-layout-list" role="list" aria-label="全组核对清单"></div>
+        <div class="ps-candidate-foot">
+          <button id="photo-set-layout-confirm" type="button" class="ps-primary">带入所选到待放栏</button>
+        </div>
+      </div>
+      <div id="photo-set-original-panel" class="ps-subpanel" hidden aria-label="原片另建选择">
+        <p id="photo-set-original-text" class="dlg-note">这张原片已有其他修法。要从原片另建一个版本进入精修，还是先选择已有版本？</p>
+        <div class="ps-subpanel-actions">
+          <button id="photo-set-original-create" type="button" class="ps-primary">从原片另建版本</button>
+          <button id="photo-set-original-versions" type="button">先选已有版本…</button>
+          <button id="photo-set-original-cancel" type="button">取消</button>
+        </div>
+      </div>
+      <div id="photo-set-delete-panel" class="ps-subpanel ps-danger" hidden aria-label="删除组图确认">
+        <p id="photo-set-delete-text" class="dlg-note"></p>
+        <div class="ps-subpanel-actions">
+          <button id="photo-set-delete-cancel" type="button">保留组图</button>
+          <button id="photo-set-delete-confirm" type="button" class="ps-danger-btn">确认删除整组</button>
+        </div>
+      </div>
+      <div id="photo-set-leave-panel" class="ps-subpanel" hidden aria-label="未保存的修改">
+        <p id="photo-set-leave-text" class="dlg-note">组图有未保存的修改。保存后再继续，还是放弃本次修改？</p>
+        <div class="ps-subpanel-actions">
+          <button id="photo-set-leave-save" type="button" class="ps-primary">保存并继续</button>
+          <button id="photo-set-leave-discard" type="button">放弃修改</button>
+          <button id="photo-set-leave-stay" type="button">继续编排</button>
+        </div>
+      </div>
+      <p class="dlg-note" id="photo-set-edit-note" role="status"></p>
+      <div class="dlg-actions ps-edit-actions">
+        <button id="photo-set-save" type="button" class="ps-primary">保存</button>
         <button id="photo-set-sync" type="button">同步组图…</button>
         <button id="photo-set-export" type="button">导出组图…</button>
-        <button id="photo-set-delete">删除组图</button>
-        <button id="photo-set-edit-close">返回</button>
+        <button id="photo-set-layout" type="button">放入排版…</button>
+        <button id="photo-set-reload" type="button" hidden>重新载入组图</button>
+        <button id="photo-set-edit-close" type="button">返回</button>
+        <button id="photo-set-delete" type="button" class="ps-danger-link">删除整组…</button>
       </div>
     </div>
   </div>

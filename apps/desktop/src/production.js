@@ -2287,6 +2287,13 @@ const layoutPanel = createLayoutPanel({
 const layoutPanelEl = document.getElementById("layout-panel");
 const layoutStatusEl = document.getElementById("layout-status");
 const layoutCurrentEl = document.getElementById("layout-current");
+let layoutSetHandoff = null;
+function syncLayoutBringSet() {
+  const btn = document.getElementById("layout-bring-set");
+  if (!btn) return;
+  btn.hidden = !layoutSetHandoff;
+  btn.disabled = !layoutSetHandoff;
+}
 let layoutSelectedFrame = null;
 let layoutSelectionAsset = null;
 let layoutCanvasDisposer = null;
@@ -2488,14 +2495,19 @@ function openLayoutPanel() {
   document.body.dataset.layout = "1";
   document.getElementById("ws-layout").setAttribute("aria-pressed", "true");
   layoutRenderCurrent();
+  syncLayoutBringSet();
   void layoutPanel.refreshList("work").then(layoutRenderLists);
   void layoutPanel.refreshList("template").then(layoutRenderLists);
 }
 function closeLayoutPanel() {
+  const pending = layoutSetHandoff;
+  layoutSetHandoff = null;
+  syncLayoutBringSet();
   layoutPanelEl.hidden = true;
   delete document.body.dataset.layout;
   document.getElementById("ws-layout").setAttribute("aria-pressed", "false");
   document.getElementById("ws-edit").focus();
+  if (pending?.onCancel) pending.onCancel();
 }
 
 function wireLayoutPanel() {
@@ -2532,6 +2544,24 @@ function wireLayoutPanel() {
       if (ok) layoutRenderCurrent();
       else layoutStatus("带入失败：确认已打开选片范围且照片已验源");
     });
+  });
+  document.getElementById("layout-bring-set")?.addEventListener("click", () => {
+    const pending = layoutSetHandoff;
+    if (!pending) return;
+    const target = {
+      assetId: layoutPanel.state.assetId,
+      revision: layoutPanel.state.revision,
+      name: layoutPanel.state.displayName,
+    };
+    if (!target.assetId || !target.revision) {
+      layoutStatus("先在排版中新建或打开一件作品，再带入组图");
+      return;
+    }
+    layoutSetHandoff = null;
+    syncLayoutBringSet();
+    // 核对清单在组图对话框内完成：先收起排版工作区，避免双层模态遮挡与焦点竞争。
+    closeLayoutPanel();
+    pending.onReady?.(target);
   });
   document.getElementById("layout-add-text").addEventListener("click", () => {
     const text = document.getElementById("layout-text-input").value || "文字";
@@ -9150,6 +9180,27 @@ const curation = createCurationWorkspace({
   openModels: modelDialogController.open,
   openNamedSetExport: (named, returnToSet) => exportController.openExportDialog(named, returnToSet),
   openNamedSetSync,
+  layoutBridge: {
+    openForSet(context) {
+      layoutSetHandoff = { ...context };
+      openLayoutPanel();
+      layoutStatus("新建或打开目标作品后，点击「带入组图…」核对全组清单");
+    },
+    currentTarget() {
+      const panelState = layoutPanel.state;
+      return panelState.assetId
+        ? { assetId: panelState.assetId, revision: panelState.revision, name: panelState.displayName }
+        : null;
+    },
+    refresh(assetId) {
+      if (!assetId) return;
+      void layoutPanel.open(assetId).then(() => layoutRenderCurrent()).catch(() => {});
+    },
+    clearPending() {
+      layoutSetHandoff = null;
+      syncLayoutBringSet();
+    },
+  },
   mayLeave: (resume) => mayLeaveWithSettle("switch", resume),
   onContinueFromCompare: continueFromCompare,
   onQueryChange: () => void saveBrowseState(),
