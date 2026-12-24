@@ -187,7 +187,7 @@
 
 **范围边界**　本项交付可持久保存的组图和顺序。独立照片的导出检查归 11，合成单件作品归 19。
 
-**相关规范与代码**　[命名组图规范](../../openspec/specs/photo-set-curation/spec.md) · [组图窗口](../../apps/desktop/src/photo_set_dialog.js) · [组图服务](../../crates/lumicraft-service/src/curation_flow.rs)
+**相关提案、规范与代码**　[归档提案](../../openspec/changes/archive/2026-12-24-preview-and-order-photo-sets/proposal.md) · [命名组图规范](../../openspec/specs/photo-set-curation/spec.md) · [组图视图](../../apps/desktop/src/culling/photo_set_view.ts) · [只读小图与交接](../../crates/lumicraft-service/src/photo_set_flow.rs) · [组图服务](../../crates/lumicraft-service/src/curation_flow.rs)
 
 ### V4-10 批量同步与撤回
 

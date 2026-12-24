@@ -326,7 +326,7 @@
 ### 资料与核对范围
 
 - 本轮补充按图号记入各节。“使用反馈”来自实际使用者，“我的建议”和九种排列示意供继续讨论。原有 90 张窗口截图保持不变。
-- 组图、导出和查找的当前行为见 [组图成员窗口](../../apps/desktop/src/photo_set_dialog.js#L101)、[切换预览照片](../../apps/desktop/src/export_controller.js#L372)、[输出配置](../../apps/desktop/src/export_presets.js#L1) 与 [工具定位](../../apps/desktop/src/tool_finder.js#L168)。曲线见 [前端绘制](../../apps/desktop/src/curve_editor.js#L262) 和 [引擎求值](../../crates/lumicraft-core/src/curve.rs#L1)。
+- 组图、导出和查找的当前行为见 [组图成员窗口](../../apps/desktop/src/culling/photo_set_view.ts)、[切换预览照片](../../apps/desktop/src/export_controller.js#L372)、[输出配置](../../apps/desktop/src/export_presets.js#L1) 与 [工具定位](../../apps/desktop/src/tool_finder.js#L168)。曲线见 [前端绘制](../../apps/desktop/src/curve_editor.js#L262) 和 [引擎求值](../../crates/lumicraft-core/src/curve.rs#L1)。
 - 风格核对用 [LUT 面板](../../apps/desktop/src/lut_panel.js#L266) 和 [当前文件读取器](../../crates/lumicraft-io/src/lut.rs#L153)。效果参数复测走 [前端控制器](../../apps/desktop/src/creative_style_controller.js#L143)、[风格字段构造](../../apps/desktop/src/creative_style_model.js#L130) 和 [桌面命令接收类型](../../apps/desktop/src-tauri/src/production/creative_style.rs#L10)，未做全部效果的安装版逐像素对比。备份窗口的分隔线见 [页面结构](../../apps/desktop/src/production.html#L1861) 与 [布局样式](../../apps/desktop/src/production.css#L724)。
 
 - 使用 V3 安装版 `d4e2dbb` 与独立临时档库。走查时仓库为 `88974e8`，两者之间仅有文档与规范变更。选图和选目录部分使用安装版的预置路径。没有实际发送照片到外部服务，恢复只到确认页。
