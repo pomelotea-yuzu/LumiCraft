@@ -6,23 +6,32 @@
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::chunks_exact_to_as_chunks,
+    clippy::field_reassign_with_default,
     clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "合成夹具用像素坐标换算与常量构造，对照参考按固定四通道表达式书写"
 )]
 
 use lumicraft_core::CurvePoint;
+use lumicraft_core::creative_style::{
+    ColorGrade, Duotone, EffectStack, FadeEffect, GlowExtension, GrainSize, HueMap, HueRegion,
+    LightLeak, LocalLight, LuminanceMap, LuminancePair, MatchComponentSpec, ReferenceMatch,
+    SaturationMap, SelectiveColor, SplitTone, VignetteEffect,
+};
 use lumicraft_core::light_color::{ColorGrading, CustomSplit, GradeBand, MonochromeMix};
 use lumicraft_core::local::{LocalRegion, RegionGeometry};
 use lumicraft_core::plan::{
     ContrastAdjustment, LightAdjustments, SaturationAdjustment, VibranceAdjustment,
 };
 use lumicraft_core::{
-    ColorChain, ColorChainLocal, ColorChainLocalShape, ColorChainLut, ColorMix, CurveChannel,
-    CurveLut, CurveOps, Curves, GradientEnd, LOCAL_LUT_INTERPRETATION, LUT_INTERPRETATION_P3_SRGB,
-    LUT_INTERPRETATION_SRGB_LINEAR, LocalLutBinding, LumaCurveOps, LutCube, NeighborhoodOps,
-    ParamValue, PixelRegion, SourceKind, SourceStages, ToneCurve, VerifiedLut, WorkingImage,
-    spec_for_str,
+    CREATIVE_STYLE_ENGINE_VERSION, ColorChain, ColorChainFinish, ColorChainLocal,
+    ColorChainLocalShape, ColorChainLut, ColorMix, CreativeStyleSegment, CurveChannel, CurveLut,
+    CurveOps, Curves, FilmComponent, FilmStyle, Framing, GradientEnd, GradientMap, HdrHighlightOps,
+    ImageVersions, ImagingSnapshot, LOCAL_LUT_INTERPRETATION, LUT_INTERPRETATION_P3_SRGB,
+    LUT_INTERPRETATION_SRGB_LINEAR, LightShape, LightSpot, LocalLutBinding, LumaCurveOps, LutCube,
+    NeighborhoodOps, ParamSet, ParamValue, PixelRegion, RenderPlan, RenderTarget, STYLE_TICKS,
+    SourceIdentity, SourceKind, SourceStages, StyleComponent, StyleRange, StyleStop, ToneCurve,
+    VerifiedLut, WorkingImage, execute_plan, spec_for_str,
 };
 use lumicraft_service::preview_metal::PreviewGpu;
 use std::sync::Arc;
@@ -232,6 +241,7 @@ fn fixture(with_mono: bool) -> Fixture {
     let chain = ColorChain {
         exposure_gain: 1.25,
         white_balance: Some([1.1, 0.97, 0.88]),
+        hdr_highlight_ev: None,
         light: Some(LightAdjustments {
             brightness: 0.12,
             highlights: -0.45,
@@ -254,6 +264,8 @@ fn fixture(with_mono: bool) -> Fixture {
         locals: chain_locals(&regions),
         neighborhood: None,
         local_lut: None,
+        color_ops: Vec::new(),
+        finish: None,
     };
     let _ = CurveLut::build(&luma_doc);
     Fixture {
@@ -686,6 +698,7 @@ fn cpu_reference_neighborhood(fx: &Fixture, src: &WorkingImage) -> Vec<f32> {
 
 #[test]
 fn neighborhood_chain_gpu_matches_core_blocks() {
+    let _route_guard = GPU_ROUTE_LOCK.lock().unwrap();
     if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
         eprintln!("skip: Metal unavailable");
         return;
@@ -844,6 +857,7 @@ fn region_neighborhood_candidate_tracks_formal_frame() {
 
 #[test]
 fn color_chain_region_with_neighborhood_uses_cropped_source() {
+    let _route_guard = GPU_ROUTE_LOCK.lock().unwrap();
     if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
         eprintln!("skip: Metal unavailable");
         return;
@@ -1299,4 +1313,642 @@ fn preview_gpu_cache_respects_work_budget_and_releases() {
     assert_eq!(budget.snapshot().work, held, "缓存命中不重复申请租约");
     drop(gpu);
     assert_eq!(budget.snapshot().work, 0, "会话释放后归还 GPU 纹理租约");
+}
+
+fn comp(strength: u8) -> StyleComponent {
+    StyleComponent {
+        enabled: true,
+        strength_percent: strength,
+    }
+}
+
+fn style_snapshot(
+    creative: Option<CreativeStyleSegment>,
+    film: Option<FilmStyle>,
+) -> ImagingSnapshot {
+    ImagingSnapshot {
+        creative_style: creative,
+        photo_blur: None,
+        layer_composition: None,
+        generative: None,
+        frame_extras: None,
+        light_color: None,
+        manual_masks: None,
+        sampled_repairs: None,
+        portrait: None,
+        refine: None,
+        hdr: None,
+        source: SourceIdentity::new("v455-style-fixture-source-hex-00000000000000000000000000"),
+        source_kind: SourceKind::Ordinary,
+        params: ParamSet::default(),
+        crop: None,
+        local_regions: Vec::new(),
+        repair_spots: Vec::new(),
+        framing: Framing::NEUTRAL,
+        curves: Curves::default(),
+        color_mix: ColorMix::default(),
+        external_refs: Vec::new(),
+        local_lut: None,
+        composition: None,
+        film_style: film,
+        lens_blur: None,
+        raw_develop: None,
+        versions: ImageVersions {
+            engine: CREATIVE_STYLE_ENGINE_VERSION.to_string(),
+            source_interpretation: "1".to_string(),
+            raw_mapping: None,
+            codec_policy: "2".to_string(),
+        },
+        revision: 1,
+    }
+}
+
+fn full_style_segment() -> CreativeStyleSegment {
+    let shape = LightShape {
+        center_x: 380,
+        center_y: 420,
+        radius_x: 330,
+        radius_y: 260,
+        feather: 420,
+        rotation: 35,
+    };
+    let match_spec = |strength: u8| MatchComponentSpec {
+        component: comp(strength),
+        range: StyleRange::whole_image(),
+        protection: 850,
+    };
+    let mut seg = CreativeStyleSegment::default();
+    seg.color = Some(ColorGrade {
+        gradient: Some(GradientMap {
+            component: comp(80),
+            range: StyleRange::whole_image(),
+            stops: vec![
+                StyleStop {
+                    position: 0,
+                    color: [8, 12, 40],
+                },
+                StyleStop {
+                    position: 500,
+                    color: [120, 80, 90],
+                },
+                StyleStop {
+                    position: STYLE_TICKS,
+                    color: [250, 210, 120],
+                },
+            ],
+        }),
+        duotone: Some(Duotone {
+            component: comp(70),
+            range: StyleRange::whole_image(),
+            shadow: [18, 30, 80],
+            highlight: [235, 200, 140],
+            balance: 450,
+            transition: 500,
+        }),
+        selective: Some(SelectiveColor {
+            component: comp(90),
+            range: StyleRange::whole_image(),
+            hue_center: 200,
+            width: 120,
+            feather: 150,
+        }),
+        split_tone: Some(SplitTone {
+            component: comp(75),
+            range: StyleRange::whole_image(),
+            shadow_hue: 230,
+            shadow_sat: 35,
+            highlight_hue: 45,
+            highlight_sat: 25,
+        }),
+        film_tone: Some(SplitTone {
+            component: comp(65),
+            range: StyleRange::whole_image(),
+            shadow_hue: 20,
+            shadow_sat: 20,
+            highlight_hue: 190,
+            highlight_sat: 30,
+        }),
+        reference_match: Some(ReferenceMatch {
+            interpretation: 1,
+            luminance: Some(LuminanceMap {
+                spec: match_spec(80),
+                points: [
+                    LuminancePair {
+                        input: 200,
+                        output: 180,
+                    },
+                    LuminancePair {
+                        input: 500,
+                        output: 540,
+                    },
+                    LuminancePair {
+                        input: 850,
+                        output: 880,
+                    },
+                ],
+            }),
+            hue: Some(HueMap {
+                spec: match_spec(75),
+                shadow: HueRegion {
+                    center: 210,
+                    weight: 700,
+                },
+                mid: HueRegion {
+                    center: 30,
+                    weight: 400,
+                },
+                high: HueRegion {
+                    center: 50,
+                    weight: 600,
+                },
+            }),
+            saturation: Some(SaturationMap {
+                spec: match_spec(70),
+                gain: 1350,
+            }),
+            protect_neutral: true,
+            protect_skin_range_id: String::new(),
+        }),
+    });
+    seg.effects = Some(EffectStack {
+        fade: Some(FadeEffect {
+            component: comp(60),
+            range: StyleRange::whole_image(),
+        }),
+        vignette: Some(VignetteEffect {
+            component: comp(80),
+            inner: 250,
+            outer: 900,
+        }),
+        spot: Some(LightSpot {
+            component: comp(55),
+            color: [255, 180, 90],
+            shape,
+        }),
+        leak: Some(LightLeak {
+            component: comp(45),
+            color: [120, 160, 255],
+            shape: LightShape {
+                center_x: 760,
+                center_y: 220,
+                radius_x: 280,
+                radius_y: 420,
+                feather: 500,
+                rotation: 300,
+            },
+        }),
+        local_light: Some(LocalLight {
+            component: comp(50),
+            ev_tenths: 16,
+            shape: LightShape {
+                center_x: 500,
+                center_y: 520,
+                radius_x: 300,
+                radius_y: 300,
+                feather: 600,
+                rotation: 0,
+            },
+        }),
+        soft_focus: None,
+        glow_ext: None::<GlowExtension>,
+        grain_size: Some(GrainSize {
+            component: comp(55),
+            coarseness: 2,
+        }),
+    });
+    seg
+}
+
+fn full_film_style() -> FilmStyle {
+    FilmStyle {
+        version: 1,
+        texture: FilmComponent {
+            enabled: true,
+            strength_percent: 55,
+        },
+        grain: FilmComponent {
+            enabled: true,
+            strength_percent: 35,
+        },
+        glow: FilmComponent {
+            enabled: true,
+            strength_percent: 45,
+        },
+    }
+}
+
+#[test]
+fn creative_style_and_film_gpu_chain_matches_core_pipeline() {
+    let _route_guard = GPU_ROUTE_LOCK.lock().unwrap();
+    if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let width = 96u32;
+    let height = 72u32;
+    let src = sample_image(width, height);
+    let snap = style_snapshot(Some(full_style_segment()), Some(full_film_style()));
+    let plan = RenderPlan::compile(&snap, RenderTarget::Full).expect("compile style plan");
+    let chain = plan
+        .color_chain()
+        .expect("创意调色 + 胶片 + 构图后点光效应可由颜色链表达");
+    assert_eq!(
+        chain.color_ops.len(),
+        8,
+        "渐变/双色调/选择性/分区/胶片色调/三项匹配"
+    );
+    let finish = chain.finish.as_ref().expect("收尾通道存在");
+    assert!(finish.film_glow.is_some() && finish.film_grain.is_some());
+    assert!(finish.fade.is_some() && finish.vignette.is_some());
+    assert!(finish.spot.is_some() && finish.leak.is_some() && finish.local_light.is_some());
+    let gpu = PreviewGpu::new();
+    let output = gpu
+        .chain_on_image(None, &src, &chain)
+        .expect("GPU style chain should run");
+    let expected = execute_plan(&plan, &src, u64::MAX).expect("CPU reference");
+    let mut max_abs = 0f32;
+    let mut total = 0f64;
+    for (index, (got, want)) in output
+        .as_slice()
+        .iter()
+        .zip(expected.as_slice().iter())
+        .enumerate()
+    {
+        let diff = (got - want).abs();
+        total += f64::from(diff);
+        max_abs = max_abs.max(diff);
+        let tolerance = 5.0e-4 * (1.0 + want.abs());
+        assert!(
+            diff <= tolerance,
+            "sample {index}: got {got}, want {want} (tolerance {tolerance})"
+        );
+    }
+    let mean = total / expected.as_slice().len() as f64;
+    eprintln!("style+film+effects: max_abs={max_abs:.6} mean_abs={mean:.8}");
+    for (got, want) in output
+        .as_slice()
+        .chunks_exact(4)
+        .zip(src.as_slice().chunks_exact(4))
+    {
+        assert_eq!(got[3].to_bits(), want[3].to_bits(), "alpha 不得被光效改变");
+    }
+    assert!(
+        lumicraft_service::preview_metal::glow_runs() > 0
+            && lumicraft_service::preview_metal::finish_runs() > 0,
+        "应实际走到 GPU 辉光与收尾通道"
+    );
+}
+
+#[test]
+fn film_glow_region_halo_matches_full_cpu_reference() {
+    let _route_guard = GPU_ROUTE_LOCK.lock().unwrap();
+    if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let width = 96u32;
+    let height = 72u32;
+    let src = sample_image(width, height);
+    let snap = style_snapshot(Some(full_style_segment()), Some(full_film_style()));
+    let plan = RenderPlan::compile(&snap, RenderTarget::Full).expect("compile style plan");
+    let chain = plan.color_chain().expect("chain");
+    let halo = chain.spatial_halo(width, height);
+    assert!(
+        halo >= lumicraft_core::glow_radius(width, height),
+        "含辉光半径"
+    );
+    let core = (28u32, 18u32, 40u32, 30u32);
+    let x0 = core.0.saturating_sub(halo);
+    let y0 = core.1.saturating_sub(halo);
+    let x1 = (core.0 + core.2 + halo).min(width);
+    let y1 = (core.1 + core.3 + halo).min(height);
+    let expanded = (x0, y0, x1 - x0, y1 - y0);
+    let gpu = PreviewGpu::new();
+    let output = gpu
+        .chain_on_region("style-region-base", &src, expanded, &chain)
+        .expect("GPU region with finish");
+    assert_eq!((output.width(), output.height()), (expanded.2, expanded.3));
+    let expected = execute_plan(&plan, &src, u64::MAX).expect("CPU reference");
+    let out_w = expanded.2 as usize;
+    let mut max_abs = 0f32;
+    for row in 0..core.3 as usize {
+        for col in 0..core.2 as usize {
+            let gx = core.0 as usize + col;
+            let gy = core.1 as usize + row;
+            let local = (((gy - y0 as usize) * out_w) + (gx - x0 as usize)) * 4;
+            let full = (gy * width as usize + gx) * 4;
+            for channel in 0..4 {
+                let got = output.as_slice()[local + channel];
+                let want = expected.as_slice()[full + channel];
+                let diff = (got - want).abs();
+                if channel < 3 {
+                    max_abs = max_abs.max(diff);
+                }
+                let tolerance = 5.0e-4 * (1.0 + want.abs());
+                assert!(
+                    diff <= tolerance,
+                    "core ({col},{row}) ch {channel}: got {got}, want {want}"
+                );
+            }
+        }
+    }
+    eprintln!("film glow region halo: max_abs={max_abs:.6} halo={halo}");
+}
+
+#[test]
+fn hdr_highlight_gpu_matches_core_operator() {
+    let _route_guard = GPU_ROUTE_LOCK.lock().unwrap();
+    if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let width = 64u32;
+    let height = 48u32;
+    let mut data = vec![0f32; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let i = ((y * width + x) * 4) as usize;
+            let fx = x as f32 / (width - 1) as f32;
+            let fy = y as f32 / (height - 1) as f32;
+            data[i] = -0.1 + 2.9 * fx;
+            data[i + 1] = 0.2 + 1.6 * fy;
+            data[i + 2] = 0.05 + 1.2 * fx * fy;
+            data[i + 3] = 1.0;
+        }
+    }
+    let src = WorkingImage::from_samples(width, height, width as usize * 4, data).unwrap();
+    let chain = ColorChain {
+        exposure_gain: 1.0,
+        white_balance: Some([1.05, 0.98, 0.92]),
+        hdr_highlight_ev: Some(1.25),
+        light: None,
+        contrast: None,
+        vibrance: None,
+        saturation: None,
+        luma_curve: None,
+        curves: [None, None, None, None],
+        mix: None,
+        split: None,
+        grading: None,
+        mono: None,
+        locals: Vec::new(),
+        neighborhood: None,
+        local_lut: None,
+        color_ops: Vec::new(),
+        finish: None::<ColorChainFinish>,
+    };
+    let gpu = PreviewGpu::new();
+    let output = gpu
+        .chain_on_image(None, &src, &chain)
+        .expect("GPU HDR highlight chain");
+    let hdr = HdrHighlightOps::from_ev(1.25).unwrap();
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let i = (y * width as usize + x) * 4;
+            let mut rgb = [
+                src.as_slice()[i] * 1.05,
+                src.as_slice()[i + 1] * 0.98,
+                src.as_slice()[i + 2] * 0.92,
+            ];
+            hdr.apply(&mut rgb);
+            for (channel, want) in rgb.iter().enumerate() {
+                let got = output.as_slice()[i + channel];
+                let want = *want;
+                let tolerance = 2.0e-4 * (1.0 + want.abs());
+                assert!(
+                    (got - want).abs() <= tolerance,
+                    "hdr ({x},{y}) ch {channel}: got {got}, want {want}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn region_style_film_candidate_tracks_formal_frame() {
+    let _route_guard = GPU_ROUTE_LOCK.lock().unwrap();
+    if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "lumicraft-color-chain-style-region-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shot = dir.join("ramp-style.png");
+    std::fs::write(&shot, ramp::ramp_png(800, 600, 255)).unwrap();
+    let service = EditorService::new();
+    service.open(&shot).unwrap();
+    let token = service.begin_gesture_intent(6).unwrap();
+    let curve = ToneCurve {
+        points: vec![
+            CurvePoint { x: 0, y: 0 },
+            CurvePoint { x: 2048, y: 2500 },
+            CurvePoint { x: 4096, y: 4096 },
+        ],
+    };
+    let linear = LocalRegion::linear(
+        2,
+        GradientEnd { x: 140.0, y: 100.0 },
+        GradientEnd { x: 520.0, y: 400.0 },
+        0.6,
+    );
+    let film = full_film_style();
+    service
+        .draft_apply_intent(
+            token,
+            6,
+            1,
+            &[
+                EditPatch::Global {
+                    key: "exposure.ev".into(),
+                    value: ParamValue::F32(0.35),
+                },
+                EditPatch::Global {
+                    key: "detail.sharpen".into(),
+                    value: ParamValue::F32(0.35),
+                },
+                EditPatch::Curve {
+                    channel: CurveChannel::Rgb,
+                    curve: Some(curve),
+                },
+                EditPatch::LocalRegion(linear),
+                EditPatch::CreativeStyle(Some(Box::new(full_style_segment()))),
+                EditPatch::Film(lumicraft_core::FilmPatchParts {
+                    texture: Some(film.texture),
+                    grain: Some(film.grain),
+                    glow: Some(film.glow),
+                }),
+            ],
+        )
+        .unwrap();
+    let target = RenderTarget::Region(PixelRegion {
+        x: 160,
+        y: 120,
+        width: 300,
+        height: 220,
+    });
+    let chain_before = lumicraft_service::preview_metal::color_chain_runs();
+    let glow_before = lumicraft_service::preview_metal::glow_runs();
+    let finish_before = lumicraft_service::preview_metal::finish_runs();
+    let candidate = render(&service, target, Some(6), 800, 600);
+    assert!(
+        lumicraft_service::preview_metal::color_chain_runs() > chain_before,
+        "风格/胶片区域候选必须走 GPU 颜色链"
+    );
+    assert!(
+        lumicraft_service::preview_metal::glow_runs() > glow_before
+            && lumicraft_service::preview_metal::finish_runs() > finish_before,
+        "应实际执行 GPU 辉光与收尾通道"
+    );
+    let formal = render(&service, target, None, 800, 600);
+    assert_eq!(candidate.pixels.rgba.len(), formal.pixels.rgba.len());
+    let mut max = 0u32;
+    let mut mismatches = 0u64;
+    for (a, b) in candidate.pixels.rgba.iter().zip(formal.pixels.rgba.iter()) {
+        let diff = u32::from(*a).abs_diff(u32::from(*b));
+        if diff > 0 {
+            mismatches += 1;
+            max = max.max(diff);
+        }
+    }
+    let total = candidate.pixels.rgba.len() as u64;
+    eprintln!("style region: mismatches={mismatches}/{total} max={max}");
+    assert!(max <= 1, "风格/胶片区域候选与正式帧仅允许 1 LSB 显示舍入");
+    assert!(mismatches * 1000 <= total);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn raw_postprocess_preview_uses_gpu_when_sample_available() {
+    let _route_guard = GPU_ROUTE_LOCK.lock().unwrap();
+    if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let sample = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../datasets/raw-samples/_DSC3073.NEF");
+    if !sample.exists() {
+        eprintln!("skip: RAW sample unavailable");
+        return;
+    }
+    let service = EditorService::new();
+    service.open(&sample).expect("打开 RAW 样片");
+    service
+        .set_raw_develop(
+            lumicraft_core::RawOverrides::default(),
+            lumicraft_core::LensManuals {
+                vignette: Some(60),
+                defringe: Some(45),
+                ..lumicraft_core::LensManuals::default()
+            },
+        )
+        .expect("设置暗角/紫边");
+    service.commit().expect("提交显影段");
+    let fit = RenderTarget::Fit {
+        width: 800,
+        height: 600,
+    };
+    let before = lumicraft_service::preview_metal::raw_post_runs();
+    let frame = render(&service, fit, None, 800, 600);
+    assert!(
+        lumicraft_service::preview_metal::raw_post_runs() > before,
+        "RAW 正式适窗应执行 GPU 暗角/紫边后处理"
+    );
+    assert!(frame.pixels.width > 0 && frame.pixels.height > 0);
+    // 下游调参（对比度）不改变显影参数：再次出帧应命中显影纹理缓存，不再重复显影。
+    service
+        .set_param("tone.contrast", lumicraft_core::ParamValue::F32(0.25))
+        .expect("设置对比度");
+    service.commit().expect("提交对比度");
+    let runs_before = lumicraft_service::preview_metal::raw_develop_runs();
+    let hits_before = lumicraft_service::preview_metal::raw_develop_hits();
+    let _ = render(&service, fit, None, 800, 600);
+    assert_eq!(
+        lumicraft_service::preview_metal::raw_develop_runs(),
+        runs_before,
+        "下游调参不应重新显影"
+    );
+    assert!(
+        lumicraft_service::preview_metal::raw_develop_hits() > hits_before,
+        "同显影参数应命中 RAW 显影纹理缓存"
+    );
+    let region = RenderTarget::Region(PixelRegion {
+        x: 900,
+        y: 700,
+        width: 320,
+        height: 240,
+    });
+    let before_region = lumicraft_service::preview_metal::raw_post_runs();
+    let _ = render(&service, region, None, 800, 600);
+    assert!(
+        lumicraft_service::preview_metal::raw_post_runs() > before_region,
+        "RAW 100% 区域应执行 GPU 暗角/紫边后处理（含去紫边 1 格 halo）"
+    );
+}
+
+#[test]
+fn stage_cache_reuses_base_neighborhood_for_downstream_changes() {
+    let _route_guard = GPU_ROUTE_LOCK.lock().unwrap();
+    if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let width = 128u32;
+    let height = 96u32;
+    let src = sample_image(width, height);
+    let gpu = PreviewGpu::new();
+    let mut fx = fixture(false);
+    fx.chain.neighborhood = Some(NeighborhoodOps {
+        dehaze: 0.4,
+        clarity: 0.5,
+        texture: 0.3,
+        denoise: 0.6,
+        sharpen: 0.4,
+    });
+    let runs_before = lumicraft_service::preview_metal::stage_cache_runs();
+    let first = gpu
+        .chain_on_image(Some("stage-cache-base"), &src, &fx.chain)
+        .expect("first staged chain");
+    assert_eq!((first.width(), first.height()), (width, height));
+    assert!(
+        lumicraft_service::preview_metal::stage_cache_runs() > runs_before,
+        "首次邻域阶段应实际计算"
+    );
+
+    // 只改下游颜色/局部：基础光色与邻域参数不变，应命中阶段缓存。
+    let runs_mid = lumicraft_service::preview_metal::stage_cache_runs();
+    let hits_mid = lumicraft_service::preview_metal::stage_cache_hits();
+    let mut downstream = fx.chain.clone();
+    downstream.curves = [None, None, None, None];
+    downstream.mix = None;
+    downstream.locals.clear();
+    let second = gpu
+        .chain_on_image(Some("stage-cache-base"), &src, &downstream)
+        .expect("downstream change");
+    assert_eq!((second.width(), second.height()), (width, height));
+    assert_eq!(
+        lumicraft_service::preview_metal::stage_cache_runs(),
+        runs_mid,
+        "下游颜色/局部变化不应重算邻域阶段"
+    );
+    assert!(lumicraft_service::preview_metal::stage_cache_hits() > hits_mid);
+    assert_ne!(first.as_slice(), second.as_slice());
+
+    // 改邻域参数：应重新计算并更新缓存。
+    let runs_after = lumicraft_service::preview_metal::stage_cache_runs();
+    let mut neighborhood = fx.chain.clone();
+    neighborhood.neighborhood = Some(NeighborhoodOps {
+        dehaze: 0.2,
+        clarity: 0.2,
+        texture: 0.1,
+        denoise: 0.3,
+        sharpen: 0.2,
+    });
+    let _ = gpu
+        .chain_on_image(Some("stage-cache-base"), &src, &neighborhood)
+        .expect("neighborhood change");
+    assert!(lumicraft_service::preview_metal::stage_cache_runs() > runs_after);
 }

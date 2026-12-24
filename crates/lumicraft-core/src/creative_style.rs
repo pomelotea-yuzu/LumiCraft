@@ -1514,6 +1514,78 @@ impl ColorOps {
         self.effects.is_empty()
     }
 
+    /// GPU 颜色链的调色算子表：与 [`Self::apply`] 同一份顺序、参数与权重，逐项施加。
+    #[must_use]
+    pub fn chain_ops(&self) -> Vec<crate::plan::ColorChainColorOp> {
+        use crate::plan::ColorChainColorOp;
+        self.effects
+            .iter()
+            .zip(self.weights.iter())
+            .map(|(effect, weight)| {
+                let weight = *weight;
+                match effect {
+                    ColorEffect::Gradient(g) => ColorChainColorOp::Gradient {
+                        weight,
+                        stops: g
+                            .stops
+                            .iter()
+                            .map(|stop| (stop.position, stop.color))
+                            .collect(),
+                    },
+                    ColorEffect::Duotone(d) => ColorChainColorOp::Duotone {
+                        weight,
+                        shadow: d.shadow,
+                        highlight: d.highlight,
+                        balance: d.balance,
+                        transition: d.transition,
+                    },
+                    ColorEffect::Selective(s) => ColorChainColorOp::Selective {
+                        weight,
+                        hue_center: s.hue_center,
+                        width: s.width,
+                        feather: s.feather,
+                    },
+                    ColorEffect::SplitTone(s) => ColorChainColorOp::SplitTone {
+                        weight,
+                        shadow_hue: s.shadow_hue,
+                        shadow_sat: s.shadow_sat,
+                        highlight_hue: s.highlight_hue,
+                        highlight_sat: s.highlight_sat,
+                        film_tone: false,
+                    },
+                    ColorEffect::FilmTone(s) => ColorChainColorOp::SplitTone {
+                        weight,
+                        shadow_hue: s.shadow_hue,
+                        shadow_sat: s.shadow_sat,
+                        highlight_hue: s.highlight_hue,
+                        highlight_sat: s.highlight_sat,
+                        film_tone: true,
+                    },
+                    ColorEffect::MatchLuminance(m) => ColorChainColorOp::MatchLuminance {
+                        weight,
+                        points: [
+                            (m.points[0].input, m.points[0].output),
+                            (m.points[1].input, m.points[1].output),
+                            (m.points[2].input, m.points[2].output),
+                        ],
+                    },
+                    ColorEffect::MatchHue(m) => ColorChainColorOp::MatchHue {
+                        weight,
+                        shadow: (m.shadow.center, m.shadow.weight),
+                        mid: (m.mid.center, m.mid.weight),
+                        high: (m.high.center, m.high.weight),
+                        protect_neutral: self.protect_neutral,
+                    },
+                    ColorEffect::MatchSaturation(m) => ColorChainColorOp::MatchSaturation {
+                        weight,
+                        gain: m.gain,
+                        protect_neutral: self.protect_neutral,
+                    },
+                }
+            })
+            .collect()
+    }
+
     /// 施加到线性 RGB。工作白以上的像素对匹配类效果免疫（设计 §2），
     /// 其余效果走有界代理差值回写，保留负通道与超白余量，alpha 不动。
     pub fn apply(&self, rgb: &mut [f32; 3]) {
@@ -2031,6 +2103,37 @@ impl EffectOps {
     #[must_use]
     pub const fn has_neighborhood(&self) -> bool {
         self.soft_focus.is_some() || self.glow.is_some()
+    }
+
+    /// GPU 收尾通道的逐像素分量（与 `apply_pixel` 同一份字段；柔焦/辉光按 CPU 口径不含）。
+    #[must_use]
+    pub(crate) const fn chain_fade(&self) -> Option<f32> {
+        self.fade
+    }
+
+    #[must_use]
+    pub(crate) const fn chain_vignette(&self) -> Option<(f32, f32, f32)> {
+        self.vignette
+    }
+
+    #[must_use]
+    pub(crate) const fn chain_spot(&self) -> Option<(f32, [f32; 3], LightShape)> {
+        self.spot
+    }
+
+    #[must_use]
+    pub(crate) const fn chain_leak(&self) -> Option<(f32, [f32; 3], LightShape)> {
+        self.leak
+    }
+
+    #[must_use]
+    pub(crate) const fn chain_local_light(&self) -> Option<(f32, f32, LightShape)> {
+        self.local_light
+    }
+
+    #[must_use]
+    pub(crate) const fn chain_grain(&self) -> Option<(f32, u8, u64)> {
+        self.grain
     }
 }
 

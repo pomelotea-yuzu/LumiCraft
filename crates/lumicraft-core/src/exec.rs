@@ -727,6 +727,29 @@ pub fn execute_plan_with_stages(
     )
 }
 
+/// 从已由 GPU 完成的源网格图像继续执行计划的剩余阶段与目标取样。
+///
+/// `prefix` 对应的源阶段不再重做；其余局部/蒙版、形变/构图、镜头/景深/动态模糊、合成/图层、
+/// 生成式、胶片/光效及目标取样由 CPU 尾段按同一配方与顺序执行。
+///
+/// # Errors
+///
+/// 同 [`execute_plan_with_cancel`]。
+pub fn execute_tail_from_source(
+    plan: &RenderPlan,
+    input: &WorkingImage,
+    prefix: crate::SourcePrefix,
+    max_pixels: u64,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<WorkingImage, ExecError> {
+    let tail = plan.tail_plan(prefix);
+    if prefix == crate::SourcePrefix::BaseOnly {
+        let stages = SourceStages::of(&tail, input);
+        return execute_plan_with_cancel(&tail, input, max_pixels, stages.as_ref(), cancel);
+    }
+    execute_plan_with_cancel(&tail, input, max_pixels, None, cancel)
+}
+
 /// Pass a cancellation predicate even when there is no neighbourhood stage.
 ///
 /// # Errors

@@ -15,7 +15,9 @@
 )]
 
 use crate::budget::{BudgetKind, BudgetLease, ResourceBudget};
-use lumicraft_core::{ColorChain, ColorChainLocalShape, WorkingImage};
+use lumicraft_core::{
+    ColorChain, ColorChainColorOp, ColorChainFinish, ColorChainLocalShape, LightShape, WorkingImage,
+};
 use lumicraft_io::{RawSettings, neutral_targets};
 
 use std::ffi::CString;
@@ -25,6 +27,13 @@ use std::sync::{Arc, Mutex};
 static COLOR_CHAIN_RUNS: AtomicU64 = AtomicU64::new(0);
 static NEIGHBORHOOD_RUNS: AtomicU64 = AtomicU64::new(0);
 static AREA_SCALE_RUNS: AtomicU64 = AtomicU64::new(0);
+static GLOW_RUNS: AtomicU64 = AtomicU64::new(0);
+static FINISH_RUNS: AtomicU64 = AtomicU64::new(0);
+static RAW_POST_RUNS: AtomicU64 = AtomicU64::new(0);
+static RAW_DEVELOP_RUNS: AtomicU64 = AtomicU64::new(0);
+static RAW_DEVELOP_HITS: AtomicU64 = AtomicU64::new(0);
+static STAGE_CACHE_RUNS: AtomicU64 = AtomicU64::new(0);
+static STAGE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 
 /// 诊断：本进程 GPU 颜色链/邻域/面积缩放实际执行次数（用于验证候选确实走到 GPU 路径）。
 #[must_use]
@@ -42,6 +51,48 @@ pub fn neighborhood_runs() -> u64 {
 #[must_use]
 pub fn area_scale_runs() -> u64 {
     AREA_SCALE_RUNS.load(Ordering::Relaxed)
+}
+
+/// 诊断：本进程 GPU 胶片辉光邻域通道实际执行次数。
+#[must_use]
+pub fn glow_runs() -> u64 {
+    GLOW_RUNS.load(Ordering::Relaxed)
+}
+
+/// 诊断：本进程 GPU 胶片颗粒/构图后光效点通道实际执行次数。
+#[must_use]
+pub fn finish_runs() -> u64 {
+    FINISH_RUNS.load(Ordering::Relaxed)
+}
+
+/// 诊断：本进程 GPU RAW 显影后处理（暗角/紫边）实际执行次数。
+#[must_use]
+pub fn raw_post_runs() -> u64 {
+    RAW_POST_RUNS.load(Ordering::Relaxed)
+}
+
+/// 诊断：本进程 GPU RAW 显影（含后处理）实际执行次数（缓存未命中）。
+#[must_use]
+pub fn raw_develop_runs() -> u64 {
+    RAW_DEVELOP_RUNS.load(Ordering::Relaxed)
+}
+
+/// 诊断：本进程 GPU RAW 显影纹理缓存命中次数。
+#[must_use]
+pub fn raw_develop_hits() -> u64 {
+    RAW_DEVELOP_HITS.load(Ordering::Relaxed)
+}
+
+/// 诊断：本进程 GPU 源阶段缓存（基础光色+邻域结果）未命中重算次数。
+#[must_use]
+pub fn stage_cache_runs() -> u64 {
+    STAGE_CACHE_RUNS.load(Ordering::Relaxed)
+}
+
+/// 诊断：本进程 GPU 源阶段缓存命中次数。
+#[must_use]
+pub fn stage_cache_hits() -> u64 {
+    STAGE_CACHE_HITS.load(Ordering::Relaxed)
 }
 
 type Status = u32;
@@ -112,7 +163,7 @@ unsafe extern "C" {
     ) -> i32;
     #[allow(
         clippy::too_many_arguments,
-        reason = "逐像素链参数、曲线表、局部表与 3D LUT 数据一次传入桥接"
+        reason = "逐像素链参数、曲线表、局部表、创意调色表与 3D LUT 数据一次传入桥接"
     )]
     fn lc_preview_color_chain(
         session: *mut core::ffi::c_void,
@@ -123,8 +174,33 @@ unsafe extern "C" {
         local_count: u32,
         lut_samples: *const f32,
         lut_size: u32,
+        color_ops: *const ColorOp,
+        color_op_count: u32,
+        stops: *const f32,
+        stop_count: u32,
         dst_width: u32,
         dst_height: u32,
+        out_tex: *mut *mut core::ffi::c_void,
+    ) -> i32;
+    fn lc_preview_film_glow(
+        session: *mut core::ffi::c_void,
+        src_tex: *mut core::ffi::c_void,
+        strength: f32,
+        radius: u32,
+        weights: *const f32,
+        weight_count: u32,
+        out_tex: *mut *mut core::ffi::c_void,
+    ) -> i32;
+    fn lc_preview_finish(
+        session: *mut core::ffi::c_void,
+        src_tex: *mut core::ffi::c_void,
+        params: *const FinishParams,
+        out_tex: *mut *mut core::ffi::c_void,
+    ) -> i32;
+    fn lc_preview_raw_postprocess(
+        session: *mut core::ffi::c_void,
+        src_tex: *mut core::ffi::c_void,
+        params: *const RawPostParams,
         out_tex: *mut *mut core::ffi::c_void,
     ) -> i32;
     fn lc_preview_neighborhood_chain(
@@ -363,6 +439,98 @@ struct ColorParams {
     run_base: u32,
     run_color: u32,
     local_count: u32,
+    has_hdr: u32,
+    hdr_ev: f32,
+    color_op_count: u32,
+    has_film_texture: u32,
+    film_texture: f32,
+}
+
+/// 与 `preview_metal_bridge.m` 的 `LcrColorOp` 逐字段对齐（V3-20 创意调色单项）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ColorOp {
+    kind: u32,
+    i0: u32,
+    i1: u32,
+    weight: f32,
+    f0: f32,
+    f1: f32,
+    f2: f32,
+    f3: f32,
+    f4: f32,
+    f5: f32,
+    f6: f32,
+    f7: f32,
+}
+
+/// 与 `preview_metal_bridge.m` 的 `LcrFinishParams` 逐字段对齐（O 格颗粒与构图后点光效）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FinishParams {
+    origin_x: u32,
+    origin_y: u32,
+    full_w: u32,
+    full_h: u32,
+    has_film_grain: u32,
+    film_grain: f32,
+    film_grain_step: u32,
+    film_seed_hi: u32,
+    film_seed_lo: u32,
+    has_fade: u32,
+    fade: f32,
+    has_vignette: u32,
+    vig_strength: f32,
+    vig_inner: f32,
+    vig_outer: f32,
+    has_spot: u32,
+    spot_strength: f32,
+    spot_r: f32,
+    spot_g: f32,
+    spot_b: f32,
+    spot_cx: f32,
+    spot_cy: f32,
+    spot_rx: f32,
+    spot_ry: f32,
+    spot_feather: f32,
+    spot_rot: f32,
+    has_leak: u32,
+    leak_strength: f32,
+    leak_r: f32,
+    leak_g: f32,
+    leak_b: f32,
+    leak_cx: f32,
+    leak_cy: f32,
+    leak_rx: f32,
+    leak_ry: f32,
+    leak_feather: f32,
+    leak_rot: f32,
+    has_local_light: u32,
+    llight_strength: f32,
+    llight_ev: f32,
+    llight_cx: f32,
+    llight_cy: f32,
+    llight_rx: f32,
+    llight_ry: f32,
+    llight_feather: f32,
+    llight_rot: f32,
+    has_effect_grain: u32,
+    effect_grain: f32,
+    effect_grain_step: u32,
+    effect_seed_hi: u32,
+    effect_seed_lo: u32,
+}
+
+/// 与 `preview_metal_bridge.m` 的 `LcrRawPostParams` 逐字段对齐（RAW 暗角/紫边后处理）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawPostParams {
+    origin_x: u32,
+    origin_y: u32,
+    full_w: u32,
+    full_h: u32,
+    vignette: f32,
+    defringe: f32,
 }
 
 /// 与 `preview_metal_bridge.m` 的 `LcrNeighborhoodParams` 逐字段对齐。
@@ -419,6 +587,8 @@ struct ChainBuffers {
     locals: Vec<LocalRegion>,
     lut_samples: Vec<f32>,
     lut_size: u32,
+    color_ops: Vec<ColorOp>,
+    stops: Vec<f32>,
 }
 
 #[allow(
@@ -480,6 +650,7 @@ fn build_chain_buffers(
         mono_weights.copy_from_slice(&weights);
     }
     let split = chain.split.unwrap_or([0.0; 6]);
+    let (color_ops, stops) = build_color_ops(&chain.color_ops)?;
     let mut lut_samples = Vec::new();
     let mut lut_size = 0u32;
     if let Some(lut) = chain.local_lut.as_ref() {
@@ -589,6 +760,21 @@ fn build_chain_buffers(
         run_base: 1,
         run_color: 1,
         local_count: u32::try_from(locals.len()).ok()?,
+        has_hdr: u32::from(chain.hdr_highlight_ev.is_some()),
+        hdr_ev: chain.hdr_highlight_ev.unwrap_or(0.0),
+        color_op_count: u32::try_from(color_ops.len()).ok()?,
+        has_film_texture: u32::from(
+            chain
+                .finish
+                .as_ref()
+                .and_then(|finish| finish.film_texture)
+                .is_some(),
+        ),
+        film_texture: chain
+            .finish
+            .as_ref()
+            .and_then(|finish| finish.film_texture)
+            .unwrap_or(0.0),
     };
     Some(ChainBuffers {
         params,
@@ -596,7 +782,136 @@ fn build_chain_buffers(
         locals,
         lut_samples,
         lut_size,
+        color_ops,
+        stops,
     })
+}
+
+/// 把配方解释后的创意调色项编码成桥接参数表与色标缓冲（与 CPU `ColorOps::apply` 同序）。
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    reason = "逐变体固定字段打包，集中一处与 MSL 结构逐项核对"
+)]
+fn build_color_ops(ops: &[ColorChainColorOp]) -> Option<(Vec<ColorOp>, Vec<f32>)> {
+    let mut out = Vec::with_capacity(ops.len());
+    let mut stops = Vec::new();
+    for op in ops {
+        let mut params = ColorOp {
+            kind: 0,
+            i0: 0,
+            i1: 0,
+            weight: 0.0,
+            f0: 0.0,
+            f1: 0.0,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+            f5: 0.0,
+            f6: 0.0,
+            f7: 0.0,
+        };
+        match op {
+            ColorChainColorOp::Gradient { weight, stops: map } => {
+                params.kind = 0;
+                params.weight = *weight;
+                params.i0 = u32::try_from(stops.len()).ok()?;
+                params.i1 = u32::try_from(map.len()).ok()?;
+                for (position, color) in map {
+                    stops.extend_from_slice(&[
+                        f32::from(*position),
+                        f32::from(color[0]),
+                        f32::from(color[1]),
+                        f32::from(color[2]),
+                    ]);
+                }
+            }
+            ColorChainColorOp::Duotone {
+                weight,
+                shadow,
+                highlight,
+                balance,
+                transition,
+            } => {
+                params.kind = 1;
+                params.weight = *weight;
+                params.f0 = f32::from(shadow[0]);
+                params.f1 = f32::from(shadow[1]);
+                params.f2 = f32::from(shadow[2]);
+                params.f3 = f32::from(highlight[0]);
+                params.f4 = f32::from(highlight[1]);
+                params.f5 = f32::from(highlight[2]);
+                params.f6 = f32::from(*balance);
+                params.f7 = f32::from(*transition);
+            }
+            ColorChainColorOp::Selective {
+                weight,
+                hue_center,
+                width,
+                feather,
+            } => {
+                params.kind = 2;
+                params.weight = *weight;
+                params.f0 = f32::from(*hue_center);
+                params.f1 = f32::from(*width);
+                params.f2 = f32::from(*feather);
+            }
+            ColorChainColorOp::SplitTone {
+                weight,
+                shadow_hue,
+                shadow_sat,
+                highlight_hue,
+                highlight_sat,
+                film_tone,
+            } => {
+                params.kind = if *film_tone { 4 } else { 3 };
+                params.weight = *weight;
+                params.f0 = f32::from(*shadow_hue);
+                params.f1 = f32::from(*shadow_sat);
+                params.f2 = f32::from(*highlight_hue);
+                params.f3 = f32::from(*highlight_sat);
+            }
+            ColorChainColorOp::MatchLuminance { weight, points } => {
+                params.kind = 5;
+                params.weight = *weight;
+                params.f0 = f32::from(points[0].0);
+                params.f1 = f32::from(points[0].1);
+                params.f2 = f32::from(points[1].0);
+                params.f3 = f32::from(points[1].1);
+                params.f4 = f32::from(points[2].0);
+                params.f5 = f32::from(points[2].1);
+            }
+            ColorChainColorOp::MatchHue {
+                weight,
+                shadow,
+                mid,
+                high,
+                protect_neutral,
+            } => {
+                params.kind = 6;
+                params.weight = *weight;
+                params.i0 = u32::from(*protect_neutral);
+                params.f0 = f32::from(shadow.0);
+                params.f1 = f32::from(shadow.1);
+                params.f2 = f32::from(mid.0);
+                params.f3 = f32::from(mid.1);
+                params.f4 = f32::from(high.0);
+                params.f5 = f32::from(high.1);
+            }
+            ColorChainColorOp::MatchSaturation {
+                weight,
+                gain,
+                protect_neutral,
+            } => {
+                params.kind = 7;
+                params.weight = *weight;
+                params.i0 = u32::from(*protect_neutral);
+                params.f0 = f32::from(*gain);
+            }
+        }
+        out.push(params);
+    }
+    Some((out, stops))
 }
 
 /// GPU 已完成 sRGB 显示编码与有界直方图采样的小结果（不回读整幅线性 f32）。
@@ -634,6 +949,10 @@ struct Session {
     raw_filters: Vec<(String, RawFilter)>,
     /// 上传底图纹理缓存（按底图键定；总字节超限或超过三条时先淘汰最旧），每条携带 GPU 内存租约。
     textures: Vec<(String, GpuTexture, Option<BudgetLease>)>,
+    /// RAW 显影（含缩放/区域/后处理）纹理缓存：按完整显影参数键定，保留至多两条并携租约。
+    developed: Vec<(String, GpuTexture, Option<BudgetLease>)>,
+    /// 源阶段中间结果缓存（基础光色+邻域后的纹理）：下游颜色/曲线/局部变化时复用，保留至多两条。
+    stages: Vec<(String, GpuTexture, Option<BudgetLease>)>,
     budget: Option<Arc<ResourceBudget>>,
 }
 
@@ -787,6 +1106,8 @@ impl PreviewGpu {
                 handle,
                 raw_filters: Vec::new(),
                 textures: Vec::new(),
+                developed: Vec::new(),
+                stages: Vec::new(),
                 budget: self.budget.clone(),
             });
         }
@@ -967,6 +1288,10 @@ impl PreviewGpu {
     ///
     /// `coord_offset=(x,y)` 是局部调整权重坐标的源偏移（整幅/适窗为 0，区域为区域原点）。
     #[must_use]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "RAW 显影请求/链/偏移/全幅尺寸一次传入"
+    )]
     pub fn chain_on_raw(
         &self,
         filter_key: &str,
@@ -975,10 +1300,19 @@ impl PreviewGpu {
         request: &RawDevelopRequest,
         chain: &ColorChain,
         coord_offset: (f32, f32),
+        full_size: (u32, u32),
     ) -> Option<WorkingImage> {
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (filter_key, bytes, uti, request, chain, coord_offset);
+            let _ = (
+                filter_key,
+                bytes,
+                uti,
+                request,
+                chain,
+                coord_offset,
+                full_size,
+            );
             None
         }
         #[cfg(target_os = "macos")]
@@ -992,6 +1326,7 @@ impl PreviewGpu {
                     request,
                     chain,
                     coord_offset,
+                    full_size,
                 )?;
                 match finish_output(session.handle, tex, false, None)? {
                     PreviewOutput::Image(image) => Some(image),
@@ -1015,6 +1350,7 @@ impl PreviewGpu {
         request: &RawDevelopRequest,
         chain: &ColorChain,
         coord_offset: (f32, f32),
+        full_size: (u32, u32),
         visible: Option<(u32, u32, u32, u32)>,
     ) -> Option<FastPreview> {
         #[cfg(not(target_os = "macos"))]
@@ -1026,6 +1362,7 @@ impl PreviewGpu {
                 request,
                 chain,
                 coord_offset,
+                full_size,
                 visible,
             );
             None
@@ -1041,6 +1378,7 @@ impl PreviewGpu {
                     request,
                     chain,
                     coord_offset,
+                    full_size,
                 )?;
                 match finish_output(session.handle, tex, true, visible)? {
                     PreviewOutput::Fast(fast) => Some(fast),
@@ -1135,6 +1473,7 @@ impl PreviewGpu {
         request: &RawDevelopRequest,
         chain: &ColorChain,
         coord_offset: (f32, f32),
+        full_size: (u32, u32),
         window: (u32, u32, u32, u32),
         out_w: u32,
         out_h: u32,
@@ -1148,6 +1487,7 @@ impl PreviewGpu {
                 request,
                 chain,
                 coord_offset,
+                full_size,
                 window,
                 out_w,
                 out_h,
@@ -1165,6 +1505,7 @@ impl PreviewGpu {
                     request,
                     chain,
                     coord_offset,
+                    full_size,
                     window,
                     out_w,
                     out_h,
@@ -1191,6 +1532,7 @@ impl PreviewGpu {
         request: &RawDevelopRequest,
         chain: &ColorChain,
         coord_offset: (f32, f32),
+        full_size: (u32, u32),
         window: (u32, u32, u32, u32),
         out_w: u32,
         out_h: u32,
@@ -1204,6 +1546,7 @@ impl PreviewGpu {
                 request,
                 chain,
                 coord_offset,
+                full_size,
                 window,
                 out_w,
                 out_h,
@@ -1221,6 +1564,7 @@ impl PreviewGpu {
                     request,
                     chain,
                     coord_offset,
+                    full_size,
                     window,
                     out_w,
                     out_h,
@@ -1272,6 +1616,70 @@ fn acquire_cached_texture(
     }
     session.textures.push((key.to_string(), tex, lease));
     session.textures.last().map(|(_, t, _)| t.handle)
+}
+
+/// RAW 显影纹理缓存键：源/滤镜身份 + 全部显影参数 + 缩放/区域/方向 + 后处理全幅坐标。
+#[cfg(target_os = "macos")]
+fn raw_develop_cache_key(
+    filter_key: &str,
+    request: &RawDevelopRequest,
+    origin: (u32, u32),
+    full: (u32, u32),
+) -> String {
+    let s = &request.settings;
+    format!(
+        "{filter_key}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        s.exposure_ev.to_bits(),
+        s.temperature_offset.to_bits(),
+        s.tint_offset.to_bits(),
+        s.develop,
+        request.scale.to_bits(),
+        request.region,
+        request.exif_orientation,
+        origin,
+        full,
+    )
+}
+
+/// 取得（或缓存）RAW 显影+后处理纹理：同参数跨帧/跨下游调整复用，避免重复整幅/区域显影。
+#[cfg(target_os = "macos")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "显影请求、滤镜与全幅坐标一次传入"
+)]
+fn acquire_developed_texture(
+    session: &mut Session,
+    key: &str,
+    filter_handle: *mut core::ffi::c_void,
+    native_temperature: f32,
+    native_tint: f32,
+    request: &RawDevelopRequest,
+    origin: (u32, u32),
+    full_size: (u32, u32),
+) -> Option<(*mut core::ffi::c_void, u32, u32)> {
+    if let Some(pos) = session.developed.iter().position(|(k, _, _)| k == key) {
+        RAW_DEVELOP_HITS.fetch_add(1, Ordering::Relaxed);
+        let texture = &session.developed[pos].1;
+        return Some((texture.handle, texture.width, texture.height));
+    }
+    RAW_DEVELOP_RUNS.fetch_add(1, Ordering::Relaxed);
+    let developed = develop_texture_with(
+        session.handle,
+        filter_handle,
+        native_temperature,
+        native_tint,
+        request,
+    )?;
+    let developed = apply_raw_postprocess(session.handle, developed, request, origin, full_size)?;
+    let bytes = u64::from(developed.width) * u64::from(developed.height) * 16;
+    let lease = reserve_gpu_bytes(session, bytes);
+    while session.developed.len() >= 2 {
+        session.developed.remove(0);
+    }
+    let handle = developed.handle;
+    let (width, height) = (developed.width, developed.height);
+    session.developed.push((key.to_string(), developed, lease));
+    Some((handle, width, height))
 }
 
 #[cfg(target_os = "macos")]
@@ -1391,27 +1799,35 @@ fn final_texture_image(
 ) -> Option<GpuTexture> {
     let buffers = build_chain_buffers(chain, src.width(), src.height(), 0, 0, false, 0.0, 0.0)?;
     let session_handle = session.handle;
+    let origin = (0, 0);
+    let full = (src.width(), src.height());
     if let Some(key) = cache_key {
         let handle = acquire_cached_texture(session, key, src)?;
         run_chain_staged_texture(
-            session_handle,
+            session,
             handle,
             &buffers,
             chain,
             src.width(),
             src.height(),
+            origin,
+            full,
+            Some(key),
         )
     } else {
         let temp_bytes = u64::from(src.width()) * u64::from(src.height()) * 16;
         let temp_lease = reserve_gpu_bytes(session, temp_bytes);
         let temp = upload_texture(session_handle, src)?;
         let out = run_chain_staged_texture(
-            session_handle,
+            session,
             temp.handle,
             &buffers,
             chain,
             src.width(),
             src.height(),
+            origin,
+            full,
+            None,
         );
         drop(temp);
         drop(temp_lease);
@@ -1436,12 +1852,30 @@ fn final_texture_region(
         return None;
     }
     let buffers = build_chain_buffers(chain, rw, rh, rx, ry, false, rx as f32, ry as f32)?;
-    let session_handle = session.handle;
     let handle = acquire_cached_texture(session, base_key, base)?;
-    run_chain_staged_texture(session_handle, handle, &buffers, chain, rw, rh)
+    let stage_source = format!(
+        "base:{base_key}|{rx},{ry},{rw},{rh}|{}x{}",
+        base.width(),
+        base.height()
+    );
+    run_chain_staged_texture(
+        session,
+        handle,
+        &buffers,
+        chain,
+        rw,
+        rh,
+        (rx, ry),
+        (base.width(), base.height()),
+        Some(&stage_source),
+    )
 }
 
 #[cfg(target_os = "macos")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "RAW 显影请求/链/偏移/全幅尺寸一次传入"
+)]
 fn final_texture_raw(
     session: &mut Session,
     filter_key: &str,
@@ -1450,22 +1884,37 @@ fn final_texture_raw(
     request: &RawDevelopRequest,
     chain: &ColorChain,
     coord_offset: (f32, f32),
+    full_size: (u32, u32),
 ) -> Option<GpuTexture> {
-    let session_handle = session.handle;
     let (filter_handle, native_temperature, native_tint) =
         acquire_raw_filter(session, filter_key, bytes, uti)?;
-    let developed = develop_texture_with(
-        session_handle,
+    let origin = (
+        coord_offset.0.max(0.0) as u32,
+        coord_offset.1.max(0.0) as u32,
+    );
+    let key = raw_develop_cache_key(filter_key, request, origin, full_size);
+    let (src_handle, w, h) = acquire_developed_texture(
+        session,
+        &key,
         filter_handle,
         native_temperature,
         native_tint,
         request,
+        origin,
+        full_size,
     )?;
-    let (w, h) = (developed.width(), developed.height());
     let buffers = build_chain_buffers(chain, w, h, 0, 0, true, coord_offset.0, coord_offset.1)?;
-    let out = run_chain_staged_texture(session_handle, developed.handle, &buffers, chain, w, h);
-    drop(developed);
-    out
+    run_chain_staged_texture(
+        session,
+        src_handle,
+        &buffers,
+        chain,
+        w,
+        h,
+        origin,
+        full_size,
+        Some(&key),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -1493,7 +1942,22 @@ fn final_texture_region_scaled(
     let buffers = build_chain_buffers(chain, ew, eh, ex, ey, false, ex as f32, ey as f32)?;
     let session_handle = session.handle;
     let src_handle = acquire_cached_texture(session, base_key, base)?;
-    let staged = run_chain_staged_texture(session_handle, src_handle, &buffers, chain, ew, eh)?;
+    let stage_source = format!(
+        "base:{base_key}|{ex},{ey},{ew},{eh}|{}x{}",
+        base.width(),
+        base.height()
+    );
+    let staged = run_chain_staged_texture(
+        session,
+        src_handle,
+        &buffers,
+        chain,
+        ew,
+        eh,
+        (ex, ey),
+        (base.width(), base.height()),
+        Some(&stage_source),
+    )?;
     let scaled = area_scale_texture(
         session_handle,
         &staged,
@@ -1521,6 +1985,7 @@ fn final_texture_raw_scaled(
     request: &RawDevelopRequest,
     chain: &ColorChain,
     coord_offset: (f32, f32),
+    full_size: (u32, u32),
     window: (u32, u32, u32, u32),
     out_w: u32,
     out_h: u32,
@@ -1528,17 +1993,33 @@ fn final_texture_raw_scaled(
     let session_handle = session.handle;
     let (filter_handle, native_temperature, native_tint) =
         acquire_raw_filter(session, filter_key, bytes, uti)?;
-    let developed = develop_texture_with(
-        session_handle,
+    let origin = (
+        coord_offset.0.max(0.0) as u32,
+        coord_offset.1.max(0.0) as u32,
+    );
+    let key = raw_develop_cache_key(filter_key, request, origin, full_size);
+    let (src_handle, w, h) = acquire_developed_texture(
+        session,
+        &key,
         filter_handle,
         native_temperature,
         native_tint,
         request,
+        origin,
+        full_size,
     )?;
-    let (w, h) = (developed.width(), developed.height());
     let buffers = build_chain_buffers(chain, w, h, 0, 0, true, coord_offset.0, coord_offset.1)?;
-    let staged = run_chain_staged_texture(session_handle, developed.handle, &buffers, chain, w, h);
-    drop(developed);
+    let staged = run_chain_staged_texture(
+        session,
+        src_handle,
+        &buffers,
+        chain,
+        w,
+        h,
+        origin,
+        full_size,
+        Some(&key),
+    );
     let staged = staged?;
     let scaled = area_scale_texture(
         session_handle,
@@ -1557,7 +2038,7 @@ fn final_texture_raw_scaled(
 #[cfg(target_os = "macos")]
 #[allow(
     clippy::too_many_arguments,
-    reason = "参数块、曲线表、局部表与 3D LUT 一次传入桥接"
+    reason = "参数块、曲线表、局部表、创意调色表与 3D LUT 一次传入桥接"
 )]
 fn color_kernel_texture(
     session_handle: *mut core::ffi::c_void,
@@ -1567,11 +2048,15 @@ fn color_kernel_texture(
     locals: &[LocalRegion],
     lut_samples: &[f32],
     lut_size: u32,
+    color_ops: &[ColorOp],
+    stops: &[f32],
     dst_w: u32,
     dst_h: u32,
 ) -> Option<GpuTexture> {
     let mut out_handle: *mut core::ffi::c_void = std::ptr::null_mut();
     let local_count = u32::try_from(locals.len()).ok()?;
+    let color_op_count = u32::try_from(color_ops.len()).ok()?;
+    let stop_count = u32::try_from(stops.len()).ok()?;
     let rc = unsafe {
         lc_preview_color_chain(
             session_handle,
@@ -1582,6 +2067,10 @@ fn color_kernel_texture(
             local_count,
             lut_samples.as_ptr(),
             lut_size,
+            color_ops.as_ptr(),
+            color_op_count,
+            stops.as_ptr(),
+            stop_count,
             dst_w,
             dst_h,
             &raw mut out_handle,
@@ -1600,6 +2089,271 @@ fn color_kernel_texture(
     })
 }
 
+/// 与 core `film::gaussian_kernel` 同公式的一维归一化高斯核（胶片辉光用）。
+#[cfg(target_os = "macos")]
+fn glow_kernel_weights(radius: u32) -> Vec<f32> {
+    let sigma = lumicraft_core::glow_sigma(radius);
+    let r = i32::try_from(radius).unwrap_or(i32::MAX);
+    let mut kernel = Vec::with_capacity((2 * radius + 1) as usize);
+    let mut total = 0.0f32;
+    for offset in -r..=r {
+        let value = (-(offset as f32) * offset as f32 / (2.0 * sigma * sigma)).exp();
+        kernel.push(value);
+        total += value;
+    }
+    for value in &mut kernel {
+        *value /= total;
+    }
+    kernel
+}
+
+#[cfg(target_os = "macos")]
+fn seed_parts(seed: u64) -> (u32, u32) {
+    ((seed >> 32) as u32, (seed & 0xffff_ffff) as u32)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "收尾参数块按 MSL 结构逐字段装填，集中一处便于核对"
+)]
+fn build_finish_params(
+    finish: &ColorChainFinish,
+    origin: (u32, u32),
+    full: (u32, u32),
+) -> FinishParams {
+    let shape = |shape: LightShape| -> [f32; 6] {
+        [
+            f32::from(shape.center_x),
+            f32::from(shape.center_y),
+            f32::from(shape.radius_x),
+            f32::from(shape.radius_y),
+            f32::from(shape.feather),
+            f32::from(shape.rotation),
+        ]
+    };
+    let (has_film_grain, film_grain, film_grain_step, film_seed_hi, film_seed_lo) =
+        match finish.film_grain {
+            Some((strength, seed)) => {
+                let (hi, lo) = seed_parts(seed);
+                (
+                    1,
+                    strength,
+                    lumicraft_core::grain_step(full.0, full.1),
+                    hi,
+                    lo,
+                )
+            }
+            None => (0, 0.0, 1, 0, 0),
+        };
+    let (has_fade, fade) = finish.fade.map_or((0, 0.0), |u| (1, u));
+    let (has_vignette, vig_strength, vig_inner, vig_outer) = finish
+        .vignette
+        .map_or((0, 0.0, 0.0, 0.0), |(u, inner, outer)| (1, u, inner, outer));
+    let (has_spot, spot_strength, spot_r, spot_g, spot_b, spot_shape) = match finish.spot {
+        Some((u, color, shape)) => (1, u, color[0], color[1], color[2], shape),
+        None => (0, 0.0, 0.0, 0.0, 0.0, LightShape::default()),
+    };
+    let (has_leak, leak_strength, leak_r, leak_g, leak_b, leak_shape) = match finish.leak {
+        Some((u, color, shape)) => (1, u, color[0], color[1], color[2], shape),
+        None => (0, 0.0, 0.0, 0.0, 0.0, LightShape::default()),
+    };
+    let (has_local_light, llight_strength, llight_ev, llight_shape) = match finish.local_light {
+        Some((u, ev, shape)) => (1, u, ev, shape),
+        None => (0, 0.0, 0.0, LightShape::default()),
+    };
+    let (has_effect_grain, effect_grain, effect_grain_step, effect_seed_hi, effect_seed_lo) =
+        match finish.grain {
+            Some((strength, coarseness, seed)) => {
+                let (hi, lo) = seed_parts(seed);
+                (1, strength, u32::from(coarseness.max(1)), hi, lo)
+            }
+            None => (0, 0.0, 1, 0, 0),
+        };
+    let spot_shape = shape(spot_shape);
+    let leak_shape = shape(leak_shape);
+    let llight_shape = shape(llight_shape);
+    FinishParams {
+        origin_x: origin.0,
+        origin_y: origin.1,
+        full_w: full.0,
+        full_h: full.1,
+        has_film_grain,
+        film_grain,
+        film_grain_step,
+        film_seed_hi,
+        film_seed_lo,
+        has_fade,
+        fade,
+        has_vignette,
+        vig_strength,
+        vig_inner,
+        vig_outer,
+        has_spot,
+        spot_strength,
+        spot_r,
+        spot_g,
+        spot_b,
+        spot_cx: spot_shape[0],
+        spot_cy: spot_shape[1],
+        spot_rx: spot_shape[2],
+        spot_ry: spot_shape[3],
+        spot_feather: spot_shape[4],
+        spot_rot: spot_shape[5],
+        has_leak,
+        leak_strength,
+        leak_r,
+        leak_g,
+        leak_b,
+        leak_cx: leak_shape[0],
+        leak_cy: leak_shape[1],
+        leak_rx: leak_shape[2],
+        leak_ry: leak_shape[3],
+        leak_feather: leak_shape[4],
+        leak_rot: leak_shape[5],
+        has_local_light,
+        llight_strength,
+        llight_ev,
+        llight_cx: llight_shape[0],
+        llight_cy: llight_shape[1],
+        llight_rx: llight_shape[2],
+        llight_ry: llight_shape[3],
+        llight_feather: llight_shape[4],
+        llight_rot: llight_shape[5],
+        has_effect_grain,
+        effect_grain,
+        effect_grain_step,
+        effect_seed_hi,
+        effect_seed_lo,
+    }
+}
+
+/// RAW 显影后处理（暗角提亮 → 去紫边）：全幅坐标按 `origin/full` 求值，含邻域仅向右/下读一格。
+#[cfg(target_os = "macos")]
+fn apply_raw_postprocess(
+    session_handle: *mut core::ffi::c_void,
+    texture: GpuTexture,
+    request: &RawDevelopRequest,
+    origin: (u32, u32),
+    full: (u32, u32),
+) -> Option<GpuTexture> {
+    let Some(develop) = request.settings.develop else {
+        return Some(texture);
+    };
+    if develop.vignette == 0 && develop.defringe == 0 {
+        return Some(texture);
+    }
+    let unit = |value: u8| {
+        f32::from(value.min(lumicraft_core::RAW_STRENGTH_MAX))
+            / f32::from(lumicraft_core::RAW_STRENGTH_MAX)
+    };
+    let params = RawPostParams {
+        origin_x: origin.0,
+        origin_y: origin.1,
+        full_w: full.0,
+        full_h: full.1,
+        vignette: unit(develop.vignette),
+        defringe: unit(develop.defringe),
+    };
+    let (width, height) = (texture.width, texture.height);
+    let mut out_handle: *mut core::ffi::c_void = std::ptr::null_mut();
+    RAW_POST_RUNS.fetch_add(1, Ordering::Relaxed);
+    let rc = unsafe {
+        lc_preview_raw_postprocess(
+            session_handle,
+            texture.handle,
+            &raw const params,
+            &raw mut out_handle,
+        )
+    };
+    if rc != 0 || out_handle.is_null() {
+        if !out_handle.is_null() {
+            unsafe { lc_preview_texture_destroy(out_handle) };
+        }
+        return None;
+    }
+    drop(texture);
+    Some(GpuTexture {
+        handle: out_handle,
+        width,
+        height,
+    })
+}
+
+/// 颜色/局部之后施加 O 格收尾：胶片辉光（有限邻域，ROI 已含 halo）→ 颗粒与构图后点光效。
+#[cfg(target_os = "macos")]
+fn apply_chain_finish(
+    session_handle: *mut core::ffi::c_void,
+    texture: GpuTexture,
+    finish: Option<&ColorChainFinish>,
+    origin: (u32, u32),
+    full: (u32, u32),
+) -> Option<GpuTexture> {
+    let Some(finish) = finish else {
+        return Some(texture);
+    };
+    let mut current = texture;
+    let (width, height) = (current.width, current.height);
+    if let Some(strength) = finish.film_glow
+        && strength > 0.0
+    {
+        let radius = lumicraft_core::glow_radius(full.0, full.1);
+        let weights = glow_kernel_weights(radius);
+        let weight_count = u32::try_from(weights.len()).ok()?;
+        let mut out_handle: *mut core::ffi::c_void = std::ptr::null_mut();
+        GLOW_RUNS.fetch_add(1, Ordering::Relaxed);
+        let rc = unsafe {
+            lc_preview_film_glow(
+                session_handle,
+                current.handle,
+                strength,
+                radius,
+                weights.as_ptr(),
+                weight_count,
+                &raw mut out_handle,
+            )
+        };
+        if rc != 0 || out_handle.is_null() {
+            if !out_handle.is_null() {
+                unsafe { lc_preview_texture_destroy(out_handle) };
+            }
+            return None;
+        }
+        drop(current);
+        current = GpuTexture {
+            handle: out_handle,
+            width,
+            height,
+        };
+    }
+    if finish.has_point_pass() {
+        let params = build_finish_params(finish, origin, full);
+        let mut out_handle: *mut core::ffi::c_void = std::ptr::null_mut();
+        FINISH_RUNS.fetch_add(1, Ordering::Relaxed);
+        let rc = unsafe {
+            lc_preview_finish(
+                session_handle,
+                current.handle,
+                &raw const params,
+                &raw mut out_handle,
+            )
+        };
+        if rc != 0 || out_handle.is_null() {
+            if !out_handle.is_null() {
+                unsafe { lc_preview_texture_destroy(out_handle) };
+            }
+            return None;
+        }
+        drop(current);
+        current = GpuTexture {
+            handle: out_handle,
+            width,
+            height,
+        };
+    }
+    Some(current)
+}
+
 #[cfg(target_os = "macos")]
 fn read_texture_to_image(texture: GpuTexture) -> Option<WorkingImage> {
     let (w, h) = (texture.width, texture.height);
@@ -1610,17 +2364,67 @@ fn read_texture_to_image(texture: GpuTexture) -> Option<WorkingImage> {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_lines, reason = "逐字段按位纳入基础光色与邻域参数")]
+fn stage_cache_key(
+    source_key: &str,
+    params: &ColorParams,
+    ops: lumicraft_core::NeighborhoodOps,
+    dst_w: u32,
+    dst_h: u32,
+) -> String {
+    format!(
+        "{source_key}|{dst_w}x{dst_h}|s{},{},f{}|e{}|wb{},{},{},{}|hd{},{},{}|l{},{},{},{},{}|c{},{}|v{},{}|sa{},{}|n{},{},{},{},{}",
+        params.src_x,
+        params.src_y,
+        params.src_flip_y,
+        params.exposure_gain.to_bits(),
+        params.has_wb,
+        params.wb_r.to_bits(),
+        params.wb_g.to_bits(),
+        params.wb_b.to_bits(),
+        params.has_hdr,
+        params.hdr_ev.to_bits(),
+        params.has_light,
+        params.light_brightness.to_bits(),
+        params.light_highlights.to_bits(),
+        params.light_shadows.to_bits(),
+        params.light_whites.to_bits(),
+        params.light_blacks.to_bits(),
+        params.has_contrast,
+        params.contrast.to_bits(),
+        params.has_vibrance,
+        params.vibrance.to_bits(),
+        params.has_saturation,
+        params.saturation.to_bits(),
+        ops.denoise.to_bits(),
+        ops.dehaze.to_bits(),
+        ops.clarity.to_bits(),
+        ops.texture.to_bits(),
+        ops.sharpen.to_bits(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "源/缓冲/目标/坐标/全幅尺寸与缓存来源键一次传入；前缀缓存与邻域分派集中在一处"
+)]
 fn run_chain_staged_texture(
-    session_handle: *mut core::ffi::c_void,
+    session: &mut Session,
     src_handle: *mut core::ffi::c_void,
     buffers: &ChainBuffers,
     chain: &ColorChain,
     dst_w: u32,
     dst_h: u32,
+    origin: (u32, u32),
+    full: (u32, u32),
+    stage_source: Option<&str>,
 ) -> Option<GpuTexture> {
+    let session_handle = session.handle;
     COLOR_CHAIN_RUNS.fetch_add(1, Ordering::Relaxed);
-    let Some(ops) = chain.neighborhood else {
-        return color_kernel_texture(
+    let Some(ops) = chain.neighborhood.filter(|ops| !ops.is_identity()) else {
+        let tex = color_kernel_texture(
             session_handle,
             src_handle,
             &buffers.params,
@@ -1628,24 +2432,47 @@ fn run_chain_staged_texture(
             &buffers.locals,
             &buffers.lut_samples,
             buffers.lut_size,
+            &buffers.color_ops,
+            &buffers.stops,
             dst_w,
             dst_h,
-        );
+        )?;
+        return apply_chain_finish(session_handle, tex, chain.finish.as_ref(), origin, full);
     };
-    if ops.is_identity() {
-        return color_kernel_texture(
+    let color_from_nb = |nb_handle: *mut core::ffi::c_void| -> Option<GpuTexture> {
+        let mut color_params = buffers.params;
+        color_params.run_base = 0;
+        color_params.run_color = 1;
+        // 邻域输出已是目标尺寸、位图行序的独立纹理：颜色段不再按源偏移/翻转取值。
+        color_params.src_x = 0;
+        color_params.src_y = 0;
+        color_params.src_flip_y = 0;
+        color_params.local_count = u32::try_from(buffers.locals.len()).ok()?;
+        color_kernel_texture(
             session_handle,
-            src_handle,
-            &buffers.params,
+            nb_handle,
+            &color_params,
             &buffers.luts,
             &buffers.locals,
             &buffers.lut_samples,
             buffers.lut_size,
+            &buffers.color_ops,
+            &buffers.stops,
             dst_w,
             dst_h,
-        );
+        )
+    };
+    let cache_key =
+        stage_source.map(|source| stage_cache_key(source, &buffers.params, ops, dst_w, dst_h));
+    if let Some(key) = cache_key.as_deref()
+        && let Some(pos) = session.stages.iter().position(|(k, _, _)| k == key)
+    {
+        STAGE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        let nb_handle = session.stages[pos].1.handle;
+        let tex = color_from_nb(nb_handle)?;
+        return apply_chain_finish(session_handle, tex, chain.finish.as_ref(), origin, full);
     }
-    // CPU 顺序：点算子（基础光色）→ 邻域 → 曲线/混色/分色/分级/黑白/局部。
+    // CPU 顺序：点算子（基础光色）→ 邻域 → 曲线/LUT/创意调色/混色/分色/分级/黑白/局部 → O 格收尾。
     let mut base_params = buffers.params;
     base_params.run_base = 1;
     base_params.run_color = 0;
@@ -1658,6 +2485,8 @@ fn run_chain_staged_texture(
         &[],
         &[],
         0,
+        &[],
+        &[],
         dst_w,
         dst_h,
     )?;
@@ -1697,27 +2526,22 @@ fn run_chain_staged_texture(
         width: dst_w,
         height: dst_h,
     };
-    let mut color_params = buffers.params;
-    color_params.run_base = 0;
-    color_params.run_color = 1;
-    // 邻域输出已是目标尺寸、位图行序的独立纹理：颜色段不再按源偏移/翻转取值。
-    color_params.src_x = 0;
-    color_params.src_y = 0;
-    color_params.src_flip_y = 0;
-    color_params.local_count = u32::try_from(buffers.locals.len()).ok()?;
-    let final_tex = color_kernel_texture(
-        session_handle,
-        nb_tex.handle,
-        &color_params,
-        &buffers.luts,
-        &buffers.locals,
-        &buffers.lut_samples,
-        buffers.lut_size,
-        dst_w,
-        dst_h,
-    );
+    if let Some(key) = cache_key {
+        STAGE_CACHE_RUNS.fetch_add(1, Ordering::Relaxed);
+        let bytes = u64::from(dst_w) * u64::from(dst_h) * 16;
+        let lease = reserve_gpu_bytes(session, bytes);
+        while session.stages.len() >= 2 {
+            session.stages.remove(0);
+        }
+        session.stages.push((key, nb_tex, lease));
+        let nb_ref = session.stages.last()?.1.handle;
+        let tex = color_from_nb(nb_ref)?;
+        return apply_chain_finish(session_handle, tex, chain.finish.as_ref(), origin, full);
+    }
+    let tex = color_from_nb(nb_tex.handle);
     drop(nb_tex);
-    final_tex
+    let tex = tex?;
+    apply_chain_finish(session_handle, tex, chain.finish.as_ref(), origin, full)
 }
 
 #[cfg(target_os = "macos")]
@@ -1766,4 +2590,139 @@ fn area_scale_texture(
         width: out_w,
         height: out_h,
     })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod raw_post_tests {
+    use super::*;
+    use lumicraft_io::raw::RawDevelopSpec;
+
+    fn synthetic_raw(width: u32, height: u32) -> WorkingImage {
+        let mut data = vec![0f32; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let i = ((y * width + x) * 4) as usize;
+                let fx = x as f32 / (width - 1).max(1) as f32;
+                let fy = y as f32 / (height - 1).max(1) as f32;
+                data[i] = 0.08 + 0.85 * fx;
+                data[i + 1] = 0.10 + 0.70 * fy;
+                data[i + 2] = 0.06 + 0.55 * fx * fy;
+                data[i + 3] = if (x + y) % 7 == 0 { 0.5 } else { 1.0 };
+            }
+        }
+        // 高反差边缘上的品红窄带（去紫边只应削减这些像素）。
+        for (x, y) in [(40u32, 30u32), (41, 30), (60, 45), (61, 46)] {
+            let i = ((y * width + x) * 4) as usize;
+            data[i] = 0.62;
+            data[i + 1] = 0.22;
+            data[i + 2] = 0.58;
+        }
+        WorkingImage::from_samples(width, height, width as usize * 4, data).unwrap()
+    }
+
+    fn post_request(vignette: u8, defringe: u8) -> RawDevelopRequest {
+        RawDevelopRequest {
+            settings: RawSettings {
+                exposure_ev: 0.0,
+                temperature_offset: 0.0,
+                tint_offset: 0.0,
+                develop: Some(RawDevelopSpec {
+                    vignette,
+                    defringe,
+                    ..RawDevelopSpec::default()
+                }),
+            },
+            scale: 1.0,
+            region: None,
+            exif_orientation: None,
+        }
+    }
+
+    #[test]
+    fn raw_postprocess_gpu_matches_core_and_region_halo() {
+        let width = 120u32;
+        let height = 90u32;
+        let src = synthetic_raw(width, height);
+        let gpu = PreviewGpu::new();
+        let request = post_request(70, 55);
+        let full = gpu
+            .with_session(|session| {
+                let tex = upload_texture(session.handle, &src)?;
+                let out =
+                    apply_raw_postprocess(session.handle, tex, &request, (0, 0), (width, height))?;
+                out.read_f32(0, 0, out.width, out.height)
+            })
+            .flatten()
+            .expect("GPU postprocess should run");
+        let mut expected = src.as_slice().to_vec();
+        lumicraft_core::apply_vignette(&mut expected, width, height, width, height, 70, 0, 0);
+        lumicraft_core::apply_defringe(&mut expected, width, height, 55);
+        let mut max_abs = 0f32;
+        for (index, (got, want)) in full.iter().zip(expected.iter()).enumerate() {
+            if index % 4 == 3 {
+                assert_eq!(got.to_bits(), want.to_bits(), "alpha 必须保持");
+                continue;
+            }
+            let diff = (got - want).abs();
+            max_abs = max_abs.max(diff);
+            let tolerance = 2.0e-4 * (1.0 + want.abs());
+            assert!(
+                diff <= tolerance,
+                "sample {index}: got {got}, want {want} (tolerance {tolerance})"
+            );
+        }
+        eprintln!("raw postprocess full: max_abs={max_abs:.6}");
+        let changed = expected
+            .iter()
+            .zip(src.as_slice().iter())
+            .any(|(a, b)| (a - b).abs() > 1e-4);
+        assert!(changed, "夹具应实际触发暗角与去紫边");
+
+        // 区域（含 1 格右/下邻域 halo）：核心像素须与整幅结果一致。
+        let core = (28u32, 20u32, 44u32, 32u32);
+        let x0 = core.0 - 1;
+        let y0 = core.1 - 1;
+        let x1 = (core.0 + core.2 + 1).min(width);
+        let y1 = (core.1 + core.3 + 1).min(height);
+        let (ew, eh) = (x1 - x0, y1 - y0);
+        let mut region_data = vec![0f32; (ew * eh * 4) as usize];
+        let stride = src.stride();
+        for row in 0..eh as usize {
+            let start = ((y0 as usize + row) * stride) + x0 as usize * 4;
+            let len = ew as usize * 4;
+            region_data[row * len..(row + 1) * len]
+                .copy_from_slice(&src.as_slice()[start..start + len]);
+        }
+        let region_img = WorkingImage::from_samples(ew, eh, ew as usize * 4, region_data).unwrap();
+        let region_out = gpu
+            .with_session(|session| {
+                let tex = upload_texture(session.handle, &region_img)?;
+                let out = apply_raw_postprocess(
+                    session.handle,
+                    tex,
+                    &request,
+                    (x0, y0),
+                    (width, height),
+                )?;
+                out.read_f32(0, 0, out.width, out.height)
+            })
+            .flatten()
+            .expect("GPU region postprocess should run");
+        for row in 0..core.3 as usize {
+            for col in 0..core.2 as usize {
+                let lx = core.0 as usize - x0 as usize + col;
+                let ly = core.1 as usize - y0 as usize + row;
+                let li = (ly * ew as usize + lx) * 4;
+                let fi = ((core.1 as usize + row) * width as usize + core.0 as usize + col) * 4;
+                for channel in 0..4 {
+                    let got = region_out[li + channel];
+                    let want = full[fi + channel];
+                    assert!(
+                        (got - want).abs() <= 2.0e-4 * (1.0 + want.abs()),
+                        "region ({col},{row}) ch {channel}: got {got}, want {want}"
+                    );
+                }
+            }
+        }
+    }
 }

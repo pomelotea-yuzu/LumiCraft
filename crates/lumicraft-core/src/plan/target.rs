@@ -553,13 +553,14 @@ impl RenderPlan {
         })
     }
 
-    /// GPU 颜色链的完整表示；仅当计划的所有生效步骤都属于基础光色、曲线、混色、分色／分级／黑白
-    /// 与线性／径向局部调整时返回 `Some`。任何邻域、修复、人像、形变、构图、LUT、创意效果、
-    /// 图层、HDR 等步骤或绑定返回 `None`，由调用方回退 CPU 执行。
+    /// GPU 颜色链的完整表示；仅当计划的所有生效步骤都属于基础光色（含 HDR 高光）、曲线、
+    /// 创意调色、混色、分色／分级／黑白、线性／径向局部调整、邻域、整图 LUT 与胶片/构图后
+    /// 点光效时返回 `Some`。修复、蒙版、人像、形变、构图、合成、图层、镜头/景深等步骤仍返回
+    /// `None`，由调用方回退 CPU 执行。
     ///
     /// 与 [`Self::pointwise_chain`] 一样按同一份配方解释结果取值，不重读快照；运算顺序与
-    /// CPU `SampleStage::apply_color`（明度曲线 → RGB 曲线 → 混色 → 分色 → 分级 → 黑白）
-    /// 及随后按源坐标的局部增益保持一致。
+    /// CPU `SampleStage::apply_color`（明度曲线 → RGB 曲线 → 单 LUT → 创意调色 → 混色 →
+    /// 分色 → 分级 → 黑白）及随后按源坐标的局部增益、O 格胶片与光效保持一致。
     #[must_use]
     #[allow(
         clippy::too_many_lines,
@@ -573,6 +574,7 @@ impl RenderPlan {
                     | PlanStep::DevelopRaw { .. }
                     | PlanStep::WorkingLinearGain { .. }
                     | PlanStep::OrdinaryWhiteBalance { .. }
+                    | PlanStep::HdrHighlight { .. }
                     | PlanStep::LightAdjustments(_)
                     | PlanStep::ContrastAdjustment(_)
                     | PlanStep::VibranceAdjustment(_)
@@ -585,19 +587,23 @@ impl RenderPlan {
                     | PlanStep::LumaCurve
                     | PlanStep::Curves
                     | PlanStep::LocalLut
+                    | PlanStep::CreativeColor
                     | PlanStep::ColorMix
                     | PlanStep::Split
                     | PlanStep::Grading
                     | PlanStep::Monochrome
                     | PlanStep::LocalAdjustments
+                    | PlanStep::FilmTexture
+                    | PlanStep::FilmGlow
+                    | PlanStep::FilmGrain
+                    | PlanStep::CreativeEffects
             )
         });
         if !supported_steps {
             return None;
         }
         let recipe = &self.recipe;
-        let has_extra = recipe.hdr_highlight.is_some()
-            || recipe.manual_masks.is_some()
+        let has_extra = recipe.manual_masks.is_some()
             || !recipe.external.is_empty()
             || !recipe.framing.is_neutral()
             || recipe.crop.is_some()
@@ -619,9 +625,6 @@ impl RenderPlan {
             || recipe.composition.is_some()
             || recipe.layer_tree.is_some()
             || recipe.generative.is_some()
-            || recipe.film.is_some()
-            || recipe.color_ops.is_some()
-            || recipe.effect_ops.is_some()
             || recipe.lens.is_some()
             || recipe.photo_blur.is_some()
             || recipe.photo_blur_depth.is_some();
@@ -721,9 +724,39 @@ impl RenderPlan {
             }
             crate::SourceKind::Raw => 1.0,
         };
+        let color_ops = recipe
+            .color_ops
+            .as_ref()
+            .map(crate::creative_style::ColorOps::chain_ops)
+            .unwrap_or_default();
+        let film = recipe.film.as_ref();
+        let effects = recipe.effect_ops.as_ref();
+        let mut finish = super::ColorChainFinish {
+            film_texture: film.and_then(|ops| ops.texture),
+            film_glow: film.and_then(|ops| ops.glow),
+            film_grain: film.and_then(|ops| ops.grain),
+            fade: None,
+            vignette: None,
+            spot: None,
+            leak: None,
+            local_light: None,
+            grain: None,
+        };
+        if let Some(effects) = effects {
+            finish.fade = effects.chain_fade();
+            finish.vignette = effects.chain_vignette();
+            finish.spot = effects.chain_spot();
+            finish.leak = effects.chain_leak();
+            finish.local_light = effects.chain_local_light();
+            finish.grain = effects.chain_grain();
+        }
+        let finish = (!finish.is_empty()).then_some(finish);
         Some(super::ColorChain {
             exposure_gain,
             white_balance: recipe.white_balance,
+            hdr_highlight_ev: recipe
+                .hdr_highlight
+                .map(crate::HdrHighlightOps::ev_for_plan),
             light: recipe.light,
             contrast: recipe.contrast,
             vibrance: recipe.vibrance,
@@ -737,7 +770,333 @@ impl RenderPlan {
             locals,
             neighborhood: recipe.neighborhood,
             local_lut,
+            color_ops,
+            finish,
         })
+    }
+
+    /// GPU 源阶段前缀计划（供 CPU 尾段混合执行）：当完整 GPU 链因局部蒙版、蒙版作用域 LUT、
+    /// 构图/形变、镜头/景深、合成/图层或生成式等尾段效果而不可用时，返回可在源网格 S 上
+    /// 执行的 `ColorChain` 前缀及对应 [`super::SourcePrefix`]。
+    ///
+    /// 只覆盖源网格前置阶段（基础光色/邻域/颜色/线性径向局部）；修复、肤质/美妆/人像/五官、
+    /// 复合与外部样点表仍返回 `None`（整条回退 CPU）。胶片与构图后点光效始终留给尾段，
+    /// 保证它们在几何/镜头/合成之后按原顺序施加。
+    #[must_use]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "逐项核对可前缀的源阶段与留给尾段的绑定，集中一处避免漏判"
+    )]
+    pub fn source_prefix_plan(&self) -> Option<(super::ColorChain, super::SourcePrefix)> {
+        use crate::local::RegionGeometry;
+        let allowed = self.steps.iter().all(|step| {
+            matches!(
+                step,
+                PlanStep::NormalizeInput
+                    | PlanStep::DevelopRaw { .. }
+                    | PlanStep::WorkingLinearGain { .. }
+                    | PlanStep::OrdinaryWhiteBalance { .. }
+                    | PlanStep::HdrHighlight { .. }
+                    | PlanStep::LightAdjustments(_)
+                    | PlanStep::ContrastAdjustment(_)
+                    | PlanStep::VibranceAdjustment(_)
+                    | PlanStep::SaturationAdjustment(_)
+                    | PlanStep::Denoise { .. }
+                    | PlanStep::Dehaze { .. }
+                    | PlanStep::Clarity { .. }
+                    | PlanStep::Texture { .. }
+                    | PlanStep::Sharpen { .. }
+                    | PlanStep::RepairSpots
+                    | PlanStep::SampledRepairs
+                    | PlanStep::SkinRefinement
+                    | PlanStep::Makeup
+                    | PlanStep::PortraitRefinement
+                    | PlanStep::FeatureRefinement
+                    | PlanStep::LumaCurve
+                    | PlanStep::Curves
+                    | PlanStep::Composite
+                    | PlanStep::LocalLut
+                    | PlanStep::CreativeColor
+                    | PlanStep::ColorMix
+                    | PlanStep::Split
+                    | PlanStep::Grading
+                    | PlanStep::Monochrome
+                    | PlanStep::LocalAdjustments
+                    | PlanStep::ExternalSample { .. }
+                    | PlanStep::Framing
+                    | PlanStep::Crop
+                    | PlanStep::GeometricWarp
+                    | PlanStep::LensBlur
+                    | PlanStep::DepthOfField
+                    | PlanStep::MotionBlur
+                    | PlanStep::CompositionLayers
+                    | PlanStep::FilmTexture
+                    | PlanStep::FilmGlow
+                    | PlanStep::FilmGrain
+                    | PlanStep::CreativeEffects
+            )
+        });
+        if !allowed {
+            return None;
+        }
+        let recipe = &self.recipe;
+        let skin_protection_active = recipe.skin_protection.is_some();
+        let needs_base_only = skin_protection_active
+            || !recipe.repair_spots.is_empty()
+            || recipe.sampled_repairs.is_some()
+            || recipe.skin.is_some()
+            || recipe.makeup.is_some()
+            || recipe.portrait.is_some()
+            || recipe.features.is_some()
+            || recipe.composite.is_some()
+            || !recipe.external.is_empty();
+        let exposure_gain = match self.snapshot.source_kind {
+            crate::SourceKind::Ordinary => {
+                crate::exposure::gain_for(self.develop_inputs().exposure_ev)
+            }
+            crate::SourceKind::Raw => 1.0,
+        };
+        if needs_base_only {
+            return Some((
+                super::ColorChain {
+                    exposure_gain,
+                    white_balance: recipe.white_balance,
+                    hdr_highlight_ev: recipe
+                        .hdr_highlight
+                        .map(crate::HdrHighlightOps::ev_for_plan),
+                    light: recipe.light,
+                    contrast: recipe.contrast,
+                    // 肤色保护作用于浓淡联合输出：浓淡留给尾段按保护权重一起求值。
+                    vibrance: if skin_protection_active {
+                        None
+                    } else {
+                        recipe.vibrance
+                    },
+                    saturation: if skin_protection_active {
+                        None
+                    } else {
+                        recipe.saturation
+                    },
+                    luma_curve: None,
+                    curves: [None, None, None, None],
+                    mix: None,
+                    split: None,
+                    grading: None,
+                    mono: None,
+                    locals: Vec::new(),
+                    neighborhood: None,
+                    local_lut: None,
+                    color_ops: Vec::new(),
+                    finish: None,
+                },
+                super::SourcePrefix::BaseOnly,
+            ));
+        }
+        let local_lut_scoped = recipe
+            .local_lut
+            .as_ref()
+            .is_some_and(|binding| !binding.is_full_scope());
+        let masks_or_analysis = recipe.manual_masks.is_some()
+            || recipe.person.is_some()
+            || !recipe.auto_masks.is_empty()
+            || !recipe.range_bindings.is_empty()
+            || recipe.analysis.is_some();
+        let legacy_nonlinear = recipe.local_regions.iter().any(|region| {
+            region.is_effective()
+                && !matches!(
+                    region.geometry,
+                    RegionGeometry::Linear { .. } | RegionGeometry::Radial { .. }
+                )
+        });
+        let prefix = if local_lut_scoped {
+            super::SourcePrefix::ColorBeforeLocalLut
+        } else if masks_or_analysis || legacy_nonlinear {
+            super::SourcePrefix::ColorThroughMono
+        } else {
+            super::SourcePrefix::ColorThroughLocals
+        };
+        let mut curves: [Option<Vec<f32>>; 4] = [None, None, None, None];
+        if let Some(ops) = recipe.curves.as_ref() {
+            let [rgb, red, green, blue] = ops.luts();
+            curves = [
+                rgb.map(|lut| lut.values().to_vec()),
+                red.map(|lut| lut.values().to_vec()),
+                green.map(|lut| lut.values().to_vec()),
+                blue.map(|lut| lut.values().to_vec()),
+            ];
+        }
+        let luma_curve = recipe
+            .luma_curve
+            .as_ref()
+            .map(|ops| ops.lut().values().to_vec());
+        let mut chain = super::ColorChain {
+            exposure_gain,
+            white_balance: recipe.white_balance,
+            hdr_highlight_ev: recipe
+                .hdr_highlight
+                .map(crate::HdrHighlightOps::ev_for_plan),
+            light: recipe.light,
+            contrast: recipe.contrast,
+            vibrance: recipe.vibrance,
+            saturation: recipe.saturation,
+            luma_curve,
+            curves,
+            mix: None,
+            split: None,
+            grading: None,
+            mono: None,
+            locals: Vec::new(),
+            neighborhood: recipe.neighborhood,
+            local_lut: None,
+            color_ops: Vec::new(),
+            finish: None,
+        };
+        if prefix == super::SourcePrefix::ColorBeforeLocalLut {
+            return Some((chain, prefix));
+        }
+        if let Some(binding) = recipe.local_lut.as_ref() {
+            let lut = binding.lut();
+            let cube = lut.cube();
+            let interpretation = match lut.interpretation() {
+                crate::lut::LUT_INTERPRETATION_SRGB_LINEAR => 1,
+                crate::lut::LUT_INTERPRETATION_P3_SRGB => 2,
+                _ => 0,
+            };
+            chain.local_lut = Some(super::ColorChainLut {
+                size: cube.size,
+                samples: cube.samples.to_vec(),
+                interpretation,
+                strength_percent: binding.strength_percent(),
+            });
+        }
+        chain.color_ops = recipe
+            .color_ops
+            .as_ref()
+            .map(crate::creative_style::ColorOps::chain_ops)
+            .unwrap_or_default();
+        chain.mix = recipe.mix.as_ref().map(|ops| {
+            let mut bands = [[0.0f32; 3]; 8];
+            for (slot, band) in bands.iter_mut().zip(ops.bands().iter()) {
+                *slot = [
+                    f32::from(band.hue_shift),
+                    f32::from(band.saturation),
+                    f32::from(band.lightness),
+                ];
+            }
+            bands
+        });
+        chain.split = recipe.split.as_ref().map(|ops| {
+            let (center, width, softness, hue_shift, saturation, lightness) = ops.params();
+            [center, width, softness, hue_shift, saturation, lightness]
+        });
+        chain.grading = recipe.grading.as_ref().map(crate::GradingOps::params);
+        if prefix == super::SourcePrefix::ColorThroughMono {
+            // 黑白留给尾段，保证手动蒙版仍能看到全局黑白标志。
+            return Some((chain, prefix));
+        }
+        chain.mono = recipe.mono.as_ref().map(crate::MonoOps::weights);
+        let mut locals = Vec::new();
+        for region in &recipe.local_regions {
+            if !region.is_effective() {
+                continue;
+            }
+            let shape = match &region.geometry {
+                RegionGeometry::Linear { start, end } => super::ColorChainLocalShape::Linear {
+                    start_x: start.x,
+                    start_y: start.y,
+                    end_x: end.x,
+                    end_y: end.y,
+                },
+                RegionGeometry::Radial {
+                    center,
+                    radius_x,
+                    radius_y,
+                    feather,
+                } => super::ColorChainLocalShape::Radial {
+                    center_x: center.x,
+                    center_y: center.y,
+                    radius_x: *radius_x,
+                    radius_y: *radius_y,
+                    feather: *feather,
+                },
+                _ => return None,
+            };
+            locals.push(super::ColorChainLocal {
+                shape,
+                ev: region.param("exposure.ev"),
+                highlights: region.param("tone.highlights"),
+                shadows: region.param("tone.shadows"),
+            });
+        }
+        chain.locals = locals;
+        Some((chain, prefix))
+    }
+
+    /// 生成 CPU 尾段计划：清除 `prefix` 已在 GPU 源阶段完成的内容，保留未应用的颜色后缀、
+    /// 局部/蒙版、形变/构图、镜头/景深/动态模糊、合成/图层、生成式、胶片/光效及目标取样。
+    pub(crate) fn tail_plan(&self, prefix: super::SourcePrefix) -> Self {
+        let mut recipe = self.recipe.clone();
+        recipe.white_balance = None;
+        recipe.hdr_highlight = None;
+        recipe.light = None;
+        recipe.contrast = None;
+        if prefix == super::SourcePrefix::BaseOnly {
+            if self.recipe.skin_protection.is_none() {
+                recipe.vibrance = None;
+                recipe.saturation = None;
+                recipe.skin_protection = None;
+            }
+            // 其余源阶段（修补/邻域/肤质/美妆/人像/五官/复合/外部/颜色/局部与尾段）全部留给 CPU。
+            let mut plan = self.clone();
+            plan.recipe = recipe;
+            return plan;
+        }
+        recipe.vibrance = None;
+        recipe.saturation = None;
+        recipe.skin_protection = None;
+        recipe.neighborhood = None;
+        recipe.repair_spots.clear();
+        recipe.sampled_repairs = None;
+        recipe.skin = None;
+        recipe.makeup = None;
+        recipe.portrait = None;
+        recipe.features = None;
+        recipe.composite = None;
+        recipe.external.clear();
+        match prefix {
+            super::SourcePrefix::BaseOnly => {}
+            super::SourcePrefix::ColorBeforeLocalLut => {
+                recipe.luma_curve = None;
+                recipe.curves = None;
+            }
+            super::SourcePrefix::ColorThroughMono => {
+                recipe.luma_curve = None;
+                recipe.curves = None;
+                recipe.local_lut = None;
+                recipe.color_ops = None;
+                recipe.mix = None;
+                recipe.split = None;
+                recipe.grading = None;
+            }
+            super::SourcePrefix::ColorThroughLocals => {
+                recipe.luma_curve = None;
+                recipe.curves = None;
+                recipe.local_lut = None;
+                recipe.color_ops = None;
+                recipe.mix = None;
+                recipe.split = None;
+                recipe.grading = None;
+                recipe.mono = None;
+                recipe.local_regions.clear();
+                recipe.manual_masks = None;
+                recipe.analysis = None;
+                recipe.person = None;
+                recipe.auto_masks.clear();
+            }
+        }
+        let mut plan = self.clone();
+        plan.recipe = recipe;
+        plan
     }
 
     /// 仅测试：经正常编译入口注入合成色彩步骤，验证扩展接缝。

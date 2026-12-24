@@ -1853,16 +1853,140 @@ pub struct ColorChainLut {
     pub strength_percent: u8,
 }
 
-/// 可完整映射到 GPU 颜色链的计划算子集合：基础光色 + 明度／RGB 曲线 + 混色 + 分色／分级／黑白
-/// + 线性／径向局部调整。
+/// GPU 源阶段前缀：调用方已在源网格 S 上完成到该阶段，剩余阶段与目标取样由 CPU 尾段继续。
+///
+/// 尾段计划由 [`RenderPlan::tail_plan`] 生成：清除已应用源阶段，保留未应用的局部/蒙版、
+/// 形变与构图、镜头/景深/动态模糊、合成/图层、胶片/光效及目标取样。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourcePrefix {
+    /// 仅基础光色（曝光/白平衡/HDR 高光/五光调/反差/浓淡）；修补、邻域、肤质/美妆/人像/五官、
+    /// 复合与外部样点表及其后全部阶段留给尾段。
+    BaseOnly,
+    /// 基础光色 → 邻域 → 明度/RGB 曲线；蒙版作用域 LUT 及其后的颜色/局部留给尾段。
+    ColorBeforeLocalLut,
+    /// 基础光色 → 邻域 → 颜色（至分色/分级）；黑白、局部调整与蒙版留给尾段。
+    ColorThroughMono,
+    /// 基础光色 → 邻域 → 全部颜色（含黑白）→ 线性/径向局部；尾段只做几何/镜头/合成/胶片/效果。
+    ColorThroughLocals,
+}
+
+/// V3-20 创意调色的单项算子（源图，按 `ColorOps` 的稳定顺序求值）。
+///
+/// 参数与权重都取自配方解释后的 `ColorOps`（权重已含强度与保护衰减）；GPU 后端只按此表
+/// 逐项施加，不重新解释快照。`weight` 为该项最终强度（0…1）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColorChainColorOp {
+    /// 渐变映射：按明度（千分）在相邻色标间插值；色标位置 0…1000、颜色为 sRGB 码值。
+    Gradient {
+        weight: f32,
+        stops: Vec<(u16, [u8; 3])>,
+    },
+    /// 双色调：暗/亮两色按明度平衡点与过渡宽度混合。
+    Duotone {
+        weight: f32,
+        shadow: [u8; 3],
+        highlight: [u8; 3],
+        balance: u16,
+        transition: u16,
+    },
+    /// 选择性留色：中心色相、半宽与羽化（千分刻度）。
+    Selective {
+        weight: f32,
+        hue_center: u16,
+        width: u16,
+        feather: u16,
+    },
+    /// 分区染色 / 胶片色调：阴影/高光色相与饱和度（百分数）。
+    SplitTone {
+        weight: f32,
+        shadow_hue: u16,
+        shadow_sat: u8,
+        highlight_hue: u16,
+        highlight_sat: u8,
+        film_tone: bool,
+    },
+    /// 明暗匹配：三对输入/输出刻度（0…1000）。
+    MatchLuminance {
+        weight: f32,
+        points: [(u16, u16); 3],
+    },
+    /// 色调匹配：阴影/中间/高光区色相中心与权重。
+    MatchHue {
+        weight: f32,
+        shadow: (u16, u16),
+        mid: (u16, u16),
+        high: (u16, u16),
+        protect_neutral: bool,
+    },
+    /// 饱和度匹配：有界增益（0…2000，1000 不变）。
+    MatchSaturation {
+        weight: f32,
+        gain: u16,
+        protect_neutral: bool,
+    },
+}
+
+/// 构图后光效的点分量（O 格，固定顺序：胶片质感→辉光→颗粒→褪色→暗角→光斑→漏光→
+/// 局部光照→颗粒）。柔焦/辉光扩展不被 core 的 CPU 点路径执行，这里同样不含。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColorChainFinish {
+    /// 胶片质感强度（0…1）。
+    pub film_texture: Option<f32>,
+    /// 胶片辉光强度（0…1）；邻域半径随完整 O 格短边派生。
+    pub film_glow: Option<f32>,
+    /// 胶片颗粒 `(强度, 原片派生种子)`。
+    pub film_grain: Option<(f32, u64)>,
+    pub fade: Option<f32>,
+    /// 创意暗角 `(强度, 内半径, 外半径)`。
+    pub vignette: Option<(f32, f32, f32)>,
+    /// 光斑 `(强度, 线性色, 形状)`。
+    pub spot: Option<(f32, [f32; 3], crate::LightShape)>,
+    /// 漏光 `(强度, 线性色, 形状)`。
+    pub leak: Option<(f32, [f32; 3], crate::LightShape)>,
+    /// 局部光照 `(强度, EV, 形状)`。
+    pub local_light: Option<(f32, f32, crate::LightShape)>,
+    /// 构图后颗粒 `(强度, 粗细步长, 种子)`。
+    pub grain: Option<(f32, u8, u64)>,
+}
+
+impl ColorChainFinish {
+    /// 是否需要胶片辉光邻域通道。
+    #[must_use]
+    pub const fn needs_glow(&self) -> bool {
+        self.film_glow.is_some()
+    }
+
+    /// 同时含胶片质感（在颜色段末尾逐像素）之外，是否还有需要后置通道的颗粒/光效。
+    #[must_use]
+    pub const fn has_point_pass(&self) -> bool {
+        self.film_grain.is_some()
+            || self.fade.is_some()
+            || self.vignette.is_some()
+            || self.spot.is_some()
+            || self.leak.is_some()
+            || self.local_light.is_some()
+            || self.grain.is_some()
+    }
+
+    /// 是否不改变任何像素。
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.film_texture.is_none() && !self.needs_glow() && !self.has_point_pass()
+    }
+}
+
+/// 可完整映射到 GPU 颜色链的计划算子集合：基础光色（含 HDR 高光）+ 明度／RGB 曲线 +
+/// 混色 + 分色／分级／黑白 + 线性／径向局部调整 + 创意调色 + 胶片与构图后点光效。
 ///
 /// 参数与 CPU `SampleStage` 同源（同一份配方解释结果、同一顺序）；GPU 后端只按此顺序求值，
-/// 不重新解释快照。含邻域、修复、人像、形变、构图、LUT、创意效果、图层、HDR 等步骤时返回 `None`。
+/// 不重新解释快照。含修复、人像、形变、构图、蒙版局部/LUT、图层、镜头/景深等步骤时返回 `None`。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColorChain {
     /// 普通图曝光线性增益 `2^EV`；RAW 为 `1.0`。
     pub exposure_gain: f32,
     pub white_balance: Option<[f32; 3]>,
+    /// V3-19：HDR 高光 EV（白平衡之后、基础光色之前；零/缺失为 `None`）。
+    pub hdr_highlight_ev: Option<f32>,
     pub light: Option<LightAdjustments>,
     pub contrast: Option<ContrastAdjustment>,
     pub vibrance: Option<VibranceAdjustment>,
@@ -1886,6 +2010,10 @@ pub struct ColorChain {
     pub neighborhood: Option<crate::neighborhood::NeighborhoodOps>,
     /// 单段 3D LUT（整图作用域）；缺失或零强度为 `None`。
     pub local_lut: Option<ColorChainLut>,
+    /// V3-20 创意调色（源图，单 LUT 之后、混色之前；按稳定顺序）。
+    pub color_ops: Vec<ColorChainColorOp>,
+    /// C20/V3-20 胶片与构图后点光效（O 格，颜色/局部之后）；无有效分量时为 `None`。
+    pub finish: Option<ColorChainFinish>,
 }
 
 impl ColorChain {
@@ -1895,6 +2023,7 @@ impl ColorChain {
     pub fn is_identity(&self) -> bool {
         self.exposure_gain == 1.0
             && self.white_balance.is_none()
+            && self.hdr_highlight_ev.is_none()
             && self.light.is_none()
             && self.contrast.is_none()
             && self.vibrance.is_none()
@@ -1902,10 +2031,12 @@ impl ColorChain {
             && !self.has_extended_steps()
     }
 
-    /// 是否含基础光色之外的步骤（曲线、混色、分色／分级／黑白、局部、邻域或 LUT）。
+    /// 是否含基础光色之外的步骤（HDR 高光、曲线、混色、分色／分级／黑白、局部、邻域、
+    /// LUT、创意调色或胶片/光效）。
     #[must_use]
     pub fn has_extended_steps(&self) -> bool {
-        self.luma_curve.is_some()
+        self.hdr_highlight_ev.is_some()
+            || self.luma_curve.is_some()
             || self.curves.iter().any(Option::is_some)
             || self.mix.is_some()
             || self.split.is_some()
@@ -1914,6 +2045,22 @@ impl ColorChain {
             || !self.locals.is_empty()
             || self.neighborhood.is_some()
             || self.local_lut.is_some()
+            || !self.color_ops.is_empty()
+            || self.finish.is_some()
+    }
+
+    /// 源坐标邻域需要的单边 halo：降噪/去雾/清晰度/纹理/锐化半径之和，加胶片辉光半径。
+    #[must_use]
+    pub fn spatial_halo(&self, full_w: u32, full_h: u32) -> u32 {
+        let nb = self
+            .neighborhood
+            .map_or(0, crate::neighborhood::NeighborhoodOps::total_halo);
+        let glow = self
+            .finish
+            .as_ref()
+            .filter(|finish| finish.needs_glow())
+            .map_or(0, |_| crate::glow_radius(full_w, full_h));
+        nb.saturating_add(glow)
     }
 }
 

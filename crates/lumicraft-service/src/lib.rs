@@ -2745,6 +2745,11 @@ impl EditorService {
         {
             return Ok(full);
         }
+        // V4-5.5/2.2：完整 GPU 链因尾段效果不可用时，至少让源网格前置阶段走 GPU，
+        // 其余阶段与目标取样由同一配方的 CPU 尾段继续，单效果不撤销基础链加速。
+        if let Some(tail) = self.try_gpu_source_prefix_tail(source, bytes, &plan, cancel)? {
+            return Ok(tail);
+        }
         // V3-01 诊断：把工作图派生/解码从成像执行分开计时（默认关闭零开销）。
         let working_ctx = TraceContext::source(session_label(source));
         let working_span = self.trace.timed("working", working_ctx);
@@ -3567,6 +3572,104 @@ impl EditorService {
         }))
     }
 
+    /// V4-5.5/2.2：完整 GPU 链不可用时的源阶段前缀 + CPU 尾段混合执行。
+    ///
+    /// 若计划可由 `RenderPlan::source_prefix_plan` 拆成 GPU 源网格前缀（基础光色/邻域/颜色，
+    /// 必要时到线性径向局部）与 CPU 尾段（手动蒙版/局部、形变/构图、镜头/景深/动态模糊、
+    /// 合成/图层、生成式、胶片/光效与目标取样），先在 GPU 上完成源网格前缀得到工作图，
+    /// 再以同一计划运行尾部。单个尾段效果不再把整条基础链退回 CPU。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "普通图与 RAW 两条前缀分支共用同一目标/预算校验，集中一处与候选路径同构"
+    )]
+    fn try_gpu_source_prefix_tail(
+        &self,
+        source: &SourceRef,
+        bytes: &VerifiedBytes,
+        plan: &lumicraft_core::RenderPlan,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<RenderedWork>, ServiceError> {
+        if source.is_hdr() || plan.color_chain().is_some() {
+            return Ok(None);
+        }
+        let Some((chain, prefix)) = plan.source_prefix_plan() else {
+            return Ok(None);
+        };
+        if chain.is_identity() {
+            return Ok(None);
+        }
+        let (ew, eh) = source.effective_size;
+        if ew == 0 || eh == 0 {
+            return Ok(None);
+        }
+        let needed = ResourceBudget::estimate_work_bytes(ew, eh)?;
+        let Ok(lease) = self.budget.try_acquire(BudgetKind::Work, needed) else {
+            return Ok(None);
+        };
+        let processed = match source.source_kind() {
+            lumicraft_core::SourceKind::Ordinary => {
+                let base_key = plan.snapshot.base_develop_key();
+                let Some(base) = self.ensure_ordinary_base(source, bytes, &base_key)? else {
+                    return Ok(None);
+                };
+                self.preview_gpu
+                    .chain_on_image(Some(&base_key), &base.image, &chain)
+            }
+            lumicraft_core::SourceKind::Raw => {
+                let ev = plan.develop_inputs();
+                let settings = RawSettings {
+                    exposure_ev: ev.exposure_ev,
+                    temperature_offset: ev.temperature,
+                    tint_offset: ev.tint,
+                    develop: plan.snapshot.raw_develop.as_ref().map(|seg| {
+                        lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective())
+                    }),
+                };
+                settings.validate()?;
+                let exif_orientation = match source.orientation {
+                    OrientationState::Missing => None,
+                    OrientationState::Declared(o) => Some(o.exif_value()),
+                    OrientationState::Illegal(_) => return Ok(None),
+                };
+                let Some(uti) = source.container.ciraw_uti() else {
+                    return Ok(None);
+                };
+                let filter_key = format!("{}:{uti}", source.identity.as_hex());
+                let request = preview_metal::RawDevelopRequest {
+                    settings,
+                    scale: 1.0,
+                    region: None,
+                    exif_orientation,
+                };
+                self.preview_gpu.chain_on_raw(
+                    &filter_key,
+                    bytes.bytes(),
+                    uti,
+                    &request,
+                    &chain,
+                    (0.0, 0.0),
+                    (ew, eh),
+                )
+            }
+        };
+        let Some(processed) = processed else {
+            return Ok(None);
+        };
+        if processed.width() != ew || processed.height() != eh {
+            return Ok(None);
+        }
+        let max_pixels = self.budget.config().max_pixels;
+        let image =
+            lumicraft_core::execute_tail_from_source(plan, &processed, prefix, max_pixels, cancel)?;
+        drop(processed);
+        drop(lease);
+        Ok(Some(RenderedWork {
+            image,
+            _lease: None,
+            fast: None,
+        }))
+    }
+
     /// V4-5.5/2.3：正式适窗帧（确认/松手补清）在完整源分辨率上执行 GPU 颜色链/邻域后面积缩放到适窗尺寸。
     ///
     /// 与 CPU 正式路径同一语义（邻域/颜色/局部均在源坐标全尺寸求值，再按面积权重缩放，
@@ -3592,11 +3695,7 @@ impl EditorService {
         if width == 0 || height == 0 || source.is_hdr() {
             return Ok(None);
         }
-        if plan.has_lens()
-            || plan.has_film()
-            || plan.placed_photo()
-            || plan.has_generative()
-            || plan.has_photo_blur()
+        if plan.has_lens() || plan.placed_photo() || plan.has_generative() || plan.has_photo_blur()
         {
             return Ok(None);
         }
@@ -3665,12 +3764,6 @@ impl EditorService {
                     }),
                 };
                 settings.validate()?;
-                if settings
-                    .develop
-                    .is_some_and(lumicraft_io::raw::RawDevelopSpec::needs_full_frame_postprocess)
-                {
-                    return Ok(None);
-                }
                 let exif_orientation = match source.orientation {
                     OrientationState::Missing => None,
                     OrientationState::Declared(o) => Some(o.exif_value()),
@@ -3695,6 +3788,7 @@ impl EditorService {
                         &request,
                         &chain,
                         (0.0, 0.0),
+                        (ew, eh),
                         window,
                         out_w,
                         out_h,
@@ -3710,6 +3804,7 @@ impl EditorService {
                     &request,
                     &chain,
                     (0.0, 0.0),
+                    (ew, eh),
                     window,
                     out_w,
                     out_h,
@@ -3773,12 +3868,6 @@ impl EditorService {
                 .map(|seg| lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective())),
         };
         settings.validate()?;
-        if settings
-            .develop
-            .is_some_and(lumicraft_io::raw::RawDevelopSpec::needs_full_frame_postprocess)
-        {
-            return Ok(None);
-        }
         let exif_orientation = match source.orientation {
             OrientationState::Missing => None,
             OrientationState::Declared(o) => Some(o.exif_value()),
@@ -3811,6 +3900,7 @@ impl EditorService {
                 &request,
                 chain,
                 (0.0, 0.0),
+                (sw, sh),
                 None,
             ) else {
                 return Ok(None);
@@ -3824,6 +3914,7 @@ impl EditorService {
                 &request,
                 chain,
                 (0.0, 0.0),
+                (sw, sh),
             ) else {
                 return Ok(None);
             };
@@ -3888,11 +3979,7 @@ impl EditorService {
         if width == 0 || height == 0 || source.is_hdr() {
             return Ok(None);
         }
-        if plan.has_lens()
-            || plan.has_film()
-            || plan.placed_photo()
-            || plan.has_generative()
-            || plan.has_photo_blur()
+        if plan.has_lens() || plan.placed_photo() || plan.has_generative() || plan.has_photo_blur()
         {
             return Ok(None);
         }
@@ -3927,11 +4014,17 @@ impl EditorService {
         if !pointwise && color_chain.is_none() {
             return Ok(None);
         }
+        if color_chain.is_none() && gpu_chain.is_none() {
+            // 手动蒙版/非线形局部等两类 GPU 链都无法表达时交给后续源前缀+尾段或完整路径。
+            return Ok(None);
+        }
         // 基础链沿用既有适窗 GPU 逐像素后端；只有含曲线／混色／局部等扩展步骤（或基础链
         // 无法表达）时才走新颜色链，避免 L0/L1 冷建第二套 RAW 滤镜。
-        let chain_gpu = color_chain
-            .as_ref()
-            .filter(|chain| chain.has_extended_steps() || gpu_chain.is_none());
+        let chain_gpu = color_chain.as_ref().filter(|chain| {
+            chain.has_extended_steps()
+                || gpu_chain.is_none()
+                || raw_postprocess_active(source, plan)
+        });
         match source.source_kind() {
             lumicraft_core::SourceKind::Raw => {
                 if let Some(chain) = chain_gpu
@@ -4186,9 +4279,9 @@ impl EditorService {
         if color_chain.is_none() && !pointwise_ok {
             return Ok(None);
         }
-        let chain_gpu = color_chain
-            .as_ref()
-            .filter(|chain| chain.has_extended_steps() || !pointwise_ok);
+        let chain_gpu = color_chain.as_ref().filter(|chain| {
+            chain.has_extended_steps() || !pointwise_ok || raw_postprocess_active(source, plan)
+        });
         let (rw, rh) = (region.width, region.height);
         let in_bounds = region
             .x
@@ -4201,14 +4294,14 @@ impl EditorService {
         if !in_bounds {
             return Ok(None);
         }
-        let nb_halo = chain_gpu
-            .and_then(|chain| chain.neighborhood)
-            .map_or(0, lumicraft_core::NeighborhoodOps::total_halo);
-        let expanded = if nb_halo > 0 {
-            let x0 = region.x.saturating_sub(nb_halo);
-            let y0 = region.y.saturating_sub(nb_halo);
-            let x1 = (region.x + rw + nb_halo).min(source.effective_size.0);
-            let y1 = (region.y + rh + nb_halo).min(source.effective_size.1);
+        let halo = chain_gpu.map_or(0, |chain| {
+            chain.spatial_halo(source.effective_size.0, source.effective_size.1)
+        }) + u32::from(raw_defringe_active(source, plan));
+        let expanded = if halo > 0 {
+            let x0 = region.x.saturating_sub(halo);
+            let y0 = region.y.saturating_sub(halo);
+            let x1 = (region.x + rw + halo).min(source.effective_size.0);
+            let y1 = (region.y + rh + halo).min(source.effective_size.1);
             (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
         } else {
             (region.x, region.y, rw, rh)
@@ -4235,7 +4328,7 @@ impl EditorService {
                 if let Some(chain) = chain_gpu
                     && let Ok(out_lease) = self.budget.try_acquire(BudgetKind::Work, out_needed)
                 {
-                    let visible = (nb_halo > 0).then_some((
+                    let visible = (halo > 0).then_some((
                         region.x - expanded.0,
                         region.y - expanded.1,
                         rw,
@@ -4260,7 +4353,7 @@ impl EditorService {
                             expanded,
                             chain,
                         ) {
-                            let image = if nb_halo > 0 {
+                            let image = if halo > 0 {
                                 crop_working(
                                     &image,
                                     region.x - expanded.0,
@@ -4371,9 +4464,6 @@ impl EditorService {
                     OrientationState::Illegal(_) => return Ok(None),
                 };
                 if let Some(chain) = chain_gpu
-                    && !settings.develop.is_some_and(
-                        lumicraft_io::raw::RawDevelopSpec::needs_full_frame_postprocess,
-                    )
                     && let Some(uti) = source.container.ciraw_uti()
                 {
                     let filter_key = format!("{}:{uti}", source.identity.as_hex());
@@ -4387,7 +4477,7 @@ impl EditorService {
                     else {
                         return Ok(None);
                     };
-                    let visible = (nb_halo > 0).then_some((
+                    let visible = (halo > 0).then_some((
                         region.x - expanded.0,
                         region.y - expanded.1,
                         rw,
@@ -4401,6 +4491,7 @@ impl EditorService {
                             &request,
                             chain,
                             (expanded.0 as f32, expanded.1 as f32),
+                            (source.effective_size.0, source.effective_size.1),
                             visible,
                         ) {
                             if let Some(work) = fast_rendered_work(fast, Some(out_lease)) {
@@ -4415,8 +4506,9 @@ impl EditorService {
                             &request,
                             chain,
                             (expanded.0 as f32, expanded.1 as f32),
+                            (source.effective_size.0, source.effective_size.1),
                         ) {
-                            let image = if nb_halo > 0 {
+                            let image = if halo > 0 {
                                 crop_working(
                                     &image,
                                     region.x - expanded.0,
@@ -4443,6 +4535,7 @@ impl EditorService {
                             &request,
                             chain,
                             (expanded.0 as f32, expanded.1 as f32),
+                            (source.effective_size.0, source.effective_size.1),
                             (region.x - expanded.0, region.y - expanded.1, rw, rh),
                             out_w,
                             out_h,
@@ -4458,6 +4551,7 @@ impl EditorService {
                         &request,
                         chain,
                         (expanded.0 as f32, expanded.1 as f32),
+                        (source.effective_size.0, source.effective_size.1),
                         (region.x - expanded.0, region.y - expanded.1, rw, rh),
                         out_w,
                         out_h,
@@ -7267,6 +7361,28 @@ fn same_inode(_a: &Path, _b: &Path) -> bool {
 }
 
 /// 从工作图裁出源坐标子区域（行跨距尾部填充不复制）。
+fn raw_develop_spec(
+    source: &SourceRef,
+    plan: &lumicraft_core::RenderPlan,
+) -> Option<lumicraft_io::raw::RawDevelopSpec> {
+    if source.source_kind() != lumicraft_core::SourceKind::Raw {
+        return None;
+    }
+    plan.snapshot
+        .raw_develop
+        .as_ref()
+        .map(|seg| lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective()))
+}
+
+fn raw_postprocess_active(source: &SourceRef, plan: &lumicraft_core::RenderPlan) -> bool {
+    raw_develop_spec(source, plan).is_some_and(|spec| spec.vignette > 0 || spec.defringe > 0)
+}
+
+/// 去紫边按右/下邻域品红度判定，ROI 需各扩一格保证核心邻域完整。
+fn raw_defringe_active(source: &SourceRef, plan: &lumicraft_core::RenderPlan) -> bool {
+    raw_develop_spec(source, plan).is_some_and(|spec| spec.defringe > 0)
+}
+
 fn crop_working(
     image: &lumicraft_core::WorkingImage,
     x: u32,

@@ -13,6 +13,7 @@
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::doc_markdown,
+    clippy::field_reassign_with_default,
     clippy::too_many_lines,
     clippy::unwrap_used,
     clippy::expect_used
@@ -23,9 +24,13 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use lumicraft_core::creative_style::SaturationMap;
 use lumicraft_core::{
-    CurveChannel, CurvePoint, GradientEnd, LocalRegion, ParamValue, PixelRegion, RenderTarget,
-    ToneCurve,
+    ColorGrade, CreativeStyleSegment, CurveChannel, CurvePoint, Duotone, EffectStack, FadeEffect,
+    FilmComponent, FilmStyle, GradientEnd, GradientMap, GrainSize, HueMap, HueRegion, LightLeak,
+    LightShape, LightSpot, LocalLight, LocalRegion, LuminanceMap, LuminancePair,
+    MatchComponentSpec, ParamValue, PixelRegion, ReferenceMatch, RenderTarget, STYLE_TICKS,
+    SelectiveColor, SplitTone, StyleComponent, StyleRange, StyleStop, ToneCurve, VignetteEffect,
 };
 use lumicraft_service::{
     EditPatch, EditorService, Observation, PreviewDecision, PreviewEvent, ViewportSignature,
@@ -311,6 +316,188 @@ fn probe_source(path: &Path, out: &mut BufWriter<File>) {
     // 改重算子自身参数（锐化 0.4→0.52）。
     for (mode, target) in &main_targets {
         measure_gesture(&mut probe, "L4", mode, *target, "detail.sharpen", 0.4, 0.02);
+    }
+
+    // L5：在 L4 之上再叠加创意调色 + 胶片（质感/辉光/颗粒）+ 构图后点光效。
+    let player = |strength: u8| StyleComponent {
+        enabled: true,
+        strength_percent: strength,
+    };
+    let shape = LightShape {
+        center_x: 360,
+        center_y: 430,
+        radius_x: 320,
+        radius_y: 260,
+        feather: 420,
+        rotation: 25,
+    };
+    let match_spec = |strength: u8| MatchComponentSpec {
+        component: player(strength),
+        range: StyleRange::whole_image(),
+        protection: 850,
+    };
+    let mut creative = CreativeStyleSegment::default();
+    creative.color = Some(ColorGrade {
+        gradient: Some(GradientMap {
+            component: player(70),
+            range: StyleRange::whole_image(),
+            stops: vec![
+                StyleStop {
+                    position: 0,
+                    color: [10, 14, 38],
+                },
+                StyleStop {
+                    position: 520,
+                    color: [132, 88, 92],
+                },
+                StyleStop {
+                    position: STYLE_TICKS,
+                    color: [246, 206, 126],
+                },
+            ],
+        }),
+        duotone: Some(Duotone {
+            component: player(55),
+            range: StyleRange::whole_image(),
+            shadow: [20, 32, 78],
+            highlight: [236, 204, 146],
+            balance: 470,
+            transition: 520,
+        }),
+        selective: Some(SelectiveColor {
+            component: player(80),
+            range: StyleRange::whole_image(),
+            hue_center: 205,
+            width: 130,
+            feather: 160,
+        }),
+        split_tone: Some(SplitTone {
+            component: player(60),
+            range: StyleRange::whole_image(),
+            shadow_hue: 226,
+            shadow_sat: 30,
+            highlight_hue: 44,
+            highlight_sat: 22,
+        }),
+        film_tone: Some(SplitTone {
+            component: player(50),
+            range: StyleRange::whole_image(),
+            shadow_hue: 24,
+            shadow_sat: 18,
+            highlight_hue: 192,
+            highlight_sat: 26,
+        }),
+        reference_match: Some(ReferenceMatch {
+            interpretation: 1,
+            luminance: Some(LuminanceMap {
+                spec: match_spec(60),
+                points: [
+                    LuminancePair {
+                        input: 200,
+                        output: 186,
+                    },
+                    LuminancePair {
+                        input: 500,
+                        output: 532,
+                    },
+                    LuminancePair {
+                        input: 850,
+                        output: 872,
+                    },
+                ],
+            }),
+            hue: Some(HueMap {
+                spec: match_spec(55),
+                shadow: HueRegion {
+                    center: 212,
+                    weight: 680,
+                },
+                mid: HueRegion {
+                    center: 32,
+                    weight: 420,
+                },
+                high: HueRegion {
+                    center: 52,
+                    weight: 580,
+                },
+            }),
+            saturation: Some(SaturationMap {
+                spec: match_spec(50),
+                gain: 1320,
+            }),
+            protect_neutral: true,
+            protect_skin_range_id: String::new(),
+        }),
+    });
+    creative.effects = Some(EffectStack {
+        fade: Some(FadeEffect {
+            component: player(55),
+            range: StyleRange::whole_image(),
+        }),
+        vignette: Some(VignetteEffect {
+            component: player(75),
+            inner: 260,
+            outer: 920,
+        }),
+        spot: Some(LightSpot {
+            component: player(45),
+            color: [255, 186, 96],
+            shape,
+        }),
+        leak: Some(LightLeak {
+            component: player(40),
+            color: [124, 164, 255],
+            shape: LightShape {
+                center_x: 760,
+                center_y: 230,
+                radius_x: 280,
+                radius_y: 420,
+                feather: 500,
+                rotation: 305,
+            },
+        }),
+        local_light: Some(LocalLight {
+            component: player(45),
+            ev_tenths: 14,
+            shape: LightShape {
+                center_x: 500,
+                center_y: 520,
+                radius_x: 300,
+                radius_y: 300,
+                feather: 600,
+                rotation: 0,
+            },
+        }),
+        soft_focus: None,
+        glow_ext: None,
+        grain_size: Some(GrainSize {
+            component: player(50),
+            coarseness: 2,
+        }),
+    });
+    service
+        .set_creative_style(Some(creative))
+        .expect("创意风格应被接纳");
+    service
+        .set_film_style(Some(FilmStyle {
+            version: 1,
+            texture: FilmComponent {
+                enabled: true,
+                strength_percent: 50,
+            },
+            grain: FilmComponent {
+                enabled: true,
+                strength_percent: 35,
+            },
+            glow: FilmComponent {
+                enabled: true,
+                strength_percent: 40,
+            },
+        }))
+        .expect("胶片设置应被接纳");
+    for (mode, target) in &main_targets {
+        measure_formal(&mut probe, "L5", mode, *target);
+        measure_gesture(&mut probe, "L5", mode, *target, "exposure.ev", 0.17, 0.03);
     }
 }
 
