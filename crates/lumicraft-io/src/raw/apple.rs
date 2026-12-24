@@ -19,7 +19,7 @@ use core::ptr::NonNull;
 use lumicraft_core::WorkingImage;
 use lumicraft_core::grid::Orientation;
 use objc2::msg_send;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_core_foundation::{CFString, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceExtendedLinearSRGB};
@@ -449,12 +449,25 @@ fn apply_preview_settings(
 /// 与 `render_opened` 同一份渲染语义，但复用调用方传入的 `CIContext`，且只接收
 /// 渲染真正需要的参数（不碰 `VerifiedBytes`——字节已随滤镜进入 `Opened`）。
 /// 供串行复用 worker 与\"复用收益\"诊断共用。
+fn render_opened_with_context(
+    opened: &Opened,
+    settings: &RawSettings,
+    exif_orientation: Option<u16>,
+    limits: &Limits,
+    scale: f32,
+    context: &CIContext,
+) -> Result<RawDevelopOutput, IoError> {
+    autoreleasepool(|_| {
+        render_opened_with_context_inner(opened, settings, exif_orientation, limits, scale, context)
+    })
+}
+
+#[expect(unsafe_code, reason = "Apple 框架与裸缓冲的唯一接缝")]
 #[allow(
     clippy::float_cmp,
     reason = "scale=1.0 是全尺寸哨兵，逐位相等是刻意的（与 CIRAWFilter 同语义）"
 )]
-#[expect(unsafe_code, reason = "Apple 框架与裸缓冲的唯一接缝")]
-fn render_opened_with_context(
+fn render_opened_with_context_inner(
     opened: &Opened,
     settings: &RawSettings,
     exif_orientation: Option<u16>,
@@ -554,12 +567,32 @@ fn render_opened_with_context(
 ///
 /// `region` 为 `(x, y, width, height)`，坐标在方向校正后的 `opened.expected` 网格上，
 /// 原点在左上角；CIImage 坐标原点在左下角，故 y 轴换算。
+fn render_region_opened_with_context(
+    opened: &Opened,
+    settings: &RawSettings,
+    exif_orientation: Option<u16>,
+    limits: &Limits,
+    region: (u32, u32, u32, u32),
+    context: &CIContext,
+) -> Result<RawDevelopOutput, IoError> {
+    autoreleasepool(|_| {
+        render_region_opened_with_context_inner(
+            opened,
+            settings,
+            exif_orientation,
+            limits,
+            region,
+            context,
+        )
+    })
+}
+
 #[expect(unsafe_code, reason = "Apple 框架与裸缓冲的唯一接缝")]
 #[allow(
     clippy::too_many_lines,
     reason = "与整幅渲染共用同一套设置/几何/输出缓冲校验，单独拆开会重复账目"
 )]
-fn render_region_opened_with_context(
+fn render_region_opened_with_context_inner(
     opened: &Opened,
     settings: &RawSettings,
     _exif_orientation: Option<u16>,
@@ -659,6 +692,10 @@ impl Opened {
     /// `uti` 单独成参，好让"错误 hint 会静默回退内嵌预览"这条判据能被直接测到
     /// （正常路径的 hint 一律由内容推出，见 [`require_uti`]）。
     fn with_uti(req: &RawRequest<'_>, uti: &'static str) -> Result<Self, IoError> {
+        autoreleasepool(|_| Self::with_uti_inner(req, uti))
+    }
+
+    fn with_uti_inner(req: &RawRequest<'_>, uti: &'static str) -> Result<Self, IoError> {
         let direction = match req.exif_orientation {
             None => Orientation::Normal,
             Some(v) => Orientation::from_exif(v)
@@ -742,8 +779,12 @@ fn decoder_version(filter: &Retained<CIRAWFilter>) -> Result<String, IoError> {
 }
 
 /// 工作色彩空间不受平台隐式配色影响：`NSNull` 关掉 matching，传递函数由我们登记。
-#[expect(unsafe_code, reason = "构造 CIContext 选项字典并创建上下文")]
 fn new_context() -> Retained<CIContext> {
+    autoreleasepool(|_| new_context_inner())
+}
+
+#[expect(unsafe_code, reason = "构造 CIContext 选项字典并创建上下文")]
+fn new_context_inner() -> Retained<CIContext> {
     let null: Retained<NSNull> = NSNull::new();
     // SAFETY: 任何对象都可以按指针 reinterpret 成 AnyObject；NSNull 是有效对象。
     let value: Retained<AnyObject> = unsafe { Retained::cast_unchecked(null) };

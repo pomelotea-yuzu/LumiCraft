@@ -189,7 +189,11 @@ impl ReadOnlyInput {
                 "输入额度超过可寻址范围",
             ));
         };
-        let mut buf = Vec::with_capacity(capacity.min(256 * 1024));
+        // 同一句柄的 metadata 只作容量提示：按提示预分配可避免大文件反复扩容后
+        // 在分配器里留下多片空区；实际读入仍严格受 `bound` 限制。
+        let hint = file.metadata().map_or(0, |m| m.len());
+        let initial = usize::try_from(hint.min(bound)).unwrap_or(0).min(capacity);
+        let mut buf = Vec::with_capacity(initial.max(capacity.min(256 * 1024)));
         let mut chunk = vec![0u8; 256 * 1024];
         loop {
             let read = file
