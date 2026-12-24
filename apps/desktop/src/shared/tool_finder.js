@@ -82,21 +82,64 @@ export function createToolFinder({ document, openTopLayer, closeTopLayer, locate
     renderFindResults(document.getElementById("find-input")?.value ?? "");
   }
 
-  function renderFindResults(query) {
-    const list = document.getElementById("find-results");
-    if (!list) return;
-    findResults = searchCatalog(ensureFindCatalog(), query);
-    findIndex = 0;
-    list.replaceChildren();
+  // V4-08/1.2：停用组推导出的键映射到对应项目入口（曲线/混色/分色/分级）。
+  const ADJUSTED_ENTRY = {
+    curves: "light.curve",
+    color_mix: "light.mix",
+    split: "light.split",
+    grading: "light.grading",
+  };
+
+  /** 查询为空时按「固定 / 近期 / 已调整 / 全部工具」分段；有查询时仍只做过滤。 */
+  function buildFindView(query) {
+    const catalog = ensureFindCatalog();
     // V3-08：已调整从当前确认文档推导（只展示，不改文档）。默认值取面板规格。
     const specDefaults = new Map(
       (readPanelModel()?.groups ?? []).flatMap((g) => g.items).map((it) => [it.key, it.default ?? 0]),
     );
-    const adjusted = new Map(adjustedKeys(readDocument(), (key, value) =>
-      Number(value) === Number(specDefaults.get(key) ?? 0),
-    ).map((item) => [item.key, item.disabled]));
-    for (let i = 0; i < findResults.length; i += 1) {
-      const entry = findResults[i];
+    const adjusted = new Map(
+      adjustedKeys(readDocument(), (key, value) =>
+        Number(value) === Number(specDefaults.get(key) ?? 0),
+      ).map((item) => [ADJUSTED_ENTRY[item.key] ?? item.key, item.disabled]),
+    );
+    const byKey = new Map(catalog.map((entry) => [entry.key, entry]));
+    const seen = new Set();
+    const take = (ids) => {
+      const out = [];
+      for (const id of ids) {
+        const entry = byKey.get(id);
+        if (!entry || seen.has(entry.key)) continue;
+        seen.add(entry.key);
+        out.push(entry);
+      }
+      return out;
+    };
+    if (String(query ?? "").trim()) {
+      return { entries: searchCatalog(catalog, query), adjusted, sections: null };
+    }
+    const sections = [];
+    const pinned = take(toolPrefs.favorites);
+    if (pinned.length) sections.push({ title: "固定", entries: pinned });
+    const recent = take(toolPrefs.recent);
+    if (recent.length) sections.push({ title: "近期", entries: recent });
+    const adjustedEntries = take([...adjusted.keys()]);
+    if (adjustedEntries.length) sections.push({ title: "已调整", entries: adjustedEntries });
+    sections.push({ title: "全部工具", entries: catalog });
+    return { entries: sections.flatMap((section) => section.entries), adjusted, sections };
+  }
+
+  function renderFindResults(query) {
+    const list = document.getElementById("find-results");
+    if (!list) return;
+    const view = buildFindView(query);
+    findResults = view.entries;
+    findIndex = 0;
+    list.replaceChildren();
+    const adjusted = view.adjusted;
+    let index = 0;
+    const renderEntry = (entry) => {
+      const i = index;
+      index += 1;
       const item = document.createElement("div");
       item.className = "find-result";
       const row = document.createElement("button");
@@ -143,6 +186,18 @@ export function createToolFinder({ document, openTopLayer, closeTopLayer, locate
       }
       item.appendChild(star);
       list.appendChild(item);
+    };
+    if (view.sections) {
+      for (const section of view.sections) {
+        if (!section.entries.length) continue;
+        const head = document.createElement("div");
+        head.className = "find-section";
+        head.textContent = section.title;
+        list.appendChild(head);
+        for (const entry of section.entries) renderEntry(entry);
+      }
+    } else {
+      for (const entry of view.entries) renderEntry(entry);
     }
     if (!findResults.length) {
       const empty = document.createElement("p");
@@ -161,7 +216,7 @@ export function createToolFinder({ document, openTopLayer, closeTopLayer, locate
       el.dataset.active = active ? "1" : "0";
       el.setAttribute("aria-selected", active ? "true" : "false");
     });
-    list?.children[findIndex]?.scrollIntoView?.({ block: "nearest" });
+    list?.querySelector(`[data-find-index="${findIndex}"]`)?.scrollIntoView?.({ block: "nearest" });
   }
 
 

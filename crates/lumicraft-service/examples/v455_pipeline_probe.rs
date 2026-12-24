@@ -264,6 +264,7 @@ fn probe_source(path: &Path, out: &mut BufWriter<File>) {
         EditPatch::Curve {
             channel: CurveChannel::Rgb,
             curve: Some(ToneCurve {
+                interpolation: lumicraft_core::CurveInterpolation::default(),
                 points: vec![
                     CurvePoint { x: 0, y: 0 },
                     CurvePoint { x: 2048, y: 2400 },

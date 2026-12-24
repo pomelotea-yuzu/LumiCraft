@@ -440,6 +440,7 @@ fn compose_and_color(service: &EditorService) {
                 EditPatch::Curve {
                     channel: CurveChannel::Rgb,
                     curve: Some(ToneCurve {
+                        interpolation: lumicraft_core::CurveInterpolation::default(),
                         points: vec![
                             CurvePoint { x: 0, y: 0 },
                             CurvePoint { x: 2048, y: 2600 },

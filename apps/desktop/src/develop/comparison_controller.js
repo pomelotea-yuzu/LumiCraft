@@ -2,6 +2,7 @@ import { defaultCompareSides, resolveCompareSides, swapCompareSides } from "../s
 import { directJpegFor } from "../culling/pairing_view.js";
 import { classifyCullingKey } from "../culling/culling_keys.js";
 import { withFrameAck } from "../shared/frame_ack.js";
+import { regionForZoom } from "../shared/zoom_view.js";
 import {
   canUseBefore,
   clampFraction,
@@ -15,10 +16,11 @@ export function createComparisonController({
   document, window, invoke, openTopLayer, closeTopLayer, readContext, readHistory,
   displayReqFields, activateGroupPhoto, adoptVariantReceipt, returnFromCompare,
   onViewChange, status, fail, clearError, fix02,
-  readMarkLabel, onMarkPhoto, onUndoMarks,
+  readMarkLabel, onMarkPhoto, onUndoMarks, onOverlayChange = null,
 }) {
   const variantPair = document.getElementById("variant-pair");
   let variantSession = null;
+  let variantOutputs = null;
   let compareIntent = [0, 0];
   let compareLeft = null;
   let compareRight = null;
@@ -79,11 +81,44 @@ export function createComparisonController({
     });
   }
 
+  // V4-08/4.2：按各侧成片边界与当前倍率求取样矩形/呈现尺寸；适窗给画布物理尺寸。
+  function sideFrameReq(canvas, output, view, zoom, pan) {
+    const ratio = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const width = Math.max(1, Math.round(rect.width * ratio));
+    const height = Math.max(1, Math.round(rect.height * ratio));
+    if (view !== "full100" && view !== "custom") {
+      return { mode: "fit", x: 0, y: 0, width, height };
+    }
+    const z = view === "full100" ? 1 : Math.max(0.01, Number(zoom) || 1);
+    const grid = output && output.width > 0 && output.height > 0
+      ? output : { width: Math.max(1, width), height: Math.max(1, height) };
+    const region = regionForZoom(grid, { width, height }, pan ?? { x: 0, y: 0 }, z);
+    if (view === "full100") {
+      return { mode: "full100", x: region.x, y: region.y, width: region.width, height: region.height };
+    }
+    return {
+      mode: "scaled", x: region.x, y: region.y,
+      width: Math.max(1, Math.round(region.width * z)),
+      height: Math.max(1, Math.round(region.height * z)),
+      regionWidth: region.width, regionHeight: region.height,
+    };
+  }
+
+  function readViewForCompare() {
+    const ctx = readContext();
+    return {
+      view: ctx.view === "full100" || ctx.view === "custom" ? ctx.view : "fit",
+      zoom: ctx.zoom,
+      pan: ctx.pan,
+    };
+  }
+
   async function refreshCompareFrames() {
     if (photoCompare) return refreshPhotoCompareFrames();
     const sessionId = variantSession;
     if (!sessionId) return;
-    const mode = readContext().view === "full100" ? "full100" : "fit";
+    const { view, zoom, pan } = readViewForCompare();
     for (const side of [0, 1]) {
       const canvas = document.getElementById(side === 0 ? "variant-left-canvas" : "variant-right-canvas");
       const rect = canvas.getBoundingClientRect();
@@ -91,6 +126,7 @@ export function createComparisonController({
       const width = Math.max(1, Math.round(rect.width * (window.devicePixelRatio || 1)));
       const height = Math.max(1, Math.round(rect.height * (window.devicePixelRatio || 1)));
       const requestedDisplay = displayReqFields();
+      const frameReq = sideFrameReq(canvas, variantOutputs?.[side], view, zoom, pan);
       try {
         // C31/T08：并排帧与画布帧共用收包即确认接缝，按会话/侧别/意图归还 IPC 租约。
         const bytes = await withFrameAck(
@@ -99,11 +135,7 @@ export function createComparisonController({
               sessionId,
               side,
               intent,
-              mode,
-              width,
-              height,
-              x: readContext().region?.x ?? 0,
-              y: readContext().region?.y ?? 0,
+              ...frameReq,
               ...requestedDisplay,
             },
           }),
@@ -178,12 +210,18 @@ export function createComparisonController({
     compareLeft = sides.left;
     compareRight = sides.right;
     populateCompareSelects(variants, sides);
+    // V4-08/4.3：先推进展示代次并遮蔽原生照片层，再显示对照。
+    onOverlayChange?.(true);
     try {
       const open = await invoke("prod_variant_compare_open", {
         leftVariantId: sides.left,
         rightVariantId: sides.right,
       });
       variantSession = open.sessionId;
+      variantOutputs = [
+        { width: open.left?.oWidth ?? 0, height: open.left?.oHeight ?? 0 },
+        { width: open.right?.oWidth ?? 0, height: open.right?.oHeight ?? 0 },
+      ];
       compareIntent = [0, 0];
       document.getElementById("variant-left-name").textContent = open.left.name || "方案";
       document.getElementById("variant-right-name").textContent = open.right.name || "方案";
@@ -194,6 +232,7 @@ export function createComparisonController({
       document.getElementById("variant-compare").setAttribute("aria-pressed", "true");
       await refreshCompareFrames();
     } catch (error) {
+      onOverlayChange?.(false);
       fail(error?.message || String(error));
     }
   }
@@ -202,8 +241,10 @@ export function createComparisonController({
     if (!variantSession) return;
     await invoke("prod_variant_compare_close", { sessionId: variantSession }).catch(() => false);
     variantSession = null;
+    variantOutputs = null;
     variantPair.dataset.open = "0";
     closeTopLayer(variantPair);
+    onOverlayChange?.(false);
     onViewChange();
     document.getElementById("variant-compare").setAttribute("aria-pressed", "false");
   }
@@ -480,6 +521,7 @@ export function createComparisonController({
   const splitBaseCanvas = document.getElementById("split-base-canvas");
   const splitCurrentCanvas = document.getElementById("split-current-canvas");
   let splitFrames = [null, null]; // 两侧解码后的 ImageData，仅显示用
+  let splitOutputs = null;
 
   /** 打开/切换分割对照：先关掉并排比较避免抢帧会话，再开 self 会话。 */
   async function openSplitCompare(base) {
@@ -492,8 +534,13 @@ export function createComparisonController({
     }
     if (variantSession) await closeVariantCompare().catch(() => false);
     if (split.sessionId) await invoke("prod_variant_compare_close", { sessionId: split.sessionId }).catch(() => false);
+    onOverlayChange?.(true);
     try {
       const open = await invoke("prod_self_compare_open", { base });
+      splitOutputs = [
+        { width: open.left?.oWidth ?? 0, height: open.left?.oHeight ?? 0 },
+        { width: open.right?.oWidth ?? 0, height: open.right?.oHeight ?? 0 },
+      ];
       split = { ...createSplitCompareState(base), active: true, sessionId: open.sessionId };
       splitEl.hidden = false;
       splitEl.dataset.open = "1";
@@ -502,6 +549,7 @@ export function createComparisonController({
       splitStatusEl.textContent = `${open.left.name} ←→ ${open.right.name}`;
       await refreshSplitFrames();
     } catch (error) {
+      onOverlayChange?.(false);
       fail(error?.message || String(error));
     }
   }
@@ -519,23 +567,34 @@ export function createComparisonController({
   async function refreshSplitFrames() {
     const sid = split.sessionId;
     if (!sid) return;
-    const mode = readContext().view === "full100" ? "full100" : "fit";
+    const { view, zoom, pan } = readViewForCompare();
     const rect = splitCanvas.getBoundingClientRect();
     const ratio = window.devicePixelRatio || 1;
     const width = Math.max(1, Math.round(rect.width * ratio));
     const height = Math.max(1, Math.round(rect.height * ratio));
+    // V4-08/4.2：同构图时两侧共用冻结的同一取景/倍率/取样矩形；
+    // 构图不同（如改构图前）时按各自成片边界分别限位。
+    const sameOutput = Boolean(
+      splitOutputs?.[0]?.width && splitOutputs?.[1]?.width
+      && splitOutputs[0].width === splitOutputs[1].width
+      && splitOutputs[0].height === splitOutputs[1].height,
+    );
+    const sharedReq = sameOutput && splitOutputs
+      ? sideFrameReq(splitCanvas, splitOutputs[1], view, zoom, pan)
+      : null;
     for (const side of [0, 1]) {
       const intent = (split.intents ??= [0, 0]);
       const seq = ++intent[side];
       const requestedDisplay = displayReqFields();
+      const frameReq = sharedReq ?? sideFrameReq(splitCanvas, splitOutputs?.[side], view, zoom, pan);
       try {
         const bytes = await withFrameAck(
           invoke("prod_variant_compare_frame", {
-            req: { sessionId: sid, side, intent: seq, mode, width, height,
-              x: readContext().region?.x ?? 0, y: readContext().region?.y ?? 0, ...requestedDisplay },
+            req: { sessionId: sid, side, intent: seq, ...frameReq, ...requestedDisplay },
           }),
           (key) => invoke("prod_frame_ack", { key }),
-          `selfcompare:${sid}:${side}:${seq}`,
+          // V4-08/4.3：与服务登记的 compare:<会话>:<侧别>:<意图> 同键归还租约。
+          `compare:${sid}:${side}:${seq}`,
         );
         if (split.sessionId !== sid) continue; // 迟到帧丢弃，不覆盖新会话
         const { imageData } = decodeCompareFrame(bytes, {
@@ -598,12 +657,39 @@ export function createComparisonController({
     if (!split.sessionId) return;
     await invoke("prod_variant_compare_close", { sessionId: split.sessionId }).catch(() => false);
     split.sessionId = null;
+    splitOutputs = null;
     split.active = false;
     split.temporary = false;
     splitFrames = [null, null];
     splitEl.hidden = true;
     splitEl.dataset.open = "0";
     document.getElementById("split-compare-open").setAttribute("aria-pressed", "false");
+    onOverlayChange?.(false);
+  }
+
+  /** V4-08/4.1：临时查看历史步骤（与当前分割对照，只读不改历史与取景）。 */
+  async function viewStep(stepId) {
+    if (!stepId) return;
+    if (variantSession) await closeVariantCompare().catch(() => false);
+    if (split.sessionId) await invoke("prod_variant_compare_close", { sessionId: split.sessionId }).catch(() => false);
+    onOverlayChange?.(true);
+    try {
+      const open = await invoke("prod_self_compare_open", { base: `step:${stepId}` });
+      splitOutputs = [
+        { width: open.left?.oWidth ?? 0, height: open.left?.oHeight ?? 0 },
+        { width: open.right?.oWidth ?? 0, height: open.right?.oHeight ?? 0 },
+      ];
+      split = { ...createSplitCompareState("step"), base: `step:${stepId}`, active: true, sessionId: open.sessionId };
+      splitEl.hidden = false;
+      splitEl.dataset.open = "1";
+      document.getElementById("split-compare-open").setAttribute("aria-pressed", "true");
+      syncSplitBaseButtons();
+      splitStatusEl.textContent = `${open.left.name} ←→ ${open.right.name}`;
+      await refreshSplitFrames();
+    } catch (error) {
+      onOverlayChange?.(false);
+      status(error?.message || String(error));
+    }
   }
 
   // 分界线拖动：只改 fraction 与合成，不取新帧、不记步骤。
@@ -740,7 +826,10 @@ export function createComparisonController({
   });
 
   function reset() {
+    const hadOverlay = variantPair.dataset.open === "1" || split.active;
     variantSession = null;
+    variantOutputs = null;
+    splitOutputs = null;
     photoCompare = null;
     compareLeft = null;
     compareRight = null;
@@ -753,10 +842,12 @@ export function createComparisonController({
     document.getElementById("variant-compare").setAttribute("aria-pressed", "false");
     document.getElementById("split-compare-open").setAttribute("aria-pressed", "false");
     closeTopLayer(variantPair);
+    if (hadOverlay) onOverlayChange?.(false);
   }
 
   return {
     reset, refreshCompareFrames, refreshSplitFrames, openPhotoCompare, viewDirectJpeg, syncViewDirectButton,
+    viewStep,
     get comparing() { return variantPair.dataset.open === "1"; },
     get splitActive() { return split.active; },
   };

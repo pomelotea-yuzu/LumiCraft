@@ -328,6 +328,9 @@ impl FrameExtrasWireReq {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CurveWire {
+    /// V4-08/3.5：可选插值模式；缺省与 "linear" 保持旧折线，"smooth" 为保形平滑。
+    #[serde(default)]
+    pub interpolation: Option<String>,
     pub points: Vec<lumicraft_core::CurvePoint>,
 }
 
@@ -417,9 +420,19 @@ pub(super) fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
                 Some("blue") => lumicraft_core::CurveChannel::Blue,
                 _ => return Err("curve patch needs a known channel"),
             };
+            let interpolation = match req
+                .curve
+                .as_ref()
+                .and_then(|curve| curve.interpolation.as_deref())
+            {
+                None | Some("linear") => lumicraft_core::CurveInterpolation::Linear,
+                Some("smooth") => lumicraft_core::CurveInterpolation::Smooth,
+                Some(_) => return Err("curve interpolation unknown"),
+            };
             EditPatch::Curve {
                 channel,
                 curve: req.curve.map(|curve| lumicraft_core::ToneCurve {
+                    interpolation,
                     points: curve.points,
                 }),
             }

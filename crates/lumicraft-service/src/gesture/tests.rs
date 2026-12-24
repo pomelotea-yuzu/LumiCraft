@@ -1182,6 +1182,7 @@ fn curve_patch(points: &[(u16, u16)]) -> EditPatch {
     EditPatch::Curve {
         channel: CurveChannel::Rgb,
         curve: Some(lumicraft_core::ToneCurve {
+            interpolation: lumicraft_core::CurveInterpolation::default(),
             points: points
                 .iter()
                 .map(|&(x, y)| lumicraft_core::CurvePoint { x, y })

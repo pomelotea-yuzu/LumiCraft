@@ -52,3 +52,25 @@ test("聚焦保留原值精度，失焦按规格格式化", () => {
   assert.equal(displayText(offset, 0.456, true), "0.456");
   assert.equal(displayText(offset, 0.456, false), "46");
 });
+
+test("V4-08 构图单位：百分比与角度在前端边界换算，内部值保持不变", () => {
+  const percent = { key: "geo-aspect", unit: "percent", min: 300, max: 3000, step: 50, default: 1000 };
+  const degree = { key: "angle", unit: "degree", min: -450, max: 450, step: 1, default: 0 };
+  const raw = { key: "persp-p", unit: "raw", min: -350, max: 350, step: 10, default: 0 };
+  assert.equal(formatForInput(percent, 1000), "100");
+  assert.equal(formatForInput(percent, 1050), "105");
+  assert.equal(parseInput(percent, "125%"), 1250);
+  assert.equal(parseInput(percent, "100"), 1000);
+  assert.equal(formatForInput(degree, -15), "-1.5");
+  assert.equal(parseInput(degree, "1.5°"), 15);
+  assert.equal(formatForInput(raw, 120), "120");
+  assert.equal(parseInput(raw, "120"), 120);
+
+  const over = validateInput(percent, "999");
+  assert.equal(over.ok, false);
+  assert.match(over.message, /30…300/);
+  const ok = validateInput(degree, "45.0");
+  assert.equal(ok.ok, true);
+  assert.equal(ok.value, 450);
+  assert.equal(validateInput(raw, "-351").ok, false);
+});

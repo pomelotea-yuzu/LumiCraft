@@ -241,7 +241,11 @@ export function createLightColorControls(doc, handlers = {}) {
   cancelBtn.disabled = true;
   cancelBtn.addEventListener("click", () => handlers.onSampleCancel?.());
   splitBar.append(pickBtn, adoptBtn, cancelBtn);
+  const splitHint = el(doc, "span", "tool-hint");
+  splitHint.id = "split-sample-hint";
+  splitHint.textContent = "点画面取色标出范围；采用后一次确认，取消可重新取样";
   splitBox.appendChild(splitBar);
+  splitBox.appendChild(splitHint);
   root.appendChild(splitBox);
 
   // 黑白：开关 + 八色域灰度权重。

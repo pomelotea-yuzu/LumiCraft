@@ -40,6 +40,7 @@ import {
   splitParams,
   withMonoEnabled,
   withMonoWeight,
+  withLumaCurve,
   resetGroup,
 } from "./develop/light_color_panel.js";
 import {
@@ -102,7 +103,15 @@ import {
   panAfterZoom,
   pointerAnchor,
   clampZoom,
+  regionForZoom,
 } from "./shared/zoom_view.js";
+import {
+  anchorFromPan,
+  clampPan,
+  panFromAnchor,
+  panRange,
+  viewZoom,
+} from "./shared/viewport_anchor.js";
 import {
   initialLayout, enterFocus, exitFocus, togglePanel, toggleStrip, applyNarrowRules,
   NARROW_WIDTH, VERY_NARROW_WIDTH,
@@ -253,12 +262,49 @@ import {
   createCropDraft,
   draftChanged as cropDraftChanged,
 } from "./develop/crop_controller.js";
+// V4-08/1.1：构图参数共用参数行（名称、滑杆、可编辑读数、单位、单项复位）。
+import {
+  CROP_PARAM_ITEMS,
+  composeOpForParam,
+  cropParamDefault,
+  cropParamValues,
+  normalizeCropExtras,
+} from "./develop/composition_params.js";
+import { createParamRow } from "./shared/param_row.js";
+// V4-08/1.2：右栏项目展开与固定状态、本机工作区偏好。
+import {
+  PANEL_PROJECTS,
+  PROJECT_TITLES,
+  activateProject,
+  projectForFold,
+  projectOpenMap,
+  projectOrder,
+  setProjectOpen,
+  togglePinnedProject,
+  loadProjectState,
+} from "./shared/panel_projects.js";
+import { defaultWorkspacePrefs, loadWorkspacePrefs, saveWorkspacePrefs } from "./shell/workspace_prefs.js";
+import {
+  WIDTH_STEP,
+  clampHistoryWidth,
+  clampPanelWidth,
+  effectiveHistoryWidth,
+  effectivePanelWidth,
+} from "./shared/workspace_layout.js";
 // V4-01/3.1 · 右栏实例作用域与重建代次协调
 import { createPanelRebuild } from "./shell/panel_lifecycle.js";
 // V4-01/3.2 · 面板可操作与正确照片绘制两个独立端点
 import { createSwitchDiagnostics, diagnosticsEnabled } from "./shared/switch_metrics.js";
 
 const panelRebuild = createPanelRebuild();
+function workspaceStorage() {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+const initialWorkspacePrefs = loadWorkspacePrefs(workspaceStorage());
 const canvas = document.getElementById("view-canvas");
 // 启动期错误直写状态区：Release 无 devtools，真 GUI 冒烟时 AX 能读到失败原因
 window.addEventListener("error", (event) => {
@@ -358,7 +404,6 @@ const saveRetryBtn = document.getElementById("save-retry");
 const undoBtn = document.getElementById("undo");
 const redoBtn = document.getElementById("redo");
 const aspectEl = document.getElementById("aspect");
-const angleEl = document.getElementById("angle");
 const levelBtn = document.getElementById("level");
 const leaveEl = document.getElementById("leave");
 const leaveText = document.getElementById("leave-text");
@@ -367,6 +412,27 @@ const fileNameEl = document.getElementById("file-name");
 const fileTitleEl = document.getElementById("file-title");
 const toolBackBtn = document.getElementById("tool-back");
 const cropControlsEl = document.getElementById("crop-controls");
+// V4-08/1.1：构图参数行与基础光色共用同一控件；显示角度/百分比，内部仍用成像单位。
+const CROP_ROW_SLOTS = {
+  angle: "crop-row-angle",
+  "persp-p": "crop-row-perspective",
+  "persp-q": "crop-row-perspective",
+  "geo-aspect": "crop-row-scale",
+  "geo-zoom": "crop-row-scale",
+  "geo-offset-x": "crop-row-offset",
+  "geo-offset-y": "crop-row-offset",
+};
+const cropRows = new Map();
+for (const item of CROP_PARAM_ITEMS) {
+  const row = createParamRow(document, item, {
+    onInput: (key, value) => applyCropParam(key, value),
+    onCommit: (key, value) => applyCropParam(key, value),
+    onReset: (key) => applyCropParam(key, cropParamDefault(key)),
+  });
+  cropRows.set(item.key, row);
+  const slot = document.getElementById(CROP_ROW_SLOTS[item.key]);
+  if (slot) slot.appendChild(row.row);
+}
 const localControlsEl = document.getElementById("local-controls");
 const adjustSlot = document.getElementById("adjust-slot");
 const curveSlot = document.getElementById("curve-slot");
@@ -405,6 +471,10 @@ const toolNavigation = createToolNavigation({
   setLocalTool: (tool) => selectLocalTool(tool),
   setPanelMode: (mode) => styleController.setPanelMode(mode),
   fail: (error) => fail(error?.message || String(error)),
+  openFold: (foldId) => {
+    const project = projectForFold(foldId);
+    if (project) openPanelProject(project);
+  },
 });
 const { select: selectToolCategory, show: setActiveToolAction } = toolNavigation;
 
@@ -583,6 +653,10 @@ const state = {
   displayMode: createDisplayMode(DISPLAY_SRGB),
   // V3-03/1.2：布局状态（专注查看/右栏/照片带收起），只在本窗口内保存。
   layout: initialLayout(),
+  // V4-08/1.3：本机工作区偏好（栏宽、显隐、直方图高度、固定项目）。
+  prefs: { ...initialWorkspacePrefs },
+  // V4-08/1.2：右栏项目展开与固定状态；固定项随工作区偏好保存。
+  projects: loadProjectState({ pinned: initialWorkspacePrefs.pinnedProjects }),
   pan: { x: 0, y: 0 },
   frame: { width: 0, height: 0 },
   region: { x: 0, y: 0 },
@@ -591,6 +665,7 @@ const state = {
   geometryStable: false,
   // V4-5.5/1.4：原生照片层模式（WebView 下方呈现）与按需取色探针。
   nativePhoto: false,
+  compareOverlay: false,
   canvasProbe: false,
   traceFrontend: false,
   presentedFrame: null,
@@ -601,12 +676,22 @@ const state = {
   view: "fit",
   // 中间倍率：目标物理像素 / 成片像素（1=100%）；pan 仍是成片 O 网格左上角。
   zoom: 1,
+  // V4-08/2.1：画布中心下的成片点（O 网格）；布局变化时据此重算 pan。
+  viewAnchor: null,
+  // V4-08/2.2：临时抓手（下次按下起接管平移）与在途平移。
+  tempHand: false,
+  panDrag: null,
   // 构图工具：比例锁只在本次操作生效，不入档；拉水平是一次两点手势
   cropAspect: "",
   levelling: false,
   levelLine: null,
   // V3-07 构图草稿：进工具取基线；所有几何操作改候选；完成一次提交、取消恢复。
   cropDraft: null,
+  // V4-08/2.3：进工具前普通查看取景、进检查前的 G 取景，以及基线构图用于完成映射。
+  cropSavedView: null,
+  cropOriginView: null,
+  cropGView: null,
+  cropBaseComposition: null,
   checkingFinal: false,
   save: "detached",
   saveRetry: null,
@@ -1578,7 +1663,7 @@ maskPanelEl.protection?.addEventListener("click", async () => {
   try {
     await commitNewMaskBaseline();
     state.maskDrawTarget = id;
-    await selectLocalTool("brush");
+    await selectToolCategory("gradient", "brush");
     state.paintProtection = true;
     renderMaskPanel();
     status("在画布涂画保护范围。使用画笔擦除可移除部分保护。");
@@ -2018,7 +2103,7 @@ const portraitFeaturesController = createPortraitFeaturesController({
     void requestPreview();
   },
   readSelectedId: () => portraitController.selectedId(),
-  openRepairTool: () => { void setTool("repair"); },
+  openRepairTool: () => { selectToolCategory("repair").catch((error) => fail(error?.message || String(error))); },
 });
 
 const makeupController = createMakeupController({
@@ -2828,6 +2913,7 @@ function syncControlsFrom(doc) {
   const isHdrDoc = Boolean(doc?.hdr);
   if (hdrFold) hdrFold.hidden = !isHdrDoc;
   if (hdrViewBar) hdrViewBar.hidden = !isHdrDoc;
+  syncProjectFolds();
   if (isHdrDoc) {
     void syncHdrViewPresentation();
   } else {
@@ -2871,6 +2957,9 @@ async function setTool(tool) {
   if (previous === "crop" && state.cropDraft) await abandonCropDraft();
   await invalidateContext();
   state.tool = tool;
+  state.tempHand = false;
+  if (state.panDrag) endPanDrag(true);
+  if (previous === "crop" && tool !== "crop") restoreSavedViewAfterCrop();
   if (tool === "crop" && !state.cropDraft) enterCropDraft();
   exitLevelMode();
   state.lastFrameSeq = 0;
@@ -2896,36 +2985,43 @@ async function setTool(tool) {
       : document.querySelector(`[data-tool-tab="${tool}"]`);
     if (target && !target.hidden) target.focus({ preventScroll: true });
   }
-  // 裁剪工具契约是整图 G 视图：适窗/100% 与它冲突，禁用而不是点了没反应
-  for (const btn of document.querySelectorAll("[data-view-tab]")) {
-    btn.disabled = tool === "crop";
-  }
+  // V4-08/2.2：改框与裁后检查都支持适窗/100%/自定倍率与抓手。
+  for (const btn of document.querySelectorAll("[data-view-tab]")) btn.disabled = false;
   syncControlsFrom(current());
+  syncPanUi();
   state.switchDiagnostics.markPanelReady(opId);
-  try {
-    await requestPreview();
-  } catch (error) {
-    state.switchDiagnostics.finish(opId, "failed");
-    throw error;
-  }
+  // V4-08/5.2：面板可操作后即返回；预览异步请求并合并，不阻塞后续工具选择。
+  void requestPreview()
+    .then(() => state.switchDiagnostics.finish(opId, "ok"))
+    .catch((error) => {
+      state.switchDiagnostics.finish(opId, "failed");
+      fail(error?.message || String(error));
+    });
 }
 
 /** 视图切换：画布边缘适窗/100%。同值点击也刷新——工具视图（如裁剪的棋盘格示意）
     占着画面时，用户点「适窗」的期待是回到成片视图，不能因为状态相同而静默无动作。
     取景变化同样是新的编辑上下文（C07 D4）。 */
 async function setView(view) {
-  // V3-07：裁剪工具下仅「检查成片」才允许切适窗/100%；改框时视图切换禁用。
-  if (state.tool === "crop" && !state.checkingFinal) return;
-  // 检查成片只是观察方式，不推进编辑上下文、不打断构图草稿手势。
-  if (!(state.tool === "crop" && state.checkingFinal)) await invalidateContext();
+  // V4-08/2.2：改框与裁后检查都可显式切换适窗/100%/自定倍率，分别作用于 G / O 网格。
+  // 裁剪草稿内的视图切换只是观察方式，不推进编辑上下文、不打断构图草稿手势。
+  if (state.tool !== "crop") await invalidateContext();
   state.view = view;
-  // V3-03/2.1：切到固定档时同步 zoom 读数；从 custom 回 fit/100% 保留 pan 作为查看中心。
-  if (view === "full100") state.zoom = 1;
-  else if (view === "fit" && state.geometryReport?.after) {
+  const active = activeViewGrid();
+  // V3-03/2.1：切到固定档时同步 zoom 读数；V4-08/2.1：100% 保留观察锚点，布局变化后仍在该处。
+  if (view === "full100" && active) {
+    state.zoom = 1;
     const vp = resizeSurfaces();
-    state.zoom = computeFitZoom(outputSize(state.geometryReport.after), vp);
+    const grid = active.grid;
+    const anchor = state.viewAnchor ?? { x: grid.width / 2, y: grid.height / 2 };
+    state.pan = panFromAnchor(anchor, grid, vp, 1);
+    state.viewAnchor = anchorFromPan(state.pan, vp, 1, grid);
+  } else if (view === "fit" && active) {
+    const vp = resizeSurfaces();
+    state.zoom = computeFitZoom(active.grid, vp);
   }
   syncViewTabs();
+  syncPanUi();
   state.lastFrameSeq = 0;
   clearError();
   await requestPreview();
@@ -2945,26 +3041,267 @@ function syncViewTabs() {
 
 /** V3-03/2.1：设置中间倍率（view=custom），以画布中心或指针为锚点保持成片位置。 */
 async function setZoom(nextZoom, anchor = null) {
-  if (state.tool === "crop" || !state.sourceId) return;
-  const composition = state.geometryReport?.after;
-  if (!composition) return;
+  if (!state.sourceId) return;
+  const active = activeViewGrid();
+  if (!active) return;
   const vp = resizeSurfaces();
-  const output = outputSize(composition);
+  const output = active.grid;
   const minZ = computeFitZoom(output, vp);
   const z = clampZoom(nextZoom, minZ);
-  const before = state.zoom;
+  const before = state.view === "fit" ? minZ : state.zoom;
   // 从 fit 进入时 pan 可能是整幅左上(0,0)，先把可见中心对到画布中心再缩放。
   const pan = state.view === "fit"
-    ? { x: Math.max(0, (output.width - vp.width / Math.max(before, minZ)) / 2),
-        y: Math.max(0, (output.height - vp.height / Math.max(before, minZ)) / 2) }
+    ? { x: Math.max(0, (output.width - vp.width / Math.max(before, 1e-6)) / 2),
+        y: Math.max(0, (output.height - vp.height / Math.max(before, 1e-6)) / 2) }
     : state.pan;
-  const next = panAfterZoom(pan, before, z, vp, anchor);
+  const next = clampPan(output, vp, panAfterZoom(pan, before, z, vp, anchor), z);
   state.pan = next;
   state.zoom = z;
   state.view = "custom";
+  state.viewAnchor = anchorFromPan(next, vp, z, output);
   syncViewTabs();
+  syncPanUi();
   state.lastFrameSeq = 0;
   await requestPreview();
+}
+
+// ---- V4-08/1.2：右栏项目展开与固定 ----
+const projectFolds = new Map([
+  ["curve", curveFold],
+  ["mix", mixFold],
+  ["lightColor", lightColorFold],
+  ["hdr", hdrFold],
+]);
+
+function persistWorkspacePrefs() {
+  state.prefs.pinnedProjects = [...state.projects.pinned];
+  saveWorkspacePrefs(workspaceStorage(), state.prefs);
+}
+
+function persistProjects() {
+  persistWorkspacePrefs();
+}
+
+/** 把项目状态同步到折叠组：固定项靠前且保持展开，默认仅展开当前项目。 */
+function syncProjectFolds() {
+  const openMap = projectOpenMap(state.projects);
+  for (const [id, fold] of projectFolds) {
+    if (!fold) continue;
+    const open = Boolean(openMap[id]) && !fold.hidden;
+    if (fold.open !== open) fold.open = open;
+    fold.dataset.pinned = state.projects.pinned.includes(id) ? "1" : "0";
+    const pin = fold.querySelector?.("[data-project-pin]");
+    if (pin) {
+      const pinned = state.projects.pinned.includes(id);
+      pin.setAttribute("aria-pressed", pinned ? "true" : "false");
+      pin.textContent = pinned ? "已固定" : "固定";
+      const title = pinned ? `取消固定${PROJECT_TITLES[id]}` : `固定${PROJECT_TITLES[id]}：靠前并在切换时保持展开`;
+      pin.title = title;
+      pin.setAttribute("aria-label", title);
+    }
+  }
+  const container = curveFold?.parentElement;
+  if (container) {
+    for (const id of projectOrder(state.projects)) {
+      const fold = projectFolds.get(id);
+      if (fold && fold.parentElement === container) container.appendChild(fold);
+    }
+  }
+}
+
+/** 展开指定项目并（可选）聚焦其首个实际控件；供分类、固定、查找与 dock 共用。 */
+function openPanelProject(projectId, { focus = true } = {}) {
+  if (!PANEL_PROJECTS.includes(projectId)) return false;
+  const fold = projectFolds.get(projectId);
+  if (!fold || fold.hidden) return false;
+  state.projects = activateProject(state.projects, projectId);
+  syncProjectFolds();
+  const target = projectId === "curve"
+    ? fold.querySelector(".curve-tabs button")
+    : projectId === "mix"
+      ? fold.querySelector(".mix-tabs button")
+      : projectId === "lightColor"
+        ? (document.getElementById("lc-mono-switch") ?? fold.querySelector("input:not([disabled])"))
+        : fold.querySelector("input:not([disabled]), button:not([disabled])");
+  fold.scrollIntoView({ block: "center" });
+  if (focus) target?.focus?.({ preventScroll: true });
+  return true;
+}
+
+function initPanelProjects() {
+  for (const [id, fold] of projectFolds) {
+    if (!fold) continue;
+    fold.dataset.project = id;
+    const summary = fold.querySelector("summary");
+    if (!summary) continue;
+    let pin = summary.querySelector("[data-project-pin]");
+    if (!pin) {
+      pin = document.createElement("button");
+      pin.type = "button";
+      pin.className = "project-pin";
+      pin.dataset.projectPin = id;
+      summary.appendChild(pin);
+    }
+    pin.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      state.projects = togglePinnedProject(state.projects, id);
+      persistProjects();
+      syncProjectFolds();
+    });
+    summary.addEventListener("click", (event) => {
+      if (event.target?.closest?.("[data-project-pin]")) return;
+      event.preventDefault();
+      state.projects = setProjectOpen(state.projects, id, !fold.open);
+      syncProjectFolds();
+    });
+  }
+  syncProjectFolds();
+}
+
+// ---- V4-08/1.3：工作区栏宽与显隐偏好 ----
+function historyPanelOpen() {
+  const panel = document.getElementById("history-panel");
+  return Boolean(panel && !panel.hidden);
+}
+
+function currentPanelWidthPx() {
+  const el = document.getElementById("panel");
+  const rect = el?.getBoundingClientRect?.();
+  return rect && rect.width > 0 ? Math.round(rect.width) : (state.prefs.panelWidth || 296);
+}
+
+function currentHistoryWidthPx() {
+  const el = document.getElementById("history-panel");
+  const rect = el?.getBoundingClientRect?.();
+  return rect && rect.width > 0 ? Math.round(rect.width) : (state.prefs.historyWidth || 250);
+}
+
+/** 把偏好宽度按当前窗口夹到可操作范围并写入两栏；窗口放宽后自动回到首选宽度。 */
+function applyWorkspaceWidths() {
+  if (typeof window === "undefined" || !window.innerWidth) return;
+  const win = window.innerWidth;
+  const historyOpen = historyPanelOpen();
+  const historyPref = effectiveHistoryWidth(
+    state.prefs.historyWidth, win, state.prefs.panelWidth || currentPanelWidthPx(), state.layout.panelCollapsed,
+  );
+  const panelPref = effectivePanelWidth(
+    state.prefs.panelWidth, win, historyPref || currentHistoryWidthPx(), historyOpen,
+  );
+  const panel = document.getElementById("panel");
+  if (panel) {
+    if (panelPref) panel.style.width = `${panelPref}px`;
+    else panel.style.removeProperty("width");
+  }
+  const history = document.getElementById("history-panel");
+  if (history) {
+    if (historyPref) history.style.width = `${historyPref}px`;
+    else history.style.removeProperty("width");
+  }
+  const panelHandle = document.getElementById("panel-resizer");
+  if (panelHandle) {
+    const histReserved = historyOpen ? (historyPref || currentHistoryWidthPx()) : 0;
+    panelHandle.setAttribute("aria-valuemin", "240");
+    panelHandle.setAttribute("aria-valuemax", String(Math.max(240, win - histReserved - 320)));
+    panelHandle.setAttribute("aria-valuenow", String(panelPref || currentPanelWidthPx()));
+  }
+  const historyHandle = document.getElementById("history-resizer");
+  if (historyHandle) {
+    const panelReserved = state.layout.panelCollapsed ? 0 : (panelPref || currentPanelWidthPx());
+    historyHandle.setAttribute("aria-valuemin", "180");
+    historyHandle.setAttribute("aria-valuemax", String(Math.max(180, win - panelReserved - 320)));
+    historyHandle.setAttribute("aria-valuenow", String(historyPref || currentHistoryWidthPx()));
+  }
+}
+
+function wireResizers() {
+  const bind = (handle, { setFromPointer, adjust }) => {
+    if (!handle) return;
+    let drag = null;
+    handle.addEventListener("pointerdown", (event) => {
+      if (event.button != null && event.button !== 0) return;
+      event.preventDefault();
+      drag = event.pointerId;
+      try { handle.setPointerCapture?.(event.pointerId); } catch { /* 忽略无捕获能力 */ }
+      handle.dataset.dragging = "1";
+    });
+    handle.addEventListener("pointermove", (event) => {
+      if (drag === null || event.pointerId !== drag) return;
+      setFromPointer(event.clientX);
+    });
+    const end = (event) => {
+      if (drag === null) return;
+      if (event?.pointerId != null && event.pointerId !== drag) return;
+      drag = null;
+      handle.dataset.dragging = "0";
+      persistWorkspacePrefs();
+    };
+    handle.addEventListener("pointerup", end);
+    handle.addEventListener("pointercancel", end);
+    handle.addEventListener("lostpointercapture", end);
+    handle.addEventListener("keydown", (event) => {
+      const dir = event.key === "ArrowLeft" || event.key === "ArrowDown" ? -1
+        : event.key === "ArrowRight" || event.key === "ArrowUp" ? 1 : 0;
+      if (!dir) return;
+      event.preventDefault();
+      adjust(dir * WIDTH_STEP);
+      persistWorkspacePrefs();
+    });
+  };
+  bind(document.getElementById("panel-resizer"), {
+    setFromPointer: (clientX) => {
+      const historyWidth = effectiveHistoryWidth(
+        state.prefs.historyWidth, window.innerWidth, state.prefs.panelWidth || currentPanelWidthPx(), state.layout.panelCollapsed,
+      ) || currentHistoryWidthPx();
+      state.prefs.panelWidth = clampPanelWidth(
+        window.innerWidth - clientX, window.innerWidth, historyWidth, historyPanelOpen(),
+      );
+      applyWorkspaceWidths();
+      scheduleViewportRefresh();
+    },
+    adjust: (delta) => {
+      state.prefs.panelWidth = clampPanelWidth(
+        currentPanelWidthPx() + delta, window.innerWidth, currentHistoryWidthPx(), historyPanelOpen(),
+      );
+      applyWorkspaceWidths();
+      scheduleViewportRefresh();
+    },
+  });
+  bind(document.getElementById("history-resizer"), {
+    setFromPointer: (clientX) => {
+      const panel = document.getElementById("history-panel");
+      const left = panel?.getBoundingClientRect?.().left ?? 0;
+      state.prefs.historyWidth = clampHistoryWidth(
+        clientX - left, window.innerWidth, currentPanelWidthPx(), state.layout.panelCollapsed,
+      );
+      applyWorkspaceWidths();
+      scheduleViewportRefresh();
+    },
+    adjust: (delta) => {
+      state.prefs.historyWidth = clampHistoryWidth(
+        currentHistoryWidthPx() + delta, window.innerWidth, currentPanelWidthPx(), state.layout.panelCollapsed,
+      );
+      applyWorkspaceWidths();
+      scheduleViewportRefresh();
+    },
+  });
+}
+
+/** 恢复默认布局：尺寸、显隐与工具展开位置复位；已固定项目由各自取消固定入口管理。 */
+function resetWorkspaceLayout() {
+  state.prefs = { ...defaultWorkspacePrefs(), pinnedProjects: [...state.projects.pinned] };
+  state.projects = { ...state.projects, active: null };
+  state.layout = applyNarrowRules(
+    { ...initialLayout(), panelCollapsed: false, stripCollapsed: false }, window.innerWidth,
+  );
+  versions?.setHistoryOpen?.(false, { focus: false });
+  syncProjectFolds();
+  applyHistogramHeight();
+  applyLayout();
+  applyWorkspaceWidths();
+  persistWorkspacePrefs();
+  scheduleViewportRefresh();
+  status("已恢复默认工作区布局");
 }
 
 // ---- V3-03/1.2：窄窗收纳与专注查看 ----
@@ -2990,6 +3327,8 @@ function applyLayout() {
     focusBtn.setAttribute("aria-label", l.focus ? "退出专注" : "专注查看");
     focusBtn.title = l.focus ? "退出专注查看" : "专注查看（隐藏面板，保留退出入口）";
   }
+  applyWorkspaceWidths();
+  syncPanUi();
 }
 
 function toggleFocus() {
@@ -3003,17 +3342,64 @@ function toggleFocus() {
 }
 
 let viewportRefresh = 0;
+// V4-08/4.3：进入对照先推进展示代次并隐藏原生照片/EDR；退出后按当前身份恢复主画布。
+function setCompareOverlayActive(active) {
+  const next = Boolean(active);
+  if (state.compareOverlay === next) return;
+  state.compareOverlay = next;
+  if (next) {
+    state.displayMode.onEnvironmentChange(state.displayMode.target, true);
+    if (state.nativePhoto) void invoke("prod_photo_hide").catch(() => {});
+    void hideNativeHdr();
+  } else {
+    state.lastFrameSeq = 0;
+    if (!state.gridOpen) void requestPreview().catch((error) => fail(error?.message || String(error)));
+  }
+}
+
 function scheduleViewportRefresh() {
   cancelAnimationFrame(viewportRefresh);
   viewportRefresh = requestAnimationFrame(() => {
     refreshDisplayEnvironment();
+    syncPanForViewport();
+    syncPanUi();
     if (comparison.comparing) {
       void comparison.refreshCompareFrames().catch(() => {});
     } else if (!state.gridOpen) {
-      void requestPreview().catch((error) => fail(error?.message || String(error)));
-      if (comparison.splitActive) void comparison.refreshSplitFrames().catch(() => {});
+      if (comparison.splitActive) {
+        // 分割对照期间暂停主预览/原生呈现，只重取对照帧。
+        void comparison.refreshSplitFrames().catch(() => {});
+      } else {
+        void requestPreview().catch((error) => fail(error?.message || String(error)));
+      }
     }
   });
+}
+
+/** V4-08/2.1：实际视口变化后按锚点重算手动倍率取景；临时夹紧不改锚点。 */
+function syncPanForViewport() {
+  if (state.view === "fit" || !state.viewAnchor || !state.sourceId) return false;
+  const active = activeViewGrid();
+  if (!active) return false;
+  const vp = resizeSurfaces();
+  const z = viewZoom(state.view, state.zoom);
+  const pan = panFromAnchor(state.viewAnchor, active.grid, vp, z);
+  if (pan.x === state.pan.x && pan.y === state.pan.y) return false;
+  state.pan = pan;
+  state.lastFrameSeq = 0;
+  return true;
+}
+
+/** 有意平移或缩放后记录新的观察锚点（当前画布中心下的成片点）。 */
+function captureViewAnchor() {
+  if (state.view === "fit" || !state.sourceId) return;
+  const active = activeViewGrid();
+  if (!active) return;
+  const vp = resizeSurfaces();
+  const z = viewZoom(state.view, state.zoom);
+  const pan = clampPan(active.grid, vp, state.pan, z);
+  state.pan = pan;
+  state.viewAnchor = anchorFromPan(pan, vp, z, active.grid);
 }
 
 function onLayoutResize() {
@@ -3025,13 +3411,16 @@ function onLayoutResize() {
   const crossedPanel = (previous < VERY_NARROW_WIDTH) !== (width < VERY_NARROW_WIDTH);
   const next = {
     ...state.layout,
-    stripCollapsed: crossedStrip ? width < NARROW_WIDTH : state.layout.stripCollapsed,
-    panelCollapsed: crossedPanel ? width < VERY_NARROW_WIDTH : state.layout.panelCollapsed,
+    // 窗口放宽时恢复用户首选显隐，而不是一律展开。
+    stripCollapsed: crossedStrip ? (width < NARROW_WIDTH ? true : state.prefs.stripCollapsed) : state.layout.stripCollapsed,
+    panelCollapsed: crossedPanel ? (width < VERY_NARROW_WIDTH ? true : state.prefs.panelCollapsed) : state.layout.panelCollapsed,
   };
   if (next.panelCollapsed !== state.layout.panelCollapsed
       || next.stripCollapsed !== state.layout.stripCollapsed) {
     state.layout = next;
     applyLayout();
+  } else {
+    applyWorkspaceWidths();
   }
 }
 
@@ -3082,16 +3471,31 @@ function resolveCropBeforeLocate() {
 
 /** 选中结果：只展开/滚动/聚焦控件，不应用任何效果（design 1.3）。 */
 async function locateTool(loc) {
+  // V4-08/1.2：项目入口（曲线/混色）与分类、固定、查找共用同一实际控件。
+  if (loc.project === "curve" || loc.project === "mix") {
+    if (!(await selectToolCategory("view"))) return;
+    openPanelProject(loc.project, { focus: false });
+    const fold = projectFolds.get(loc.project);
+    const target = loc.project === "curve" && loc.channel
+      ? fold?.querySelector(`.curve-tabs button[data-channel="${loc.channel}"]`)
+      : loc.project === "curve"
+        ? fold?.querySelector(".curve-tabs button")
+        : fold?.querySelector(".mix-tabs button");
+    if (loc.project === "curve" && loc.channel && target) target.click?.();
+    target?.scrollIntoView?.({ block: "center" });
+    target?.focus?.({ preventScroll: true });
+    return;
+  }
   if (loc.kind === "tool") {
     if (loc.tool === "colorInfo") {
       document.getElementById("color-info-open")?.click();
     } else if (loc.tool === "lightColor") {
       if (!(await selectToolCategory("view"))) return;
-      lightColorFold.open = true;
-      lightColorFold.scrollIntoView({ block: "center" });
+      openPanelProject("lightColor", { focus: false });
       const target = loc.key?.startsWith("light.mono")
         ? document.getElementById("lc-mono-switch")
         : lightColorSlot.querySelector("input:not([disabled])");
+      target?.scrollIntoView({ block: "center" });
       target?.focus({ preventScroll: true });
     } else if (loc.tool === "rawDevelop") {
       if (await selectToolCategory("develop")) document.getElementById("tool-develop").focus();
@@ -3134,35 +3538,89 @@ function syncCropBar(doc) {
   const draft = state.cropDraft?.candidate;
   const target = doc ?? current();
   const tenths = draft ? draft.framing.angleTenths : framingOf(target).angleTenths;
-  if (document.activeElement !== angleEl) angleEl.value = (tenths / 10).toFixed(1);
   const extras = draft?.frameExtras ?? normalizeDocExtras(target);
+  const values = cropParamValues({ angleTenths: tenths }, extras);
   const active = document.activeElement;
-  const put = (id, value) => {
-    const el = document.getElementById(id);
-    if (el && active !== el) el.value = String(value);
-  };
-  if (extras) {
-    put("persp-p", extras.perspectivePMilli ?? 0);
-    put("persp-q", extras.perspectiveQMilli ?? 0);
-    put("geo-aspect", extras.aspectMilli ?? 1000);
-    put("geo-zoom", extras.zoomMilli ?? 1000);
-    put("geo-offset-x", extras.offsetXMilli ?? 0);
-    put("geo-offset-y", extras.offsetYMilli ?? 0);
-    put("blank-policy", extras.blank ?? "crop");
+  for (const [key, row] of cropRows) {
+    // 拖动中的滑杆与编辑中的数值框不回拨；其余按候选值回显。
+    if (active === row.input || active === row.number) continue;
+    row.setValue(values[key]);
   }
+  const blankSelect = document.getElementById("blank-policy");
+  if (blankSelect && active !== blankSelect) blankSelect.value = extras?.blank ?? "crop";
   const locked = state.compare || state.serviceFrozen;
   for (const id of [
     "rotate-left", "rotate-right", "level", "crop-reset", "crop-cancel", "clear-crop",
-    "flip-h", "flip-v", "persp-p", "persp-q", "geo-aspect", "geo-zoom",
-    "geo-offset-x", "geo-offset-y", "blank-policy", "check-final", "crop-done",
+    "flip-h", "flip-v", "blank-policy", "check-final", "crop-done",
   ]) {
     const el = document.getElementById(id);
     if (el) el.disabled = locked;
   }
-  angleEl.disabled = locked;
+  for (const row of cropRows.values()) row.setDisabled(locked);
   aspectEl.disabled = locked;
   levelBtn.textContent = state.levelling ? "拉水平中…（在画面上画一条水平线）" : "拉水平";
   document.body.dataset.levelling = state.levelling ? "1" : "0";
+}
+
+/** 当前构图候选（草稿优先）的内部值上下文，供参数行操作与复位使用。 */
+function cropParamContext() {
+  const draft = state.cropDraft?.candidate;
+  const target = current();
+  const tenths = draft ? draft.framing.angleTenths : framingOf(target).angleTenths;
+  const extras = draft?.frameExtras ?? normalizeDocExtras(target);
+  return { angleTenths: tenths, extras: normalizeCropExtras(extras) };
+}
+
+function applyCropParam(key, value) {
+  const ctx = cropParamContext();
+  const op = composeOpForParam(key, value, ctx.extras);
+  if (!op) return;
+  scheduleCropCompose(op);
+}
+
+let composeEpoch = 0;
+let composeQueue = Promise.resolve();
+let sliderComposeNext = null;
+let sliderComposeRun = null;
+
+/** 所有构图求解串行执行，按草稿身份与代次接纳；已取消/已完成的草稿不再被迟到回执改写。 */
+function enqueueCompose(op) {
+  const epoch = composeEpoch;
+  const run = composeQueue.catch(() => {}).then(() => {
+    if (epoch !== composeEpoch || state.tool !== "crop") return null;
+    return composeAndApply(op);
+  });
+  composeQueue = run.catch(() => {});
+  return run;
+}
+
+function cropComposeIdle() {
+  return composeQueue.catch(() => {});
+}
+
+function resetCropComposeQueue() {
+  composeEpoch += 1;
+  sliderComposeNext = null;
+}
+
+/** 滑杆连续输入只保留最新目标；结果按序回填草稿。 */
+function scheduleCropCompose(op) {
+  sliderComposeNext = op;
+  if (sliderComposeRun) return sliderComposeRun;
+  sliderComposeRun = (async () => {
+    try {
+      while (sliderComposeNext) {
+        const next = sliderComposeNext;
+        sliderComposeNext = null;
+        await enqueueCompose(next);
+      }
+    } catch (error) {
+      fail(error?.message || String(error));
+    } finally {
+      sliderComposeRun = null;
+    }
+  })();
+  return sliderComposeRun;
 }
 
 function normalizeDocExtras(doc) {
@@ -3190,7 +3648,8 @@ function normalizeDocExtras(doc) {
 async function composeAndApply(op) {
   if (state.compare || state.serviceFrozen) throw new Error("当前不可编辑");
   if (!state.cropDraft) enterCropDraft();
-  const req = cropComposeRequest(state.cropDraft, op.kind, {
+  const draft = state.cropDraft;
+  const req = cropComposeRequest(draft, op.kind, {
     clockwise: Boolean(op.clockwise),
     tenths: op.tenths ?? null,
     from: op.from ?? null,
@@ -3205,9 +3664,11 @@ async function composeAndApply(op) {
     blank: op.blank ?? null,
   });
   const out = await invoke("prod_compose", { req });
+  // 迟到回执：草稿已取消/完成或换图后不改写新状态。
+  if (state.cropDraft !== draft || state.tool !== "crop") return;
   clearError();
   // 草稿旧编辑上下文与在途手势保持稳定：几何变化仍落在同一手势里。
-  state.cropDraft = applyComposeResult(state.cropDraft, out);
+  state.cropDraft = applyComposeResult(draft, out);
   // 构图角与为它收回的裁框同批落地；扩展段一并进同一批。草稿模式不提交。
   const patches = composePatches(out);
   if (out.frameExtras) {
@@ -3231,8 +3692,115 @@ async function composeAndApply(op) {
   await requestPreview();
 }
 
+// V4-08/2.3：进入构图前保存普通查看取景；取消恢复原取景，完成后按新构图映射并夹紧。
+function snapshotView() {
+  return {
+    view: state.view,
+    zoom: state.zoom,
+    pan: { ...state.pan },
+    viewAnchor: state.viewAnchor ? { ...state.viewAnchor } : null,
+  };
+}
+
+function restoreView(snapshot) {
+  if (!snapshot) return;
+  state.view = snapshot.view;
+  state.zoom = snapshot.zoom;
+  state.pan = { ...snapshot.pan };
+  state.viewAnchor = snapshot.viewAnchor ? { ...snapshot.viewAnchor } : null;
+}
+
+function syncFitZoomNow() {
+  if (state.view !== "fit") return;
+  const active = activeViewGrid();
+  if (active) state.zoom = computeFitZoom(active.grid, resizeSurfaces());
+}
+
+/** 旧构图锚点 → 新构图；越界或无法映射时取新成片中心。 */
+function mapAnchorAcross(oldAnchor, oldComposition, newComposition) {
+  const grid = outputSize(newComposition);
+  const center = { x: grid.width / 2, y: grid.height / 2 };
+  if (!oldAnchor || !oldComposition) return center;
+  try {
+    const source = visibleToSource(oldComposition, oldAnchor, "after");
+    if (!Number.isFinite(source.x) || !Number.isFinite(source.y)) return center;
+    const mapped = geometrySourceToVisible(newComposition, source, "after");
+    if (!Number.isFinite(mapped.x) || !Number.isFinite(mapped.y)) return center;
+    if (mapped.x < 0 || mapped.y < 0 || mapped.x > grid.width || mapped.y > grid.height) return center;
+    return mapped;
+  } catch {
+    return center;
+  }
+}
+
+/** 离开裁剪工具时恢复普通查看取景；完成后的新构图按映射夹紧。 */
+function restoreSavedViewAfterCrop() {
+  const saved = state.cropSavedView;
+  const oldComp = state.cropBaseComposition;
+  state.cropSavedView = null;
+  state.cropOriginView = null;
+  state.cropBaseComposition = null;
+  state.cropGView = null;
+  state.checkingFinal = false;
+  document.body.dataset.checkingFinal = "0";
+  if (!saved) return;
+  restoreView(saved);
+  const composition = state.geometryReport?.after;
+  if (state.view !== "fit" && composition) {
+    const output = outputSize(composition);
+    const mapped = mapAnchorAcross(saved.viewAnchor, oldComp, composition);
+    const anchor = {
+      x: Math.max(0, Math.min(output.width, mapped.x)),
+      y: Math.max(0, Math.min(output.height, mapped.y)),
+    };
+    const vp = resizeSurfaces();
+    const z = viewZoom(state.view, state.zoom);
+    state.pan = panFromAnchor(anchor, output, vp, z);
+    state.viewAnchor = anchorFromPan(state.pan, vp, z, output);
+  }
+  syncFitZoomNow();
+  syncViewTabs();
+  syncPanUi();
+}
+
+/** 从裁后检查回到改框：保留下次检查的 O 取景并恢复 G 取景。 */
+function exitCheckingFinal() {
+  if (!state.checkingFinal) return;
+  if (state.cropDraft) {
+    state.cropSavedView = snapshotView();
+    if (state.cropGView) restoreView(state.cropGView);
+  }
+  state.cropGView = null;
+  state.checkingFinal = false;
+  document.body.dataset.checkingFinal = "0";
+  syncFitZoomNow();
+  syncViewTabs();
+  syncPanUi();
+  for (const btn of document.querySelectorAll("[data-view-tab]")) btn.disabled = false;
+}
+
 /** 进裁剪工具时建立构图草稿；离开时（完成/取消/切工具）清掉。 */
 function enterCropDraft() {
+  if (!state.cropDraft) {
+    resetCropComposeQueue();
+    state.cropSavedView = snapshotView();
+    state.cropOriginView = snapshotView();
+    state.cropBaseComposition = state.geometryReport?.after ?? null;
+    state.cropGView = null;
+    state.view = "fit";
+    state.pan = { x: 0, y: 0 };
+    state.viewAnchor = null;
+    state.tempHand = false;
+    state.panDrag = null;
+    state.cropSavedView = null;
+    state.cropOriginView = null;
+    state.cropGView = null;
+    state.cropBaseComposition = null;
+    state.viewAnchor = null;
+    syncFitZoomNow();
+    syncViewTabs();
+    syncPanUi();
+  }
   state.cropDraft = createCropDraft(current());
   state.checkingFinal = false;
 }
@@ -3240,22 +3808,35 @@ function enterCropDraft() {
 /** 完成整次构图：一次确认（手势只提交一次），随后退出草稿态。 */
 async function completeCropDraft() {
   if (!state.cropDraft) return;
-  const changed = cropDraftChanged(state.cropDraft);
-  state.cropDraft = null;
-  state.checkingFinal = false;
+  const draft = state.cropDraft;
+  const changed = cropDraftChanged(draft);
   if (!changed) {
+    exitCheckingFinal();
+    state.cropDraft = null;
+    resetCropComposeQueue();
     // 没有实际变化：取消多余的空手势，回到确认文档。
     await cancelGesture().catch(() => {});
     return;
   }
-  await finishGesture();
+  // 完成等待末次合法编辑与在途求解结算再记一步；被拒时保留可修正草稿。
+  if (sliderComposeRun) await sliderComposeRun.catch(() => {});
+  await cropComposeIdle();
+  if (state.cropDraft !== draft) return;
+  const result = await finishGesture();
+  if (result && result.status === "rejected") return;
+  exitCheckingFinal();
+  state.cropDraft = null;
+  resetCropComposeQueue();
 }
 
 /** 取消整份构图草稿：恢复基线取景。 */
 async function abandonCropDraft() {
   if (!state.cropDraft) return;
+  exitCheckingFinal();
+  // 取消恢复进入构图前的普通查看取景（裁后检查期间的临时取景不保留）。
+  if (state.cropOriginView) state.cropSavedView = state.cropOriginView;
   state.cropDraft = null;
-  state.checkingFinal = false;
+  resetCropComposeQueue();
   await cancelGesture().catch(() => {});
   await requestPreviewFinal();
 }
@@ -3284,7 +3865,7 @@ function exitLevelMode() {
 
 async function runCompose(op) {
   try {
-    await composeAndApply(op);
+    await enqueueCompose(op);
   } catch (error) {
     fail(error?.message || String(error));
   }
@@ -3339,7 +3920,10 @@ async function invalidateContext() {
   // V3-07（审阅 R1）：上下文即将失效（切照片/版本、撤销、导出、历史、对照、关窗前置等）
   // 会清掉活跃手势。构图草稿若未完成，先把整次构图作为一步确认，避免丢掉用户改动。
   // 工具切换与「检查成片」视图切换已在各自入口先处理，不走到这里。
-  if (state.cropDraft) await completeCropDraft();
+  if (state.cropDraft) {
+    await completeCropDraft();
+    if (state.cropDraft) return;
+  }
   state.paintedEdit = null;
   state.warpStroke = null;
   state.refineStroke = null;
@@ -4509,11 +5093,12 @@ async function selectLocalTool(tool) {
   if (tool !== "depth" && (depthBandController.state.candidate || depthBandController.state.busy)) {
     void depthBandController.cancel();
   }
-  await requestPreview();
+  void requestPreview().catch((error) => fail(error?.message || String(error)));
 }
 for (const btn of document.querySelectorAll("[data-local-tool]")) {
   btn.addEventListener("click", () => {
-    selectLocalTool(btn.dataset.localTool).catch((error) => fail(error?.message || String(error)));
+    // V4-08/5.2：局部子工具与主分类共用同一守门与最新意图队列。
+    selectToolCategory("gradient", btn.dataset.localTool).catch((error) => fail(error?.message || String(error)));
   });
 }
 
@@ -4862,7 +5447,32 @@ function objectCoverageOnCanvas() {
 // ---- 画布指针：裁剪框与渐变端点 ----
 function pointerPoint(event) {
   const rect = canvas.getBoundingClientRect();
-  return pointerToComposed(state.mapping, rect, event.clientX, event.clientY);
+  return pointerToComposed(pointerMapping(), rect, event.clientX, event.clientY);
+}
+
+/** V4-08/2.2：反投按当前取景换算，平移/缩放后即使新帧未到，下一次按下也落在正确内容上。 */
+function pointerMapping() {
+  const base = state.mapping;
+  if (!base || state.compare || !state.sourceId) return base;
+  if (state.view === "fit") return base;
+  const active = activeViewGrid();
+  if (!active) return base;
+  const { grid } = active;
+  const vp = resizeSurfaces();
+  const z = viewZoom(state.view, state.zoom);
+  const region = regionForZoom(grid, vp, state.pan, z);
+  const regionW = Math.max(1, Math.min(Math.round(vp.width / z), grid.width));
+  const regionH = Math.max(1, Math.min(Math.round(vp.height / z), grid.height));
+  const backing = canvas.width / (canvas.clientWidth || canvas.width || 1);
+  return {
+    scale: z,
+    scaleY: z,
+    backing: Number.isFinite(backing) && backing > 0 ? backing : (window.devicePixelRatio || 1),
+    dx: Math.round((canvas.width - regionW) / 2),
+    dy: Math.round((canvas.height - regionH) / 2),
+    originX: region.x,
+    originY: region.y,
+  };
 }
 
 function pointerSource(event) {
@@ -5432,7 +6042,7 @@ function toggleSampleMode(mode, button) {
   }
   state.lightColorControls?.setSampleCandidate(state.splitDraft, state.sampleMode === "split");
   drawOverlay();
-  status(picking ? "取样模式：点击画面取色；再次点按钮退出" : "已退出取样模式");
+  status(picking ? "取样模式：点击画面取色；再次点按钮或按 Esc 取消" : "已退出取样模式");
 }
 
 /** 采用分色候选：中心/宽度/过渡一次写入，只确认一步（审阅 R2）。 */
@@ -5915,9 +6525,10 @@ canvas.addEventListener("pointerup", async (event) => {
       return;
     }
     try {
-      await composeAndApply({ kind: "level", from: line.start, to: line.end });
+      await enqueueCompose({ kind: "level", from: line.start, to: line.end });
       exitLevelMode();
-      status(`拉水平：已校正到 ${(Number(angleEl.value) || 0).toFixed(1)}°`);
+      const levelTenths = state.cropDraft?.candidate.framing.angleTenths ?? framingOf(current()).angleTenths;
+      status(`拉水平：已校正到 ${(levelTenths / 10).toFixed(1)}°`);
     } catch (error) {
       fail(error?.message || String(error));
     }
@@ -5959,6 +6570,13 @@ window.addEventListener("keydown", (event) => {
 
 window.addEventListener("keydown", async (event) => {
   if (event.key !== "Escape") return;
+  // V4-08/1.2：取样提示里的取消方式——Esc 退出取样模式（输入控件内保留自身 Esc）。
+  const escapeTag = event.target?.tagName;
+  if (state.sampleMode && escapeTag !== "INPUT" && escapeTag !== "TEXTAREA" && escapeTag !== "SELECT") {
+    cancelSample();
+    event.preventDefault();
+    return;
+  }
   if (state.refineMarking) {
     state.refineMarking = null;
     status("已取消部位标定");
@@ -5971,57 +6589,212 @@ window.addEventListener("keydown", async (event) => {
   await invalidateContext();
 });
 
-// V3-03/2.1：空格抓手——按住空格在画布上拖动即平移（非适窗档），松开还原。
-// 捕获阶段拦截，避免落到裁剪/局部等工具的 pointerdown；只在 spaceHeld 时生效。
+// V4-08/2.2：画布平移（普通查看直接拖动 + 可见临时抓手/空格），统一限位与取消语义。
 let spaceHeld = false;
-let handDrag = null;
+
+function tempHandActive() {
+  return spaceHeld || state.tempHand;
+}
+
+/** 当前观察网格（G 改框 / O 成片）与是否裁剪改框视图。 */
+function activeViewGrid() {
+  const cropMode = state.tool === "crop" && !state.checkingFinal;
+  const composition = cropMode ? state.geometryReport?.cropView : state.geometryReport?.after;
+  if (!composition) return null;
+  const grid = cropMode ? visibleGrid(composition, "cropview") : outputSize(composition);
+  if (!grid || !grid.width || !grid.height) return null;
+  return { composition, grid, cropMode };
+}
+
+function panContext() {
+  const active = activeViewGrid();
+  if (!active || !state.sourceId) return null;
+  const vp = resizeSurfaces();
+  const z = viewZoom(state.view, state.zoom);
+  const range = panRange(active.grid, vp, z);
+  return { ...active, vp, z, range };
+}
+
+function canvasToolBusy() {
+  return Boolean(
+    state.pendingPointer || state.localDrag || state.warpStroke || state.refineStroke
+    || state.levelLine,
+  );
+}
+
+/** 抓手/平移提示：至少一轴可移动才显示抓手；适窗或两轴都容纳时提示先放大。 */
+function syncPanUi() {
+  const handBtn = document.getElementById("hand-toggle");
+  const hintEl = document.getElementById("pan-hint");
+  const eligible = Boolean(state.sourceId) && !state.compare;
+  const ctx = eligible && state.view !== "fit" ? panContext() : null;
+  const canPan = Boolean(ctx?.range?.canPan);
+  const temp = tempHandActive();
+  document.body.dataset.panReady = canPan ? "1" : "0";
+  document.body.dataset.tempHand = temp ? "1" : "0";
+  document.body.dataset.panning = state.panDrag ? "1" : "0";
+  if (handBtn) {
+    // 至少一轴可移动才显示抓手；不可移动时由下方就近提示先放大。
+    handBtn.hidden = !eligible || !canPan;
+    handBtn.disabled = !canPan;
+    handBtn.setAttribute("aria-pressed", temp ? "true" : "false");
+    handBtn.title = canPan
+      ? (temp ? "退出临时抓手（Esc）" : "临时抓手：拖动平移查看（也可按住空格）")
+      : "先放大后再用抓手平移";
+  }
+  if (hintEl) {
+    let text = "";
+    if (eligible) {
+      if (state.view === "fit") text = "适窗显示整幅 · 放大或 1:1 后可平移";
+      else if (!canPan) text = "画面已完整容纳 · 先放大后可平移";
+      else if (temp) text = "抓手已启用：拖动平移，不改变原工具设置";
+      else if (state.tool === "view" && !state.sampleMode) text = "按住照片拖动平移 · 空格临时抓手";
+      else text = "空格或抓手可临时平移查看";
+    }
+    hintEl.textContent = text;
+  }
+}
+
+function endPanDrag(cancelled) {
+  const drag = state.panDrag;
+  if (!drag) return;
+  state.panDrag = null;
+  state.geometryStable = false;
+  try { canvas.releasePointerCapture?.(drag.pointerId); } catch { /* 已释放/无捕获 */ }
+  if (cancelled) {
+    state.pan = { ...drag.startPan };
+    state.lastFrameSeq = 0;
+  } else {
+    captureViewAnchor();
+  }
+  syncPanUi();
+  void requestPreview().catch((error) => fail(error?.message || String(error)));
+}
+
+function beginPanDrag(event, source) {
+  const ctx = panContext();
+  if (!ctx) return false;
+  state.panDrag = {
+    pointerId: event.pointerId,
+    startX: event.clientX,
+    startY: event.clientY,
+    startPan: { ...state.pan },
+    source,
+    vp: ctx.vp,
+    grid: ctx.grid,
+    z: ctx.z,
+  };
+  state.geometryStable = true;
+  try { canvas.setPointerCapture?.(event.pointerId); } catch { /* 无捕获能力仍可拖动 */ }
+  syncPanUi();
+  return true;
+}
+
 window.addEventListener("keydown", (event) => {
   if (event.isComposing || event.keyCode === 229 || dialogs.active || state.gridOpen
       || document.querySelector("dialog[open]")) return;
-  const tag = event.target?.tagName;
-  const typing = tag === "INPUT" || tag === "TEXTAREA" || event.target?.isContentEditable;
-  if (event.code === "Space" && !typing && !state.compare) {
-    spaceHeld = true;
-    event.preventDefault(); // 空格抓手不触发页面滚动/按钮
+  const target = event.target;
+  const tag = target?.tagName;
+  const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable;
+  // 空格保留聚焦按钮/折叠项的激活语义；输入控件与模态优先。
+  const interactive = Boolean(target?.closest?.("button, summary, a, [role='button'], [role='separator']"));
+  if (event.code === "Space" && !typing && !interactive && !state.compare) {
+    if (!spaceHeld) {
+      spaceHeld = true;
+      syncPanUi();
+    }
+    event.preventDefault();
+  }
+  if (event.key === "Escape" && state.tempHand) {
+    state.tempHand = false;
+    if (state.panDrag) endPanDrag(true);
+    syncPanUi();
   }
 });
 window.addEventListener("keyup", (event) => {
-  if (event.code === "Space") { spaceHeld = false; handDrag = null; }
+  if (event.code !== "Space") return;
+  // 先松开空格时保留本次拖动到指针松手，只退出后续手形提示。
+  spaceHeld = false;
+  syncPanUi();
 });
-window.addEventListener("blur", () => { spaceHeld = false; handDrag = null; });
+window.addEventListener("blur", () => {
+  spaceHeld = false;
+  if (state.panDrag) endPanDrag(true);
+  else syncPanUi();
+});
+
+// 捕获阶段先于工具处理：决定这次按下是平移还是交给工具。
 canvas.addEventListener("pointerdown", (event) => {
-  if (!spaceHeld || state.view === "fit") return;
-  event.stopImmediatePropagation();
-  event.preventDefault();
-  canvas.setPointerCapture(event.pointerId);
-  handDrag = { x: event.clientX, y: event.clientY };
-  // 连续平移不改变文档构图；拖动期间复用几何回执，减少每帧一次主线程 IPC。
-  state.geometryStable = true;
+  if (!state.sourceId || state.compare || state.gridOpen || dialogs.active
+      || document.querySelector("dialog[open]")) return;
+  if (event.button != null && event.button !== 0) return;
+  if (event.isPrimary === false) return;
+  if (state.panDrag) return;
+  if (canvasToolBusy()) return; // 进行中的笔迹/取样/变换不被中途接管
+  const hand = tempHandActive();
+  const direct = state.tool === "view" && !state.sampleMode;
+  if (!hand && !direct) return;
+  const ctx = panContext();
+  if (!ctx) return;
+  if (ctx.range.canPan) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    beginPanDrag(event, hand ? "hand" : "direct");
+    return;
+  }
+  // 抓手模式下没有可移动范围：吃掉这次按下并提示先放大，避免误触原工具。
+  if (hand) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    status("当前整幅画面已放得下，先放大或切到 1:1 后再用抓手平移");
+  }
 }, true);
 canvas.addEventListener("pointermove", (event) => {
-  if (!handDrag) return;
+  const drag = state.panDrag;
+  if (!drag || event.pointerId !== drag.pointerId) return;
   event.stopImmediatePropagation();
+  event.preventDefault();
   const dpr = window.devicePixelRatio || 1;
-  const z = state.view === "full100" ? 1 : state.zoom;
-  state.pan.x = Math.max(0, state.pan.x - ((event.clientX - handDrag.x) * dpr) / z);
-  state.pan.y = Math.max(0, state.pan.y - ((event.clientY - handDrag.y) * dpr) / z);
-  handDrag = { x: event.clientX, y: event.clientY };
-  void requestPreview();
+  const dx = (event.clientX - drag.startX) * dpr;
+  const dy = (event.clientY - drag.startY) * dpr;
+  const want = {
+    x: drag.startPan.x - dx / drag.z,
+    y: drag.startPan.y - dy / drag.z,
+  };
+  const pan = clampPan(drag.grid, drag.vp, want, drag.z);
+  if (pan.x === state.pan.x && pan.y === state.pan.y) return;
+  state.pan = pan;
+  void requestPreview().catch((error) => fail(error?.message || String(error)));
 }, true);
 canvas.addEventListener("pointerup", (event) => {
-  if (!handDrag) return;
+  const drag = state.panDrag;
+  if (!drag || event.pointerId !== drag.pointerId) return;
   event.stopImmediatePropagation();
-  handDrag = null;
-  state.geometryStable = false;
+  event.preventDefault();
+  endPanDrag(false);
 }, true);
-canvas.addEventListener("pointercancel", () => {
-  handDrag = null;
-  state.geometryStable = false;
+canvas.addEventListener("pointercancel", (event) => {
+  const drag = state.panDrag;
+  if (!drag || event.pointerId !== drag.pointerId) return;
+  endPanDrag(true);
+}, true);
+canvas.addEventListener("lostpointercapture", (event) => {
+  const drag = state.panDrag;
+  if (!drag || event.pointerId !== drag.pointerId) return;
+  endPanDrag(true);
 }, true);
 
+document.getElementById("hand-toggle")?.addEventListener("click", () => {
+  state.tempHand = !state.tempHand;
+  if (!state.tempHand && state.panDrag) endPanDrag(true);
+  syncPanUi();
+});
+
 canvas.addEventListener("wheel", async (event) => {
-  if (state.compare || state.tool === "crop") return;
+  if (state.compare) return;
   if (state.view === "fit") return; // 适窗档轮子不动（要缩放先点倍率）
+  const active = activeViewGrid();
+  if (!active) return;
   event.preventDefault();
   // V3-03/2.1：触控板捏合/⌘+滚轮 = 以指针为锚点缩放；普通滚轮 = 平移。
   if (event.ctrlKey || event.metaKey) {
@@ -6032,12 +6805,16 @@ canvas.addEventListener("wheel", async (event) => {
     await setZoom(state.zoom * factor, anchor);
     return;
   }
-  // 平移：pan 是成片坐标，物理位移除以当前倍率。边界由 targetPlan 的 clamp 收口。
-  state.pan.x += event.deltaX / (state.view === "full100" ? 1 : state.zoom);
-  state.pan.y += event.deltaY / (state.view === "full100" ? 1 : state.zoom);
-  // 负 pan 直接收口到 0；上界由 targetPlan 的 regionForZoom/clampOutputRegion 按新画布钳制。
-  state.pan.x = Math.max(0, state.pan.x);
-  state.pan.y = Math.max(0, state.pan.y);
+  // 平移：pan 是当前网格坐标，物理位移除以当前倍率；逐轴夹紧并更新观察锚点。
+  const vp = resizeSurfaces();
+  const z = viewZoom(state.view, state.zoom);
+  const want = {
+    x: state.pan.x + event.deltaX / z,
+    y: state.pan.y + event.deltaY / z,
+  };
+  state.pan = clampPan(active.grid, vp, want, z);
+  state.viewAnchor = anchorFromPan(state.pan, vp, z, active.grid);
+  state.lastFrameSeq = 0;
   await requestPreview();
 }, { passive: false });
 
@@ -6077,10 +6854,18 @@ function bindSlider(el, patchOf, outEl, format = (v) => Number(v).toFixed(2)) {
  * 一条曲线的补丁：单位线发 `null`（与"不设置"同义），否则发完整控制点。
  * 图形与点值都从候选文档回读，前端不另存一份曲线状态。
  */
-function curvePatch(channel, points) {
-  return isIdentity(points)
-    ? { kind: "curve", channel, curve: null }
-    : { kind: "curve", channel, curve: { points } };
+function curvePatch(channel, points, interpolation = "linear") {
+  if (channel === "luma") {
+    const segment = !points || isIdentity(points)
+      ? withLumaCurve(current(), null)
+      : withLumaCurve(current(), points, interpolation);
+    if (!segment) return current()?.light_color ? { kind: "lightColor", clear: true } : null;
+    return { kind: "lightColor", lightColor: segment };
+  }
+  if (!points || isIdentity(points)) return { kind: "curve", channel, curve: null };
+  // V4-08/3.5：旧折线不写字段保持旧载荷；平滑曲线显式带 interpolation。
+  const curve = interpolation === "smooth" ? { points, interpolation: "smooth" } : { points };
+  return { kind: "curve", channel, curve };
 }
 
 async function applyCurves(patches, { commit }) {
@@ -6141,17 +6926,108 @@ function showHistogram(meta) {
   if (!stats) {
     histogramNote.textContent = "统计更新中…";
     if (showHist) drawHistogramView(histogramCanvas, null, { dark });
+    state.curveEditor?.setHistogram(null);
     return;
   }
   const framing = state.view === "fit" ? "适窗近似" : "当前视口";
   const label = state.compare ? `原图 · ${framing}` : framing;
   histogramNote.textContent = showEndpoints ? endpointText(stats, label) : `${label} · 工作图 sRGB SDR`;
   if (showHist) drawHistogramView(histogramCanvas, stats, { dark, endpoints: showEndpoints });
+  // V4-08/3.3：曲线参考分布随有效帧到达；对照期间暂不统计，曲线仍可操作。
+  state.curveEditor?.setHistogram(state.compare || comparison.comparing ? null : stats);
 }
 
-// 双开关切换时立即重绘最近一帧的统计，不必等下一帧。
-histogramToggle?.addEventListener("change", () => showHistogram({ histogram: state.lastHistogram }));
-endpointToggle?.addEventListener("change", () => showHistogram({ histogram: state.lastHistogram }));
+// V4-08/3.3：直方图高度与两开关的本机记忆；下沿拖动/键盘调整，提供复位。
+const HISTOGRAM_HEIGHT_DEFAULT = 104;
+const HISTOGRAM_HEIGHT_MIN = 56;
+const HISTOGRAM_HEIGHT_MAX = 240;
+
+function histogramHeightPx() {
+  const pref = Number(state.prefs.histogramHeight) || 0;
+  if (!(pref > 0)) return HISTOGRAM_HEIGHT_DEFAULT;
+  return Math.max(HISTOGRAM_HEIGHT_MIN, Math.min(HISTOGRAM_HEIGHT_MAX, Math.round(pref)));
+}
+
+function applyHistogramHeight() {
+  const height = histogramHeightPx();
+  if (histogramCanvas) histogramCanvas.style.height = `${height}px`;
+  const handle = document.getElementById("histogram-resize");
+  if (handle) {
+    handle.setAttribute("aria-valuemin", String(HISTOGRAM_HEIGHT_MIN));
+    handle.setAttribute("aria-valuemax", String(HISTOGRAM_HEIGHT_MAX));
+    handle.setAttribute("aria-valuenow", String(height));
+  }
+  if (histogramToggle) histogramToggle.checked = state.prefs.histogramVisible !== false;
+  if (endpointToggle) endpointToggle.checked = state.prefs.endpointsVisible === true;
+}
+
+function wireHistogramControls() {
+  const handle = document.getElementById("histogram-resize");
+  if (handle) {
+    let drag = null;
+    handle.addEventListener("pointerdown", (event) => {
+      if (event.button != null && event.button !== 0) return;
+      event.preventDefault();
+      drag = { pointerId: event.pointerId, startY: event.clientY, startHeight: histogramHeightPx() };
+      try { handle.setPointerCapture?.(event.pointerId); } catch { /* 无捕获能力仍可拖动 */ }
+      handle.dataset.dragging = "1";
+    });
+    handle.addEventListener("pointermove", (event) => {
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      const next = Math.max(
+        HISTOGRAM_HEIGHT_MIN,
+        Math.min(HISTOGRAM_HEIGHT_MAX, Math.round(drag.startHeight + (event.clientY - drag.startY))),
+      );
+      state.prefs.histogramHeight = next;
+      applyHistogramHeight();
+      showHistogram({ histogram: state.lastHistogram });
+    });
+    const end = (event) => {
+      if (!drag) return;
+      if (event?.pointerId != null && event.pointerId !== drag.pointerId) return;
+      drag = null;
+      handle.dataset.dragging = "0";
+      state.prefs.histogramHeight = histogramHeightPx() === HISTOGRAM_HEIGHT_DEFAULT ? 0 : histogramHeightPx();
+      persistWorkspacePrefs();
+    };
+    handle.addEventListener("pointerup", end);
+    handle.addEventListener("pointercancel", end);
+    handle.addEventListener("lostpointercapture", end);
+    handle.addEventListener("keydown", (event) => {
+      let next = null;
+      if (event.key === "ArrowUp" || event.key === "ArrowRight") {
+        next = Math.min(HISTOGRAM_HEIGHT_MAX, histogramHeightPx() + 8);
+      } else if (event.key === "ArrowDown" || event.key === "ArrowLeft") {
+        next = Math.max(HISTOGRAM_HEIGHT_MIN, histogramHeightPx() - 8);
+      } else if (event.key === "Home") {
+        next = HISTOGRAM_HEIGHT_DEFAULT;
+      }
+      if (next === null) return;
+      event.preventDefault();
+      state.prefs.histogramHeight = next === HISTOGRAM_HEIGHT_DEFAULT ? 0 : next;
+      applyHistogramHeight();
+      persistWorkspacePrefs();
+      showHistogram({ histogram: state.lastHistogram });
+    });
+  }
+  document.getElementById("histogram-reset-height")?.addEventListener("click", () => {
+    state.prefs.histogramHeight = 0;
+    applyHistogramHeight();
+    persistWorkspacePrefs();
+    showHistogram({ histogram: state.lastHistogram });
+  });
+  // 双开关切换时立即重绘最近一帧并记住本机偏好。
+  histogramToggle?.addEventListener("change", () => {
+    state.prefs.histogramVisible = histogramToggle.checked;
+    persistWorkspacePrefs();
+    showHistogram({ histogram: state.lastHistogram });
+  });
+  endpointToggle?.addEventListener("change", () => {
+    state.prefs.endpointsVisible = endpointToggle.checked;
+    persistWorkspacePrefs();
+    showHistogram({ histogram: state.lastHistogram });
+  });
+}
 
 // V3-19/2.5：HDR/SDR 查看状态机 + 原生 EDR 呈现控制器。
 // 查看模式不属于编辑身份：切换只改呈现，不改参数、不产生修订。
@@ -6266,9 +7142,11 @@ async function refreshPanel() {
     });
     scope.add(() => nextPanel.dispose?.());
     const nextCurveEditor = createCurveEditor(document, {
-      onChange: (points, { commit }) => {
+      onChange: (points, { commit, interpolation }) => {
         const channel = state.curveEditor?.channel() ?? "rgb";
-        applyCurves([curvePatch(channel, points)], { commit }).catch((error) =>
+        const patch = curvePatch(channel, points, interpolation);
+        if (!patch) return;
+        applyCurves([patch], { commit }).catch((error) =>
           fail(error?.message || String(error)),
         );
       },
@@ -6279,16 +7157,14 @@ async function refreshPanel() {
         cancelGesture().catch((error) => fail(error?.message || String(error)));
       },
       onReset: (channel) => {
-        applyCurves([{ kind: "curve", channel, curve: null }], { commit: true }).catch((error) =>
+        const patch = curvePatch(channel, null);
+        if (!patch) return;
+        applyCurves([patch], { commit: true }).catch((error) =>
           fail(error?.message || String(error)),
         );
       },
       onResetAll: () => {
-        const patches = CHANNELS.map((channel) => ({
-          kind: "curve",
-          channel: channel.id,
-          curve: null,
-        }));
+        const patches = CHANNELS.map((channel) => curvePatch(channel.id, null)).filter(Boolean);
         applyCurves(patches, { commit: true }).catch((error) =>
           fail(error?.message || String(error)),
         );
@@ -6400,6 +7276,7 @@ async function refreshPanel() {
       hide: () => {
         panelEl.hidden = true;
         if (hdrFold) hdrFold.hidden = true;
+        syncProjectFolds();
       },
     });
     // 过期候选的成功与失败均只释放自身，不触碰当前面板与提示。
@@ -6434,7 +7311,10 @@ async function doUndo() {
     // 一次撤销回到拖动前的值；拖动中被打断走既有取消规则。
     await settleBeforeContextChange();
     // V3-07：未完成的构图草稿先作为一步确认，撤销才退到这整组构图之前。
-    if (state.cropDraft) await completeCropDraft();
+    if (state.cropDraft) {
+      await completeCropDraft();
+      if (state.cropDraft) return;
+    }
     await cancelGesture();
     const requestedVariant = state.variant?.variantId ?? null;
     const out = await invoke("prod_undo", { activation: state.activationId, variantId: requestedVariant });
@@ -6460,7 +7340,10 @@ async function doUndo() {
 async function doRedo() {
   try {
     await settleBeforeContextChange();
-    if (state.cropDraft) await completeCropDraft();
+    if (state.cropDraft) {
+      await completeCropDraft();
+      if (state.cropDraft) return;
+    }
     const requestedVariant = state.variant?.variantId ?? null;
     const out = await invoke("prod_redo", { activation: state.activationId, variantId: requestedVariant });
     state.revision = out.revision;
@@ -6560,6 +7443,17 @@ document.getElementById("compare").addEventListener("click", async () => {
 });
 
 toolBackBtn.addEventListener("click", () => selectToolCategory("view").catch((error) => fail(error?.message || String(error))));
+// V4-08/1.2：JPEG 等无 RAW 显影参数的照片可从显影页直接跳到光色实际控件。
+document.getElementById("develop-to-view")?.addEventListener("click", async () => {
+  try {
+    if (!(await selectToolCategory("view"))) return;
+    const target = panelEl.querySelector('input[data-param="exposure.ev"]');
+    target?.scrollIntoView({ block: "center" });
+    target?.focus({ preventScroll: true });
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
 saveRetryBtn.addEventListener("click", async () => {
   if (await saveStatus.retry()) {
     status("已重新提交保存");
@@ -6601,11 +7495,19 @@ document.getElementById("zoom-input")?.addEventListener("blur", (event) => {
 document.getElementById("focus-toggle")?.addEventListener("click", toggleFocus);
 document.getElementById("panel-expand")?.addEventListener("click", () => {
   state.layout = togglePanel(state.layout);
+  if (!state.layout.focus) {
+    state.prefs.panelCollapsed = state.layout.panelCollapsed;
+    persistWorkspacePrefs();
+  }
   applyLayout();
   scheduleViewportRefresh();
 });
 document.getElementById("strip-expand")?.addEventListener("click", () => {
   state.layout = toggleStrip(state.layout);
+  if (!state.layout.focus) {
+    state.prefs.stripCollapsed = state.layout.stripCollapsed;
+    persistWorkspacePrefs();
+  }
   applyLayout();
   scheduleViewportRefresh();
 });
@@ -6707,15 +7609,6 @@ aspectEl.addEventListener("change", async () => {
   if (current().crop) await runCompose({ kind: "aspect" });
   else status(state.cropAspect ? `比例锁 ${state.cropAspect}：下次拖动按它收框` : "自由裁框");
 });
-angleEl.addEventListener("change", async () => {
-  const degrees = Number(angleEl.value);
-  if (!Number.isFinite(degrees) || Math.abs(degrees) > 45) {
-    fail("角度需在 -45.0°…+45.0° 内");
-    syncCropBar(current());
-    return;
-  }
-  await runCompose({ kind: "angle", tenths: Math.round(degrees * 10) });
-});
 document.getElementById("crop-reset").addEventListener("click", () => runCompose({ kind: "reset" }));
 document.getElementById("crop-cancel").addEventListener("click", async () => {
   exitLevelMode();
@@ -6724,6 +7617,8 @@ document.getElementById("crop-cancel").addEventListener("click", async () => {
     state.lastFrameSeq = 0;
     syncCropBar(current());
     updateCropSize();
+    // V4-08/2.3：取消后回到普通查看并恢复进入构图前的取景。
+    await selectToolCategory("view");
   } catch (error) {
     fail(error?.message || String(error));
   }
@@ -6745,61 +7640,28 @@ document.getElementById("crop-done").addEventListener("click", async () => {
 document.getElementById("flip-h").addEventListener("click", () => runCompose({ kind: "flipH" }));
 document.getElementById("flip-v").addEventListener("click", () => runCompose({ kind: "flipV" }));
 
-/** 从数值框读刻度，越界或非法时明确提示，不提交旧值。 */
-function readScaled(id, low, high, label) {
-  const el = document.getElementById(id);
-  const value = Number(el.value);
-  if (!Number.isFinite(value) || value < low || value > high) {
-    fail(`${label} 需在 ${low}…${high} 内`);
-    return null;
-  }
-  return Math.round(value);
-}
-
-document.getElementById("persp-p").addEventListener("change", async () => {
-  const p = readScaled("persp-p", -350, 350, "透视水平");
-  if (p === null) return;
-  const q = readScaled("persp-q", -350, 350, "透视垂直");
-  if (q === null) return;
-  await runCompose({ kind: "perspective", p_milli: p, q_milli: q });
-});
-document.getElementById("persp-q").addEventListener("change", async () => {
-  const p = readScaled("persp-p", -350, 350, "透视水平");
-  const q = readScaled("persp-q", -350, 350, "透视垂直");
-  if (p === null || q === null) return;
-  await runCompose({ kind: "perspective", p_milli: p, q_milli: q });
-});
-document.getElementById("geo-aspect").addEventListener("change", async () => {
-  const value = readScaled("geo-aspect", 300, 3000, "长宽");
-  if (value !== null) await runCompose({ kind: "aspectScale", aspect_milli: value });
-});
-document.getElementById("geo-zoom").addEventListener("change", async () => {
-  const value = readScaled("geo-zoom", 250, 4000, "缩放");
-  if (value !== null) await runCompose({ kind: "zoom", zoom_milli: value });
-});
-document.getElementById("geo-offset-x").addEventListener("change", async () => {
-  const x = readScaled("geo-offset-x", -1000, 1000, "位移 X");
-  const y = readScaled("geo-offset-y", -1000, 1000, "位移 Y");
-  if (x === null || y === null) return;
-  await runCompose({ kind: "offset", offset_x_milli: x, offset_y_milli: y });
-});
-document.getElementById("geo-offset-y").addEventListener("change", async () => {
-  const x = readScaled("geo-offset-x", -1000, 1000, "位移 X");
-  const y = readScaled("geo-offset-y", -1000, 1000, "位移 Y");
-  if (x === null || y === null) return;
-  await runCompose({ kind: "offset", offset_x_milli: x, offset_y_milli: y });
-});
 document.getElementById("blank-policy").addEventListener("change", async () => {
   await runCompose({ kind: "blank", blank: document.getElementById("blank-policy").value });
 });
 document.getElementById("check-final").addEventListener("click", async () => {
-  state.checkingFinal = !state.checkingFinal;
+  const nextChecking = !state.checkingFinal;
+  if (state.tool === "crop" && state.cropDraft) {
+    if (nextChecking) {
+      state.cropGView = snapshotView();
+      if (state.cropSavedView) restoreView(state.cropSavedView);
+    } else {
+      state.cropSavedView = snapshotView();
+      if (state.cropGView) restoreView(state.cropGView);
+    }
+  }
+  state.checkingFinal = nextChecking;
   document.body.dataset.checkingFinal = state.checkingFinal ? "1" : "0";
   document.getElementById("check-final").textContent = state.checkingFinal ? "返回改框" : "检查成片";
-  // 检查成片时放开适窗/100% 供查看；返回改框后恢复禁用。
-  for (const btn of document.querySelectorAll("[data-view-tab]")) {
-    btn.disabled = !state.checkingFinal && state.tool === "crop";
-  }
+  syncFitZoomNow();
+  syncViewTabs();
+  syncPanUi();
+  for (const btn of document.querySelectorAll("[data-view-tab]")) btn.disabled = false;
+  state.lastFrameSeq = 0;
   await requestPreview();
 });
 
@@ -6906,7 +7768,14 @@ async function adoptOpenInfo(info, path) {
     state.composition = null;
     state.compositionMode = "fit";
     state.mapping = null;
+    state.compareOverlay = false;
     state.pan = { x: 0, y: 0 };
+    state.viewAnchor = null;
+    state.tempHand = false;
+    state.panDrag = null;
+    state.cropSavedView = null;
+    state.cropGView = null;
+    state.cropBaseComposition = null;
     gestureController.resetLocal();
     state.patchSeq = 0;
     state.draft = null;
@@ -6966,8 +7835,10 @@ async function adoptOpenInfo(info, path) {
     state.switchExpectCanvas = true;
     await refreshPanel();
     await versions.refreshVariantBar();
-    // V3-02：换图/切版后作废旧历史回包，关掉上一张图的历史浮层。
+    // V3-02：换图/切版后作废旧历史回包，关掉上一张图的历史浮层；V4-08/1.3 按偏好恢复显隐。
     versions.resetHistory();
+    if (state.prefs.historyOpen) versions.setHistoryOpen(true, { focus: false });
+    applyWorkspaceWidths();
     buildLocalParams();
     buildMaskParams();
     syncControlsFrom(state.doc);
@@ -7726,6 +8597,13 @@ const versions = createVersionWorkspace({
   }),
   adoptOpened: adoptOpenInfo,
   onViewChange: scheduleViewportRefresh,
+  viewStep: (stepId) => { void comparison?.viewStep?.(stepId); },
+  onHistoryToggle: (open) => {
+    state.prefs.historyOpen = Boolean(open);
+    persistWorkspacePrefs();
+    applyWorkspaceWidths();
+    scheduleViewportRefresh();
+  },
 });
 const { adoptVariantReceipt } = versions;
 
@@ -7749,8 +8627,10 @@ function currentPairView() {
 const comparison = createComparisonController({
   document, window, invoke, openTopLayer, closeTopLayer, displayReqFields,
   activateGroupPhoto, adoptVariantReceipt, status, fail, clearError, fix02,
+  onOverlayChange: setCompareOverlayActive,
   readContext: () => ({
-    view: state.view, region: state.region, variant: state.variant, workspace: state.workspaceState,
+    view: state.view, zoom: state.zoom, pan: state.pan, region: state.region,
+    variant: state.variant, workspace: state.workspaceState,
     pairs: currentPairView(), photoId: state.currentPhotoId, sourceId: state.sourceId,
     gridOpen: state.gridOpen, browseMode: state.browseMode,
   }),
@@ -8069,9 +8949,15 @@ const bundleDialogs = bindBundleDialogs({ document, invoke, openTopLayer, closeT
 bindBackupDialogs({ document, invoke, openTopLayer, closeTopLayer, status, adoptVariantReceipt, restoreBundleFromPath: bundleDialogs.restoreFromPath, reconcileBundleCreations: bundleDialogs.reconcileCreations });
 
 resizeSurfaces();
-// V3-03/1.2：按启动窗口宽度应用收纳规则并落布局状态。
-state.layout = applyNarrowRules(state.layout, window.innerWidth);
+// V3-03/1.2：按启动窗口宽度应用收纳规则并落布局状态；V4-08/1.3：先恢复本机显隐偏好。
+state.layout = applyNarrowRules({
+  ...initialLayout(),
+  panelCollapsed: state.prefs.panelCollapsed,
+  stripCollapsed: state.prefs.stripCollapsed,
+}, window.innerWidth);
+wireResizers();
 applyLayout();
+applyWorkspaceWidths();
 // V3-03/3.4：启动时探测一次送显能力；首帧即按正确目标/代次出帧（无 P3 时仍 sRGB）。
 refreshDisplayEnvironment();
 new ResizeObserver(scheduleViewportRefresh).observe(canvas);
@@ -8151,6 +9037,9 @@ gridSlotEl?.addEventListener("scroll", () => {
 });
 setBlank(true);
 syncWorkspaceNavigation();
+initPanelProjects();
+applyHistogramHeight();
+wireHistogramControls();
 setActiveToolAction("view");
 // V3-03/1.2：顶栏文件菜单与选片入口接线（在所有初始态之后绑定，确保不被覆盖）。
 
@@ -8172,6 +9061,7 @@ settingsDialog = createSettingsDialog({
   readWorkspaceView: () => workspaceView,
   readCuration: () => curation,
   onOpen: () => {},
+  onResetLayout: () => resetWorkspaceLayout(),
 });
 bindDesktopShell(document, {
   themeController: theme,

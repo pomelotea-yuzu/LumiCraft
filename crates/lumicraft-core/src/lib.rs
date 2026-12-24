@@ -165,13 +165,15 @@ pub use creative_style::{
 pub use curve::{CurveLut, CurveOps};
 pub use document::{
     AUTO_MASK_DOCUMENT_SCHEMA_VERSION, BandAdjust, C06_DOCUMENT_SCHEMA_VERSION, C06Document,
-    CURVE_TICKS, ColorMix, CropRect, CurveChannel, CurvePoint, Curves, DOCUMENT_SCHEMA_VERSION,
-    DocumentError, EditDocument, FINE_ANGLE_LIMIT_TENTHS, Framing, GLOBAL_PARAM_KEYS, GradientEnd,
-    HUE_SHIFT_LIMIT, HueBand, InputProfile, LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS,
-    LUT_DOCUMENT_SCHEMA_VERSION, LegacyDocument, LinearGradient, MAKEUP_DOCUMENT_SCHEMA_VERSION,
-    MAX_QUARTER_TURNS, PERSON_DOCUMENT_SCHEMA_VERSION, PREVIOUS_DOCUMENT_SCHEMA_VERSION,
-    ParamScope, PreviousDocument, SKIN_DOCUMENT_SCHEMA_VERSION, ToneCurve,
-    WARP_DOCUMENT_SCHEMA_VERSION, local_exposure_spec, migrate_gradient,
+    CURVE_TICKS, ColorMix, CropRect, CurveChannel, CurveInterpolation, CurvePoint, Curves,
+    DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, FINE_ANGLE_LIMIT_TENTHS, Framing,
+    GLOBAL_PARAM_KEYS, GradientEnd, HUE_SHIFT_LIMIT, HueBand, InputProfile,
+    LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS, LUT_DOCUMENT_SCHEMA_VERSION, LegacyDocument,
+    LinearGradient, MAKEUP_DOCUMENT_SCHEMA_VERSION, MAX_QUARTER_TURNS,
+    PERSON_DOCUMENT_SCHEMA_VERSION, PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope, PreviousDocument,
+    SKIN_DOCUMENT_SCHEMA_VERSION, SMOOTH_CURVE_DOCUMENT_SCHEMA_VERSION,
+    SMOOTH_CURVE_ENGINE_VERSION, ToneCurve, WARP_DOCUMENT_SCHEMA_VERSION, local_exposure_spec,
+    migrate_gradient,
 };
 pub use exec::{
     Composition, ExecError, LensSharedFrame, band_from_lens_frame, execute, execute_composed,

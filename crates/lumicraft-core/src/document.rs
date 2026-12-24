@@ -61,6 +61,10 @@ pub const LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION: u32 =
 /// V3-25：可选生成式处理段（补片与画幅扩展，schema v27，当前最高）。
 pub const GENERATIVE_DOCUMENT_SCHEMA_VERSION: u32 =
     crate::generative::GENERATIVE_DOCUMENT_SCHEMA_VERSION;
+/// V4-08/3.5：含非中性平滑曲线时写 schema v28（当前最高），可携带其他成像段。
+pub const SMOOTH_CURVE_DOCUMENT_SCHEMA_VERSION: u32 = 28;
+/// V4-08/3.5：schema v28 配套存档引擎标签。
+pub const SMOOTH_CURVE_ENGINE_VERSION: &str = "0.32.0";
 
 /// C07 的文档 schema：多选区局部调整，无修补点。读档时按当时的规则校验。
 pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 3;
@@ -540,16 +544,54 @@ pub struct CurvePoint {
     pub y: u16,
 }
 
+/// V4-08/3.5：曲线插值模式。旧折线缺省 `Linear` 且不写出字段，保持旧序列化与旧身份；
+/// 未知模式在反序列化阶段按不支持数据处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CurveInterpolation {
+    #[default]
+    Linear,
+    Smooth,
+}
+
+impl CurveInterpolation {
+    #[must_use]
+    pub const fn is_linear(&self) -> bool {
+        matches!(self, Self::Linear)
+    }
+
+    #[must_use]
+    pub const fn is_smooth(&self) -> bool {
+        matches!(self, Self::Smooth)
+    }
+}
+
 /// 一条点曲线：2–16 点，首尾 `x` 固定在 0 与 4096，内部 `x` 严格递增。
 ///
 /// 存控制点而不是查表：查表既是派生数据，又会把采样精度伪装成用户决定。
+/// V4-08：`interpolation` 缺省为旧折线；平滑曲线显式写 `smooth`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToneCurve {
+    #[serde(default, skip_serializing_if = "CurveInterpolation::is_linear")]
+    pub interpolation: CurveInterpolation,
     pub points: Vec<CurvePoint>,
 }
 
 impl ToneCurve {
+    /// V4-08：是否保形平滑插值（旧折线为 false）。
+    #[must_use]
+    pub const fn is_smooth(&self) -> bool {
+        self.interpolation.is_smooth()
+    }
+
+    /// 以指定插值模式构造（保留控制点）。
+    #[must_use]
+    pub fn with_interpolation(mut self, interpolation: CurveInterpolation) -> Self {
+        self.interpolation = interpolation;
+        self
+    }
+
     /// 两点单位线——等价于"这条曲线没动"。归一化时会被删掉。
     #[must_use]
     pub fn is_identity(&self) -> bool {
@@ -639,6 +681,13 @@ impl Curves {
     #[must_use]
     pub fn is_neutral(&self) -> bool {
         self.iter().all(|(_, curve)| curve.is_none())
+    }
+
+    /// V4-08/3.5：是否含非中性平滑曲线（组停用也保留元数据与版本）。
+    #[must_use]
+    pub fn has_smooth(&self) -> bool {
+        self.iter()
+            .any(|(_, curve)| curve.is_some_and(|curve| curve.is_smooth() && !curve.is_identity()))
     }
 
     /// 四条曲线逐条校验。
@@ -1340,8 +1389,11 @@ impl EditDocument {
     /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        // V3-25：含有效生成段派生到 v27，为当前最高版本。
-        if self
+        // V4-08/3.5：含非中性平滑曲线派生到 v28（当前最高），可携带其他成像段。
+        if self.curves.has_smooth() {
+            SMOOTH_CURVE_DOCUMENT_SCHEMA_VERSION
+        // V3-25：含有效生成段派生到 v27。
+        } else if self
             .generative
             .as_ref()
             .is_some_and(crate::GenerativeSegment::is_effective)

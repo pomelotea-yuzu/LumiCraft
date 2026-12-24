@@ -143,13 +143,13 @@ export function withSplitFields(document, fields) {
   return normalizeSegment(seg);
 }
 
-/** 生成"设置明度曲线"的段补丁。points 为 null 表示移除曲线。 */
-export function withLumaCurve(document, points) {
+/** 生成"设置明度曲线"的段补丁。points 为 null 表示移除曲线；interpolation 可带 "smooth"。 */
+export function withLumaCurve(document, points, interpolation = null) {
   const seg = { ...(document?.light_color ?? {}) };
   if (points === null) {
     delete seg.luma_curve;
   } else {
-    seg.luma_curve = { points };
+    seg.luma_curve = interpolation === "smooth" ? { points, interpolation: "smooth" } : { points };
   }
   return normalizeSegment(seg);
 }

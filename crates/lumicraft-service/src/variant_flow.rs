@@ -6,7 +6,7 @@
 #![allow(clippy::missing_errors_doc, clippy::needless_pass_by_value)]
 
 use super::{
-    ArchiveNote, EditLedger, EditorService, ExportSpec, ExportStart, Ordering, RenderPlan,
+    ArchiveNote, EditLedger, EditorService, ExportSpec, ExportStart, Lookup, Ordering, RenderPlan,
     RenderTarget, RevisionRecord, ServiceError, VariantEntry, VariantIdentity, lock, same_file,
 };
 
@@ -355,13 +355,26 @@ impl EditorService {
 
     /// 切换到该原片下已有方案；所有可失败读档都发生在指针提交之前。
     pub fn variant_switch(&self, req: VariantRequest) -> Result<VariantSwitch, ServiceError> {
+        self.variant_switch_checked(req, None)
+    }
+
+    /// V4-08/4.4：带所见修订 token 的切版；核对与接纳在同一临界区完成。
+    pub fn variant_switch_checked(
+        &self,
+        req: VariantRequest,
+        expected_revision_token: Option<&str>,
+    ) -> Result<VariantSwitch, ServiceError> {
         self.begin_switch()?;
-        let result = self.variant_switch_inner(&req);
+        let result = self.variant_switch_inner(&req, expected_revision_token);
         self.switching.store(false, Ordering::SeqCst);
         result
     }
 
-    fn variant_switch_inner(&self, req: &VariantRequest) -> Result<VariantSwitch, ServiceError> {
+    fn variant_switch_inner(
+        &self,
+        req: &VariantRequest,
+        expected_revision_token: Option<&str>,
+    ) -> Result<VariantSwitch, ServiceError> {
         let target = req
             .target_variant_id
             .clone()
@@ -413,6 +426,22 @@ impl EditorService {
         self.gate_variant_write(&binding, &current_variant, req.abandon)?;
         // 先按目标方案准备账本、原片解码与快照；失败时指针与当前会话都不变。
         let mut prepared = self.prepare_variant(&binding.canonical_path, true, Some(&target))?;
+        // V4-08/4.4：对照时所见修订必须在接纳前仍一致；变化或不匹配则保留原编辑与比较会话。
+        if let Some(expected) = expected_revision_token {
+            match archive
+                .lookup_variant(
+                    &binding,
+                    Some(&target),
+                    prepared.info.source_kind,
+                    prepared.info.effective_size,
+                    true,
+                )
+                .map_err(ServiceError::from)?
+            {
+                Lookup::Matched(record) if record.revision_token == expected => {}
+                _ => return Err(ServiceError::Stale("variant_revision")),
+            }
+        }
         let record = archive
             .switch_variant(
                 &binding,

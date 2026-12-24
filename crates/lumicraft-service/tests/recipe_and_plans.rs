@@ -184,6 +184,7 @@ fn v308_light_color_steps_compile_in_design_order() {
     };
     snap.light_color = Some(LightColorSegment {
         luma_curve: Some(ToneCurve {
+            interpolation: lumicraft_core::CurveInterpolation::default(),
             points: vec![
                 CurvePoint { x: 0, y: 0 },
                 CurvePoint { x: 2048, y: 2400 },

@@ -558,6 +558,7 @@ fn skin_stage_sits_after_c08_and_before_curves() {
     base.curves.set(
         CurveChannel::Rgb,
         Some(ToneCurve {
+            interpolation: lumicraft_core::CurveInterpolation::default(),
             points: vec![
                 CurvePoint { x: 0, y: 0 },
                 CurvePoint { x: 2048, y: 2600 },

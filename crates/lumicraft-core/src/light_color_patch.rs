@@ -393,6 +393,7 @@ mod tests {
     fn selecting_a_curve_and_band_yields_stable_keys_and_identity() {
         let mut parts = LightColorPatchParts {
             curve_rgb: Some(ToneCurve {
+                interpolation: crate::CurveInterpolation::default(),
                 points: vec![
                     crate::document::CurvePoint { x: 0, y: 0 },
                     crate::document::CurvePoint { x: 4096, y: 4096 },

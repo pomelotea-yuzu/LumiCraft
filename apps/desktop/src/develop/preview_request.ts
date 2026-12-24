@@ -19,6 +19,8 @@ export interface PreviewPlanLike {
   grid: { width: number; height: number };
   origin: { x: number; y: number };
   region?: { width: number; height: number };
+  /** 自定倍率的实际输出像素尺寸（一轴放得下时小于画布，由绘制居中）。 */
+  target?: { width: number; height: number };
 }
 
 export interface PreviewRequestInput {
@@ -57,9 +59,15 @@ export interface PreviewRequestWire {
 }
 
 export function buildPreviewRequest(input: PreviewRequestInput): PreviewRequestWire {
-  // fit／cropview／scaled 的目标尺寸是画布设备像素；100% 用取样网格本身。
-  const width = input.plan.mode === "full100" ? input.plan.grid.width : input.viewport.width;
-  const height = input.plan.mode === "full100" ? input.plan.grid.height : input.viewport.height;
+  // fit／cropview 的目标尺寸是画布设备像素；100% 用取样网格本身；scaled 按倍率给出实际像素尺寸，
+  // 使放得下的轴保持比例并居中。
+  const scaled = input.plan.mode === "scaled" ? input.plan.target : null;
+  const width = input.plan.mode === "full100"
+    ? input.plan.grid.width
+    : scaled?.width ?? input.viewport.width;
+  const height = input.plan.mode === "full100"
+    ? input.plan.grid.height
+    : scaled?.height ?? input.viewport.height;
   const request: PreviewRequestWire = {
     seq: input.seq,
     viewGeneration: input.viewGeneration,

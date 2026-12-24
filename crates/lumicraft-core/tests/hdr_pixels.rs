@@ -243,6 +243,7 @@ fn extended_superwhite_and_negative_channels_survive_curves_and_light_ops() {
     // 抬中灰的明度曲线 + RGB 曲线：有界代理上求差回写，扩展值不得被钳平。
     let mut curves = Curves::default();
     let lift = ToneCurve {
+        interpolation: lumicraft_core::CurveInterpolation::default(),
         points: vec![
             CurvePoint { x: 0, y: 0 },
             CurvePoint { x: 2048, y: 2600 },

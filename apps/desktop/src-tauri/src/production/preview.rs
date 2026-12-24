@@ -647,6 +647,8 @@ fn prod_preview_blocking(
     };
     let observation = match req.mode.as_str() {
         "cropview" => Observation::CropTool,
+        // V4-08/2.2：改框放大/平移时观察配方独立表达（G 网格的 fit/full100/scaled）。
+        _ if req.observe == "crop" => Observation::CropTool,
         // FIX08/R03：修边工具帧——保留编辑但不叠合成层变换，供源坐标落笔。
         _ if req.observe == "edge-tool" => Observation::EdgeTool,
         _ if req.observe == "before" => Observation::Before,

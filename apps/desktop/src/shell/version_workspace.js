@@ -2,21 +2,24 @@ import { createHistoryController, validPointName } from "../develop/history_cont
 
 export function createVersionWorkspace({
   document, invoke, openTopLayer, closeTopLayer, readContext, adoptOpened,
-  onViewChange, status, fail, clearError, beforeSwitch = null,
+  onViewChange, status, fail, clearError, beforeSwitch = null, onHistoryToggle = null, viewStep = null,
 }) {
   // ---- C26：方案条、另存、切换与并排比较 ----
   const variantBar = document.getElementById("variant-bar");
   const variantSelect = document.getElementById("variant-select");
+  const versionActions = document.getElementById("version-actions");
 
   async function refreshVariantBar() {
     const actions = document.getElementById("variant-actions");
     if (!readContext().sourcePath || !readContext().variant) {
       variantBar.hidden = true;
       actions.hidden = true;
+      if (versionActions) versionActions.hidden = true;
       return;
     }
     variantBar.hidden = false;
     actions.hidden = false;
+    if (versionActions) versionActions.hidden = false;
     const activation = readContext().activationId;
     const out = await invoke("prod_variant_list").catch(() => null);
     if (activation !== readContext().activationId) return;
@@ -90,11 +93,25 @@ export function createVersionWorkspace({
         row.className = `history-row${step.current ? " is-current" : ""}`;
         const label = document.createElement("span");
         label.className = "history-label";
-        // V3-03/1.4：可辨认步骤优先显示动作名；无法识别时回退到步骤与版本，不补造。
-        label.textContent = step.actionLabel
-          ? `${step.actionLabel} · r${step.revision}`
-          : `r${step.revision} · ${step.stepId}`;
-        label.title = step.actionLabel ? `${step.actionLabel}（r${step.revision} · ${step.stepId}）` : label.textContent;
+        // V4-08/4.1：起点按真实来源显示「打开时的原图／版本起点」；步骤显示工具、对象与先后。
+        if (step.originLabel) {
+          label.textContent = step.originLabel;
+          label.title = step.originLabel;
+        } else {
+          label.textContent = step.actionLabel
+            ? `${step.actionLabel}${step.current ? " · 当前" : ` · r${step.revision}`}`
+            : `r${step.revision} · ${step.stepId}`;
+          label.title = step.actionLabel ? `${step.actionLabel}（r${step.revision} · ${step.stepId}）` : label.textContent;
+        }
+        row.append(label);
+        // 临时查看：复用分割对照只读展示该步与当前，不移动历史位置、不改取景。
+        const view = document.createElement("button");
+        view.textContent = "查看";
+        view.title = "临时查看这一步（返回后恢复编辑画面与取景）";
+        view.disabled = !!step.current;
+        view.addEventListener("click", () => {
+          viewStep?.(step.stepId);
+        });
         const jump = document.createElement("button");
         jump.textContent = "回到此步";
         jump.disabled = !!step.current;
@@ -104,7 +121,14 @@ export function createVersionWorkspace({
             if (r.ok) adoptVariantReceipt().catch((e) => fail(e?.message || String(e)));
           });
         });
-        row.append(label, jump);
+        row.append(view, jump);
+        if (!step.current) {
+          const branch = document.createElement("button");
+          branch.textContent = "另建版本";
+          branch.title = "以这一步为起点另存新版本";
+          branch.addEventListener("click", () => openVariantSaveAsDialog(null, step.stepId));
+          row.append(branch);
+        }
         return row;
       }),
     );
@@ -116,17 +140,25 @@ export function createVersionWorkspace({
     renderHistory(view);
   }
 
-  function toggleHistoryPanel() {
-    const open = historyPanel.hidden;
-    historyPanel.hidden = !open;
-    historyOpenBtn.setAttribute("aria-pressed", open ? "true" : "false");
-    if (open) {
-      document.getElementById("history-close").focus();
+  /** V4-08/1.3：显隐切换统一入口；恢复偏好时可不抢焦点。 */
+  function setHistoryOpen(open, { focus = true } = {}) {
+    const next = Boolean(open);
+    if (historyPanel.hidden === !next) return;
+    historyPanel.hidden = !next;
+    historyOpenBtn.setAttribute("aria-pressed", next ? "true" : "false");
+    if (next) {
+      if (focus) document.getElementById("history-close").focus();
       refreshHistory().catch((e) => fail(e?.message || String(e)));
-    } else {
+    } else if (focus) {
       historyOpenBtn.focus();
     }
     onViewChange();
+  }
+
+  function toggleHistoryPanel() {
+    const open = historyPanel.hidden;
+    setHistoryOpen(open);
+    onHistoryToggle?.(open);
   }
 
   document.getElementById("history-close").addEventListener("click", toggleHistoryPanel);
@@ -189,12 +221,16 @@ export function createVersionWorkspace({
   const variantNameInput = document.getElementById("variant-name-input");
 
   let sourceHdr = null;
-  function openVariantSaveAsDialog(rendition = null) {
+  let pendingStepId = null;
+  function openVariantSaveAsDialog(rendition = null, stepId = null) {
     if (!readContext().variant) return;
     sourceHdr = rendition;
-    variantNameInput.value = rendition === null
-      ? `${readContext().variant.name || "默认方案"} 副本`
-      : (rendition ? "HDR 方案" : "SDR 基底方案");
+    pendingStepId = stepId;
+    variantNameInput.value = stepId
+      ? `${readContext().variant.name || "默认方案"} 新版本`
+      : rendition === null
+        ? `${readContext().variant.name || "默认方案"} 副本`
+        : (rendition ? "HDR 方案" : "SDR 基底方案");
     variantNameDialog.hidden = false;
     openTopLayer(variantNameDialog, variantNameInput, closeVariantSaveAsDialog);
     variantNameInput.select();
@@ -208,7 +244,9 @@ export function createVersionWorkspace({
 
   async function saveVariantAs() {
     const name = variantNameInput.value.trim();
+    const stepId = pendingStepId;
     closeVariantSaveAsDialog();
+    pendingStepId = null;
     if (!name || !readContext().variant) return;
     const req = {
       workspaceId: readContext().workspace.workspaceId || readContext().workspaceExportId,
@@ -219,9 +257,14 @@ export function createVersionWorkspace({
       abandon: false,
     };
     try {
-      await invoke("prod_variant_save_as", { req, ...(sourceHdr === null ? {} : { sourceHdr }) });
+      if (stepId) {
+        await invoke("prod_variant_from_step", { req, stepId });
+      } else {
+        await invoke("prod_variant_save_as", { req, ...(sourceHdr === null ? {} : { sourceHdr }) });
+      }
       await adoptVariantReceipt();
       status(`已另存方案「${name}」`);
+      if (stepId) await refreshHistory();
     } catch (error) {
       fail(error?.message || String(error));
     }
@@ -251,6 +294,7 @@ export function createVersionWorkspace({
     refreshVariantBar,
     adoptVariantReceipt,
     resetHistory,
+    setHistoryOpen,
     readHistory: () => historyController.refresh().catch(() => null),
   };
 }

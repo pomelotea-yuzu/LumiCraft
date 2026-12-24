@@ -31,6 +31,7 @@ export interface SettingsDeps {
   readWorkspaceView: () => { setThumbSize: (size: number) => void; thumbSize: () => number } | null;
   readCuration: () => { setAutoAdvance: (on: boolean) => void } | null;
   onOpen: () => void;
+  onResetLayout?: () => void;
 }
 
 export interface SettingsDialog {
@@ -44,6 +45,7 @@ export function createSettingsDialog({
   readWorkspaceView,
   readCuration,
   onOpen,
+  onResetLayout,
 }: SettingsDeps): SettingsDialog {
   const get = (id: string) => doc.getElementById(id);
   const view = doc.defaultView;
@@ -207,6 +209,10 @@ export function createSettingsDialog({
       renderAppearance();
     });
   }
+
+  get("settings-reset-layout")?.addEventListener("click", () => {
+    onResetLayout?.();
+  });
 
   autoAdvance?.addEventListener("change", () => {
     const on = autoAdvance.checked;

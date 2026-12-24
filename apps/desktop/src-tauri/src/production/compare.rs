@@ -30,6 +30,11 @@ pub struct CompareFrameReq {
     pub x: u32,
     #[serde(default)]
     pub y: u32,
+    /// V4-08/4.2：自定倍率的取样成片矩形尺寸（原点仍是 x/y）；width/height 是呈现像素。
+    #[serde(default)]
+    pub region_width: u32,
+    #[serde(default)]
+    pub region_height: u32,
     /// V3-03/3.4：发起时固定的送显目标（"srgb" | "display-p3"）。未知值回退 sRGB。
     #[serde(default)]
     pub display_target: String,
@@ -88,6 +93,22 @@ pub fn prod_variant_compare_frame(
             width: req.width,
             height: req.height,
         }),
+        // V4-08/4.2：自定倍率回执按实际区域与呈现尺寸映射，复用 RenderTarget::Scaled。
+        "scaled" => {
+            if req.region_width == 0 || req.region_height == 0 {
+                return Err(state.fail(ServiceError::Fault("invalid_scaled_region")));
+            }
+            RenderTarget::Scaled {
+                region: lumicraft_core::PixelRegion {
+                    x: req.x,
+                    y: req.y,
+                    width: req.region_width,
+                    height: req.region_height,
+                },
+                width: req.width,
+                height: req.height,
+            }
+        }
         _ => return Err(state.fail(ServiceError::Fault("unknown_view_mode"))),
     };
     let display = lumicraft_service::DisplayTarget::from_wire(&req.display_target);
@@ -119,9 +140,11 @@ pub fn prod_variant_compare_continue(
     session_id: u64,
     side: usize,
 ) -> Result<serde_json::Value, String> {
-    let target = state
+    // V4-08/4.4：核对比较开场仍激活、目标版与实际所见修订 token；
+    // 与切版接纳在同一次事务判定中衔接，失败保留当前编辑与会话。
+    let (target, revision_token) = state
         .service
-        .compare_variant_id(session_id, side)
+        .compare_continue_target(session_id, side)
         .ok_or_else(|| state.fail(ServiceError::Stale("compare_session")))?;
     let group = state
         .service
@@ -138,11 +161,11 @@ pub fn prod_variant_compare_continue(
         abandon: false,
         target_variant_id: Some(target),
     };
-    state.service.compare_close(session_id);
     let result = state
         .service
-        .variant_switch(req)
+        .variant_switch_checked(req, Some(&revision_token))
         .map_err(|e| state.fail(e))?;
+    state.service.compare_close(session_id);
     Ok(json!({
         "variant": result.variant,
         "activationId": result.activation_id,

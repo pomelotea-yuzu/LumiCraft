@@ -38,6 +38,7 @@ use std::sync::Arc;
 
 fn curve(points: &[(u16, u16)]) -> ToneCurve {
     ToneCurve {
+        interpolation: lumicraft_core::CurveInterpolation::default(),
         points: points.iter().map(|&(x, y)| CurvePoint { x, y }).collect(),
     }
 }
@@ -508,6 +509,7 @@ fn region_color_chain_candidate_tracks_formal_frame() {
     service.open(&shot).unwrap();
     let token = service.begin_gesture_intent(5).unwrap();
     let curve = ToneCurve {
+        interpolation: lumicraft_core::CurveInterpolation::default(),
         points: vec![
             CurvePoint { x: 0, y: 0 },
             CurvePoint { x: 2048, y: 2600 },
@@ -767,6 +769,7 @@ fn region_neighborhood_candidate_tracks_formal_frame() {
     service.open(&shot).unwrap();
     let token = service.begin_gesture_intent(6).unwrap();
     let curve = ToneCurve {
+        interpolation: lumicraft_core::CurveInterpolation::default(),
         points: vec![
             CurvePoint { x: 0, y: 0 },
             CurvePoint { x: 2048, y: 2500 },
@@ -1073,6 +1076,7 @@ fn scaled_neighborhood_candidate_tracks_formal_frame() {
                 EditPatch::Curve {
                     channel: CurveChannel::Rgb,
                     curve: Some(ToneCurve {
+                        interpolation: lumicraft_core::CurveInterpolation::default(),
                         points: vec![
                             CurvePoint { x: 0, y: 0 },
                             CurvePoint { x: 2048, y: 2550 },
@@ -1743,6 +1747,7 @@ fn region_style_film_candidate_tracks_formal_frame() {
     service.open(&shot).unwrap();
     let token = service.begin_gesture_intent(6).unwrap();
     let curve = ToneCurve {
+        interpolation: lumicraft_core::CurveInterpolation::default(),
         points: vec![
             CurvePoint { x: 0, y: 0 },
             CurvePoint { x: 2048, y: 2500 },

@@ -1,8 +1,10 @@
 const homeModes = new Set(["style", "layers"]);
 const portraitTools = new Set(["person", "skin", "portrait", "makeup", "warp", "liquify", "bodyShape"]);
+// V4-08/1.1：基础工具的项目标题显示作用对象；专业面板仍用各自的对象与操作。
+const panelObjects = { view: "整张照片", crop: "当前版本" };
 
 export function createToolNavigation({
-  document: doc, readLocalTool, confirmCrop, expandPanel, setTool, setLocalTool, setPanelMode, fail,
+  document: doc, readLocalTool, confirmCrop, expandPanel, setTool, setLocalTool, setPanelMode, fail, openFold,
 }) {
   const get = (id) => doc.getElementById(id);
   const buttons = [...get("tool-tabs").querySelectorAll("button")];
@@ -14,36 +16,74 @@ export function createToolNavigation({
       const active = categoryOf(button) === category;
       button.dataset.active = active ? "1" : "0";
       button.setAttribute("aria-pressed", String(active));
-      if (active) get("panel-title").textContent = button.dataset.label;
+      if (active) {
+        const label = button.dataset.label ?? "";
+        const object = panelObjects[category];
+        get("panel-title").textContent = object ? `${label} · ${object}` : label;
+      }
     }
     get("panel").dataset.category = category;
     get("panel-dock").hidden = category !== "view";
   }
 
+  let queued = null;
+  let activeRun = null;
+
+  function targetOf(category, localTool) {
+    return category === "portrait" || localTool === "refineLiquify" ? "gradient"
+      : homeModes.has(category) || category === "develop" ? "view" : category;
+  }
+
+  /**
+   * V4-08/5.2：导航与预览分离；等待守门期间新选择只替换尚未开始的目标，
+   * 过期的待处理目标不执行，草稿决定只处理一次。
+   */
   function select(category, localTool) {
-    pending = pending.catch(() => {}).then(async () => {
-      const target = category === "portrait" || localTool === "refineLiquify" ? "gradient"
-        : homeModes.has(category) || category === "develop" ? "view" : category;
-      if (target !== "crop" && !(await confirmCrop())) return false;
-      expandPanel();
-      await setTool(target);
-      if (target === "view") {
-        setPanelMode(homeModes.has(category) ? category : "adjust");
-        const develop = category === "develop";
-        get("panel-home").hidden = develop;
-        get("panel-develop").hidden = !develop;
-        get("develop-unavailable").hidden = !get("raw-develop-box").hidden;
-      } else if (target === "gradient") {
-        const current = readLocalTool();
-        const portrait = portraitTools.has(current);
-        const fallback = category === "portrait" ? "skin" : "linear";
-        await setLocalTool(localTool ?? (current !== "refineLiquify" && portrait === (category === "portrait") ? current : fallback));
+    queued = { category, localTool };
+    if (activeRun) return activeRun;
+    activeRun = (async () => {
+      try {
+        while (queued) {
+          let request = queued;
+          queued = null;
+          let target = targetOf(request.category, request.localTool);
+          if (target !== "crop" && !(await confirmCrop())) {
+            queued = null;
+            return false;
+          }
+          if (queued) {
+            request = queued;
+            queued = null;
+            const nextTarget = targetOf(request.category, request.localTool);
+            if (nextTarget !== "crop" && target === "crop" && !(await confirmCrop())) {
+              queued = null;
+              return false;
+            }
+            target = nextTarget;
+          }
+          expandPanel();
+          await setTool(target);
+          if (target === "view") {
+            setPanelMode(homeModes.has(request.category) ? request.category : "adjust");
+            const develop = request.category === "develop";
+            get("panel-home").hidden = develop;
+            get("panel-develop").hidden = !develop;
+            get("develop-unavailable").hidden = !get("raw-develop-box").hidden;
+          } else if (target === "gradient") {
+            const current = readLocalTool();
+            const portrait = portraitTools.has(current);
+            const fallback = request.category === "portrait" ? "skin" : "linear";
+            await setLocalTool(request.localTool ?? (current !== "refineLiquify" && portrait === (request.category === "portrait") ? current : fallback));
+          }
+          show(request.category);
+          get("panel-body").scrollTop = 0;
+        }
+        return true;
+      } finally {
+        activeRun = null;
       }
-      show(category);
-      get("panel-body").scrollTop = 0;
-      return true;
-    });
-    return pending;
+    })();
+    return activeRun;
   }
 
   function bind() {
@@ -59,6 +99,10 @@ export function createToolNavigation({
     }
     for (const [shortcut, id] of [["dock-curve", "curve-fold"], ["dock-mix", "mix-fold"]]) {
       get(shortcut).addEventListener("click", () => {
+        if (openFold) {
+          openFold(id);
+          return;
+        }
         const fold = get(id);
         fold.open = true;
         fold.scrollIntoView({ block: "nearest" });

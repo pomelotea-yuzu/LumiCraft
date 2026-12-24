@@ -149,3 +149,18 @@ test("V3-21 景深/散景/方向与径向模糊只定位控件不应用效果", 
   // 定位描述不含参数值，查找本身不改变效果。
   assert.equal(Object.hasOwn(loc, "value"), false);
 });
+
+test("V4-08 曲线与颜色混合项目可查，通道定位随结果携带", () => {
+  const entries = toolEntries();
+  const curve = searchCatalog(entries, "曲线");
+  assert.ok(curve.some((e) => e.key === "light.curve" && e.project === "curve"));
+  const red = curve.find((e) => e.key === "light.curve.red");
+  assert.ok(red);
+  const redLoc = locateResult(red);
+  assert.deepEqual([redLoc.project, redLoc.channel, redLoc.tool], ["curve", "red", "view"]);
+  assert.equal(Object.hasOwn(redLoc, "value"), false);
+  const mix = searchCatalog(entries, "混色");
+  assert.ok(mix.some((e) => e.key === "light.mix" && e.project === "mix"));
+  const mixLoc = locateResult(mix.find((e) => e.key === "light.mix"));
+  assert.deepEqual([mixLoc.project, mixLoc.tool], ["mix", "view"]);
+});

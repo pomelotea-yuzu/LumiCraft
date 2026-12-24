@@ -1409,6 +1409,7 @@ use crate::document::{CURVE_TICKS, CurveChannel, CurvePoint, Curves, ToneCurve};
 
 fn tone_curve(points: &[(u16, u16)]) -> ToneCurve {
     ToneCurve {
+        interpolation: crate::CurveInterpolation::default(),
         points: points.iter().map(|&(x, y)| CurvePoint { x, y }).collect(),
     }
 }

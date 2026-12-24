@@ -194,7 +194,6 @@ impl EditorService {
         };
         let kind: SourceKind = session.source.source_kind();
         let extent = session.source.effective_size;
-        let o_size = Self::o_size_of(&session, extent);
         let mut views = Vec::with_capacity(2);
         for id in [left_id, right_id] {
             let Lookup::Matched(record) =
@@ -208,6 +207,8 @@ impl EditorService {
                 record.revision,
             );
             snapshot.validate_params()?;
+            // V4-08/4.2：按冻结修订的实际构图求本侧成片边界，不用源尺寸代替。
+            let o_size = Self::o_size_of_snapshot(&session.source, &snapshot);
             let info = VariantEntry {
                 variant_id: record.variant_id,
                 name: record.variant_name,
@@ -281,7 +282,17 @@ impl EditorService {
     ///
     /// 无会话、无上一步、参数非法或附件准备失败。
     pub fn compare_open_self(&self, base: &str) -> Result<CompareOpen, ServiceError> {
-        let (binding, session, archive, activation, photo_id, file_name, base_doc, current_doc) = {
+        let (
+            binding,
+            session,
+            archive,
+            activation,
+            photo_id,
+            file_name,
+            base_doc,
+            current_doc,
+            base_label,
+        ) = {
             let state = lock(&self.state)?;
             let group = state.workspace.clone();
             let current = group
@@ -295,17 +306,25 @@ impl EditorService {
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
             let confirmed = ledger.confirmed().clone();
             let export = ledger.history_export();
-            let baseline_doc = match base {
-                "original" => original_compare_document(&confirmed),
-                "before" => {
-                    // 本次修改前：撤销栈顶（最近一步之前的确认文档）。
-                    let prev = export
-                        .undo
-                        .last()
-                        .ok_or(ServiceError::Fault("compare.no_before"))?;
-                    prev.document.clone()
+            // V4-08/4.1："step:<id>" 供历史步骤临时查看（只读；不改账本与取景）。
+            let mut baseline_label = "原图";
+            let baseline_doc = if let Some(step_id) = base.strip_prefix("step:") {
+                baseline_label = "查看步骤";
+                self.history_step_document(step_id)?
+            } else {
+                match base {
+                    "original" => original_compare_document(&confirmed),
+                    "before" => {
+                        // 本次修改前：撤销栈顶（最近一步之前的确认文档）。
+                        let prev = export
+                            .undo
+                            .last()
+                            .ok_or(ServiceError::Fault("compare.no_before"))?;
+                        baseline_label = "本次修改前";
+                        prev.document.clone()
+                    }
+                    _ => return Err(ServiceError::Fault("compare.unknown_base")),
                 }
-                _ => return Err(ServiceError::Fault("compare.unknown_base")),
             };
             (
                 state
@@ -320,26 +339,16 @@ impl EditorService {
                 name,
                 baseline_doc,
                 confirmed,
+                baseline_label,
             )
         };
         let _ = (&binding, &archive); // 附件准备走 service 绑定，这里仅确保已挂载会话
-        let extent = session.source.effective_size;
-        let o_size = Self::o_size_of(&session, extent);
         let mut views = Vec::with_capacity(2);
-        for (doc, rev, name) in [
-            (
-                &base_doc,
-                0u64,
-                if base == "original" {
-                    "原图"
-                } else {
-                    "本次修改前"
-                },
-            ),
-            (&current_doc, 1u64, "当前"),
-        ] {
+        for (doc, rev, name) in [(&base_doc, 0u64, base_label), (&current_doc, 1u64, "当前")] {
             let snapshot = lumicraft_io::snapshot_with_document(&session.source, doc, rev);
             snapshot.validate_params()?;
+            // V4-08/4.2：基准与当前各自按冻结构图求成片边界（裁切不同也可区分）。
+            let o_size = Self::o_size_of_snapshot(&session.source, &snapshot);
             let info = VariantEntry {
                 variant_id: format!("self:{name}"),
                 name: name.to_string(),
@@ -413,12 +422,6 @@ impl EditorService {
             let output = g.output();
             (output.width, output.height)
         })
-    }
-
-    /// 兼容同图方案的 O 尺寸入口（无 snap，按有效尺寸）。
-    fn o_size_of(session: &Session, extent: (u32, u32)) -> (u32, u32) {
-        let _ = session;
-        extent
     }
 
     /// 由视图构造逐侧开场信息。
@@ -1057,6 +1060,28 @@ impl EditorService {
             .views
             .get(side)
             .map(|view| view.info.variant_id.clone())
+    }
+
+    /// V4-08/4.4：续修核对——会话仍有效、原激活未变时返回（目标版 ID、实际所见修订 token）。
+    pub fn compare_continue_target(
+        &self,
+        session_id: u64,
+        side: usize,
+    ) -> Option<(String, String)> {
+        if side > 1 {
+            return None;
+        }
+        let slot = lock(&self.compare).ok()?;
+        let state = slot.as_ref().filter(|state| state.id == session_id)?;
+        let service_state = lock(&self.state).ok()?;
+        if service_state.activation_id != state.activation_id {
+            return None;
+        }
+        let view = state.views.get(side)?;
+        Some((
+            view.info.variant_id.clone(),
+            view.info.revision_token.clone(),
+        ))
     }
 }
 

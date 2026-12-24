@@ -14,9 +14,12 @@ pub struct HistoryEntry {
     pub revision: u64,
     pub content_key: String,
     pub current: bool,
-    /// V3-03/1.4：从相邻文档推断的可辨认动作名（如「曝光 · 全局」「裁剪」）。
+    /// V3-03/1.4：从相邻文档推断的可辨认动作名（如「光色 · 整张照片」「构图 · 当前版本」）。
     /// 无法可靠识别时为 `None`，界面回退到步骤与版本，绝不补造。
     pub action_label: Option<String>,
+    /// V4-08/4.1：起点按真实来源显示「打开时的原图」或「版本起点」。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_label: Option<String>,
 }
 
 /// 历史与保存点的完整只读投影。
@@ -33,12 +36,25 @@ pub struct HistoryView {
 }
 
 fn entry(record: &RevisionRecord, prev: Option<&EditDocument>) -> HistoryEntry {
+    let origin_label = if prev.is_none() && record.revision == 0 {
+        Some(
+            if record.document == EditDocument::baseline() {
+                "打开时的原图"
+            } else {
+                "版本起点"
+            }
+            .to_string(),
+        )
+    } else {
+        None
+    };
     HistoryEntry {
         step_id: record.step_id.clone(),
         revision: record.revision,
         content_key: record.content_key.clone(),
         current: false,
         action_label: prev.and_then(|p| describe_change(p, &record.document)),
+        origin_label,
     }
 }
 
@@ -47,51 +63,87 @@ fn entry(record: &RevisionRecord, prev: Option<&EditDocument>) -> HistoryEntry {
 /// 只认能可靠判断的类别；类别唯一时给出「动作 · 对象」，多个或无变化时返回 `None`
 /// 让界面回退到「步骤 · 版本」，不补造历史名。
 fn describe_change(prev: &EditDocument, next: &EditDocument) -> Option<String> {
-    let mut labels: Vec<&str> = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
     if prev.global != next.global {
-        labels.push("全局调整");
+        labels.push("光色 · 整张照片".to_string());
     }
-    if prev.crop != next.crop {
-        labels.push("裁剪");
-    }
-    if prev.framing != next.framing {
-        labels.push("构图旋转");
+    if prev.crop != next.crop
+        || prev.framing != next.framing
+        || prev.frame_extras != next.frame_extras
+    {
+        labels.push("构图 · 当前版本".to_string());
     }
     if prev.curves != next.curves {
-        labels.push("曲线");
+        let mut channels = Vec::new();
+        for (channel, name) in [
+            (lumicraft_core::CurveChannel::Rgb, "总通道"),
+            (lumicraft_core::CurveChannel::Red, "红"),
+            (lumicraft_core::CurveChannel::Green, "绿"),
+            (lumicraft_core::CurveChannel::Blue, "蓝"),
+        ] {
+            if prev.curves.get(channel) != next.curves.get(channel) {
+                channels.push(name);
+            }
+        }
+        let object = match channels.len() {
+            0 => "通道".to_string(),
+            1 => channels[0].to_string(),
+            _ => "多个通道".to_string(),
+        };
+        labels.push(format!("曲线 · {object}"));
     }
     if prev.color_mix != next.color_mix {
-        labels.push("颜色混合");
+        labels.push("颜色混合 · 整张照片".to_string());
     }
-    if prev.local_regions.len() != next.local_regions.len()
-        || prev.local_regions != next.local_regions
-    {
-        labels.push("局部选区");
+    if prev.light_color != next.light_color {
+        labels.push("曲线与分级 · 整张照片".to_string());
     }
-    if prev.repair_spots != next.repair_spots {
-        labels.push("修补点");
+    if prev.local_regions != next.local_regions || prev.manual_masks != next.manual_masks {
+        labels.push("局部 · 选区".to_string());
     }
-    if prev.local_lut != next.local_lut {
-        labels.push("本地 LUT");
+    if prev.repair_spots != next.repair_spots || prev.sampled_repairs != next.sampled_repairs {
+        labels.push("修复 · 修补点".to_string());
+    }
+    if prev.local_lut != next.local_lut || prev.film_style != next.film_style {
+        labels.push("风格 · 当前版本".to_string());
+    }
+    if prev.creative_style != next.creative_style {
+        labels.push("创意风格 · 当前版本".to_string());
     }
     if prev.skin != next.skin {
-        labels.push("人像精修");
+        labels.push("人像 · 当前人物".to_string());
     }
-    if prev.warp != next.warp {
-        labels.push("形变");
+    if prev.portrait != next.portrait {
+        labels.push("人像精修 · 当前人物".to_string());
+    }
+    if prev.warp != next.warp || prev.refine != next.refine {
+        labels.push("形变 · 当前人物".to_string());
     }
     if prev.makeup != next.makeup {
-        labels.push("美妆");
+        labels.push("妆容 · 当前人物".to_string());
     }
-    if prev.composition != next.composition {
-        labels.push("合成层");
+    if prev.composition != next.composition || prev.layer_composition != next.layer_composition {
+        labels.push("图层 · 当前合成".to_string());
     }
     if prev.input_profile != next.input_profile {
-        labels.push("输入配置");
+        labels.push("光色 · 输入配置".to_string());
+    }
+    if prev.raw_develop != next.raw_develop {
+        labels.push("显影 · 当前版本".to_string());
+    }
+    if prev.hdr != next.hdr {
+        labels.push("HDR 高光 · 当前版本".to_string());
+    }
+    if prev.photo_blur != next.photo_blur {
+        labels.push("景深与模糊 · 当前版本".to_string());
+    }
+    if prev.generative != next.generative {
+        labels.push("生成式处理 · 当前图层".to_string());
     }
     match labels.len() {
-        1 => Some(labels[0].to_string()),
-        _ => None, // 无变化或多类同时变化：界面回退到步骤与版本，不臆测主次
+        0 => None,
+        1 => Some(labels.remove(0)),
+        _ => Some("多项调整".to_string()),
     }
 }
 
@@ -340,7 +392,10 @@ mod v303_tests {
             width: 100,
             height: 100,
         });
-        assert_eq!(describe_change(&base, &crop).as_deref(), Some("裁剪"));
+        assert_eq!(
+            describe_change(&base, &crop).as_deref(),
+            Some("构图 · 当前版本")
+        );
 
         let mut framing = base.clone();
         framing.framing = Framing {
@@ -349,18 +404,24 @@ mod v303_tests {
         };
         assert_eq!(
             describe_change(&base, &framing).as_deref(),
-            Some("构图旋转")
+            Some("构图 · 当前版本")
         );
 
         // 无变化：不补造名称
         assert_eq!(describe_change(&base, &base), None);
 
-        // 多类同时变化：不臆测主次，回退到步骤与版本
+        // 裁剪与旋转同属构图动作：仍然只报一个对象
         let mut both = crop.clone();
         both.framing = Framing {
             quarter_turns: 1,
             angle_tenths: 0,
         };
-        assert_eq!(describe_change(&base, &both), None);
+        assert_eq!(
+            describe_change(&base, &both).as_deref(),
+            Some("构图 · 当前版本")
+        );
+        // 跨类别同时变化：明确标为多项调整而非臆测主次
+        both.input_profile = Some(lumicraft_core::InputProfile::Srgb);
+        assert_eq!(describe_change(&base, &both).as_deref(), Some("多项调整"));
     }
 }

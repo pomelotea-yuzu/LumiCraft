@@ -1584,6 +1584,8 @@ fn apply_patch(
                 curve.validate().map_err(LedgerError::Document)?;
             }
             next.curves.set(*channel, curve.clone());
+            // V4-08/3.5：平滑曲线派生 schema v28；清除后按其余段回退。
+            next.schema = next.effective_schema();
         }
         EditPatch::ColorBand { band, adjust } => {
             adjust.validate().map_err(LedgerError::Document)?;

@@ -15,7 +15,7 @@
 //! 控制点派生，**不入档**；同一份计划只应建一次，不要逐帧重建。
 
 use crate::color::{srgb_decode, srgb_encode};
-use crate::document::{CURVE_TICKS, Curves, ToneCurve};
+use crate::document::{CURVE_TICKS, CurveInterpolation, Curves, ToneCurve};
 
 /// 一条曲线在整数刻度上的精确采样。
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +33,27 @@ impl CurveLut {
         reason = "曲线码值落在 [0,1]，f64 中间量落回 f32 的误差远小于 1 个 8-bit 码"
     )]
     pub fn build(curve: &ToneCurve) -> Self {
+        match curve.interpolation {
+            CurveInterpolation::Linear => Self::build_linear(curve),
+            CurveInterpolation::Smooth => Self::build_smooth(curve),
+        }
+    }
+
+    fn from_values(values: Vec<f32>) -> Self {
+        let first = values[0];
+        let last = values[values.len() - 1];
+        Self {
+            values,
+            first,
+            last,
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "曲线码值落在 [0,1]，f64 中间量落回 f32 的误差远小于 1 个 8-bit 码"
+    )]
+    fn build_linear(curve: &ToneCurve) -> Self {
         let len = usize::from(CURVE_TICKS) + 1;
         let mut values = vec![0.0f32; len];
         for pair in curve.points.windows(2) {
@@ -48,13 +69,78 @@ impl CurveLut {
                 values[usize::from(x)] = (y / f64::from(CURVE_TICKS)) as f32;
             }
         }
-        let first = values[0];
-        let last = values[len - 1];
-        Self {
-            values,
-            first,
-            last,
+        Self::from_values(values)
+    }
+
+    /// V4-08/3.4：保形分段三次（PCHIP）在整数刻度上的查表。
+    /// 过每个控制点；平段与局部极值处斜率为 0；每段结果限制在相邻点值范围内。
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::many_single_char_names,
+        clippy::too_many_lines,
+        reason = "固定刻度逐点求值，拆开反而掩盖同一公式"
+    )]
+    fn build_smooth(curve: &ToneCurve) -> Self {
+        let len = usize::from(CURVE_TICKS) + 1;
+        let mut values = vec![0.0f32; len];
+        let points = &curve.points;
+        let count = points.len();
+        if count < 2 {
+            return Self::from_values(values);
         }
+        let xs: Vec<f64> = points.iter().map(|p| f64::from(p.x)).collect();
+        let ys: Vec<f64> = points.iter().map(|p| f64::from(p.y)).collect();
+        let mut h = vec![0.0f64; count - 1];
+        let mut d = vec![0.0f64; count - 1];
+        for i in 0..count - 1 {
+            h[i] = xs[i + 1] - xs[i];
+            d[i] = (ys[i + 1] - ys[i]) / h[i];
+        }
+        let mut m = vec![0.0f64; count];
+        if count == 2 {
+            m[0] = d[0];
+            m[1] = d[0];
+        } else {
+            for i in 1..count - 1 {
+                if d[i - 1] * d[i] <= 0.0 {
+                    // 平段或局部极值：斜率归零，不制造过冲。
+                    m[i] = 0.0;
+                } else {
+                    let w1 = 2.0 * h[i] + h[i - 1];
+                    let w2 = h[i] + 2.0 * h[i - 1];
+                    m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
+                }
+            }
+            m[0] = pchip_endpoint(h[0], h[1], d[0], d[1]);
+            m[count - 1] = pchip_endpoint(h[count - 2], h[count - 3], d[count - 2], d[count - 3]);
+        }
+        let mut seg = 0usize;
+        for x in 0..=CURVE_TICKS {
+            let xf = f64::from(x);
+            while seg + 2 < count && xf > xs[seg + 1] {
+                seg += 1;
+            }
+            let span = h[seg];
+            let t = if span > 0.0 {
+                (xf - xs[seg]) / span
+            } else {
+                0.0
+            };
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+            let h10 = t3 - 2.0 * t2 + t;
+            let h01 = -2.0 * t3 + 3.0 * t2;
+            let h11 = t3 - t2;
+            let raw =
+                h00 * ys[seg] + h10 * span * m[seg] + h01 * ys[seg + 1] + h11 * span * m[seg + 1];
+            // 保形约束的数值兜底：段内保持在相邻点值范围内。
+            let low = ys[seg].min(ys[seg + 1]);
+            let high = ys[seg].max(ys[seg + 1]);
+            let y = raw.clamp(low, high);
+            values[usize::from(x)] = (y / f64::from(CURVE_TICKS)) as f32;
+        }
+        Self::from_values(values)
     }
 
     /// 整数刻度上的精确采样值（长度 `CURVE_TICKS + 1`），供 GPU 后端上传查表。
@@ -87,6 +173,21 @@ impl CurveLut {
         let high = self.values[index + 1];
         low + (high - low) * fraction
     }
+}
+
+/// PCHIP 端点斜率：三点公式并做保形限幅（与下一点异号时不超过 3 倍首段斜率）。
+fn pchip_endpoint(h0: f64, h1: f64, d0: f64, d1: f64) -> f64 {
+    if d0 == 0.0 {
+        return 0.0;
+    }
+    let mut m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+    if m == 0.0 || (m > 0.0) != (d0 > 0.0) {
+        return 0.0;
+    }
+    if (d0 > 0.0) != (d1 > 0.0) && m.abs() > 3.0 * d0.abs() {
+        m = 3.0 * d0;
+    }
+    m
 }
 
 /// 四条曲线的运行时实现。全中性时不存在实例（[`Self::from_curves`] 返回 `None`）。
@@ -162,6 +263,7 @@ mod tests {
 
     fn curve(points: &[(u16, u16)]) -> ToneCurve {
         ToneCurve {
+            interpolation: crate::CurveInterpolation::default(),
             points: points.iter().map(|&(x, y)| CurvePoint { x, y }).collect(),
         }
     }
@@ -331,5 +433,112 @@ mod tests {
             assert!((0.0..=1.0).contains(&value), "tick {tick} 过冲: {value}");
             previous = value;
         }
+    }
+}
+
+#[cfg(test)]
+mod smooth_tests {
+    #![allow(clippy::unwrap_used, clippy::float_cmp)]
+
+    use super::{CurveLut, CurveOps};
+    use crate::document::{
+        CURVE_TICKS, CurveChannel, CurveInterpolation, CurvePoint, Curves, ToneCurve,
+    };
+
+    fn smooth(points: &[(u16, u16)]) -> ToneCurve {
+        ToneCurve {
+            interpolation: CurveInterpolation::Smooth,
+            points: points.iter().map(|&(x, y)| CurvePoint { x, y }).collect(),
+        }
+    }
+
+    #[test]
+    fn smooth_curve_passes_through_control_points_and_stays_within_segment_bounds() {
+        let points = [
+            (0u16, 0u16),
+            (500, 1200),
+            (1400, 1200),
+            (2600, 2400),
+            (4096, 4096),
+        ];
+        let lut = CurveLut::build(&smooth(&points));
+        for &(x, y) in &points {
+            let code = f32::from(x) / f32::from(CURVE_TICKS);
+            let expected = f32::from(y) / f32::from(CURVE_TICKS);
+            assert!((lut.eval(code) - expected).abs() <= 1e-6, "过点 {x},{y}");
+        }
+        for pair in points.windows(2) {
+            let low = f32::from(pair[0].1.min(pair[1].1)) / f32::from(CURVE_TICKS);
+            let high = f32::from(pair[0].1.max(pair[1].1)) / f32::from(CURVE_TICKS);
+            for x in pair[0].0..=pair[1].0 {
+                let value = lut.eval(f32::from(x) / f32::from(CURVE_TICKS));
+                assert!(
+                    value >= low - 1e-6 && value <= high + 1e-6,
+                    "段内越界 at {x}: {value}"
+                );
+            }
+        }
+        // 平段保持水平：500..1400 同为 1200。
+        for x in [700u16, 900, 1100, 1300] {
+            let value = lut.eval(f32::from(x) / f32::from(CURVE_TICKS));
+            let flat = 1200.0 / f32::from(CURVE_TICKS);
+            assert!((value - flat).abs() <= 1e-6, "平段 x={x}");
+        }
+        // 局部转折（极值）处斜率归零：两侧贴近极值且不冲出去。
+        let peak = 1200.0 / f32::from(CURVE_TICKS);
+        let before = lut.eval(1399.0 / f32::from(CURVE_TICKS));
+        let after = lut.eval(1401.0 / f32::from(CURVE_TICKS));
+        assert!(before <= peak + 1e-6 && after <= peak + 1e-6);
+        // 平滑与折线在弧段中明显不同（非线性过渡）。
+        let linear = CurveLut::build(&ToneCurve {
+            interpolation: CurveInterpolation::Linear,
+            points: smooth(&points).points,
+        });
+        let mid = lut.eval(2000.0 / f32::from(CURVE_TICKS));
+        let lin_mid = linear.eval(2000.0 / f32::from(CURVE_TICKS));
+        assert!((mid - lin_mid).abs() > 1e-3, "{mid} vs {lin_mid}");
+    }
+
+    #[test]
+    fn smooth_extended_values_keep_endpoint_offset() {
+        let lut = CurveLut::build(&smooth(&[
+            (0, 410),
+            (2048, 2048),
+            (CURVE_TICKS, CURVE_TICKS),
+        ]));
+        let at_zero = lut.eval(0.0);
+        assert!((at_zero - 410.0 / 4096.0).abs() <= 1e-6);
+        assert!((lut.eval(-0.2) - (at_zero - 0.2)).abs() <= 1e-6);
+        assert!(lut.eval(-0.2) < 0.0);
+    }
+
+    #[test]
+    fn smooth_identity_is_bypassed_and_smooth_differs_in_ops() {
+        let mut identity_smooth = Curves::default();
+        identity_smooth.set(
+            CurveChannel::Rgb,
+            Some(smooth(&[(0, 0), (CURVE_TICKS, CURVE_TICKS)])),
+        );
+        assert!(CurveOps::from_curves(&identity_smooth).is_none());
+        let mut smooth_mid = Curves::default();
+        smooth_mid.set(
+            CurveChannel::Rgb,
+            Some(smooth(&[(0, 0), (2048, 2800), (4096, 4096)])),
+        );
+        let mut linear_mid = Curves::default();
+        linear_mid.set(
+            CurveChannel::Rgb,
+            Some(ToneCurve {
+                interpolation: CurveInterpolation::Linear,
+                points: smooth(&[(0, 0), (2048, 2800), (4096, 4096)]).points,
+            }),
+        );
+        let s_ops = CurveOps::from_curves(&smooth_mid).unwrap();
+        let l_ops = CurveOps::from_curves(&linear_mid).unwrap();
+        let mut s_px = [0.25f32, 0.25, 0.25];
+        let mut l_px = s_px;
+        s_ops.apply(&mut s_px);
+        l_ops.apply(&mut l_px);
+        assert!((s_px[0] - l_px[0]).abs() > 1e-3, "平滑与折线应在弧段有差异");
     }
 }

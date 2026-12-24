@@ -93,6 +93,14 @@ export function toolEntries() {
     // V3-04：显影面板的基础项作为独立查找入口，与「额外降噪/锐化」全局滑杆同名不同类，
     // 查找「降噪」时两者都出现，用户能区分基础与额外并定位到各自控件。
     { key: "tool.rawDevelop", label: "基础显影", aliases: ["显影", "镜头校正", "基础降噪", "基础锐化", "高光恢复", "暗角", "紫边", "畸变"], scope: "global", kind: "tool", tool: "rawDevelop" },
+    // V4-08/1.2：右栏项目入口（曲线/颜色混合），与光色进阶控件共用实际控件定位。
+    { key: "light.curve.luma", label: "明度曲线", aliases: ["明度曲线", "亮度曲线", "y 曲线"], scope: "global", kind: "tool", tool: "view", project: "curve", channel: "luma" },
+    { key: "light.curve.rgb", label: "RGB 总曲线", aliases: ["rgb 曲线", "总曲线", "复合曲线"], scope: "global", kind: "tool", tool: "view", project: "curve", channel: "rgb" },
+    { key: "light.curve.red", label: "红色曲线", aliases: ["红色曲线", "红曲线", "r 通道"], scope: "global", kind: "tool", tool: "view", project: "curve", channel: "red" },
+    { key: "light.curve.green", label: "绿色曲线", aliases: ["绿色曲线", "绿曲线", "g 通道"], scope: "global", kind: "tool", tool: "view", project: "curve", channel: "green" },
+    { key: "light.curve.blue", label: "蓝色曲线", aliases: ["蓝色曲线", "蓝曲线", "b 通道"], scope: "global", kind: "tool", tool: "view", project: "curve", channel: "blue" },
+    { key: "light.curve", label: "曲线", aliases: ["曲线", "点曲线", "明度曲线", "rgb", "红", "绿", "蓝"], scope: "global", kind: "tool", tool: "view", project: "curve" },
+    { key: "light.mix", label: "颜色混合", aliases: ["混色", "颜色混合", "八色域", "色域混合", "色相混合"], scope: "global", kind: "tool", tool: "view", project: "mix" },
     // V3-08：光色进阶控件入口，定位到「分级与黑白」折叠组内的对应控件。
     { key: "light.grading", label: "色彩分级", aliases: ["分级", "阴影", "中间调", "高光", "色调", "平衡", "混合"], scope: "global", kind: "tool", tool: "lightColor" },
     { key: "light.split", label: "自定义分色", aliases: ["分色", "指定颜色", "色相范围", "取色"], scope: "global", kind: "tool", tool: "lightColor" },
@@ -131,6 +139,8 @@ export function locateResult(entry) {
     groupTitle: entry.groupTitle ?? "",
     kind: entry.kind,
     ...(entry.tool ? { tool: entry.tool } : {}),
+    ...(entry.project ? { project: entry.project } : {}),
+    ...(entry.channel ? { channel: entry.channel } : {}),
     ...(entry.localTool ? { localTool: entry.localTool } : {}),
     ...(entry.control ? { control: entry.control } : {}),
   };

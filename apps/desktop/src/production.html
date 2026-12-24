@@ -124,10 +124,11 @@
       </aside>
     </div>
   </section>
-  <section id="history-panel" hidden aria-label="版本与历史">
+  <section id="history-panel" hidden aria-label="历史">
+    <div id="history-resizer" class="panel-resizer" role="separator" aria-orientation="vertical" aria-label="调整历史区宽度" tabindex="0"></div>
     <header>
-      <strong>版本与历史</strong>
-      <button id="history-close" aria-label="关闭版本与历史">关闭</button>
+      <strong>历史与保存点</strong>
+      <button id="history-close" aria-label="关闭历史">关闭</button>
     </header>
     <div class="history-block">
       <strong>命名保存点</strong>
@@ -158,20 +159,25 @@
         <span id="file-name" hidden><span class="saved-dot" id="file-saved-dot"></span><span id="file-title"></span></span>
         <button id="photo-set-return" type="button" hidden>返回组图</button>
         <div id="variant-bar" hidden>
-          <select id="variant-select" aria-label="当前原片的方案"></select>
-          <button id="history-open" aria-pressed="false" title="查看命名版本、保存点与近期历史">版本与历史</button>
+          <select id="variant-select" aria-label="当前版本：选择接下来编辑的版本" title="版本：选择接下来编辑的版本"></select>
+          <details class="action-menu" id="version-actions" hidden>
+            <summary>版本 <span aria-hidden="true">▾</span></summary>
+            <div>
+              <button id="variant-save-as">另存版本…</button>
+              <button id="variant-hdr-source" hidden>从 HDR 原片新建版本…</button>
+              <button id="variant-sdr-base" hidden>从 SDR 基底新建版本…</button>
+            </div>
+          </details>
+          <button id="history-open" aria-pressed="false" title="查看当前版本的历史与命名保存点">历史</button>
         </div>
         <div class="stage-header-actions">
           <button id="compare" data-active="0" title="查看原图">看原图</button>
           <button id="view-direct" hidden title="临时查看配对 JPEG 的相机直出" aria-label="看直出">看直出</button>
           <details class="action-menu" id="variant-actions" hidden>
-            <summary>对照与版本 <span aria-hidden="true">▾</span></summary>
+            <summary>对照 <span aria-hidden="true">▾</span></summary>
             <div>
               <button id="split-compare-open" aria-pressed="false">分割对照</button>
               <button id="variant-compare" aria-pressed="false">并排比较</button>
-              <button id="variant-save-as">另存方案…</button>
-              <button id="variant-hdr-source" hidden>从 HDR 原片新建方案…</button>
-              <button id="variant-sdr-base" hidden>从 SDR 基底新建方案…</button>
             </div>
           </details>
           <button id="focus-toggle" title="专注查看" aria-pressed="false" aria-label="专注查看" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path class="enter-focus" d="M6 2H2v4m8-4h4v4M2 10v4h4m8-4v4h-4"/><path class="exit-focus" d="M1 6h5V1m4 0v5h5M1 10h5v5m4 0v-5h5"/></svg></button>
@@ -297,6 +303,8 @@
             <input id="zoom-input" class="zoom-input" type="text" inputmode="decimal" aria-label="缩放倍率" title="输入倍率，回车确认" />
             <button id="view-in" title="放大" aria-label="放大视图" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M8 3v10"/></svg></button>
           </div>
+          <button id="hand-toggle" type="button" aria-pressed="false" title="临时抓手：拖动平移查看（也可按住空格）">✋ 抓手</button>
+          <span id="pan-hint" class="tool-hint" role="status" aria-live="polite"></span>
           <button id="color-info-open" title="查看文件声明与实际色彩解释" aria-label="文件与色彩">文件与色彩</button>
         </div>
       </div>
@@ -436,6 +444,7 @@
         <div id="grid-slot" role="list" aria-label="照片网格"></div>
       </div>
     <aside id="panel" aria-label="调整" hidden>
+      <div id="panel-resizer" class="panel-resizer" role="separator" aria-orientation="vertical" aria-label="调整右栏宽度" tabindex="0"></div>
       <!-- UI05/3.1：八类工具分类入口。id/data-tool-tab 保留原四个，新增四类映射既有
            面板模式与局部子工具，不新拆控制器、不写值，只切换当前工具与作用对象。 -->
       <div id="tool-tabs" role="group" aria-label="工具分类">
@@ -449,8 +458,8 @@
         <button id="tool-layers" data-label="图层" data-tool-action="layers"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="m9 2 6.5 4L9 10 2.5 6 9 2ZM2.5 9.2 9 13l6.5-3.8M2.5 12.4 9 16l6.5-3.6"/></svg>图层</button>
       </div>
       <div id="panel-body">
-      <button id="tool-find" type="button" aria-label="查找工具">查找工具 <kbd>⌘K</kbd></button>
-      <h2 id="panel-title">光色</h2>
+      <button id="tool-find" type="button" aria-label="查找工具或参数 · ⌘K" title="查找工具或参数 · ⌘K">查找工具或参数 <kbd>⌘K</kbd></button>
+      <h2 id="panel-title">光色 · 整张照片</h2>
       <div id="panel-home">
         <div id="panel-mode-tabs" hidden>
           <button id="panel-mode-adjust" data-active="1">调整</button>
@@ -550,11 +559,13 @@
             <div class="histogram-head">
               <label><input id="histogram-toggle" type="checkbox" checked aria-label="显示直方图" />直方图</label>
               <label><input id="endpoint-toggle" type="checkbox" aria-label="显示黑白端点提示" />黑白端点</label>
+              <button id="histogram-reset-height" type="button" title="恢复直方图默认高度" aria-label="恢复直方图默认高度">默认高度</button>
             </div>
             <div id="histogram-plot">
               <canvas id="histogram-canvas" width="560" height="144" aria-label="亮度与 RGB 直方图，按平方根刻度显示"></canvas>
               <div class="histogram-scale"><span>阴影</span><span title="柱高按归一化计数的平方根显示">平方根刻度</span><span>高光</span></div>
             </div>
+            <div id="histogram-resize" role="separator" aria-orientation="horizontal" aria-label="调整直方图高度（拖动或方向键）" tabindex="0"></div>
             <p id="histogram-note" class="tool-hint">工作图 sRGB SDR 参考</p>
           </section>
           <div id="adjust-slot"></div>
@@ -570,7 +581,7 @@
                 </select>
               </label>
               <button id="curve-sample-pick" type="button" aria-pressed="false">点画面取样</button>
-              <span id="curve-sample-hint" class="tool-hint">取样只在轴上标记，不改曲线</span>
+              <span id="curve-sample-hint" class="tool-hint">点画面取亮度值标在当前通道轴上，不修改曲线；再次点按钮或按 Esc 取消</span>
             </div>
             <div id="curve-slot"></div>
           </details>
@@ -840,7 +851,7 @@
         </div>
       </div>
       <div id="panel-develop" hidden>
-        <p id="develop-unavailable" class="tool-hint">这张照片没有 RAW 显影参数。锐化和降噪可在光色中调整。</p>
+        <p id="develop-unavailable" class="tool-hint">只有 RAW 原片提供显影参数；这张照片的曝光、色彩、锐化与降噪可在「光色」中调整。<button id="develop-to-view" type="button" class="link-button">去光色调整</button></p>
           <fieldset id="raw-develop-box" class="tool-group" hidden>
             <legend>显影</legend>
             <p class="develop-meta">显影来源 <span id="raw-develop-decoder"></span></p>
@@ -935,42 +946,14 @@
             <button id="rotate-right" title="顺时针转 90°">↻ 右转</button>
             <button id="level" title="在画面上拉一条应当水平的线">拉水平</button>
           </div>
-          <div class="tool-row">
-            <label>角度
-              <input id="angle" type="number" step="0.1" min="-45" max="45" value="0" />
-              <span>°</span>
-            </label>
-          </div>
+          <div id="crop-row-angle" class="crop-param-rows"></div>
           <div class="tool-row">
             <button id="flip-h" title="水平翻转">⇋ 水平翻转</button>
             <button id="flip-v" title="垂直翻转">⇅ 垂直翻转</button>
           </div>
-          <div class="tool-row">
-            <label>透视水平
-              <input id="persp-p" type="number" step="10" min="-350" max="350" value="0" />
-            </label>
-            <label>透视垂直
-              <input id="persp-q" type="number" step="10" min="-350" max="350" value="0" />
-            </label>
-          </div>
-          <div class="tool-row">
-            <label>长宽
-              <input id="geo-aspect" type="number" step="50" min="300" max="3000" value="1000" />
-              <span>‰</span>
-            </label>
-            <label>缩放
-              <input id="geo-zoom" type="number" step="50" min="250" max="4000" value="1000" />
-              <span>‰</span>
-            </label>
-          </div>
-          <div class="tool-row">
-            <label>位移 X
-              <input id="geo-offset-x" type="number" step="50" min="-1000" max="1000" value="0" />
-            </label>
-            <label>位移 Y
-              <input id="geo-offset-y" type="number" step="50" min="-1000" max="1000" value="0" />
-            </label>
-          </div>
+          <div id="crop-row-perspective" class="crop-param-rows"></div>
+          <div id="crop-row-scale" class="crop-param-rows"></div>
+          <div id="crop-row-offset" class="crop-param-rows"></div>
           <div class="tool-row">
             <label>空白
               <select id="blank-policy">
@@ -1847,6 +1830,10 @@
           <h3 id="settings-workspace-title">工作区</h3>
           <p class="settings-help">常用工具固定在工具查找表中，便于快速定位。</p>
           <div id="settings-favorite-list" class="settings-favorite-list" role="list"></div>
+          <div class="settings-row">
+            <button id="settings-reset-layout" type="button">恢复默认布局</button>
+            <span class="settings-help">重置栏宽、显隐与工具展开位置；已固定项目用各自的取消固定入口管理。</span>
+          </div>
         </section>
       </div>
       <div class="dlg-actions">
@@ -2054,10 +2041,10 @@
     </div>
   </div>
   <!-- V3-03/1.3：⌘K 工具查找——选结果只定位控件，不应用效果 -->
-  <div id="find-dialog" class="dialog-shell" hidden role="dialog" aria-modal="true" aria-label="查找工具">
+  <div id="find-dialog" class="dialog-shell" hidden role="dialog" aria-modal="true" aria-label="查找工具或参数">
     <div class="dlg-card find-card">
-      <p class="dlg-title">查找工具</p>
-      <input id="find-input" type="search" placeholder="输入中文名或别名，如「曝光」「色温」" aria-label="查找工具" autocomplete="off" />
+      <p class="dlg-title">查找工具或参数</p>
+      <input id="find-input" type="search" placeholder="输入中文名或别名，如「曝光」「曲线」「色温」" aria-label="查找工具或参数" autocomplete="off" />
       <div id="find-results" role="listbox" aria-label="工具结果"></div>
       <p class="dlg-note" id="find-hint">↑↓ 选择 · 回车定位 · Esc 关闭 · 查找不会修改照片</p>
     </div>

@@ -399,6 +399,7 @@ mod tests {
 
     fn curve(points: &[(u16, u16)]) -> ToneCurve {
         ToneCurve {
+            interpolation: crate::CurveInterpolation::default(),
             points: points.iter().map(|&(x, y)| CurvePoint { x, y }).collect(),
         }
     }

@@ -84,3 +84,27 @@ export function endpointText(stats, framingLabel = "成片取景 · 近似") {
   const black = Math.round(stats.clipped_black ?? 0);
   return `${framingLabel} · 工作图 sRGB SDR 参考 · 超白 ${white} / 纯黑 ${black}`;
 }
+
+
+/**
+ * V4-08/3.3：曲线背景参考分布。
+ * 明度用亮度箱；单通道用对应 RGB 箱；总通道用合并的 RGB 箱（逐箱相加）。
+ * 无有效样本或缺少对应箱时返回 null，曲线仍可继续操作。
+ */
+export function curveReferenceBins(stats, channel = "rgb") {
+  if (!hasSamples(stats)) return null;
+  if (channel === "luma") {
+    const bins = stats?.luma?.bins;
+    return Array.isArray(bins) && bins.length ? bins : null;
+  }
+  if (channel === "rgb") {
+    const parts = ["red", "green", "blue"].map((key) => stats?.[key]?.bins);
+    if (parts.some((bins) => !Array.isArray(bins) || !bins.length)) return null;
+    const length = Math.max(...parts.map((bins) => bins.length));
+    return Array.from({ length }, (_, index) =>
+      parts.reduce((sum, bins) => sum + (Number(bins[index]) || 0), 0),
+    );
+  }
+  const bins = stats?.[channel]?.bins;
+  return Array.isArray(bins) && bins.length ? bins : null;
+}

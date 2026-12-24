@@ -116,6 +116,7 @@ fn edits() -> Vec<EditPatch> {
         EditPatch::Curve {
             channel: CurveChannel::Rgb,
             curve: Some(ToneCurve {
+                interpolation: lumicraft_core::CurveInterpolation::default(),
                 points: vec![
                     CurvePoint { x: 0, y: 0 },
                     CurvePoint { x: 2048, y: 2400 },

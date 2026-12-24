@@ -231,8 +231,37 @@ export function createCanvasPreview({
       return { mode: "fit", observe, composition, grid: output, origin: { x: 0, y: 0 } };
     }
     if (state.tool === "crop" && !state.checkingFinal) {
-      // 整图工具视图：显示当前全局与局部效果，但不应用裁剪；可见网格就是 G
-      return { mode: "cropview", observe: "after", composition, grid: visibleGrid(composition, "cropview"), origin: { x: 0, y: 0 } };
+      // 整图工具视图：显示当前全局与局部效果，但不应用裁剪；可见网格就是 G。
+      // V4-08/2.2：改框同样可显式放大/100% 并用抓手平移，复用区域/缩放计划。
+      const grid = visibleGrid(composition, "cropview");
+      if (state.view === "full100") {
+        const region = regionForZoom(grid, vp, state.pan, 1);
+        state.pan.x = region.x;
+        state.pan.y = region.y;
+        return {
+          mode: "full100", observe: "crop", composition,
+          grid: { width: region.width, height: region.height },
+          origin: { x: region.x, y: region.y },
+          compositionMode: "cropview",
+        };
+      }
+      if (state.view === "custom") {
+        const region = regionForZoom(grid, vp, state.pan, state.zoom);
+        state.pan.x = region.x;
+        state.pan.y = region.y;
+        return {
+          mode: "scaled", observe: "crop", composition,
+          grid: { width: region.width, height: region.height },
+          origin: { x: region.x, y: region.y },
+          region: { width: region.width, height: region.height },
+          target: {
+            width: Math.max(1, Math.round(region.width * state.zoom)),
+            height: Math.max(1, Math.round(region.height * state.zoom)),
+          },
+          compositionMode: "cropview",
+        };
+      }
+      return { mode: "fit", observe: "crop", composition, grid, origin: { x: 0, y: 0 }, compositionMode: "cropview" };
     }
     const refineCompare = state.tool === "gradient"
       && ["bodyShape", "refineLiquify"].includes(state.localTool) && state.refineCompare;
@@ -261,6 +290,10 @@ export function createCanvasPreview({
         grid: { width: region.width, height: region.height },
         origin: { x: region.x, y: region.y },
         region: { width: region.width, height: region.height },
+        target: {
+          width: Math.max(1, Math.round(region.width * state.zoom)),
+          height: Math.max(1, Math.round(region.height * state.zoom)),
+        },
       };
     }
     // FIX08/R03：从变换过的合成层返回修边时，取未叠层变换的工具帧，落笔才落在正确 S 坐标。
@@ -395,6 +428,7 @@ export function createCanvasPreview({
         }
         const { meta, imageData } = decodeFrame(buf);
         const stillCurrent = () => !deadline.expired
+          && !state.compareOverlay
           && requestedActivation === state.activationId
           && requestedView === state.viewGeneration
           && requestedDisplay.displayGeneration === state.displayMode.snapshot().generation
@@ -500,7 +534,7 @@ export function createCanvasPreview({
         state.frame = { width: meta.width, height: meta.height };
         if (plan.mode === "fit" && state.view === "fit") syncFitZoom(plan.grid, vp);
         state.composition = plan.composition;
-        state.compositionMode = plan.mode;
+        state.compositionMode = plan.compositionMode ?? plan.mode;
         state.mapping = frameMapping({
           canvas: { width: canvas.width, height: canvas.height },
           frame: state.frame,
@@ -511,7 +545,7 @@ export function createCanvasPreview({
         state.paintedEdit = {
           activation: requestedActivation, context: requestedContext, revision: requestedRevision,
           tool: requestedTool, localTool: requestedLocalTool, view: requestedView,
-          generation: meta.editGeneration ?? report.editGeneration, mode: plan.mode,
+          generation: meta.editGeneration ?? report.editGeneration, mode: plan.compositionMode ?? plan.mode,
           observe: plan.observe, mapping: state.mapping, composition: state.composition,
           grid: plan.grid, origin: plan.origin, width: canvas.width, height: canvas.height,
           // FIX08/R03：帧自证身份，修边落笔据此守卫（kind/层变换以帧为准，不用-plan 推断）。

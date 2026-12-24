@@ -766,6 +766,7 @@ fn curves_and_mix_sit_between_detail_and_local_gradient() {
     curves.set(
         CurveChannel::Rgb,
         Some(crate::ToneCurve {
+            interpolation: crate::CurveInterpolation::default(),
             points: vec![
                 crate::CurvePoint { x: 0, y: 0 },
                 crate::CurvePoint { x: 2048, y: 2400 },
@@ -1579,4 +1580,65 @@ fn v322_document_derives_schema_v26() {
     let versions = versions().for_document(&doc);
     assert!(versions.accepts_document_schema(doc.schema));
     assert!(doc.validate((100, 100), SourceKind::Ordinary).is_ok());
+}
+
+#[test]
+fn v408_smooth_curve_mode_enters_imaging_identity_and_disabled_group_ignores_values() {
+    use crate::document::{CurveChannel, CurveInterpolation, CurvePoint, ToneCurve};
+    let mut snapshot = snapshot(SourceKind::Ordinary, &[]);
+    let points = vec![
+        CurvePoint { x: 0, y: 0 },
+        CurvePoint { x: 2048, y: 2600 },
+        CurvePoint { x: 4096, y: 4096 },
+    ];
+    let mut linear_curves = Curves::default();
+    linear_curves.set(
+        CurveChannel::Rgb,
+        Some(ToneCurve {
+            interpolation: CurveInterpolation::Linear,
+            points: points.clone(),
+        }),
+    );
+    snapshot.curves = linear_curves;
+    let linear_id = snapshot.imaging_id();
+    let mut smooth_curves = Curves::default();
+    smooth_curves.set(
+        CurveChannel::Rgb,
+        Some(ToneCurve {
+            interpolation: CurveInterpolation::Smooth,
+            points,
+        }),
+    );
+    let mut smooth_snapshot = snapshot.clone();
+    smooth_snapshot.curves = smooth_curves;
+    assert_ne!(
+        smooth_snapshot.imaging_id(),
+        linear_id,
+        "平滑模式必须进成像身份"
+    );
+
+    // 曲线组停用：改曲线值不改成像身份；内容身份仍不同。
+    let mut disabled_a = snapshot.clone();
+    disabled_a.light_color = Some(crate::light_color::LightColorSegment {
+        groups: crate::light_color::LightColorGroups {
+            curves: false,
+            ..crate::light_color::LightColorGroups::default()
+        },
+        ..crate::light_color::LightColorSegment::default()
+    });
+    let mut disabled_b = disabled_a.clone();
+    let mut other = Curves::default();
+    other.set(
+        CurveChannel::Blue,
+        Some(ToneCurve {
+            interpolation: CurveInterpolation::Linear,
+            points: vec![
+                CurvePoint { x: 0, y: 0 },
+                CurvePoint { x: 2048, y: 1200 },
+                CurvePoint { x: 4096, y: 4096 },
+            ],
+        }),
+    );
+    disabled_b.curves = other;
+    assert_eq!(disabled_a.imaging_id(), disabled_b.imaging_id());
 }

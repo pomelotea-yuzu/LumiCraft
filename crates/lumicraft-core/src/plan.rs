@@ -134,13 +134,15 @@ impl ImageVersions {
                 | crate::PHOTO_BLUR_ENGINE_VERSION
                 | crate::LAYER_COMPOSITION_ENGINE_VERSION
                 | crate::GENERATIVE_ENGINE_VERSION
+                | crate::SMOOTH_CURVE_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && (!self.source_interpretation.contains(":hdr-")
                 || self.engine == crate::HDR_ENGINE_VERSION
                 || self.engine == crate::CREATIVE_STYLE_ENGINE_VERSION
                 || self.engine == crate::PHOTO_BLUR_ENGINE_VERSION
                 || self.engine == crate::LAYER_COMPOSITION_ENGINE_VERSION
-                || self.engine == crate::GENERATIVE_ENGINE_VERSION)
+                || self.engine == crate::GENERATIVE_ENGINE_VERSION
+                || self.engine == crate::SMOOTH_CURVE_ENGINE_VERSION)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
     }
@@ -233,6 +235,9 @@ impl ImageVersions {
             crate::GENERATIVE_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::GENERATIVE_ENGINE_VERSION
             }
+            crate::SMOOTH_CURVE_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::SMOOTH_CURVE_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -244,7 +249,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document
+            if document.curves.has_smooth() {
+                crate::SMOOTH_CURVE_ENGINE_VERSION.to_string()
+            } else if document
                 .generative
                 .as_ref()
                 .is_some_and(crate::GenerativeSegment::is_effective)
@@ -1089,6 +1096,7 @@ impl ImagingSnapshot {
                 | crate::PHOTO_BLUR_ENGINE_VERSION
                 | crate::LAYER_COMPOSITION_ENGINE_VERSION
                 | crate::GENERATIVE_ENGINE_VERSION
+                | crate::SMOOTH_CURVE_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -1217,8 +1225,16 @@ impl ImagingSnapshot {
         {
             parts.extend(segment.imaging_canonical());
         }
+        let curves_enabled = self
+            .light_color
+            .as_ref()
+            .is_none_or(|segment| segment.groups.curves);
         parts.push("curves".to_string());
-        parts.push(canonical_curves(&self.curves));
+        parts.push(if curves_enabled {
+            canonical_curves(&self.curves)
+        } else {
+            "disabled".to_string()
+        });
         parts.push("color_mix".to_string());
         parts.push(canonical_color_mix(&self.color_mix));
         for reference in &self.external_refs {
@@ -2349,12 +2365,20 @@ pub(crate) fn canonical_curves(curves: &Curves) -> String {
         .iter()
         .map(|channel| {
             let body = match curves.get(*channel) {
-                Some(curve) if !curve.is_identity() => curve
-                    .points
-                    .iter()
-                    .map(|point| format!("{}:{}", point.x, point.y))
-                    .collect::<Vec<_>>()
-                    .join(","),
+                Some(curve) if !curve.is_identity() => {
+                    let points = curve
+                        .points
+                        .iter()
+                        .map(|point| format!("{}:{}", point.x, point.y))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    // 旧折线保持原规范串；平滑模式显式进身份。
+                    if curve.is_smooth() {
+                        format!("smooth:{points}")
+                    } else {
+                        points
+                    }
+                }
                 _ => "none".to_string(),
             };
             format!("{}={body}", channel.as_str())

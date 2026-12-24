@@ -16,6 +16,7 @@ const EXTENT: (u32, u32) = (100, 50);
 
 fn curve(points: &[(u16, u16)]) -> ToneCurve {
     ToneCurve {
+        interpolation: crate::CurveInterpolation::default(),
         points: points.iter().map(|&(x, y)| CurvePoint { x, y }).collect(),
     }
 }
@@ -1816,4 +1817,83 @@ fn v322_legacy_upgrade_and_undo_cutout_once() {
         crate::COMPOSITION_DOCUMENT_SCHEMA_VERSION
     );
     assert!(undone.validate((100, 100), SourceKind::Ordinary).is_ok());
+}
+
+#[test]
+fn v408_smooth_curve_serialization_schema_and_engine() {
+    use crate::plan::ImageVersions;
+    use crate::{
+        CurveChannel, CurveInterpolation, CurvePoint, SMOOTH_CURVE_DOCUMENT_SCHEMA_VERSION,
+        SMOOTH_CURVE_ENGINE_VERSION,
+    };
+    let smooth = ToneCurve {
+        interpolation: CurveInterpolation::Smooth,
+        points: vec![
+            CurvePoint { x: 0, y: 0 },
+            CurvePoint { x: 2048, y: 2600 },
+            CurvePoint { x: 4096, y: 4096 },
+        ],
+    };
+    let mut doc = EditDocument::baseline();
+    doc.curves.set(CurveChannel::Rgb, Some(smooth.clone()));
+    assert_eq!(doc.effective_schema(), SMOOTH_CURVE_DOCUMENT_SCHEMA_VERSION);
+    doc.schema = doc.effective_schema();
+    let json = doc.to_json().unwrap();
+    assert!(json.contains("\"interpolation\":\"smooth\""), "{json}");
+    assert!(json.contains("\"schema\":28"), "{json}");
+
+    let mut linear_doc = EditDocument::baseline();
+    linear_doc.curves.set(
+        CurveChannel::Rgb,
+        Some(ToneCurve {
+            interpolation: CurveInterpolation::Linear,
+            points: smooth.points.clone(),
+        }),
+    );
+    let linear_json = linear_doc.to_json().unwrap();
+    assert!(
+        !linear_json.contains("interpolation"),
+        "旧折线省略字段：{linear_json}"
+    );
+    assert_eq!(linear_doc.schema, crate::DOCUMENT_SCHEMA_VERSION);
+
+    let base = ImageVersions {
+        engine: SMOOTH_CURVE_ENGINE_VERSION.to_string(),
+        source_interpretation: "1".into(),
+        raw_mapping: None,
+        codec_policy: "2".into(),
+    };
+    assert!(base.is_supported_group());
+    let derived = ImageVersions {
+        engine: crate::ENGINE_VERSION.to_string(),
+        source_interpretation: "1".into(),
+        raw_mapping: None,
+        codec_policy: "2".into(),
+    }
+    .for_document(&doc);
+    assert_eq!(derived.engine, SMOOTH_CURVE_ENGINE_VERSION);
+    assert!(derived.accepts_document_schema(SMOOTH_CURVE_DOCUMENT_SCHEMA_VERSION));
+    assert!(!derived.accepts_document_schema(crate::DOCUMENT_SCHEMA_VERSION));
+
+    // 未知插值模式按坏数据拒绝。
+    let bad = linear_json.replace("{\"points\":", "{\"interpolation\":\"cubic\",\"points\":");
+    assert!(EditDocument::from_json(&bad).is_err());
+
+    // 清除最后一条平滑曲线后回到其余保留段派生。
+    doc.curves.set(CurveChannel::Rgb, None);
+    doc.schema = doc.effective_schema();
+    assert_eq!(doc.schema, crate::DOCUMENT_SCHEMA_VERSION);
+    // 停用曲线组仍保留平滑元数据、文档版本与内容身份。
+    let mut disabled = EditDocument::baseline();
+    disabled.curves.set(CurveChannel::Rgb, Some(smooth));
+    disabled.light_color = Some(crate::light_color::LightColorSegment {
+        groups: crate::light_color::LightColorGroups {
+            curves: false,
+            ..crate::light_color::LightColorGroups::default()
+        },
+        ..crate::light_color::LightColorSegment::default()
+    });
+    disabled.schema = disabled.effective_schema();
+    assert_eq!(disabled.schema, SMOOTH_CURVE_DOCUMENT_SCHEMA_VERSION);
+    assert!(disabled.curves.has_smooth());
 }

@@ -114,6 +114,7 @@ fn add_tone(snapshot: &mut ImagingSnapshot) {
     curves.set(
         CurveChannel::Rgb,
         Some(ToneCurve {
+            interpolation: lumicraft_core::CurveInterpolation::default(),
             points: vec![
                 CurvePoint { x: 0, y: 0 },
                 CurvePoint { x: 2048, y: 2380 },

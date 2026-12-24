@@ -593,6 +593,7 @@ fn gradient_and_crop_survive_the_round_trip_bit_for_bit() {
         },
         curves: lumicraft_core::Curves {
             rgb: Some(lumicraft_core::ToneCurve {
+                interpolation: lumicraft_core::CurveInterpolation::default(),
                 points: vec![
                     lumicraft_core::CurvePoint { x: 0, y: 64 },
                     lumicraft_core::CurvePoint { x: 2048, y: 2600 },
