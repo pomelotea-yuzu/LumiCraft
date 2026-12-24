@@ -143,7 +143,7 @@
 
 **范围边界**　这里建立设置入口并接入已有选项。后续导出、存储和外部服务接入各自的设置，不提前展示不可用的操作。
 
-**相关提案、规范与代码**　[活动提案](../../openspec/changes/2026-12-24-resume-recent-work-and-settings/proposal.md) · [工作区规范](../../openspec/specs/desktop-ui-consistency/spec.md) · [桌面入口](../../apps/desktop/src/production.js) · [项目对话框](../../apps/desktop/src/shell/project_dialogs.js)
+**相关提案、规范与代码**　[归档提案](../../openspec/changes/archive/2026-12-24-resume-recent-work-and-settings/proposal.md) · [工作区规范](../../openspec/specs/desktop-ui-consistency/spec.md) · [桌面入口](../../apps/desktop/src/production.js) · [项目对话框](../../apps/desktop/src/shell/project_dialogs.js)
 
 ### V4-07 大批照片浏览与比较
 

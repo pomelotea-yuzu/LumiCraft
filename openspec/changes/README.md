@@ -4,9 +4,9 @@
 
 ## 活动提案
 
-- [V4-06 · 启动、最近工作与设置](2026-12-24-resume-recent-work-and-settings/proposal.md) · 合并最近打开与已保存的编辑，从启动页续接照片版本、文件夹、组图和排版，并集中设置。
-
 ## 已归档
+
+- [V4-06 · 启动、最近工作与设置](archive/2026-12-24-resume-recent-work-and-settings/proposal.md) · 已交付：品牌启动页与统一设置入口；`recent_open.json` 串行仓库兼容 V3 旧记录、损坏保留与独立隐藏状态；冷启动与联机共用档库已保存身份，按核验绑定合并打开与保存活动并按可见范围加载真实小图；指定版本隔离只读查档与修订 token 核对、文件夹浏览位置写回、组图/排版接库、照片与目录重新定位按稳定身份核验；浅色/深色/跟随系统与原生窗口标题栏同步（修复进入修图标题栏变灰黑）、选片/快捷键/工作区偏好共享与集中中文词表。全量 `./scripts/check.sh` 绿（818 项 node 测试与全部 Rust 门禁）；隔离候选 `.app` 正式入口走查与标题栏探针截图通过。限制见[交接](archive/2026-12-24-resume-recent-work-and-settings/HANDOFF.md)与[任务](archive/2026-12-24-resume-recent-work-and-settings/tasks.md)。
 
 - [V4-5.5 · 修图预览 GPU 化](archive/2026-12-23-render-interactive-preview-on-gpu/proposal.md) · 已交付：正式修图主画布默认走 GPU 出帧与原生照片层/EDR 直达呈现；完整颜色/曲线/局部/邻域/创意/胶片/RAW 后处理链、源阶段与 RAW 显影/整幅 ROI 缓存、混合执行前缀+CPU 尾段、严格 Work 租约与预算回退、草稿手势与非阻塞预览流水。最终候选 `67b4bd01` 默认设置真机验收：20.7MP JPEG/NEF 叠加多效果、100%、平移与后台整组导出同时拖动，所有场景每完整秒 ≥84 有效新照片帧（目标 ≥60），首输入→呈现 12–104ms、松手→末次 29–81ms，后台导出写出成片；原生层取样/模态/画笔/快捷键/对照/版本面板/HDR 走查通过。全量 `./scripts/check.sh` 通过；行为增量合入[单张修图工作区](../specs/photo-editing-workspace/spec.md)与[全局曝光连续预览](../specs/interactive-exposure-preview/spec.md)。限制见[任务](archive/2026-12-23-render-interactive-preview-on-gpu/tasks.md)。
 

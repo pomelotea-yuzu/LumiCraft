@@ -14,4 +14,4 @@
 
 承接 V4-04 的正式控件、键盘和选片状态，复用现有修图、组图、排版、重连、档库保护和离页流程。组图与排版只打通原有工作区入口。导出默认项、资源、存储和备份偏好、外部服务由各自 Change 接入统一设置。快捷键只管理已有可配置项目。
 
-对应需求 1–4、56 和随记 8、33，以 [V4-06 计划](../../../docs/engineering/v4-change-plan.md#v4-06-启动最近工作与设置)、[首轮清单](../../../docs/product/v4-positioning.md#首轮清单)、[问题与需求随记](../../../docs/engineering/v4-issues-and-requirements.md)和[启动界面走查](../../../docs/product/v4-ui-walkthrough.md#一打开与继续工作)为依据。
+对应需求 1–4、56 和随记 8、33，以 [V4-06 计划](../../../../docs/engineering/v4-change-plan.md#v4-06-启动最近工作与设置)、[首轮清单](../../../../docs/product/v4-positioning.md#首轮清单)、[问题与需求随记](../../../../docs/engineering/v4-issues-and-requirements.md)和[启动界面走查](../../../../docs/product/v4-ui-walkthrough.md#一打开与继续工作)为依据。
