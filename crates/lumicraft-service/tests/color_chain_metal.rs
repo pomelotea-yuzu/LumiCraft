@@ -1881,12 +1881,147 @@ fn raw_postprocess_preview_uses_gpu_when_sample_available() {
         width: 320,
         height: 240,
     });
+    let runs_before = lumicraft_service::preview_metal::raw_develop_runs();
+    let hits_before = lumicraft_service::preview_metal::raw_develop_hits();
+    let _ = render(&service, region, None, 800, 600);
+    assert_eq!(
+        lumicraft_service::preview_metal::raw_develop_runs(),
+        runs_before,
+        "100% 区域应复用已显影并后处理的整幅纹理"
+    );
+    assert!(lumicraft_service::preview_metal::raw_develop_hits() > hits_before);
+    // 改显影参数后的区域首帧走区域显影，仍执行 GPU 暗角/紫边后处理（含去紫边 1 格 halo）。
+    service
+        .set_param("exposure.ev", lumicraft_core::ParamValue::F32(0.35))
+        .expect("设置曝光");
+    service.commit().expect("提交曝光");
     let before_region = lumicraft_service::preview_metal::raw_post_runs();
+    let runs_before = lumicraft_service::preview_metal::raw_develop_runs();
     let _ = render(&service, region, None, 800, 600);
     assert!(
         lumicraft_service::preview_metal::raw_post_runs() > before_region,
         "RAW 100% 区域应执行 GPU 暗角/紫边后处理（含去紫边 1 格 halo）"
     );
+    assert_eq!(
+        lumicraft_service::preview_metal::raw_develop_runs(),
+        runs_before + 1,
+        "同区域改显影参数应只做区域显影"
+    );
+}
+
+#[test]
+fn raw_region_pan_reuses_full_develop_and_matches_region_preview() {
+    let _route_guard = GPU_ROUTE_LOCK.lock().unwrap();
+    if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let sample = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../datasets/raw-samples/_DSC3073.NEF");
+    if !sample.exists() {
+        eprintln!("skip: RAW sample unavailable");
+        return;
+    }
+    let service = EditorService::new();
+    service.open(&sample).unwrap();
+    let token = service.begin_gesture_intent(1).unwrap();
+    let mut local = LocalRegion::linear(
+        1,
+        GradientEnd { x: 700.0, y: 600.0 },
+        GradientEnd {
+            x: 1300.0,
+            y: 1000.0,
+        },
+        0.5,
+    );
+    let _ = local.params.insert(
+        &spec_for_str("tone.shadows").unwrap().key,
+        ParamValue::F32(0.5),
+        SourceKind::Ordinary,
+    );
+    service
+        .draft_apply_intent(
+            token,
+            1,
+            1,
+            &[
+                EditPatch::Global {
+                    key: "exposure.ev".into(),
+                    value: ParamValue::F32(0.2),
+                },
+                EditPatch::Global {
+                    key: "tone.contrast".into(),
+                    value: ParamValue::F32(0.2),
+                },
+                EditPatch::Global {
+                    key: "detail.clarity".into(),
+                    value: ParamValue::F32(0.25),
+                },
+                EditPatch::LocalRegion(local),
+            ],
+        )
+        .unwrap();
+    service.draft_commit_intent(token, 1).unwrap();
+    let r0 = PixelRegion {
+        x: 900,
+        y: 700,
+        width: 320,
+        height: 240,
+    };
+    let r1 = PixelRegion {
+        x: 1000,
+        y: 760,
+        width: 320,
+        height: 240,
+    };
+    let _ = render(&service, RenderTarget::Region(r0), None, 800, 600);
+    service
+        .set_param("exposure.ev", ParamValue::F32(0.42))
+        .unwrap();
+    service.commit().unwrap();
+    let runs_before = lumicraft_service::preview_metal::raw_develop_runs();
+    let region_frame = render(&service, RenderTarget::Region(r0), None, 800, 600);
+    assert_eq!(
+        lumicraft_service::preview_metal::raw_develop_runs(),
+        runs_before + 1,
+        "同区域改显影参数应只做区域显影"
+    );
+    let runs_before = lumicraft_service::preview_metal::raw_develop_runs();
+    let _ = render(&service, RenderTarget::Region(r1), None, 800, 600);
+    assert_eq!(
+        lumicraft_service::preview_metal::raw_develop_runs(),
+        runs_before + 1,
+        "平移离开已缓存区域应整幅显影一次"
+    );
+    let runs_before = lumicraft_service::preview_metal::raw_develop_runs();
+    let hits_before = lumicraft_service::preview_metal::raw_develop_hits();
+    let full_frame = render(&service, RenderTarget::Region(r0), None, 800, 600);
+    assert_eq!(
+        lumicraft_service::preview_metal::raw_develop_runs(),
+        runs_before,
+        "平移回同一区域应命中整幅显影纹理"
+    );
+    assert!(lumicraft_service::preview_metal::raw_develop_hits() > hits_before);
+    assert_eq!(region_frame.pixels.rgba.len(), full_frame.pixels.rgba.len());
+    let mut max = 0u32;
+    let mut mismatches = 0u64;
+    for (a, b) in region_frame
+        .pixels
+        .rgba
+        .iter()
+        .zip(full_frame.pixels.rgba.iter())
+    {
+        let diff = u32::from(*a).abs_diff(u32::from(*b));
+        if diff > 0 {
+            mismatches += 1;
+            max = max.max(diff);
+        }
+    }
+    eprintln!(
+        "raw pan full-crop: mismatches={mismatches}/{} max={max}",
+        region_frame.pixels.rgba.len()
+    );
+    assert!(max <= 2, "整幅裁剪 ROI 与区域显影仅允许舍入差（max={max}）");
 }
 
 #[test]

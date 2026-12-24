@@ -578,9 +578,11 @@ const state = {
   region: { x: 0, y: 0 },
   // 服务给的构图回执（三种观察配方各一份）与"当前画面属于哪份几何"
   geometryReport: null,
+  geometryStable: false,
   // V4-5.5/1.4：原生照片层模式（WebView 下方呈现）与按需取色探针。
   nativePhoto: false,
   canvasProbe: false,
+  traceFrontend: false,
   presentedFrame: null,
   prevPresentedKey: null,
   composition: null,
@@ -2092,6 +2094,7 @@ let fix02LastInputT = 0;
 let fix02OverlayPending = 0;
 
 function fix02(event, fields = {}) {
+  if (!state.traceFrontend) return;
   const detail = {
     source: state.sourceId,
     tool: state.tool,
@@ -5983,6 +5986,8 @@ canvas.addEventListener("pointerdown", (event) => {
   event.preventDefault();
   canvas.setPointerCapture(event.pointerId);
   handDrag = { x: event.clientX, y: event.clientY };
+  // 连续平移不改变文档构图；拖动期间复用几何回执，减少每帧一次主线程 IPC。
+  state.geometryStable = true;
 }, true);
 canvas.addEventListener("pointermove", (event) => {
   if (!handDrag) return;
@@ -5998,6 +6003,11 @@ canvas.addEventListener("pointerup", (event) => {
   if (!handDrag) return;
   event.stopImmediatePropagation();
   handDrag = null;
+  state.geometryStable = false;
+}, true);
+canvas.addEventListener("pointercancel", () => {
+  handDrag = null;
+  state.geometryStable = false;
 }, true);
 
 canvas.addEventListener("wheel", async (event) => {
@@ -7952,6 +7962,7 @@ await refreshBootGate();
 
 // 流程（不绕过任何校验）。系统文件面板对 CGEvent 键盘不可达，自动化不能靠它选图。
 const boot = await invoke("prod_boot_hint").catch(() => ({}));
+state.traceFrontend = Boolean(boot?.dev || boot?.diagnostics || boot?.c12Trace);
 if (boot?.dev) document.body.dataset.dev = "1";
 if (boot?.diagnostics && !state.switchDiagnostics.enabled) {
   state.switchDiagnostics = createDiagnostics(true);

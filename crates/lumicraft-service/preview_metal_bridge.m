@@ -37,6 +37,17 @@ enum {
 @property (nonatomic, strong) CIRAWFilter *filter;
 @property (nonatomic, assign) CGSize nativeSize;
 @property (nonatomic, copy) NSString *decoderVersion;
+@property (nonatomic, assign) BOOL hasApplied;
+@property (nonatomic, assign) float appliedExposure;
+@property (nonatomic, assign) float appliedTemperature;
+@property (nonatomic, assign) float appliedTint;
+@property (nonatomic, assign) float appliedScale;
+@property (nonatomic, assign) uint32_t appliedOrientation;
+@property (nonatomic, assign) uint32_t appliedHighlightRecovery;
+@property (nonatomic, assign) float appliedLuminanceDenoise;
+@property (nonatomic, assign) float appliedColorDenoise;
+@property (nonatomic, assign) float appliedSharpness;
+@property (nonatomic, assign) uint32_t appliedLensCorrection;
 @end
 @implementation LCRawFilterBox
 @end
@@ -1502,32 +1513,54 @@ void *lc_raw_develop_texture(void *session_handle, void *raw_handle, const LCRaw
         LCPreviewSession *session = (__bridge LCPreviewSession *)session_handle;
         LCRawFilterBox *box = (__bridge LCRawFilterBox *)raw_handle;
         CIRAWFilter *filter = box.filter;
-        filter.exposure = params->exposure;
-        filter.neutralTemperature = params->neutral_temperature;
-        filter.neutralTint = params->neutral_tint;
-        filter.scaleFactor = params->scale;
-        if (params->orientation >= 1 && params->orientation <= 8) {
+        // 只在参数真正变化时写属性：重复写入相同的 scale/白平衡/旋钮会让 CIRAWFilter
+        // 缓存失效，拖曝光时无法复用中间结果（实测改 EV 复用滤镜约 1–2 ms）。
+        BOOL first = !box.hasApplied;
+        if (first || box.appliedExposure != params->exposure) {
+            filter.exposure = params->exposure;
+            box.appliedExposure = params->exposure;
+        }
+        if (first || box.appliedTemperature != params->neutral_temperature) {
+            filter.neutralTemperature = params->neutral_temperature;
+            box.appliedTemperature = params->neutral_temperature;
+        }
+        if (first || box.appliedTint != params->neutral_tint) {
+            filter.neutralTint = params->neutral_tint;
+            box.appliedTint = params->neutral_tint;
+        }
+        if (first || box.appliedScale != params->scale) {
+            filter.scaleFactor = params->scale;
+            box.appliedScale = params->scale;
+        }
+        if (params->orientation >= 1 && params->orientation <= 8 && (first || box.appliedOrientation != params->orientation)) {
             filter.orientation = (CGImagePropertyOrientation)params->orientation;
+            box.appliedOrientation = params->orientation;
         }
         if (params->has_develop != 0) {
             if (@available(macOS 26.0, *)) {
-                if (filter.isHighlightRecoverySupported) {
+                if (filter.isHighlightRecoverySupported && (first || box.appliedHighlightRecovery != params->highlight_recovery)) {
                     filter.highlightRecoveryEnabled = params->highlight_recovery != 0;
+                    box.appliedHighlightRecovery = params->highlight_recovery;
                 }
             }
-            if (filter.isLuminanceNoiseReductionSupported) {
+            if (filter.isLuminanceNoiseReductionSupported && (first || box.appliedLuminanceDenoise != params->luminance_denoise)) {
                 filter.luminanceNoiseReductionAmount = params->luminance_denoise;
+                box.appliedLuminanceDenoise = params->luminance_denoise;
             }
-            if (filter.isColorNoiseReductionSupported) {
+            if (filter.isColorNoiseReductionSupported && (first || box.appliedColorDenoise != params->color_denoise)) {
                 filter.colorNoiseReductionAmount = params->color_denoise;
+                box.appliedColorDenoise = params->color_denoise;
             }
-            if (filter.isSharpnessSupported) {
+            if (filter.isSharpnessSupported && (first || box.appliedSharpness != params->sharpness)) {
                 filter.sharpnessAmount = params->sharpness;
+                box.appliedSharpness = params->sharpness;
             }
-            if (filter.isLensCorrectionSupported) {
+            if (filter.isLensCorrectionSupported && (first || box.appliedLensCorrection != params->lens_correction)) {
                 filter.lensCorrectionEnabled = params->lens_correction != 0;
+                box.appliedLensCorrection = params->lens_correction;
             }
         }
+        box.hasApplied = YES;
         CIImage *output = filter.outputImage;
         if (output == nil) {
             if (status != NULL) *status = LC_PM_RAW_FAIL;

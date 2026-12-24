@@ -10,6 +10,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
@@ -60,7 +61,7 @@ impl core::fmt::Debug for ContentIdentity {
 /// 已核对的只读字节缓冲。
 #[derive(Clone)]
 pub struct ReadOnlyInput {
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     identity: ContentIdentity,
 }
 
@@ -124,7 +125,7 @@ impl ReadOnlyInput {
         }
         let identity = ContentIdentity(Sha256::digest(&buf).into());
         Ok(Self {
-            bytes: buf,
+            bytes: Arc::new(buf),
             identity,
         })
     }
@@ -158,7 +159,7 @@ impl ReadOnlyInput {
         }
         Ok(Self {
             identity: ContentIdentity(digest.into()),
-            bytes,
+            bytes: Arc::new(bytes),
         })
     }
 
@@ -214,7 +215,7 @@ impl ReadOnlyInput {
         }
         let identity = ContentIdentity(Sha256::digest(&buf).into());
         Ok(Self {
-            bytes: buf,
+            bytes: Arc::new(buf),
             identity,
         })
     }
@@ -223,13 +224,16 @@ impl ReadOnlyInput {
     #[must_use]
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         let identity = ContentIdentity(Sha256::digest(&bytes).into());
-        Self { bytes, identity }
+        Self {
+            bytes: Arc::new(bytes),
+            identity,
+        }
     }
 
     /// 同一身份下换用另一份字节会立刻被发现：这是 2.3 的复用前提。
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_slice()
     }
 
     #[must_use]

@@ -1097,6 +1097,8 @@ struct Session {
     developed: Vec<(String, GpuTexture, Option<BudgetLease>)>,
     /// 源阶段中间结果缓存（基础光色+邻域后的纹理）：下游颜色/曲线/局部变化时复用，保留至多两条。
     stages: Vec<(String, GpuTexture, Option<BudgetLease>)>,
+    /// 上一次 RAW 区域预览的显影设置键与区域，用于识别平移并改走整幅显影+ROI 求值。
+    raw_region_last: Option<(String, (u32, u32, u32, u32))>,
     budget: Option<Arc<ResourceBudget>>,
 }
 
@@ -1252,6 +1254,7 @@ impl PreviewGpu {
                 textures: Vec::new(),
                 developed: Vec::new(),
                 stages: Vec::new(),
+                raw_region_last: None,
                 budget: self.budget.clone(),
             });
         }
@@ -1937,6 +1940,162 @@ fn acquire_developed_texture(
     Some((handle, width, height))
 }
 
+/// 整幅 RAW 显影并缓存（区域平移时复用同一张源纹理，颜色链按源偏移读取 ROI）。
+#[cfg(target_os = "macos")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "显影请求、滤镜与全幅尺寸一次传入"
+)]
+fn acquire_full_developed_texture(
+    session: &mut Session,
+    key: &str,
+    filter_handle: *mut core::ffi::c_void,
+    native_temperature: f32,
+    native_tint: f32,
+    request: &RawDevelopRequest,
+    full_size: (u32, u32),
+) -> Option<(*mut core::ffi::c_void, u32, u32)> {
+    if let Some(pos) = session.developed.iter().position(|(k, _, _)| k == key) {
+        RAW_DEVELOP_HITS.fetch_add(1, Ordering::Relaxed);
+        let texture = &session.developed[pos].1;
+        return Some((texture.handle, texture.width, texture.height));
+    }
+    let lease = strict_gpu_lease(session, texture_pixels_bytes(full_size.0, full_size.1)).ok()?;
+    RAW_DEVELOP_RUNS.fetch_add(1, Ordering::Relaxed);
+    let developed = develop_texture_with(
+        session.handle,
+        filter_handle,
+        native_temperature,
+        native_tint,
+        request,
+    )?;
+    let developed = apply_raw_postprocess(session.handle, developed, request, (0, 0), full_size)?;
+    if (developed.width, developed.height) != full_size {
+        return None;
+    }
+    while session.developed.len() >= 2 {
+        session.developed.remove(0);
+    }
+    let handle = developed.handle;
+    let (width, height) = (developed.width, developed.height);
+    session.developed.push((key.to_string(), developed, lease));
+    Some((handle, width, height))
+}
+
+#[cfg(target_os = "macos")]
+struct RawPreviewSource {
+    handle: *mut core::ffi::c_void,
+    cache_key: String,
+    src_x: u32,
+    src_y: u32,
+    dst_w: u32,
+    dst_h: u32,
+}
+
+/// 取得 RAW 预览源纹理与裁剪窗口：同一区域调显影参数走区域显影；
+/// 进入/平移区域时整幅显影一次后按源偏移在 GPU 链上直接读取 ROI。
+#[cfg(target_os = "macos")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "显影请求、滤镜与全幅尺寸一次传入"
+)]
+fn acquire_raw_preview_source(
+    session: &mut Session,
+    filter_key: &str,
+    filter_handle: *mut core::ffi::c_void,
+    native_temperature: f32,
+    native_tint: f32,
+    request: &RawDevelopRequest,
+    origin: (u32, u32),
+    full_size: (u32, u32),
+) -> Option<RawPreviewSource> {
+    if let Some(region) = request
+        .region
+        .filter(|_| (request.scale - 1.0).abs() < 1e-6)
+    {
+        let full_request = RawDevelopRequest {
+            settings: request.settings,
+            scale: 1.0,
+            region: None,
+            exif_orientation: request.exif_orientation,
+        };
+        let full_key = raw_develop_cache_key(filter_key, &full_request, (0, 0), full_size);
+        let region_key = raw_develop_cache_key(filter_key, request, origin, full_size);
+        let full_cached = session.developed.iter().any(|(k, _, _)| k == &full_key);
+        let region_cached = session.developed.iter().any(|(k, _, _)| k == &region_key);
+        let prefer_full = match &session.raw_region_last {
+            None => true,
+            Some((last_key, last_region)) => *last_region != region || last_key == &full_key,
+        };
+        if std::env::var_os("LC_RAW_TRACE").is_some() {
+            eprintln!(
+                "raw region strategy full_cached={full_cached} region_cached={region_cached} prefer_full={prefer_full} full={full_size:?}"
+            );
+        }
+        if (full_cached || (prefer_full && !region_cached))
+            && let Some((handle, _, _)) = acquire_full_developed_texture(
+                session,
+                &full_key,
+                filter_handle,
+                native_temperature,
+                native_tint,
+                &full_request,
+                full_size,
+            )
+        {
+            session.raw_region_last = Some((full_key.clone(), region));
+            return Some(RawPreviewSource {
+                handle,
+                cache_key: full_key,
+                src_x: region.0,
+                src_y: region.1,
+                dst_w: region.2,
+                dst_h: region.3,
+            });
+        }
+        if let Some((handle, width, height)) = acquire_developed_texture(
+            session,
+            &region_key,
+            filter_handle,
+            native_temperature,
+            native_tint,
+            request,
+            origin,
+            full_size,
+        ) {
+            session.raw_region_last = Some((full_key, region));
+            return Some(RawPreviewSource {
+                handle,
+                cache_key: region_key,
+                src_x: 0,
+                src_y: 0,
+                dst_w: width,
+                dst_h: height,
+            });
+        }
+        return None;
+    }
+    let key = raw_develop_cache_key(filter_key, request, origin, full_size);
+    let (handle, width, height) = acquire_developed_texture(
+        session,
+        &key,
+        filter_handle,
+        native_temperature,
+        native_tint,
+        request,
+        origin,
+        full_size,
+    )?;
+    Some(RawPreviewSource {
+        handle,
+        cache_key: key,
+        src_x: 0,
+        src_y: 0,
+        dst_w: width,
+        dst_h: height,
+    })
+}
+
 #[cfg(target_os = "macos")]
 fn acquire_raw_filter(
     session: &mut Session,
@@ -2285,10 +2444,9 @@ fn final_texture_raw(
         coord_offset.0.max(0.0) as u32,
         coord_offset.1.max(0.0) as u32,
     );
-    let key = raw_develop_cache_key(filter_key, request, origin, full_size);
-    let (src_handle, w, h) = acquire_developed_texture(
+    let source = acquire_raw_preview_source(
         session,
-        &key,
+        filter_key,
         filter_handle,
         native_temperature,
         native_tint,
@@ -2296,17 +2454,26 @@ fn final_texture_raw(
         origin,
         full_size,
     )?;
-    let buffers = build_chain_buffers(chain, w, h, 0, 0, true, coord_offset.0, coord_offset.1)?;
+    let buffers = build_chain_buffers(
+        chain,
+        source.dst_w,
+        source.dst_h,
+        source.src_x,
+        source.src_y,
+        true,
+        coord_offset.0,
+        coord_offset.1,
+    )?;
     run_chain_staged_texture(
         session,
-        src_handle,
+        source.handle,
         &buffers,
         chain,
-        w,
-        h,
+        source.dst_w,
+        source.dst_h,
         origin,
         full_size,
-        Some(&key),
+        Some(&source.cache_key),
     )
 }
 
@@ -2390,10 +2557,9 @@ fn final_texture_raw_scaled(
         coord_offset.0.max(0.0) as u32,
         coord_offset.1.max(0.0) as u32,
     );
-    let key = raw_develop_cache_key(filter_key, request, origin, full_size);
-    let (src_handle, w, h) = acquire_developed_texture(
+    let source = acquire_raw_preview_source(
         session,
-        &key,
+        filter_key,
         filter_handle,
         native_temperature,
         native_tint,
@@ -2401,17 +2567,26 @@ fn final_texture_raw_scaled(
         origin,
         full_size,
     )?;
-    let buffers = build_chain_buffers(chain, w, h, 0, 0, true, coord_offset.0, coord_offset.1)?;
+    let buffers = build_chain_buffers(
+        chain,
+        source.dst_w,
+        source.dst_h,
+        source.src_x,
+        source.src_y,
+        true,
+        coord_offset.0,
+        coord_offset.1,
+    )?;
     let staged = run_chain_staged_texture(
         session,
-        src_handle,
+        source.handle,
         &buffers,
         chain,
-        w,
-        h,
+        source.dst_w,
+        source.dst_h,
         origin,
         full_size,
-        Some(&key),
+        Some(&source.cache_key),
     );
     let staged = staged?;
     let scaled = area_scale_texture(

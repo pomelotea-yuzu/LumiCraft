@@ -68,9 +68,12 @@ export function createCanvasPreview({
   /** V4-5.5/1.4：原生照片层模式下的按需取色探针（真实呈现帧纹理 + 帧身份/色域核对）。 */
   async function runCanvasProbe(meta, imageData) {
     const presented = state.presentedFrame;
-    if (!presented || !imageData?.data) return;
+    if (!presented) return;
     const w = meta.width;
     const h = meta.height;
+    // GPU 直出帧不再携带 CPU RGBA8 参照：从原生呈现纹理取值，核对长度、色域与不迟到；
+    // 逐字节参照由测试套件对同一 GPU 显示纹理核对。
+    const nativeOnly = !imageData?.data;
     const pts = [
       [Math.floor(w / 2), Math.floor(h / 2)],
       [Math.min(12, w - 1), Math.min(12, h - 1)],
@@ -78,14 +81,26 @@ export function createCanvasPreview({
     ];
     for (const [px, py] of pts) {
       const idx = (py * w + px) * 4;
-      const ref = [imageData.data[idx], imageData.data[idx + 1], imageData.data[idx + 2], imageData.data[idx + 3]];
+      const ref = nativeOnly
+        ? null
+        : [imageData.data[idx], imageData.data[idx + 1], imageData.data[idx + 2], imageData.data[idx + 3]];
       try {
         const r = await invoke("prod_photo_sample", { req: { key: presented.key, x: px, y: py, width: 1, height: 1 } });
-        fix02("sample", {
-          phase: r?.stale ? "stale" : "ok", seq: meta.seq, requestKey: presented.key,
-          presentedKey: r?.presentedKey, colorSpace: r?.colorSpace, metaColorSpace: meta.colorSpace,
-          x: px, y: py, sample: r?.rgba, ref,
-        });
+        if (nativeOnly) {
+          const good = !r?.stale && Array.isArray(r?.rgba) && r.rgba.length === 4
+            && r?.colorSpace === meta.colorSpace && r?.presentedKey === presented.key;
+          fix02("sample", {
+            phase: r?.stale ? "stale" : "native", seq: meta.seq, requestKey: presented.key,
+            presentedKey: r?.presentedKey, colorSpace: r?.colorSpace, metaColorSpace: meta.colorSpace,
+            x: px, y: py, sample: r?.rgba, good,
+          });
+        } else {
+          fix02("sample", {
+            phase: r?.stale ? "stale" : "ok", seq: meta.seq, requestKey: presented.key,
+            presentedKey: r?.presentedKey, colorSpace: r?.colorSpace, metaColorSpace: meta.colorSpace,
+            x: px, y: py, sample: r?.rgba, ref,
+          });
+        }
       } catch (error) {
         fix02("sample", { phase: "error", seq: meta.seq, x: px, y: py, error: String(error?.message || error).slice(0, 40) });
       }
@@ -258,9 +273,10 @@ export function createCanvasPreview({
     return { mode: "fit", observe, composition, grid: output, origin: { x: 0, y: 0 } };
   }
 
-  // FIX02/V4-5.5/3.3：前端最多保留三个在途任务（渲染/待办/呈现准备），
+  // FIX02/V4-5.5/3.3：前端最多保留五个在途任务（渲染/待办/呈现准备），
   // 输入只覆盖最新待办，不在指针事件里等待。后端调度器保证同一时刻只执行一帧，
-  // 呈现（解码/绘制/原生层提交）与下一帧渲染可并行推进。
+  // 呈现（解码/绘制/原生层提交）与下一帧渲染可并行推进；有界槽数保证主线程
+  // 正在提交呈现时渲染执行器仍持续有最新待办，不产生空转掉帧。
   const previewInFlight = new Set();
   let previewQueued = false;
 
@@ -272,7 +288,7 @@ export function createCanvasPreview({
       state.publishedView
       && viewportKey(state.publishedView.viewport) !== viewportKey(currentViewport()),
     );
-    if ((viewChanging && previewInFlight.size >= 1) || previewInFlight.size >= 3) {
+    if ((viewChanging && previewInFlight.size >= 1) || previewInFlight.size >= 5) {
       previewQueued = true;
       return Promise.resolve();
     }
@@ -312,7 +328,13 @@ export function createCanvasPreview({
       const vp = published.viewport;
       // 先有同代尺寸再取片：这份回执既是 100% 钳制与覆盖层映射的依据，
       // 也是帧是否属于"这次规划"的判据（旧回执直接被服务拒绝）。
-      const report = await invoke("prod_geometry", { activation: requestedActivation });
+      // 连续平移或视图工具手势（只改参数/取景，不改文档构图）复用几何回执，
+      // 仅更新编辑代次；裁框/构图/换片等仍逐次查询服务权威回执。
+      const reuseGeometry = state.geometryReport?.after
+        && (state.geometryStable || (state.gesture && state.tool === "view"));
+      const report = reuseGeometry
+        ? { ...state.geometryReport, editGeneration: state.editGeneration }
+        : await invoke("prod_geometry", { activation: requestedActivation });
       if (deadline.expired || requestedActivation !== state.activationId) {
         if (state.sourceId) previewQueued = true;
         return;
@@ -431,7 +453,7 @@ export function createCanvasPreview({
               key: `preview:${meta.seq}`, width: meta.width, height: meta.height,
               colorSpace: meta.colorSpace, seq: meta.seq,
             };
-            if (state.canvasProbe && imageData) void runCanvasProbe(meta, imageData);
+            if (state.canvasProbe) void runCanvasProbe(meta, imageData);
           }
           void cssToPhysical;
           if (!nativePresented && !imageData) {
@@ -507,14 +529,16 @@ export function createCanvasPreview({
         // 帧尺寸、序号与耗时只写 production.jsonl（ipc/draw 行），不占用户状态区
         // 请求形状与帧尺寸写进同一条 ipc 行：100% 切「前」是否仍取同一块裁片，
         // 只有落盘的取景＋观察＋尺寸＋原点说得住，事后截图说不清（B04）。
-        void recordFrontend(
-          "ipc",
-          state.sourceId,
-          seq,
-          Math.round(tBytes - tSent),
-          `bytes ${req.mode}+${req.observe} ${req.width}x${req.height}@${req.x},${req.y} frame ${meta.width}x${meta.height}`,
-        );
-        void recordFrontend("draw", state.sourceId, seq, Math.round(tDrawn - tBytes), "putImageData");
+        if (state.traceFrontend) {
+          void recordFrontend(
+            "ipc",
+            state.sourceId,
+            seq,
+            Math.round(tBytes - tSent),
+            `bytes ${req.mode}+${req.observe} ${req.width}x${req.height}@${req.x},${req.y} frame ${meta.width}x${meta.height}`,
+          );
+          void recordFrontend("draw", state.sourceId, seq, Math.round(tDrawn - tBytes), "putImageData");
+        }
       } catch (error) {
         if (deadline.expired) return;
         // V4-05/3.2：被更新待办替换的请求由调度回传受控作废结果，安静忽略。

@@ -373,7 +373,7 @@ pub(super) fn compose_next(
 ///
 /// 前端必须先拿它再做 100% 取片与覆盖层映射：旋转后 G 与源网格不同，前端不重算旋转。
 #[tauri::command]
-pub fn prod_geometry(
+pub async fn prod_geometry(
     state: State<'_, ProdState>,
     activation: Option<u64>,
 ) -> Result<serde_json::Value, String> {

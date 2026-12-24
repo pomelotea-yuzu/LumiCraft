@@ -100,10 +100,7 @@ pub fn reuse_session(
     input: &ReadOnlyInput,
     session_identity: ContentIdentity,
 ) -> Result<VerifiedBytes, IoError> {
-    VerifiedBytes::new(
-        ReadOnlyInput::from_bytes(input.bytes().to_vec()),
-        session_identity,
-    )
+    VerifiedBytes::new(input.clone(), session_identity)
 }
 
 #[cfg(test)]
@@ -161,6 +158,19 @@ mod tests {
         std::fs::copy(&f, &f2).unwrap();
         let again = reopen_and_verify(&f2, verified.identity(), 1 << 20).unwrap();
         assert_eq!(again.identity(), verified.identity());
+    }
+
+    #[test]
+    fn reuse_session_shares_verified_buffer_and_rejects_other_identity() {
+        let dir = tmpdir("reuse");
+        let f = dir.join("f.png");
+        std::fs::write(&f, [PNG, b"data"].concat()).unwrap();
+        let session = ReadOnlyInput::open(&f, 1 << 20).unwrap();
+        let reused = reuse_session(&session, session.identity()).unwrap();
+        assert_eq!(reused.bytes().as_ptr(), session.bytes().as_ptr());
+        assert_eq!(reused.bytes(), session.bytes());
+        let other = ReadOnlyInput::from_bytes([PNG, b"evil"].concat());
+        assert!(reuse_session(&session, other.identity()).is_err());
     }
 
     #[test]
