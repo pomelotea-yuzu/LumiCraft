@@ -3102,9 +3102,20 @@ function syncProjectFolds() {
   }
   const container = curveFold?.parentElement;
   if (container) {
-    for (const id of projectOrder(state.projects)) {
-      const fold = projectFolds.get(id);
-      if (fold && fold.parentElement === container) container.appendChild(fold);
+    const desired = projectOrder(state.projects)
+      .map((id) => projectFolds.get(id))
+      .filter((fold) => fold && fold.parentElement === container);
+    const current = Array.from(container.children).filter((child) => {
+      for (const fold of projectFolds.values()) {
+        if (fold && fold === child) return true;
+      }
+      return false;
+    });
+    // V4-08：仅在顺序确实变化时移动节点；草稿同步期间重排会把正在拖动/取景的输入捕获打断。
+    const alreadyOrdered = current.length === desired.length
+      && current.every((child, index) => child === desired[index]);
+    if (!alreadyOrdered) {
+      for (const fold of desired) container.appendChild(fold);
     }
   }
 }
@@ -5978,18 +5989,50 @@ async function handleCanvasSample(event) {
     const px = Math.round((event.clientX - rect.left) * (canvas.width / rect.width));
     const py = Math.round((event.clientY - rect.top) * (canvas.height / rect.height));
     if (px < 0 || py < 0 || px >= canvas.width || py >= canvas.height) return;
-    const ctx = canvas.getContext("2d");
-    // 可能有独立 display-p3 上下文，getImageData 返回的是解码后的 RGB（0..255）。
-    const data = ctx.getImageData(px, py, 1, 1).data;
-    const alpha = data[3] / 255;
-    // 异步边界后校验：切图/切版本/切对照会 reset 守卫，作废旧回包。
-    await Promise.resolve();
-    if (!state.sampleGuard.isCurrent(seq, gen)) return;
+    let rgba = null;
+    let alpha = 0;
+    if (state.nativePhoto) {
+      const presented = state.presentedFrame;
+      if (!presented) {
+        status("当前画面尚未就绪，请稍后再取样");
+        return;
+      }
+      const ox = Math.round((canvas.width - presented.width) / 2);
+      const oy = Math.round((canvas.height - presented.height) / 2);
+      const fx = px - ox;
+      const fy = py - oy;
+      if (fx < 0 || fy < 0 || fx >= presented.width || fy >= presented.height) {
+        status("该处透明或构图空白，无法取样；请用手动输入");
+        return;
+      }
+      // V4-08：原生照片层模式下网页画布照片区透明，从当前呈现纹理按帧身份取像素。
+      const sample = await invoke("prod_photo_sample", {
+        req: { key: presented.key, x: fx, y: fy, width: 1, height: 1 },
+      }).catch(() => null);
+      if (!state.sampleGuard.isCurrent(seq, gen)) return;
+      if (!sample || sample.stale || sample.presentedKey !== presented.key
+          || state.presentedFrame?.key !== presented.key
+          || !Array.isArray(sample.rgba) || sample.rgba.length < 4) {
+        status("当前画面正在更新，请稍后再取样");
+        return;
+      }
+      rgba = sample.rgba;
+      alpha = rgba[3] / 255;
+    } else {
+      const ctx = canvas.getContext("2d");
+      // 可能有独立 display-p3 上下文，getImageData 返回的是解码后的 RGB（0..255）。
+      const data = ctx.getImageData(px, py, 1, 1).data;
+      // 异步边界后校验：切图/切版本/切对照会 reset 守卫，作废旧回包。
+      await Promise.resolve();
+      if (!state.sampleGuard.isCurrent(seq, gen)) return;
+      rgba = data;
+      alpha = data[3] / 255;
+    }
     if (!isSampleable(alpha)) {
       status("该处透明或构图空白，无法取样；请用手动输入");
       return;
     }
-    const rgb = [data[0] / 255, data[1] / 255, data[2] / 255];
+    const rgb = [rgba[0] / 255, rgba[1] / 255, rgba[2] / 255];
     const composed = pointerPoint(event);
     const src = composedToSource(composed, current()?.crop);
     state.sampleMark = { source: src, kind: mode };

@@ -307,6 +307,302 @@ fn v408_white_levels_need_highlights_and_group_switches_bypass() {
 }
 
 #[test]
+fn v408_smooth_curve_archive_reopen_and_clear_schema_fallback() {
+    use lumicraft_core::{
+        CurveChannel, CurveInterpolation, CurvePoint, SMOOTH_CURVE_DOCUMENT_SCHEMA_VERSION,
+        SMOOTH_CURVE_ENGINE_VERSION, ToneCurve,
+    };
+    let dir = temp_dir("smooth-archive");
+    let source = dir.join("rich.png");
+    write_rich(&source);
+    let data = dir.join("app-data");
+    std::fs::create_dir_all(&data).unwrap();
+    let smooth = ToneCurve {
+        interpolation: CurveInterpolation::Smooth,
+        points: vec![
+            CurvePoint { x: 0, y: 0 },
+            CurvePoint { x: 2048, y: 2600 },
+            CurvePoint { x: 4096, y: 4096 },
+        ],
+    };
+    let service = EditorService::new();
+    service.attach_archive(&data).unwrap();
+    service.open(&source).unwrap();
+    let token = service.begin_gesture().unwrap();
+    service
+        .draft_apply(
+            token,
+            &[EditPatch::Curve {
+                channel: CurveChannel::Rgb,
+                curve: Some(smooth.clone()),
+            }],
+        )
+        .unwrap();
+    service.draft_commit(token).unwrap();
+    let _ = service.commit().unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(5));
+    service.close_archive().unwrap();
+    drop(service);
+
+    let reopened = EditorService::new();
+    reopened.attach_archive(&data).unwrap();
+    reopened.open(&source).unwrap();
+    assert_eq!(
+        reopened.archive_note(),
+        Some(lumicraft_service::ArchiveNote::Restored { revision: 1 }),
+        "平滑曲线存档应可重开，而不是被 schema 白名单拒绝"
+    );
+    let document = reopened.document().unwrap().clone();
+    assert_eq!(document.schema, SMOOTH_CURVE_DOCUMENT_SCHEMA_VERSION);
+    assert_eq!(document.curves.rgb.as_ref(), Some(&smooth));
+    assert!(
+        document
+            .curves
+            .rgb
+            .as_ref()
+            .is_some_and(ToneCurve::is_smooth)
+    );
+
+    // 清除最后一条平滑曲线：schema 回退并在重开后保持。
+    let token = reopened.begin_gesture().unwrap();
+    reopened
+        .draft_apply(
+            token,
+            &[EditPatch::Curve {
+                channel: CurveChannel::Rgb,
+                curve: None,
+            }],
+        )
+        .unwrap();
+    reopened.draft_commit(token).unwrap();
+    let _ = reopened.commit().unwrap();
+    let _ = reopened.flush_saves(std::time::Duration::from_secs(5));
+    reopened.close_archive().unwrap();
+    drop(reopened);
+
+    let again = EditorService::new();
+    again.attach_archive(&data).unwrap();
+    again.open(&source).unwrap();
+    assert_eq!(
+        again.archive_note(),
+        Some(lumicraft_service::ArchiveNote::Restored { revision: 2 })
+    );
+    let cleared = again.document().unwrap().clone();
+    assert_eq!(cleared.schema, lumicraft_core::DOCUMENT_SCHEMA_VERSION);
+    assert!(cleared.curves.rgb.is_none());
+    let stored = sqlite_versions(&data);
+    assert_ne!(stored, SMOOTH_CURVE_ENGINE_VERSION);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn sqlite_versions(data: &Path) -> String {
+    let db = data.join("lumicraft.edits.sqlite3");
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let text: String = conn
+        .query_row(
+            "SELECT image_versions FROM photo_edit ORDER BY photo_id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_str::<serde_json::Value>(&text).unwrap()["engine"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn v408_preview_budget_shortage_recovers_and_export_keeps_stacked_effects() {
+    use lumicraft_core::{CurveChannel, CurveInterpolation, CurvePoint, RenderTarget, ToneCurve};
+    use lumicraft_service::budget::BudgetConfig;
+    use lumicraft_service::faults::FaultInjector;
+    use lumicraft_service::{
+        ExportSpec, ExportStart, Observation, OutputFormat, PreviewDecision, PreviewEvent,
+        ServiceError, ViewportSignature,
+    };
+
+    let dir = temp_dir("budget-stacked");
+    let source = dir.join("rich.png");
+    write_rich(&source);
+    let smooth = ToneCurve {
+        interpolation: CurveInterpolation::Smooth,
+        points: vec![
+            CurvePoint { x: 0, y: 0 },
+            CurvePoint { x: 2048, y: 2600 },
+            CurvePoint { x: 4096, y: 4096 },
+        ],
+    };
+    let stacked = vec![
+        EditPatch::Global {
+            key: "exposure.ev".into(),
+            value: ParamValue::F32(0.4),
+        },
+        EditPatch::Global {
+            key: "color.temperature".into(),
+            value: ParamValue::F32(0.4),
+        },
+        EditPatch::Global {
+            key: "tone.brightness".into(),
+            value: ParamValue::F32(0.3),
+        },
+        EditPatch::Global {
+            key: "tone.highlights".into(),
+            value: ParamValue::F32(-0.4),
+        },
+        EditPatch::Global {
+            key: "tone.shadows".into(),
+            value: ParamValue::F32(0.4),
+        },
+        EditPatch::Global {
+            key: "tone.contrast".into(),
+            value: ParamValue::F32(0.3),
+        },
+        EditPatch::Curve {
+            channel: CurveChannel::Rgb,
+            curve: Some(smooth.clone()),
+        },
+    ];
+    // 帧预算只容得下较小适窗（32×24×4=3072），容不下 64×64×4=16,384。
+    let service = EditorService::with_config(
+        BudgetConfig {
+            max_frame_bytes: 10_000,
+            ..BudgetConfig::default()
+        },
+        FaultInjector::none(),
+    );
+    service.open(&source).unwrap();
+    let token = service.begin_gesture().unwrap();
+    service.draft_apply(token, &stacked).unwrap();
+    service.draft_commit(token).unwrap();
+    let confirmed = service.document().unwrap().clone();
+    let content_key = confirmed.content_key();
+    assert!(
+        confirmed
+            .curves
+            .rgb
+            .as_ref()
+            .is_some_and(ToneCurve::is_smooth)
+    );
+
+    let viewport = ViewportSignature {
+        width: 64,
+        height: 64,
+        dpr_milli: 1000,
+        pan_x: 0,
+        pan_y: 0,
+    };
+    // 预算不足：预览帧租约拒绝，确认值、所有生效项与预算占用保持原样。
+    let decision = service
+        .request_preview_observed(
+            1,
+            viewport,
+            RenderTarget::Fit {
+                width: 64,
+                height: 64,
+            },
+            Observation::After,
+        )
+        .unwrap();
+    let task = match decision {
+        PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
+    };
+    let error = service.execute_preview(&task).unwrap_err();
+    assert_eq!(error, ServiceError::BudgetOverLimit("preview_frame"));
+    let completion = service.complete_preview(task.token, Err(error));
+    assert!(
+        !completion
+            .events
+            .iter()
+            .any(|event| matches!(event, PreviewEvent::FrameAccepted(_)))
+    );
+    assert_eq!(service.document().unwrap().content_key(), content_key);
+    assert_eq!(service.budget_snapshot().preview_frame, 0);
+
+    // 恢复可用预算（较小取景）：无需重做编辑即补出末值画面。
+    let decision = service
+        .request_preview_observed(
+            2,
+            viewport,
+            RenderTarget::Fit {
+                width: 32,
+                height: 24,
+            },
+            Observation::After,
+        )
+        .unwrap();
+    let task = match decision {
+        PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
+    };
+    let frame = service.execute_preview(&task).expect("较小适窗帧应可执行");
+    let completion = service.complete_preview(task.token, Ok(frame));
+    assert!(
+        completion
+            .events
+            .iter()
+            .any(|event| matches!(event, PreviewEvent::FrameAccepted(_)))
+    );
+    drop(completion);
+    assert_eq!(service.budget_snapshot().preview_frame, 0);
+    assert_eq!(service.document().unwrap().content_key(), content_key);
+
+    // 成片导出仍是同一份叠加配方：与无编辑基线比较有实质像素差异。
+    let snapshot = service.commit().unwrap();
+    let target = dir.join("stacked.png");
+    let task = match service
+        .submit_export(ExportSpec {
+            snapshot,
+            format: OutputFormat::Png,
+            target: target.clone(),
+            encode: None,
+        })
+        .unwrap()
+    {
+        ExportStart::Accepted(task) => task,
+        other => panic!("导出应被接纳: {other:?}"),
+    };
+    service.run_export(task.id).unwrap();
+    let baseline = EditorService::new();
+    baseline.open(&source).unwrap();
+    let base_snapshot = baseline.commit().unwrap();
+    let base_target = dir.join("baseline.png");
+    let base_task = match baseline
+        .submit_export(ExportSpec {
+            snapshot: base_snapshot,
+            format: OutputFormat::Png,
+            target: base_target.clone(),
+            encode: None,
+        })
+        .unwrap()
+    {
+        ExportStart::Accepted(task) => task,
+        other => panic!("基线导出应被接纳: {other:?}"),
+    };
+    baseline.run_export(base_task.id).unwrap();
+    let stacked_img = image::open(&target).unwrap().to_rgba8();
+    let base_img = image::open(&base_target).unwrap().to_rgba8();
+    assert_eq!(stacked_img.dimensions(), base_img.dimensions());
+    let changed = stacked_img
+        .pixels()
+        .zip(base_img.pixels())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        changed > (64 * 64) / 2,
+        "叠加的白平衡/亮暗/反差/曲线应进入成片，实际变化像素 {changed}"
+    );
+    let document = service.document().unwrap().clone();
+    assert_eq!(document.curves.rgb.as_ref(), Some(&smooth));
+    assert_eq!(
+        document.global.f32(&lumicraft_core::ParamKey::new(
+            lumicraft_core::Domain::Tone,
+            "contrast"
+        )),
+        0.3
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn v408_mix_grading_mono_projects_and_group_toggles() {
     use lumicraft_core::{BandAdjust, ColorGrading, GradeBand, HueBand, MonochromeMix};
     let dir = temp_dir("projects");

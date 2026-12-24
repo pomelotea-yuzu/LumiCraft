@@ -11,6 +11,8 @@
 #import <WebKit/WebKit.h>
 
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum {
@@ -183,8 +185,43 @@ void lc_photo_view_place(void *handle, double x, double y, double w, double h) {
     LCPhotoView *view = (__bridge LCPhotoView *)handle;
     NSView *host = view.superview;
     if (host == nil) return;
-    double top = host.isFlipped ? y : NSHeight(host.bounds) - y - h;
-    [view setFrame:NSMakeRect(x, top, w, h)];
+    // x/y 来自网页视口的 CSS 坐标，以 WKWebView 左上角为原点；宿主的 bounds 可能包含
+    // 标题栏或 WebView 内缩，必须先换算到宿主坐标，否则整层会偏移并露出窗口底色。
+    WKWebView *web = LCFindWebView(host);
+    NSRect webRect = (web != nil && (web == host || web.superview == host))
+        ? web.frame
+        : host.bounds;
+    double webTopInHost = host.isFlipped
+        ? webRect.origin.y
+        : NSHeight(host.bounds) - (webRect.origin.y + webRect.size.height);
+    NSEdgeInsets safe = NSEdgeInsetsMake(0, 0, 0, 0);
+    if (@available(macOS 11.0, *)) {
+        safe = web != nil ? web.safeAreaInsets : safe;
+    }
+    double left = webRect.origin.x + x;
+    double topFromHostTop = webTopInHost + safe.top + y;
+    double top = host.isFlipped ? topFromHostTop : NSHeight(host.bounds) - topFromHostTop - h;
+    [view setFrame:NSMakeRect(left, top, w, h)];
+    if (getenv("LUMICRAFT_PHOTO_DEBUG") != NULL) {
+        NSRect hf = host.frame;
+        NSRect hb = host.bounds;
+        NSRect wf = web != nil ? web.frame : NSZeroRect;
+        NSRect wb = web != nil ? web.bounds : NSZeroRect;
+        fprintf(stderr,
+                "photo_place host=%s hf=(%.1f,%.1f,%.1f,%.1f) hb=(%.1f,%.1f,%.1f,%.1f) hflip=%d "
+                "web=%s wf=(%.1f,%.1f,%.1f,%.1f) wb=(%.1f,%.1f,%.1f,%.1f) wflip=%d "
+                "safe=(%.1f,%.1f,%.1f,%.1f) in=(%.1f,%.1f,%.1f,%.1f) out=(%.1f,%.1f,%.1f,%.1f)\n",
+                host.className.UTF8String,
+                hf.origin.x, hf.origin.y, hf.size.width, hf.size.height,
+                hb.origin.x, hb.origin.y, hb.size.width, hb.size.height,
+                host.isFlipped,
+                web != nil ? web.className.UTF8String : "nil",
+                wf.origin.x, wf.origin.y, wf.size.width, wf.size.height,
+                wb.origin.x, wb.origin.y, wb.size.width, wb.size.height,
+                web != nil ? web.isFlipped : 0,
+                safe.top, safe.left, safe.bottom, safe.right,
+                x, y, w, h, left, top, w, h);
+    }
     CAMetalLayer *layer = (CAMetalLayer *)[view layer];
     double scale = view.window.backingScaleFactor;
     if (scale <= 0) scale = 1.0;
