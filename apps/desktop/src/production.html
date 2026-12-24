@@ -1667,6 +1667,17 @@
     <div class="dlg-card" role="dialog" aria-labelledby="c10-title">
       <p class="dlg-title" id="c10-title">选择调整项</p>
       <p class="dlg-note" id="c10-note"></p>
+      <div id="sync-scope" hidden aria-label="同步范围">
+        <div class="sync-scope-row" role="group" aria-label="目标范围">
+          <span>目标范围</span>
+          <button id="sync-scope-selected" type="button" aria-pressed="false">勾选 <span id="sync-scope-selected-count">0</span></button>
+          <button id="sync-scope-filtered" type="button" aria-pressed="false">当前筛选 <span id="sync-scope-filtered-count">0</span></button>
+        </div>
+        <label id="sync-scope-hidden-wrap" class="sync-scope-hidden" hidden>
+          <input id="sync-scope-include-hidden" type="checkbox" /> 带入被筛选隐藏的已勾选照片（<span id="sync-scope-hidden-count">0</span> 张）
+        </label>
+        <p id="sync-scope-note" class="dlg-note" role="status"></p>
+      </div>
       <div id="sync-targets" hidden aria-label="同步目标确认"></div>
       <div id="sync-masks" hidden aria-label="同步自动蒙版"></div>
       <div id="c10-items"></div>

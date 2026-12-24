@@ -5,6 +5,10 @@ import {
   syncMaskCandidates,
 } from "../shared/sync_confirm.js";
 import {
+  buildCullingSyncScope,
+  buildSelectedSyncTargets,
+} from "../shared/sync_entry.js";
+import {
   createItemSelection,
   orderedTargets,
   outcomeSummary,
@@ -14,6 +18,7 @@ import { selectedPhotoIds } from "../culling/workspace_ui.js";
 export function createAdjustmentActions({
   document, invoke, openTopLayer, closeTopLayer, taskController, readEditorContext, refreshVariantIdentity,
   refreshPresets, fail, status, clearError,
+  prepareSyncEntry, readSyncScope, readCullingAnchor, restoreCullingAnchor,
 }) {
   const syncOpenBtn = document.getElementById("sync-open");
   const syncStopBtn = document.getElementById("sync-stop");
@@ -25,6 +30,15 @@ export function createAdjustmentActions({
   const confirmBtn = document.getElementById("c10-confirm");
   const previewEl = document.getElementById("sync-preview");
   const previewMessage = document.getElementById("sync-preview-message");
+  const scopeEl = document.getElementById("sync-scope");
+  const scopeSelectedBtn = document.getElementById("sync-scope-selected");
+  const scopeFilteredBtn = document.getElementById("sync-scope-filtered");
+  const scopeSelectedCount = document.getElementById("sync-scope-selected-count");
+  const scopeFilteredCount = document.getElementById("sync-scope-filtered-count");
+  const scopeHiddenWrap = document.getElementById("sync-scope-hidden-wrap");
+  const scopeHiddenCheck = document.getElementById("sync-scope-include-hidden");
+  const scopeHiddenCount = document.getElementById("sync-scope-hidden-count");
+  const scopeNote = document.getElementById("sync-scope-note");
 
   const state = {
     c10Candidates: null,
@@ -45,6 +59,24 @@ export function createAdjustmentActions({
     return state.c10Candidates;
   }
 
+  function renderItemChecks(items) {
+    const picked = state.c10Selection;
+    const current = picked?.keys() ?? [];
+    c10ItemsEl.replaceChildren(...items.map((item) => {
+      const label = document.createElement("label");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.dataset.key = item.key;
+      box.checked = current.includes(item.key);
+      box.addEventListener("change", () => {
+        picked?.toggle(item.key);
+        if (state.reviewSync) invalidateSyncReview(true);
+      });
+      label.append(box, document.createTextNode(item.label));
+      return label;
+    }));
+  }
+
   function openItemDialog({ title, note, items, keys, onConfirm }) {
     resetSyncReview();
     state.c10Confirm = onConfirm;
@@ -53,20 +85,7 @@ export function createAdjustmentActions({
     state.c10Selection = picked;
     c10TitleEl.textContent = title;
     c10NoteEl.textContent = note;
-    const current = picked.keys();
-    c10ItemsEl.replaceChildren(...items.map((item) => {
-      const label = document.createElement("label");
-      const box = document.createElement("input");
-      box.type = "checkbox";
-      box.dataset.key = item.key;
-      box.checked = current.includes(item.key);
-      box.addEventListener("change", () => {
-        picked.toggle(item.key);
-        if (state.reviewSync) invalidateSyncReview(true);
-      });
-      label.append(box, document.createTextNode(item.label));
-      return label;
-    }));
+    renderItemChecks(items);
     const syncPanel = document.getElementById("sync-targets");
     if (syncPanel) syncPanel.hidden = true;
     const maskPanel = document.getElementById("sync-masks");
@@ -84,6 +103,32 @@ export function createAdjustmentActions({
     if (preview) void invoke("prod_sync_discard_preview", { token: preview.token }).catch(() => {});
   }
 
+  function renderScope() {
+    const review = state.reviewSync;
+    const show = review?.entry === "culling" && Boolean(review.cullingInput) && Boolean(scopeEl);
+    if (scopeEl) scopeEl.hidden = !show;
+    if (!show) return;
+    const snap = cullingScopeSnapshot(review);
+    scopeSelectedCount.textContent = String(snap.selectedCount);
+    scopeFilteredCount.textContent = String(snap.filteredCount);
+    scopeSelectedBtn.setAttribute("aria-pressed", String(snap.scope === "selected"));
+    scopeFilteredBtn.setAttribute("aria-pressed", String(snap.scope === "filtered"));
+    scopeHiddenWrap.hidden = snap.hiddenCount === 0;
+    scopeHiddenCount.textContent = String(snap.hiddenCount);
+    scopeHiddenCheck.checked = Boolean(snap.includeHidden);
+    const head = snap.scope === "selected"
+      ? `勾选 ${snap.selectedCount} 张`
+      : `当前筛选 ${snap.filteredCount} 张`;
+    const parts = [head];
+    if (snap.hiddenCount) {
+      parts.push(snap.includeHidden
+        ? `已带入隐藏勾选 ${snap.hiddenCount} 张`
+        : `另有 ${snap.hiddenCount} 张已勾选被筛选隐藏`);
+    }
+    parts.push("按实际文件计数");
+    scopeNote.textContent = snap.plan.emptyReason ?? parts.join(" · ");
+  }
+
   function resetSyncReview() {
     discardSyncPreview(state.reviewSync?.preview);
     state.reviewSync = null;
@@ -91,14 +136,18 @@ export function createAdjustmentActions({
     previewEl.hidden = true;
     previewMessage.textContent = "";
     previewMessage.hidden = true;
+    if (scopeEl) scopeEl.hidden = true;
   }
 
   function closeItemDialog() {
-    const returnToSet = state.reviewSync?.onClose;
+    const review = state.reviewSync;
+    const returnToSet = review?.onClose;
+    const anchor = review?.cullingAnchor ?? null;
     resetSyncReview();
     c10DialogEl.hidden = true;
     state.c10Confirm = null;
     closeTopLayer(c10DialogEl);
+    if (anchor) restoreCullingAnchor?.(anchor);
     returnToSet?.();
   }
 
@@ -389,14 +438,144 @@ export function createAdjustmentActions({
     state.syncPoll = setTimeout(tick, 250);
   }
 
+  function rememberTargetNames(precheck) {
+    for (const target of precheck?.rows ?? []) {
+      taskController.rememberName(target.photoId, target.name);
+      for (const version of target.variants ?? []) taskController.rememberVersionName(version.variantId, version.name);
+    }
+  }
+
+  function cullingScopeSnapshot(review) {
+    const input = review?.cullingInput;
+    if (!input) return null;
+    const base = { ...input, sideChoices: review.sideChoices ?? {} };
+    const selectedProbe = buildCullingSyncScope({ ...base, scope: "selected", includeHidden: false });
+    const filteredProbe = buildCullingSyncScope({ ...base, scope: "filtered", includeHidden: false });
+    const plan = buildCullingSyncScope({
+      ...base,
+      scope: review.cullingScope,
+      includeHidden: Boolean(review.includeHidden),
+    });
+    return {
+      scope: review.cullingScope,
+      includeHidden: Boolean(review.includeHidden),
+      selectedCount: selectedProbe.selectedCount,
+      filteredCount: filteredProbe.filteredCount,
+      hiddenCount: selectedProbe.hiddenCount,
+      plan,
+    };
+  }
+
+  async function applyCullingScopeChange(patch) {
+    const review = state.reviewSync;
+    if (!review || review.entry !== "culling" || !review.cullingInput || review.scopeBusy) return;
+    if (patch.scope !== undefined) review.cullingScope = patch.scope;
+    if (patch.includeHidden !== undefined) review.includeHidden = Boolean(patch.includeHidden);
+    review.scopeGeneration = (review.scopeGeneration ?? 0) + 1;
+    const seq = review.scopeGeneration;
+    const snap = cullingScopeSnapshot(review);
+    review.plan = snap.plan;
+    renderScope();
+    invalidateSyncReview(true);
+    previewMessage.hidden = false;
+    if (!snap.plan.count) {
+      state.syncPrecheck = { workspaceId: review.group.workspaceId, rows: [] };
+      review.targets = [];
+      state.syncPresented = presentTargets(state.syncPrecheck, null, review.source, { namedSet: false });
+      renderSyncTargets(document.getElementById("sync-targets"), state.syncPresented, review.source, review.referenceName, review.group);
+      previewMessage.textContent = snap.plan.emptyReason ?? "请选择同步目标。";
+      refreshSyncConfirm();
+      return;
+    }
+    review.scopeBusy = true;
+    review.loading = true;
+    refreshSyncConfirm();
+    previewMessage.textContent = "正在核对目标版本…";
+    try {
+      const precheck = await invoke("prod_sync_precheck", {
+        req: { workspaceId: review.group.workspaceId, targetIds: snap.plan.photoIds },
+      });
+      if (state.reviewSync !== review || seq !== review.scopeGeneration) return;
+      review.targets = snap.plan.photoIds;
+      state.syncPrecheck = precheck;
+      rememberTargetNames(precheck);
+      state.syncPresented = presentTargets(precheck, null, review.source, { namedSet: false });
+      renderSyncTargets(document.getElementById("sync-targets"), state.syncPresented, review.source, review.referenceName, review.group);
+      previewMessage.textContent = state.syncPresented.rows.length
+        ? "核对目标版本并选择要同步的调整。未勾选的调整保持各版本原值。"
+        : "所选范围没有可同步的目标版本，可调整目标范围或改选参考。";
+    } catch (error) {
+      if (state.reviewSync === review && seq === review.scopeGeneration) {
+        previewMessage.textContent = error?.message || String(error);
+      }
+    } finally {
+      if (state.reviewSync === review && seq === review.scopeGeneration) {
+        review.scopeBusy = false;
+        review.loading = false;
+        refreshSyncConfirm();
+      }
+    }
+  }
+
+  async function changeSyncReference() {
+    const review = state.reviewSync;
+    if (!review || review.entry === "develop" || review.loading || review.scopeBusy) return;
+    let chosen = null;
+    try {
+      chosen = await chooseSavedSyncReference(review.group);
+    } catch (error) {
+      fail(error?.message || String(error));
+      return;
+    }
+    if (!chosen || state.reviewSync !== review) return;
+    review.source = chosen.source;
+    review.sourceDocument = chosen.document;
+    review.referenceName = chosen.name;
+    const { items, filmItems, lightItems } = chosen.candidates ?? { items: [], filmItems: [], lightItems: [] };
+    const allItems = [...items, ...(filmItems || []), ...(lightItems || [])];
+    const previousKeys = state.c10Selection?.keys() ?? [];
+    state.c10Selection = createItemSelection(allItems);
+    state.c10Selection.set(previousKeys);
+    renderItemChecks(allItems);
+    state.syncMasks = syncMaskCandidates(chosen.document);
+    renderSyncMasks(document.getElementById("sync-masks"), state.syncMasks);
+    const panel = document.getElementById("sync-targets");
+    const choices = collectSyncChoices(panel);
+    state.syncPresented = presentTargets(state.syncPrecheck, choices, chosen.source, {
+      namedSet: review.entry === "curation",
+    });
+    renderSyncTargets(panel, state.syncPresented, chosen.source, chosen.name, review.group);
+    invalidateSyncReview(true);
+    refreshSyncConfirm();
+  }
+
   /** UI03 D2/T06：把预查结果渲染成可核对的逐目标方案行。 */
   function renderSyncTargets(panel, presented, source, variantName, group) {
     panel.hidden = false;
     panel.replaceChildren();
+    const review = state.reviewSync;
     const head = document.createElement("p");
     head.className = "sync-source";
-    head.textContent = `来源：${group.entries.find((e) => e.photoId === source.sourcePhotoId)?.name ?? source.sourcePhotoId}（${source.noRecord ? "默认方案（未首存）" : variantName || source.variantId}）`;
+    const sourceName = group.entries.find((e) => e.photoId === source.sourcePhotoId)?.name ?? source.sourcePhotoId;
+    head.append(document.createTextNode(
+      `来源：${sourceName}（${source.noRecord ? "默认方案（未首存）" : variantName || "当前版本"}）`,
+    ));
+    if (review && review.entry !== "develop") {
+      const change = document.createElement("button");
+      change.type = "button";
+      change.id = "sync-source-change";
+      change.textContent = "改选参考…";
+      change.title = "从已保存版本重新选择同步参考";
+      change.addEventListener("click", () => { void changeSyncReference(); });
+      head.append(change);
+    }
     panel.append(head);
+    const choose = (panelEl) => presentTargets(
+      state.syncPrecheck,
+      collectSyncChoices(panelEl),
+      state.reviewSync?.source ?? source,
+      { namedSet: state.reviewSync?.entry === "curation" },
+    );
     for (const row of presented.rows) {
       const line = document.createElement("div");
       line.className = "sync-target-row";
@@ -425,7 +604,7 @@ export function createAdjustmentActions({
         box.dataset.syncVariant = row.photoId;
         box.checked = row.chosenIds.includes(null);
         box.addEventListener("change", () => {
-          state.syncPresented = presentTargets(state.syncPrecheck, collectSyncChoices(panel), source);
+          state.syncPresented = choose(panel);
           invalidateSyncReview(true);
         });
         item.append(box, document.createTextNode("默认方案（无存档）"));
@@ -433,6 +612,13 @@ export function createAdjustmentActions({
       } else {
         const versions = document.createElement("div");
         versions.className = "sync-target-versions";
+        let hint = null;
+        if (row.needsChoice) {
+          hint = document.createElement("span");
+          hint.className = "sync-target-note";
+          hint.textContent = "需显式选定一个目标版本";
+          hint.hidden = row.chosenIds.length > 0;
+        }
         for (const v of row.variants) {
           const item = document.createElement("label");
           const box = document.createElement("input");
@@ -442,12 +628,17 @@ export function createAdjustmentActions({
           box.value = v.variantId;
           box.checked = row.chosenIds.includes(v.variantId);
           box.addEventListener("change", () => {
-            state.syncPresented = presentTargets(state.syncPrecheck, collectSyncChoices(panel), source);
+            state.syncPresented = choose(panel);
+            if (hint) {
+              const next = state.syncPresented.rows.find((entry) => entry.photoId === row.photoId);
+              hint.hidden = Boolean(next?.chosenIds.length);
+            }
             invalidateSyncReview(true);
           });
           item.append(box, document.createTextNode(`${v.name || "默认方案"} · 第 ${v.revision} 版${v.current ? "（当前）" : ""}`));
           versions.append(item);
         }
+        if (hint) versions.append(hint);
         line.append(versions);
       }
       panel.append(line);
@@ -607,70 +798,149 @@ export function createAdjustmentActions({
   }
 
   let syncDialogOpening = false;
-  async function openSyncDialog(namedSet = null, returnToSet) {
+  async function openSyncDialog(options = null, legacyReturnToSet) {
+    let entry = "develop";
+    let namedSet = null;
+    let returnToSet = legacyReturnToSet;
+    if (options && typeof options === "object" && ("entry" in options || "namedSet" in options || "returnToSet" in options)) {
+      entry = options.entry ?? (options.namedSet ? "curation" : "develop");
+      namedSet = options.namedSet ?? null;
+      returnToSet = options.returnToSet ?? legacyReturnToSet;
+    } else if (options) {
+      namedSet = options;
+      entry = "curation";
+    }
     if (syncDialogOpening || state.reviewSync) {
       returnToSet?.();
       return;
     }
     syncDialogOpening = true;
+    let opened = false;
     try {
       const context = readEditorContext();
+      const usesEditorSource = entry === "develop"
+        || (entry === "culling" && Boolean(context.sourceId && context.workspaceState?.currentId));
       const group = namedSet
         ? await invoke("prod_sync_photo_set", { setId: namedSet.setId, revision: namedSet.revision })
         : context.workspaceState;
-      const targets = namedSet ? group.entries.map((entry) => entry.photoId)
-        : orderedTargets(group, null, selectedPhotoIds(group));
-      if (!targets.length) throw new Error("请先勾选目标照片");
+      if (!group?.workspaceId) throw new Error("同步范围尚未就绪");
+      let targets = [];
+      let cullingInput = null;
+      let cullingScope = "selected";
+      let cullingAnchor = null;
+      if (entry === "curation") {
+        targets = (group.entries ?? []).map((item) => item.photoId);
+      } else if (entry === "culling") {
+        cullingInput = readSyncScope?.() ?? null;
+        cullingAnchor = readCullingAnchor?.() ?? null;
+        if (cullingInput) {
+          const probe = buildCullingSyncScope({ ...cullingInput, scope: "selected", includeHidden: false });
+          if (!probe.selectedCount && !probe.hiddenCount) cullingScope = "filtered";
+          const plan = buildCullingSyncScope({ ...cullingInput, scope: cullingScope, includeHidden: false });
+          targets = plan.photoIds;
+          if (!targets.length && !plan.hiddenCount && !plan.filteredCount) {
+            throw new Error("请先勾选目标照片，或选择当前筛选结果");
+          }
+        } else {
+          targets = orderedTargets(group, null, selectedPhotoIds(group));
+          if (!targets.length) throw new Error("请先勾选目标照片");
+        }
+      } else {
+        const scopeInput = readSyncScope?.() ?? null;
+        if (scopeInput) {
+          targets = buildSelectedSyncTargets({
+            entries: scopeInput.entries,
+            selectedFiles: scopeInput.selectedFiles,
+            selectedPairCards: scopeInput.selectedPairCards,
+            entryOrder: (group.entries ?? []).map((item) => item.photoId),
+          }).photoIds;
+        } else {
+          targets = orderedTargets(group, null, selectedPhotoIds(group));
+        }
+        if (!targets.length) throw new Error("请先勾选目标照片");
+      }
+      if (usesEditorSource && prepareSyncEntry) {
+        const verdict = await prepareSyncEntry(entry);
+        if (!verdict?.proceed) {
+          if (verdict?.message) fail(verdict.message);
+          return;
+        }
+      }
       let reference;
-      if (!namedSet && context.sourceId && group.currentId) {
+      if (usesEditorSource) {
         await refreshVariantIdentity();
         const confirmed = readEditorContext();
-        if (confirmed.workspaceState.workspaceId !== group.workspaceId || confirmed.currentPhotoId !== group.currentId) return;
+        if ((confirmed.workspaceState?.workspaceId ?? null) !== group.workspaceId
+            || (entry === "develop" && !confirmed.sourceId)) return;
         reference = {
-          source: captureSyncSource(confirmed), candidates: await c10Candidates(),
-          document: confirmed.document, name: confirmed.variant?.name,
+          source: captureSyncSource(confirmed),
+          candidates: await c10Candidates(),
+          document: confirmed.doc,
+          name: confirmed.variant?.name ?? null,
         };
       } else {
         reference = await chooseSavedSyncReference(group);
         if (!reference) return;
       }
       const { source, candidates: { items, filmItems, lightItems }, document: sourceDocument } = reference;
-      const precheck = await invoke("prod_sync_precheck", {
-        req: { workspaceId: group.workspaceId, targetIds: targets },
-      });
-      if (!namedSet && readEditorContext().workspaceState.workspaceId !== group.workspaceId) return;
-      state.syncPrecheck = precheck;
-      for (const target of precheck.rows) {
-        taskController.rememberName(target.photoId, target.name);
-        for (const version of target.variants) taskController.rememberVersionName(version.variantId, version.name);
+      let precheck = { workspaceId: group.workspaceId, rows: [] };
+      if (targets.length) {
+        precheck = await invoke("prod_sync_precheck", {
+          req: { workspaceId: group.workspaceId, targetIds: targets },
+        });
+        if (!namedSet && (readEditorContext().workspaceState?.workspaceId ?? null) !== group.workspaceId) return;
       }
-      const initial = namedSet ? Object.fromEntries(targets.map((id) => [id, []])) : null;
-      state.syncPresented = presentTargets(precheck, initial, source);
-      if (!state.syncPresented.rows.length) throw new Error("勾选的照片没有其它可同步版本");
+      state.syncPrecheck = precheck;
+      rememberTargetNames(precheck);
+      const namedSetTargets = entry === "curation";
+      state.syncPresented = presentTargets(precheck, null, source, { namedSet: namedSetTargets });
       state.syncMasks = syncMaskCandidates(sourceDocument);
+      const cullingPlan = entry === "culling" && cullingInput
+        ? buildCullingSyncScope({ ...cullingInput, scope: cullingScope, includeHidden: false })
+        : null;
       openItemDialog({
-        title: "按项同步到所选",
-        note: namedSet ? "勾选此组图中的目标版本和要同步的调整。组图成员和版本引用会保留。"
-          : "核对参考和目标版本。未勾选的调整保持各版本原值。",
+        title: namedSetTargets ? "按项同步到组图" : "按项同步到所选",
+        note: namedSetTargets ? "按组图保存的顺序核对目标版本和要同步的调整。组图成员和版本引用会保留。"
+          : entry === "culling" ? "核对参考和目标文件版本。未勾选的调整保持各版本原值。"
+            : "核对参考和目标版本。未勾选的调整保持各版本原值。",
         items: [...items, ...(filmItems || []), ...(lightItems || [])],
         keys: [],
       });
-      state.reviewSync = {
-        generation: 0, loading: false, preview: null, choices: new Map(),
+      const review = {
+        entry,
+        group,
+        source,
+        sourceDocument,
+        referenceName: reference.name,
+        targets,
+        cullingInput,
+        cullingScope,
+        includeHidden: false,
+        sideChoices: {},
+        cullingAnchor,
+        plan: cullingPlan,
+        scopeGeneration: 0,
+        scopeBusy: false,
+        generation: 0,
+        loading: false,
+        preview: null,
+        choices: new Map(),
         request: (keys) => {
+          const current = state.reviewSync;
           const targetPanel = document.getElementById("sync-targets");
           const maskPanel = document.getElementById("sync-masks");
+          const src = current?.source ?? source;
           return buildFormalSyncRequest(
             {
               workspaceId: group.workspaceId,
-              sourcePhotoId: source.sourcePhotoId,
-              activationId: source.activationId,
-              editContext: source.editContext,
-              baseRevision: source.revision,
-              sourceVariantId: source.variantId,
-              targetIds: targets,
+              sourcePhotoId: src.sourcePhotoId,
+              activationId: src.activationId,
+              editContext: src.editContext,
+              baseRevision: src.revision,
+              sourceVariantId: src.variantId,
+              targetIds: current?.targets ?? targets,
             },
-            source,
+            src,
             state.syncPresented.rows,
             collectSyncChoices(targetPanel),
             keys,
@@ -679,23 +949,45 @@ export function createAdjustmentActions({
           );
         },
       };
+      state.reviewSync = review;
+      opened = true;
+      renderScope();
       previewMessage.hidden = false;
-      previewMessage.textContent = "选择要同步的调整和蒙版。";
       renderSyncTargets(document.getElementById("sync-targets"), state.syncPresented, source, reference.name, group);
       renderSyncMasks(document.getElementById("sync-masks"), state.syncMasks);
+      previewMessage.textContent = state.syncPresented.rows.length
+        ? "选择要同步的调整和蒙版。"
+        : (cullingPlan?.emptyReason ?? "所选范围没有可同步的目标版本，可调整目标范围或改选参考。");
       refreshSyncConfirm();
-      state.reviewSync.onClose = returnToSet;
+      review.onClose = returnToSet;
       returnToSet = null;
     } catch (error) {
       fail(error?.message || String(error));
     } finally {
       syncDialogOpening = false;
-      returnToSet?.();
+      if (!opened) returnToSet?.();
     }
   }
 
-  syncOpenBtn.addEventListener("click", () => { void openSyncDialog(); });
-  document.getElementById("grid-sync-open")?.addEventListener("click", () => { void openSyncDialog(); });
+  function openNamedSetSync(namedSet, returnToSet) {
+    return openSyncDialog({ entry: "curation", namedSet, returnToSet });
+  }
+
+  syncOpenBtn.addEventListener("click", () => { void openSyncDialog({ entry: "develop" }); });
+  document.getElementById("grid-sync-open")?.addEventListener("click", () => {
+    void openSyncDialog({ entry: "culling" });
+  });
+  scopeSelectedBtn?.addEventListener("click", () => {
+    if (state.reviewSync?.cullingScope === "selected") return;
+    void applyCullingScopeChange({ scope: "selected" });
+  });
+  scopeFilteredBtn?.addEventListener("click", () => {
+    if (state.reviewSync?.cullingScope === "filtered") return;
+    void applyCullingScopeChange({ scope: "filtered" });
+  });
+  scopeHiddenCheck?.addEventListener("change", () => {
+    void applyCullingScopeChange({ includeHidden: Boolean(scopeHiddenCheck.checked) });
+  });
 
   taskController.setSyncRetry((id) => {
     state.syncPresented = null;
@@ -753,5 +1045,5 @@ export function createAdjustmentActions({
     }).catch((error) => fail(error?.message || String(error)));
   });
 
-  return { c10Candidates, openItemDialog, openNamedSetSync: openSyncDialog };
+  return { c10Candidates, openItemDialog, openNamedSetSync };
 }

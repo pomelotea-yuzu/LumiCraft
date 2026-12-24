@@ -1008,6 +1008,97 @@ async function guardExportEntry() {
   return { proceed: true };
 }
 
+let syncEntrySeq = 0;
+/** V4-10/1：修图发起同步前按现有规则结算草稿与在途写入；留在编辑则不开窗。 */
+async function guardSyncEntry() {
+  const entry = ++syncEntrySeq;
+  const identity = {
+    activation: state.activationId,
+    sourceId: state.sourceId,
+    currentPhotoId: state.currentPhotoId,
+    variantId: state.variant?.variantId ?? null,
+  };
+  const sameIdentity = () => identity.activation === state.activationId
+    && identity.sourceId === state.sourceId
+    && identity.currentPhotoId === state.currentPhotoId
+    && identity.variantId === (state.variant?.variantId ?? null);
+  try {
+    if (state.cropDraft) {
+      if (cropDraftChanged(state.cropDraft)) {
+        if (!(await resolveCropDraftDecision())) return { proceed: false };
+      } else {
+        await completeCropDraft();
+      }
+      if (!sameIdentity() || entry !== syncEntrySeq) return { proceed: false };
+    }
+    const decision = await settleBeforeContextChange();
+    if (!sameIdentity() || entry !== syncEntrySeq) return { proceed: false };
+    if (decision && decision.activation === identity.activation
+        && (decision.status === "rejected" || decision.status === "unknown" || decision.status === "unsettled")) {
+      return {
+        proceed: false,
+        message: decision.status === "rejected"
+          ? "末值确认被拒绝，请先核对当前确认值后再同步"
+          : "末值确认状态未明，请回到原片核对当前确认值后再同步",
+      };
+    }
+    const verdict = await new Promise((resolve) => {
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      const resume = async () => {
+        try {
+          await resumeEditingForSync();
+          finish({ proceed: true });
+        } catch (error) {
+          fail(error?.message || String(error));
+          finish({ proceed: false });
+        }
+      };
+      void leaveController.mayLeave(
+        "sync",
+        resume,
+        async () => { finish({ proceed: false }); },
+      ).then(async (free) => {
+        if (!free) return;
+        try {
+          await resumeEditingForSync();
+          finish({ proceed: true });
+        } catch (error) {
+          fail(error?.message || String(error));
+          finish({ proceed: false });
+        }
+      }).catch((error) => {
+        fail(error?.message || String(error));
+        finish({ proceed: false });
+      });
+    });
+    if (!verdict.proceed) return verdict;
+    if (!sameIdentity() || entry !== syncEntrySeq) return { proceed: false };
+    await refreshVariantIdentity();
+    state.draft = null;
+    return { proceed: true };
+  } catch (error) {
+    return { proceed: false, message: error?.message || String(error) };
+  }
+}
+
+/** 离页试探只为等待已确认落定；同步不离开当前照片，捕获来源前解除离页冻结并刷新确认投影。 */
+async function resumeEditingForSync() {
+  leaveController.close();
+  const out = await invoke("prod_leave_cancel").catch(() => null);
+  setServiceFrozen(out?.freeze ?? { leave: false });
+  state.draft = null;
+  if (!state.sourceId) return;
+  await saveStatus.refresh().catch(() => null);
+  syncControlsFrom(state.doc);
+  await requestPreview().catch(() => {});
+  await refreshVariantIdentity();
+}
+
 const exportController = createExportController({
   document,
   invoke,
@@ -3466,11 +3557,11 @@ function onLayoutResize() {
 }
 
 /**
- * V3-08/R1：查找定位若发生在裁剪草稿未确认时，先给「完成/放弃/继续编辑」决策。
- * 返回 true 表示可以继续定位；"继续编辑"保留草稿与焦点并取消本次定位。
+ * 未确认的构图草稿先给「完成/放弃/继续编辑」决策；返回 true 表示可以继续。
+ * V4-10：查找定位与修图发起的同步共用同一草稿处理规则。
  */
-function resolveCropBeforeLocate() {
-  if (state.tool !== "crop" || !state.cropDraft || !cropDraftChanged(state.cropDraft)) return Promise.resolve(true);
+function resolveCropDraftDecision() {
+  if (!state.cropDraft || !cropDraftChanged(state.cropDraft)) return Promise.resolve(true);
   return new Promise((resolve) => {
     const dialog = document.getElementById("crop-leave-dialog");
     const finish = document.getElementById("crop-leave-finish");
@@ -3506,8 +3597,14 @@ function resolveCropBeforeLocate() {
     discard?.addEventListener("click", onDiscard);
     stay?.addEventListener("click", onStay);
     if (dialog?.showModal) dialog.showModal();
-    else resolve(true); // 无 dialog 支持时不阻塞定位
+    else resolve(true); // 无 dialog 支持时不阻塞
   });
+}
+
+/** V3-08/R1：查找定位若发生在裁剪草稿未确认时，先给「完成/放弃/继续编辑」决策。 */
+function resolveCropBeforeLocate() {
+  if (state.tool !== "crop") return Promise.resolve(true);
+  return resolveCropDraftDecision();
 }
 
 /** 选中结果：只展开/滚动/聚焦控件，不应用任何效果（design 1.3）。 */
@@ -8659,6 +8756,17 @@ exportController.bindEvents();
 const { c10Candidates, openItemDialog, openNamedSetSync } = createAdjustmentActions({
   document, invoke, openTopLayer, closeTopLayer, taskController, readEditorContext, refreshVariantIdentity,
   refreshPresets: () => styleController.refreshPresets(), fail, status, clearError,
+  prepareSyncEntry: () => guardSyncEntry(),
+  readSyncScope: () => curation.syncScopeView(),
+  readCullingAnchor: () => ({
+    workspaceId: state.workspaceState?.workspaceId ?? null,
+    photoId: workspaceView.focusedPhotoId?.(),
+    scrollTop: workspaceView.gridScrollTop?.() ?? 0,
+  }),
+  restoreCullingAnchor: (anchor) => {
+    if (!anchor || !state.gridOpen || state.workspaceState?.workspaceId !== anchor.workspaceId) return;
+    workspaceView.restoreGridAnchor?.(anchor);
+  },
 });
 
 const versions = createVersionWorkspace({

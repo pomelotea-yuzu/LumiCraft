@@ -109,3 +109,36 @@ test("留下作废原轮询：晚到的 free 不关窗、不续接、不重新�
     globalThis.clearTimeout = originalClear;
   }
 });
+
+test("同步意图被保存拦下时按「同步」说明，落定后自动续接且不关窗", async () => {
+  const timers = [];
+  const originalSet = globalThis.setTimeout;
+  const originalClear = globalThis.clearTimeout;
+  globalThis.setTimeout = (fn) => { timers.push(fn); return timers.length; };
+  globalThis.clearTimeout = () => {};
+  try {
+    const calls = [];
+    const invoke = async (cmd) => {
+      calls.push(cmd);
+      if (cmd === "prod_leave_request") return { status: "blocked", revision: 7, code: "io" };
+      if (cmd === "prod_leave_poll") return { status: "free", revision: 8, freeze: null };
+      return {};
+    };
+    let resumed = 0;
+    const h = harness(invoke);
+    const free = await h.controller.mayLeave("sync", () => { resumed += 1; });
+    assert.equal(free, false);
+    assert.match(h.doc.getElementById("leave-text").textContent, /可重试或放弃同步/);
+    assert.equal(h.doc.getElementById("leave-giveup").textContent, "放弃并继续");
+    assert.equal(timers.length, 1);
+    await timers.shift()();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(resumed, 1);
+    assert.equal(h.controller.idle(), true);
+    assert.ok(!calls.includes("prod_close_window"));
+  } finally {
+    globalThis.setTimeout = originalSet;
+    globalThis.clearTimeout = originalClear;
+  }
+});

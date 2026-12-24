@@ -868,6 +868,15 @@ export function createWorkspaceView({
     },
     thumbSize: () => thumbSize,
     focusCard,
+    focusedPhotoId,
+    gridScrollTop: () => el.gridSlot?.scrollTop ?? 0,
+    restoreGridAnchor(anchor) {
+      if (!anchor || !readGridOpen()) return false;
+      if (typeof anchor.scrollTop === "number" && Number.isFinite(anchor.scrollTop)) {
+        el.gridSlot.scrollTop = anchor.scrollTop;
+      }
+      return Boolean(anchor.photoId && focusCard(anchor.photoId));
+    },
     mountedCount: () => cards.size,
     gridColumns: () => gridWindow?.columns ?? 1,
     dispose: () => {

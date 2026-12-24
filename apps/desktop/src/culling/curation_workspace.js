@@ -2852,6 +2852,16 @@ export function createCurationWorkspace({
       curationPanel.setAutoAdvance?.(autoAdvance);
     },
     queryView: () => ({ ...state.curationQuery }),
+    /** V4-10/1：选片同步范围投影；勾选保留隐藏项，当前筛选按查询结果解析实际文件。 */
+    syncScopeView: () => {
+      const ws = readWorkspace();
+      return {
+        entries: curationEntriesProjection(),
+        query: { ...state.curationQuery },
+        selectedFiles: [...(ws?.selected ?? [])],
+        selectedPairCards: [...state.selectedPairCards],
+      };
+    },
     restoreQuery: (saved) => {
       if (!saved || typeof saved !== "object") return;
       state.curationQuery = createCurationQuery({

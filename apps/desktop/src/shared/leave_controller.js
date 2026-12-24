@@ -62,6 +62,8 @@ export function createLeaveController({
     return leaveRequests.ticket();
   }
 
+  const actionOf = () => (intent === "close" ? "退出" : intent === "sync" ? "同步" : "换图");
+
   function intentCopy(verdict, action) {
     return verdict.status === "blocked"
       ? `第 ${verdict.revision} 版保存失败（${verdict.code}），可重试或放弃${action}`
@@ -70,13 +72,12 @@ export function createLeaveController({
 
   /** 拦下原因决定文案：写失败可以重试；待办已放弃清空后只能重试或明确离开。 */
   function pollCopy(poll) {
-    const action = intent === "close" ? "退出" : "换图";
     return poll.save.state === "failed"
-      ? `第 ${poll.revision} 版保存失败（${poll.save.code}），可重试或放弃${action}`
-      : `第 ${poll.revision} 版尚未保存，可重试或放弃${action}`;
+      ? `第 ${poll.revision} 版保存失败（${poll.save.code}），可重试或放弃${actionOf()}`
+      : `第 ${poll.revision} 版尚未保存，可重试或放弃${actionOf()}`;
   }
 
-  /** 被拦下后等它自己落定：退出就直接关窗，换图只提示“现在可以重选”。 */
+  /** 被拦下后等它自己落定：退出与同步直接续接，换图只提示“现在可以重选”。 */
   function startPoll() {
     if (timer) return;
     const ticket = leaveRequests.ticket();
@@ -86,7 +87,7 @@ export function createLeaveController({
         void saveStatus.refresh();
         setServiceFrozen(poll.freeze);
         if (poll.status === "free") {
-          if (intent === "close") {
+          if (intent === "close" || intent === "sync") {
             await resumeIntent(ticket);
           } else {
             // 换图等待成功不自动开面板；旧流程只提示可重新选择。
@@ -116,7 +117,7 @@ export function createLeaveController({
       close();
       return true;
     }
-    openDialog(intentCopy(verdict, next === "close" ? "退出" : "换图"));
+    openDialog(intentCopy(verdict, actionOf()));
     startPoll();
     return false;
   }

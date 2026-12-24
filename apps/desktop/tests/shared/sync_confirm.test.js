@@ -227,3 +227,54 @@ test("V3-14/4.1 无蒙版段或空段返回空候选", () => {
   assert.deepEqual(syncMaskCandidates({}), []);
   assert.deepEqual(syncMaskCandidates({ manual_masks: { version: 1, masks: [] } }), []);
 });
+
+test("组图目标默认采用成员引用版本；仅引用原片且有版本时须显式选定", () => {
+  const precheck = {
+    rows: [
+      {
+        photoId: "m1", name: "A.jpg", status: "ready", bindingSha256: "a".repeat(64),
+        variants: [
+          { variantId: "v1", name: "默认", revision: 2, revisionToken: "t1", current: true },
+          { variantId: "v2", name: "高光", revision: 1, revisionToken: "t2", current: false },
+        ],
+        preferredVariantId: "v2",
+      },
+      {
+        photoId: "m2", name: "B.jpg", status: "ready", bindingSha256: "b".repeat(64),
+        variants: [{ variantId: "v3", name: "默认", revision: 1, revisionToken: "t3", current: true }],
+        preferredVariantId: null,
+      },
+      {
+        photoId: "m3", name: "C.jpg", status: "noRecord", bindingSha256: "c".repeat(64),
+        variants: [], preferredVariantId: null,
+      },
+      {
+        photoId: "m4", name: "D.jpg", status: "unavailable", reason: "source.unavailable",
+        bindingSha256: null, variants: [],
+      },
+    ],
+  };
+  const presented = presentTargets(precheck, null, null, { namedSet: true });
+  assert.deepEqual(presented.rows[0].chosenIds, ["v2"]);
+  assert.equal(presented.rows[0].needsChoice, false);
+  assert.deepEqual(presented.rows[1].chosenIds, []);
+  assert.equal(presented.rows[1].needsChoice, true);
+  assert.deepEqual(presented.rows[2].chosenIds, [null], "无档目标按首次保存默认带入");
+  assert.deepEqual(presented.rows[3].chosenIds, [], "失联成员保留行但不阻挡其余有效行");
+  assert.equal(presented.needsSelection, true);
+  assert.equal(presented.confirmable, false);
+
+  const chosen = presentTargets(precheck, { m2: ["v3"] }, null, { namedSet: true });
+  assert.equal(chosen.needsSelection, false);
+  assert.equal(chosen.confirmable, true);
+  assert.deepEqual(chosen.rows[1].chosenIds, ["v3"]);
+
+  const excludedSource = presentTargets(
+    precheck,
+    null,
+    { sourcePhotoId: "m1", variantId: "v2" },
+    { namedSet: true },
+  );
+  assert.deepEqual(excludedSource.rows[0].variants.map((v) => v.variantId), ["v1"]);
+  assert.deepEqual(excludedSource.rows[0].chosenIds, [], "参考版本自身不进目标，同文件其它版本可选");
+});

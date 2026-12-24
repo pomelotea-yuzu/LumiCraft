@@ -24,17 +24,36 @@ export function captureSyncSource(context) {
  * 把一份预查行投影成展示行：状态、可选方案、默认选择。
  * 不可用行保留原因；无档明确标默认基线；多方案默认当前指针方案。
  */
-export function presentTargets(precheck, selectedChoice, source) {
+export function presentTargets(precheck, selectedChoice, source, options = {}) {
+  const namedSet = Boolean(options?.namedSet);
   const rows = (precheck?.rows ?? []).flatMap((row) => {
     const isSource = row.photoId === source?.sourcePhotoId;
     const variants = (row.variants ?? []).filter((v) => !isSource || v.variantId !== source.variantId);
     if (isSource && !variants.length) return [];
     const preferred = variants.find((v) => v.variantId === row.preferredVariantId);
-    const defaultId = isSource ? null : preferred?.variantId ?? variants.find((v) => v.current)?.variantId
-      ?? variants[0]?.variantId
-      ?? null;
-    const selected = selectedChoice?.[row.photoId] ?? [defaultId];
-    const chosenIds = Array.isArray(selected) ? selected : [selected];
+    const unavailable = row.status === "unavailable" || !row.bindingSha256;
+    const needsChoice = namedSet && !isSource && !unavailable && variants.length > 0 && !preferred;
+    let defaults;
+    if (isSource || (unavailable && namedSet)) {
+      defaults = [];
+    } else if (namedSet) {
+      defaults = variants.length ? (preferred ? [preferred.variantId] : []) : [null];
+    } else {
+      const defaultId = preferred?.variantId ?? variants.find((v) => v.current)?.variantId
+        ?? variants[0]?.variantId
+        ?? null;
+      defaults = [defaultId];
+    }
+    const provided = Object.hasOwn(selectedChoice ?? {}, row.photoId) ? selectedChoice[row.photoId] : defaults;
+    const raw = Array.isArray(provided) ? provided : [provided];
+    let chosenIds;
+    if (variants.length) {
+      const valid = new Set(variants.map((v) => v.variantId));
+      chosenIds = raw.filter((id) => typeof id === "string" && valid.has(id));
+    } else {
+      chosenIds = raw.some((id) => id == null) ? [null] : [];
+    }
+    if (unavailable && namedSet) chosenIds = [];
     return [{
       photoId: row.photoId,
       name: row.name,
@@ -42,13 +61,21 @@ export function presentTargets(precheck, selectedChoice, source) {
       bindingSha256: row.bindingSha256 ?? null,
       reason: row.reason ?? null,
       variants,
+      preferredVariantId: row.preferredVariantId ?? null,
+      needsChoice,
       chosen: chosenIds[0] ?? null,
-      chosenIds: isSource && chosenIds[0] == null ? [] : chosenIds,
+      chosenIds,
     }];
   });
   const unavailable = rows.filter((row) => row.chosenIds.length && (row.status === "unavailable" || !row.bindingSha256));
+  const needsSelection = namedSet && rows.some((row) => row.needsChoice && !row.chosenIds.length);
   const selected = rows.some((row) => row.chosenIds.length);
-  return { rows, unavailable, confirmable: selected && unavailable.length === 0 };
+  return {
+    rows,
+    unavailable,
+    needsSelection,
+    confirmable: selected && unavailable.length === 0 && !needsSelection,
+  };
 }
 
 /**
