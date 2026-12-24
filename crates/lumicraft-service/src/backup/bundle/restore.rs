@@ -555,12 +555,12 @@ const POSITION_QUERIES: &[(&str, &str)] = &[
     (
         "photo_set",
         "SELECT set_id, display_name, revision, per_page, aspect_mode, target_ratio, \
-                last_member_id, created_at, updated_at FROM photo_set ORDER BY set_id",
+                preview_mode, last_member_id, created_at, updated_at FROM photo_set ORDER BY set_id",
     ),
     (
         "photo_set_member",
         "SELECT set_id, member_id, ordinal, path_bytes, expected_sha256, display_name, variant_id, \
-                rel_path FROM photo_set_member ORDER BY set_id, member_id",
+                rel_path, preview_cx, preview_cy FROM photo_set_member ORDER BY set_id, member_id",
     ),
     (
         "sync_undo",
@@ -637,12 +637,49 @@ fn hash_cell(hasher: &mut Sha256, value: rusqlite::types::ValueRef<'_>) {
     }
 }
 
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return false;
+    };
+    rows.filter_map(Result::ok).any(|name| name == column)
+}
+
+/// 旧结构（v15/v16）的组图表缺预览列，按迁移后的等价缺省投影：旧组预览模式为
+/// `pages`、成员取景居中（NULL）。这样恢复前后位置摘要一致，也不会把新列误判为缺失表。
+fn legacy_position_projection(conn: &Connection, table: &str) -> Option<&'static str> {
+    if table != "photo_set" && table != "photo_set_member" {
+        return None;
+    }
+    if table == "photo_set" {
+        if table_has_column(conn, "photo_set", "preview_mode") {
+            return None;
+        }
+        return Some(
+            "SELECT set_id, display_name, revision, per_page, aspect_mode, target_ratio, \
+                    'pages', last_member_id, created_at, updated_at FROM photo_set ORDER BY set_id",
+        );
+    }
+    if table_has_column(conn, "photo_set_member", "preview_cx")
+        && table_has_column(conn, "photo_set_member", "preview_cy")
+    {
+        return None;
+    }
+    Some(
+        "SELECT set_id, member_id, ordinal, path_bytes, expected_sha256, display_name, variant_id, \
+                rel_path, NULL, NULL FROM photo_set_member ORDER BY set_id, member_id",
+    )
+}
+
 fn saved_position_in(conn: &Connection) -> Result<String, &'static str> {
     let mut hasher = Sha256::new();
     for (table, sql) in POSITION_QUERIES {
         hasher.update(b"table:");
         hasher.update(table.as_bytes());
-        let Ok(mut stmt) = conn.prepare(sql) else {
+        let projected = legacy_position_projection(conn, table);
+        let Ok(mut stmt) = conn.prepare(projected.unwrap_or(sql)) else {
             // 旧结构缺表：用明显标记保留版本边界，不把缺表当成空表。
             hasher.update(b":missing");
             continue;

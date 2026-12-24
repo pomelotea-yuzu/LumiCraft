@@ -14,8 +14,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::archive::{
-    MarkEntity, MarkItem, NewPhotoSetMember, PhotoSetLayout, PhotoSetMemberRecord, SharedFlag,
-    SourceBinding,
+    MarkEntity, MarkItem, NewPhotoSetMember, PREVIEW_MODE_SMALL_SQUARE, PhotoSetLayout,
+    PhotoSetMemberRecord, PhotoSetRecord, SharedFlag, SourceBinding,
 };
 use crate::error::ServiceError;
 use crate::lock;
@@ -725,46 +725,117 @@ impl EditorService {
 
     // ---- 命名组图 ----
 
-    /// Create a named set from browser photo IDs using verified source bindings.
+    /// V4-09/1.1：按确认的 workspace、绑定代次与有序文件身份重新核对后创建命名组图。
+    /// 同一内容身份只取首次出现；换源、成员失效或候选已变时留在确认界面重新确认。
     ///
     /// # Errors
-    /// The workspace changed, a selected photo cannot be verified, or the set could not be saved.
+    /// 工作区变化、成员不存在/失效、内容身份重复或组图写失败时返回稳定错误码。
+    #[allow(clippy::too_many_lines)]
     pub fn create_photo_set_from_workspace(
         &self,
         workspace_id: &str,
+        binding_generation: u64,
         display_name: &str,
         layout: &PhotoSetLayout,
         photo_ids: &[String],
     ) -> Result<serde_json::Value, ServiceError> {
         let workspace = self
             .workspace_snapshot()
-            .filter(|group| group.id == workspace_id)
+            .filter(|group| {
+                group.id == workspace_id && group.binding_generation == binding_generation
+            })
             .ok_or(ServiceError::Stale("workspace"))?;
-        let candidates = self.sync_precheck(&crate::SyncPrecheckRequest {
-            workspace_id: workspace_id.to_owned(),
-            target_ids: photo_ids.to_vec(),
-        })?;
+        if photo_ids.is_empty() {
+            return Err(ServiceError::Fault("photo_set.empty"));
+        }
+        let max_bytes = self.budget.config().max_source_bytes;
+        let still_current = || true;
         let mut members = Vec::with_capacity(photo_ids.len());
-        for row in candidates.rows {
+        let mut seen_sha = std::collections::BTreeSet::new();
+        for photo_id in photo_ids {
             let entry = workspace
-                .find(&row.photo_id)
-                .ok_or(ServiceError::Stale("workspace"))?;
-            let path = entry
-                .path
-                .to_str()
-                .ok_or(ServiceError::Fault("photo_set.path"))?;
-            let sha = row
-                .binding_sha256
-                .filter(|_| row.status != "unavailable")
-                .ok_or(ServiceError::Stale("photo_set.source"))?;
-            members.push(serde_json::json!({
-                "memberId": row.photo_id, "path": path, "displayName": row.name, "sha256": sha,
-            }));
+                .find(photo_id)
+                .ok_or(ServiceError::Stale("photo_set.candidate"))?;
+            let expected = entry
+                .verified_binding
+                .as_ref()
+                .or(entry.expected_binding.as_ref());
+            if let Some(binding) = expected {
+                match crate::verify::verify_source(
+                    &entry.path,
+                    workspace.root_path.as_deref(),
+                    Some(binding),
+                    max_bytes,
+                    &still_current,
+                ) {
+                    crate::verify::Verification::Verified(verified) => {
+                        if !seen_sha.insert(verified.sha256.to_ascii_lowercase()) {
+                            continue;
+                        }
+                        push_set_member_json(
+                            &mut members,
+                            photo_id,
+                            &verified,
+                            &entry.name,
+                            entry.rel_path.as_deref(),
+                        );
+                    }
+                    crate::verify::Verification::Missing => {
+                        return Err(ServiceError::Fault("photo_set.source_missing"));
+                    }
+                    crate::verify::Verification::Mismatch
+                    | crate::verify::Verification::Unverified(_) => {
+                        return Err(ServiceError::Stale("photo_set.source_mismatch"));
+                    }
+                    crate::verify::Verification::Retryable(error) => return Err(error),
+                }
+            } else {
+                match crate::verify::verify_source(
+                    &entry.path,
+                    workspace.root_path.as_deref(),
+                    None,
+                    max_bytes,
+                    &still_current,
+                ) {
+                    crate::verify::Verification::Verified(binding)
+                    | crate::verify::Verification::Unverified(binding) => {
+                        if !seen_sha.insert(binding.sha256.to_ascii_lowercase()) {
+                            continue;
+                        }
+                        push_set_member_json(
+                            &mut members,
+                            photo_id,
+                            &binding,
+                            &entry.name,
+                            entry.rel_path.as_deref(),
+                        );
+                    }
+                    crate::verify::Verification::Missing => {
+                        return Err(ServiceError::Fault("photo_set.source_missing"));
+                    }
+                    crate::verify::Verification::Mismatch => {
+                        return Err(ServiceError::Stale("photo_set.source_mismatch"));
+                    }
+                    crate::verify::Verification::Retryable(error) => return Err(error),
+                }
+            }
+        }
+        if members.is_empty() {
+            return Err(ServiceError::Fault("photo_set.empty"));
         }
         if self.workspace_snapshot().as_ref() != Some(&workspace) {
             return Err(ServiceError::Stale("workspace"));
         }
-        self.create_photo_set(display_name, layout, &members)
+        let mut normalized = layout.clone();
+        if normalized.preview_mode.trim().is_empty()
+            || !matches!(
+                normalized.preview_mode.as_str(),
+                "pages" | "small_square" | "small_original"
+            )
+        {
+            normalized.preview_mode = PREVIEW_MODE_SMALL_SQUARE.to_string();
+        }
+        self.create_photo_set(display_name, &normalized, &members)
     }
 
     /// 新建命名组图。成员由调用方给出明确文件绑定与版本引用。
@@ -833,14 +904,52 @@ impl EditorService {
             .load_photo_set(set_id)
             .map_err(ServiceError::Archive)?
             .ok_or(ServiceError::Fault("photo_set.missing"))?;
-        Ok(photo_set_wire(&record))
+        let mut wire = photo_set_wire(&record);
+        if let Some(rows) = wire
+            .get_mut("members")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for (member, row) in record.members.iter().zip(rows.iter_mut()) {
+                let verified = member.expected_sha256.is_some();
+                let (variant_name, variant_token, variant_revision, variant_missing) = if member
+                    .variant_id
+                    .is_empty()
+                {
+                    ("原片".to_string(), String::new(), 0_u64, false)
+                } else if let Some(binding) = member.expected_binding() {
+                    let variants = archive.list_variants(&binding).unwrap_or_default();
+                    match variants
+                        .into_iter()
+                        .find(|entry| entry.variant_id == member.variant_id)
+                    {
+                        Some(entry) => (entry.name, entry.revision_token, entry.revision, false),
+                        None => (String::new(), String::new(), 0, true),
+                    }
+                } else {
+                    (String::new(), String::new(), 0, true)
+                };
+                if let Some(object) = row.as_object_mut() {
+                    object.insert("verified".into(), serde_json::json!(verified));
+                    object.insert("variantName".into(), serde_json::json!(variant_name));
+                    object.insert("variantToken".into(), serde_json::json!(variant_token));
+                    object.insert(
+                        "variantRevision".into(),
+                        serde_json::json!(variant_revision),
+                    );
+                    object.insert("variantMissing".into(), serde_json::json!(variant_missing));
+                }
+            }
+        }
+        Ok(wire)
     }
 
-    /// 条件重写组图：成员整体替换、换序、改布局或版本引用。
+    /// V4-09：条件重写组图。已有成员按稳定 ID 保留档库绑定与相对路径；新增/替换必须
+    /// 携带服务准备的候选引用；改选版本核对显式版本引用；重复内容身份拒绝新加入。
     ///
     /// # Errors
     ///
-    /// 修订冲突、名称非法、成员为空或写失败时返回稳定错误码。
+    /// 修订冲突、名称非法、成员为空、候选失效或写失败时返回稳定错误码。
+    #[allow(clippy::too_many_lines)]
     pub fn rewrite_photo_set(
         &self,
         set_id: &str,
@@ -854,13 +963,68 @@ impl EditorService {
         if name.is_empty() || name.chars().count() > 64 {
             return Err(ServiceError::Fault("photo_set.name"));
         }
-        let members = decode_members(raw_members)?;
-        if members.is_empty() {
+        let inputs = decode_member_inputs(raw_members)?;
+        if inputs.is_empty() {
             return Err(ServiceError::Fault("photo_set.empty"));
         }
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("photo_set.archive"))?;
+        let existing = archive
+            .load_photo_set(set_id)
+            .map_err(ServiceError::Archive)?
+            .ok_or(ServiceError::Fault("photo_set.missing"))?;
+        if existing.revision != expected_revision {
+            return Err(ServiceError::Archive(
+                crate::archive::ArchiveError::Rejected,
+            ));
+        }
+        let by_id: BTreeMap<&str, &PhotoSetMemberRecord> = existing
+            .members
+            .iter()
+            .map(|member| (member.member_id.as_str(), member))
+            .collect();
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let mut kept_sha = std::collections::BTreeSet::new();
+        for member in &existing.members {
+            if let Some(sha) = &member.expected_sha256 {
+                kept_sha.insert(sha.to_ascii_lowercase());
+            }
+        }
+        let mut members = Vec::with_capacity(inputs.len());
+        for input in &inputs {
+            if !seen_ids.insert(input.member_id.as_str()) {
+                return Err(ServiceError::Fault("photo_set.member_id"));
+            }
+            let stored = by_id.get(input.member_id.as_str()).copied();
+            let stored_sha = stored
+                .and_then(|m| m.expected_sha256.as_deref())
+                .map(str::to_ascii_lowercase);
+            // 该成员原来占用的内容身份不算新增重复。
+            if let Some(sha) = &stored_sha {
+                kept_sha.remove(sha);
+            }
+            let Some(member) = self.build_rewritten_member(input, stored)? else {
+                if let Some(sha) = &stored_sha {
+                    kept_sha.insert(sha.clone());
+                }
+                return Err(ServiceError::Fault("photo_set.candidate"));
+            };
+            if let Some(sha) = &member.expected_sha256 {
+                let key = sha.to_ascii_lowercase();
+                let unchanged_existing = stored.is_some()
+                    && input.candidate_ref.is_none()
+                    && stored_sha.as_deref() == Some(key.as_str());
+                let inserted = kept_sha.insert(key);
+                if !unchanged_existing && !inserted {
+                    return Err(ServiceError::Fault("photo_set.duplicate"));
+                }
+            }
+            members.push(member);
+        }
+        if members.is_empty() {
+            return Err(ServiceError::Fault("photo_set.empty"));
+        }
         let next = archive
             .rewrite_photo_set(
                 set_id,
@@ -872,6 +1036,151 @@ impl EditorService {
             )
             .map_err(ServiceError::Archive)?;
         Ok(serde_json::json!({ "setId": set_id, "revision": next }))
+    }
+
+    /// 构造一条重写后的成员；已有成员保留档库字段，新增/替换解析已验候选引用。
+    fn build_rewritten_member(
+        &self,
+        input: &MemberInput,
+        stored: Option<&PhotoSetMemberRecord>,
+    ) -> Result<Option<NewPhotoSetMember>, ServiceError> {
+        let mut preview_center = match input.preview_center {
+            CenterPatch::Explicit(center) => center,
+            CenterPatch::Missing => stored.and_then(|m| m.preview_center),
+        };
+        let (path, expected_sha256, display_name, rel_path, variant_id) = if let Some(member) =
+            stored
+        {
+            if let Some(ref_id) = input.candidate_ref.as_deref() {
+                let prepared = self.resolve_photo_set_candidate_ref(ref_id)?;
+                let variant = requested_variant_id(input)
+                    .map(|id| {
+                        self.verify_member_variant(
+                            &prepared.binding,
+                            id,
+                            input.variant_token.as_deref(),
+                        )
+                        .map(|()| id.to_string())
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                preview_center = None;
+                (
+                    prepared.binding.canonical_path.clone(),
+                    Some(prepared.binding.sha256.clone()),
+                    prepared.display_name.clone(),
+                    prepared.rel_path.clone(),
+                    variant,
+                )
+            } else {
+                let variant = input
+                    .variant_id
+                    .clone()
+                    .unwrap_or_else(|| member.variant_id.clone());
+                let changed = variant != member.variant_id;
+                if changed && !variant.is_empty() {
+                    let binding = member
+                        .expected_binding()
+                        .ok_or(ServiceError::Stale("photo_set.member_unverified"))?;
+                    self.verify_member_variant(&binding, &variant, input.variant_token.as_deref())?;
+                }
+                if changed {
+                    preview_center = None;
+                }
+                (
+                    member.path.clone(),
+                    member.expected_sha256.clone(),
+                    member.display_name.clone(),
+                    member.rel_path.clone(),
+                    variant,
+                )
+            }
+        } else {
+            let Some(ref_id) = input.candidate_ref.as_deref() else {
+                return Ok(None);
+            };
+            let prepared = self.resolve_photo_set_candidate_ref(ref_id)?;
+            let variant = requested_variant_id(input)
+                .map(|id| {
+                    self.verify_member_variant(
+                        &prepared.binding,
+                        id,
+                        input.variant_token.as_deref(),
+                    )
+                    .map(|()| id.to_string())
+                })
+                .transpose()?
+                .unwrap_or_default();
+            (
+                prepared.binding.canonical_path.clone(),
+                Some(prepared.binding.sha256.clone()),
+                prepared.display_name.clone(),
+                prepared.rel_path.clone(),
+                variant,
+            )
+        };
+        // 取景坐标成对且有限；范围在写入层再核对。
+        if let Some((cx, cy)) = preview_center
+            && (!cx.is_finite()
+                || !cy.is_finite()
+                || !(0.0..=1.0).contains(&cx)
+                || !(0.0..=1.0).contains(&cy))
+        {
+            return Err(ServiceError::Fault("photo_set.preview_center"));
+        }
+        Ok(Some(NewPhotoSetMember {
+            member_id: input.member_id.clone(),
+            path,
+            expected_sha256,
+            display_name,
+            variant_id,
+            rel_path,
+            preview_center,
+        }))
+    }
+
+    /// 保存前核对显式选用的版本仍存在，且与所见修订 token 一致。
+    fn verify_member_variant(
+        &self,
+        binding: &SourceBinding,
+        variant_id: &str,
+        expected_token: Option<&str>,
+    ) -> Result<(), ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("photo_set.archive"))?;
+        let token = archive
+            .variant_revision_token(binding, Some(variant_id))
+            .map_err(ServiceError::Archive)?;
+        let Some(token) = token else {
+            return Err(ServiceError::Stale("photo_set.variant_missing"));
+        };
+        if let Some(expected) = expected_token.filter(|t| !t.is_empty())
+            && expected != token
+        {
+            return Err(ServiceError::Stale("photo_set.variant_updated"));
+        }
+        Ok(())
+    }
+
+    /// V4-09：轻量记录组图最近位置（翻页页首/选中成员/移除邻项）；不推进组修订。
+    ///
+    /// # Errors
+    ///
+    /// 组修订过期或成员不在组内时拒绝并保留原位置。
+    pub fn photo_set_update_position(
+        &self,
+        set_id: &str,
+        expected_revision: u64,
+        last_member_id: Option<&str>,
+    ) -> Result<serde_json::Value, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("photo_set.archive"))?;
+        let revision = archive
+            .update_photo_set_position(set_id, expected_revision, last_member_id)
+            .map_err(ServiceError::Archive)?;
+        Ok(serde_json::json!({ "setId": set_id, "revision": revision }))
     }
 
     /// 删除组图，条件写。
@@ -923,38 +1232,131 @@ impl EditorService {
             .iter()
             .find(|m| m.member_id == member_id)
             .ok_or(ServiceError::Fault("photo_set.member_missing"))?;
-        let expected = member.expected_binding();
-        // 有预期绑定时按内容核对；未核验占位（无摘要）返回受限标记，前端据此提示。
-        let verified = if let Some(expected) = &expected {
-            match crate::verify::verify_source(
-                &member.path,
-                None,
-                Some(expected),
-                self.budget.config().max_source_bytes,
-                &|| true,
-            ) {
-                crate::verify::Verification::Verified(b)
-                | crate::verify::Verification::Unverified(b) => Some(b),
-                crate::verify::Verification::Missing => {
-                    return Err(ServiceError::Fault("photo_set.source_missing"));
-                }
-                crate::verify::Verification::Mismatch => {
-                    return Err(ServiceError::Stale("photo_set.source_mismatch"));
-                }
-                crate::verify::Verification::Retryable(e) => return Err(e),
+        let expected = member
+            .expected_binding()
+            .ok_or(ServiceError::Fault("photo_set.member_unverified"))?;
+        let verified = match crate::verify::verify_source(
+            &member.path,
+            None,
+            Some(&expected),
+            self.budget.config().max_source_bytes,
+            &|| true,
+        ) {
+            crate::verify::Verification::Verified(binding) => binding,
+            crate::verify::Verification::Missing => {
+                return Err(ServiceError::Fault("photo_set.source_missing"));
             }
-        } else {
-            None
+            crate::verify::Verification::Mismatch | crate::verify::Verification::Unverified(_) => {
+                return Err(ServiceError::Stale("photo_set.source_mismatch"));
+            }
+            crate::verify::Verification::Retryable(e) => return Err(e),
         };
+        let variants = archive
+            .list_variants(&verified)
+            .map_err(ServiceError::Archive)?;
+        let selected = variants
+            .iter()
+            .find(|entry| entry.variant_id == member.variant_id);
+        if !member.variant_id.is_empty() && selected.is_none() {
+            return Err(ServiceError::Stale("photo_set.variant_missing"));
+        }
         Ok(serde_json::json!({
             "setId": set_id,
             "memberId": member_id,
-            "path": member.path.to_string_lossy(),
+            "path": verified.canonical_path.to_string_lossy(),
             "variantId": member.variant_id,
-            "verified": verified.is_some(),
-            "sha256": verified.as_ref().map(|b| b.sha256.clone()).unwrap_or_default(),
+            "verified": true,
+            "sha256": verified.sha256,
+            "variantName": selected.map_or("原片", |entry| entry.name.as_str()),
+            "variantToken": selected.map_or("", |entry| entry.revision_token.as_str()),
+            "hasVariants": !variants.is_empty(),
+            "needsOriginalChoice": member.variant_id.is_empty() && !variants.is_empty(),
         }))
     }
+}
+
+fn push_set_member_json(
+    out: &mut Vec<serde_json::Value>,
+    member_id: &str,
+    binding: &SourceBinding,
+    display_name: &str,
+    rel_path: Option<&std::path::Path>,
+) {
+    out.push(serde_json::json!({
+        "memberId": member_id,
+        "path": binding.canonical_path.to_string_lossy(),
+        "displayName": display_name,
+        "sha256": binding.sha256,
+        "relPath": rel_path.map(|p| p.to_string_lossy().to_string()),
+    }));
+}
+
+/// 重写请求是否显式携带取景中心。
+enum CenterPatch {
+    /// 请求未携带（保留已保存值）。
+    Missing,
+    /// 显式给出；`None` 表示回到居中。
+    Explicit(Option<(f64, f64)>),
+}
+
+/// 一条组图重写输入。
+struct MemberInput {
+    member_id: String,
+    candidate_ref: Option<String>,
+    variant_id: Option<String>,
+    variant_token: Option<String>,
+    preview_center: CenterPatch,
+}
+
+fn requested_variant_id(input: &MemberInput) -> Option<&str> {
+    input.variant_id.as_deref().filter(|id| !id.is_empty())
+}
+
+fn decode_member_inputs(raw: &[serde_json::Value]) -> Result<Vec<MemberInput>, ServiceError> {
+    let mut out = Vec::with_capacity(raw.len());
+    for value in raw {
+        let member_id = value
+            .get("memberId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or(ServiceError::Fault("photo_set.member_id"))?;
+        let candidate_ref = value
+            .get("candidateRef")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let variant_id = value
+            .get("variantId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let variant_token = value
+            .get("variantToken")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let preview_center = match value.get("previewCenter") {
+            None => CenterPatch::Missing,
+            Some(serde_json::Value::Null) => CenterPatch::Explicit(None),
+            Some(serde_json::Value::Array(items)) if items.len() == 2 => {
+                let cx = items[0]
+                    .as_f64()
+                    .ok_or(ServiceError::Fault("photo_set.preview_center"))?;
+                let cy = items[1]
+                    .as_f64()
+                    .ok_or(ServiceError::Fault("photo_set.preview_center"))?;
+                CenterPatch::Explicit(Some((cx, cy)))
+            }
+            Some(_) => return Err(ServiceError::Fault("photo_set.preview_center")),
+        };
+        out.push(MemberInput {
+            member_id: member_id.to_string(),
+            candidate_ref,
+            variant_id,
+            variant_token,
+            preview_center,
+        });
+    }
+    Ok(out)
 }
 
 fn decode_members(raw: &[serde_json::Value]) -> Result<Vec<NewPhotoSetMember>, ServiceError> {
@@ -984,6 +1386,15 @@ fn decode_members(raw: &[serde_json::Value]) -> Result<Vec<NewPhotoSetMember>, S
             .get("relPath")
             .and_then(serde_json::Value::as_str)
             .map(PathBuf::from);
+        let preview_center = match value.get("previewCenter") {
+            Some(serde_json::Value::Array(items)) if items.len() == 2 => {
+                match (items[0].as_f64(), items[1].as_f64()) {
+                    (Some(cx), Some(cy)) => Some((cx, cy)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         out.push(NewPhotoSetMember {
             member_id: member_id.to_string(),
             path: PathBuf::from(path),
@@ -991,12 +1402,13 @@ fn decode_members(raw: &[serde_json::Value]) -> Result<Vec<NewPhotoSetMember>, S
             display_name: display_name.to_string(),
             variant_id: variant_id.to_string(),
             rel_path,
+            preview_center,
         });
     }
     Ok(out)
 }
 
-fn photo_set_wire(record: &crate::archive::PhotoSetRecord) -> serde_json::Value {
+fn photo_set_wire(record: &PhotoSetRecord) -> serde_json::Value {
     let members: Vec<serde_json::Value> = record
         .members
         .iter()
@@ -1008,6 +1420,7 @@ fn photo_set_wire(record: &crate::archive::PhotoSetRecord) -> serde_json::Value 
                 "sha256": m.expected_sha256,
                 "displayName": m.display_name,
                 "variantId": m.variant_id,
+                "previewCenter": m.preview_center.map(|(cx, cy)| [cx, cy]),
             })
         })
         .collect();
@@ -1018,6 +1431,7 @@ fn photo_set_wire(record: &crate::archive::PhotoSetRecord) -> serde_json::Value 
         "perPage": record.layout.per_page,
         "aspectMode": record.layout.aspect_mode,
         "targetRatio": record.layout.target_ratio,
+        "previewMode": record.layout.preview_mode,
         "lastMemberId": record.last_member_id,
         "members": members,
     })

@@ -2,7 +2,7 @@
 
 use super::{
     ARCHIVE_USER_VERSION, Archive, ArchiveError, DB_FILE_NAME, IncompatibleReason, LOCK_FILE_NAME,
-    LegacyDocument, Lookup, SourceBinding, TxBarrier,
+    LegacyDocument, Lookup, NewPhotoSetMember, PhotoSetLayout, SourceBinding, TxBarrier,
 };
 use lumicraft_core::{
     CropRect, DOCUMENT_SCHEMA_VERSION, Domain, EditDocument, Framing, GradientEnd, ImageVersions,
@@ -1023,6 +1023,99 @@ fn warp_confirmation_resolves_geometry_and_rejects_wrong_binding() {
             a.save_warp_confirmation(&bind, None, Some(1), 2, &doc, &vers, &stored)
                 .is_err()
         );
+    }
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// V4-09/3.2：v16 旧档迁移到 v17 时补齐组图预览模式与成员取景列；旧行取缺省分页/居中，
+/// 既有字段与修订保留，新字段写入后重开可回读。
+#[test]
+fn v409_v16_to_v17_adds_set_preview_fields_and_preserves_rows() {
+    let d = dir("set-preview-migrate");
+    {
+        let _fresh = Archive::open(&d).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(d.join(DB_FILE_NAME)).unwrap();
+        conn.execute_batch(
+            "DROP TABLE photo_set_member;
+             DROP TABLE photo_set;
+             CREATE TABLE photo_set (
+                 set_id TEXT PRIMARY KEY,
+                 display_name TEXT NOT NULL,
+                 revision INTEGER NOT NULL DEFAULT 1,
+                 per_page INTEGER NOT NULL DEFAULT 9,
+                 aspect_mode TEXT NOT NULL DEFAULT 'original',
+                 target_ratio TEXT NOT NULL DEFAULT '1:1',
+                 last_member_id TEXT,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE photo_set_member (
+                 set_id TEXT NOT NULL,
+                 member_id TEXT NOT NULL,
+                 ordinal INTEGER NOT NULL,
+                 path_bytes BLOB NOT NULL,
+                 expected_sha256 TEXT,
+                 display_name TEXT NOT NULL,
+                 variant_id TEXT NOT NULL DEFAULT '',
+                 rel_path BLOB,
+                 PRIMARY KEY (set_id, member_id)
+             );
+             INSERT INTO photo_set
+                 (set_id, display_name, revision, per_page, aspect_mode, target_ratio,
+                  last_member_id, created_at, updated_at)
+             VALUES ('set-old', '旧组', 3, 9, 'original', '1:1', NULL, 100, 100);
+             INSERT INTO photo_set_member
+                 (set_id, member_id, ordinal, path_bytes, expected_sha256, display_name,
+                  variant_id, rel_path)
+             VALUES ('set-old', 'm1', 0, X'2f746d702f612e706e67', 'sha-a', 'a.png', '', NULL);
+             PRAGMA user_version = 16;",
+        )
+        .unwrap();
+    }
+    {
+        let archive = Archive::open(&d).unwrap();
+        let loaded = archive.load_photo_set("set-old").unwrap().unwrap();
+        assert_eq!(loaded.revision, 3);
+        assert_eq!(loaded.display_name, "旧组");
+        assert_eq!(loaded.layout.preview_mode, "pages", "旧组缺省既有分页");
+        assert!(loaded.members[0].preview_center.is_none(), "旧成员缺省居中");
+        assert_eq!(loaded.members[0].expected_sha256.as_deref(), Some("sha-a"));
+        let next = archive
+            .rewrite_photo_set(
+                "set-old",
+                3,
+                "新组",
+                &PhotoSetLayout {
+                    per_page: 9,
+                    aspect_mode: "original".into(),
+                    target_ratio: "1:1".into(),
+                    preview_mode: "small_square".into(),
+                },
+                Some("m1"),
+                &[NewPhotoSetMember {
+                    member_id: "m1".into(),
+                    path: std::path::PathBuf::from("/tmp/a.png"),
+                    expected_sha256: Some("sha-a".into()),
+                    display_name: "a.png".into(),
+                    variant_id: "v1".into(),
+                    rel_path: None,
+                    preview_center: Some((0.25, 0.75)),
+                }],
+            )
+            .unwrap();
+        assert_eq!(next, 4);
+    }
+    {
+        let archive = Archive::open(&d).unwrap();
+        let loaded = archive.load_photo_set("set-old").unwrap().unwrap();
+        assert_eq!(loaded.revision, 4);
+        assert_eq!(loaded.display_name, "新组");
+        assert_eq!(loaded.layout.preview_mode, "small_square");
+        assert_eq!(loaded.members[0].preview_center, Some((0.25, 0.75)));
+        assert_eq!(loaded.members[0].variant_id, "v1");
+        assert_eq!(loaded.last_member_id.as_deref(), Some("m1"));
     }
     std::fs::remove_dir_all(&d).ok();
 }

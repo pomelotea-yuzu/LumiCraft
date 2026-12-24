@@ -74,6 +74,8 @@ mod generative_flow;
 mod generative_net;
 mod generative_openai;
 mod generative_package;
+/// V4-09 · 组图候选备图、指定版本预览与交接编排。
+pub mod photo_set_flow;
 pub use generative_flow::{
     GenerativeAdoptView, GenerativeBackgroundAdoptView, GenerativeExpansionAdoptView,
     GenerativePlacementConflict,
@@ -154,6 +156,7 @@ pub mod save;
 pub mod scheduler;
 mod session_flow;
 pub use session_flow::ExpectedBrowseVariant;
+pub(crate) use session_flow::PreparedOpen;
 pub mod skin;
 mod style_catalog_service;
 mod style_preflight;
@@ -815,6 +818,10 @@ pub struct EditorService {
     switching: AtomicBool,
     /// V4-04：选片标记提交与撤回的短提交区，与工作区替换和重连互斥。
     curation_commit: Mutex<()>,
+    /// V4-09：组图草稿候选引用池（已验绑定、展示名与相对路径；保存前备图与提交复核共用）。
+    photo_set_refs: Mutex<photo_set_flow::PhotoSetDraftRefs>,
+    /// V4-09：组图成员精修打开意图代次；换组或关闭使尚未接纳的旧意图失效。
+    photo_set_open_seq: AtomicU64,
     /// C10 同步批次：与激活门共用接纳边界，占用目标直到事务终态。
     sync: Mutex<Option<ActiveSync>>,
     /// 最近一批终态：让前端在占用释放后仍能读到真实结果。
@@ -1020,6 +1027,8 @@ impl EditorService {
             workspace_seq: AtomicU64::new(1),
             switching: AtomicBool::new(false),
             curation_commit: Mutex::default(),
+            photo_set_refs: Mutex::new(photo_set_flow::PhotoSetDraftRefs::default()),
+            photo_set_open_seq: AtomicU64::new(1),
             sync: Mutex::new(None),
             last_sync: Mutex::new(None),
             last_sync_job: Mutex::new(None),

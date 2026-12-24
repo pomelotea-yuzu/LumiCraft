@@ -144,6 +144,9 @@ pub(crate) fn migrate_to_current(
     if version < 16 {
         migrate_v15_to_v16(conn, data_dir, version)?;
     }
+    if version < 17 {
+        migrate_v16_to_v17(conn, data_dir, version)?;
+    }
     // V3-09：升级路径幂等补齐风格目录元数据表，使迁移候选通过备份结构校验。
     conn.execute_batch(STYLE_META_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("migrate_style_meta"))?;
@@ -179,6 +182,63 @@ fn migrate_v12_to_v13(
         .map_err(|_| ArchiveError::Init("curation_migrate_version"))?;
     tx.commit()
         .map_err(|_| ArchiveError::Init("curation_migrate_commit"))
+}
+
+/// v16 → v17：V4-09 给 `photo_set` 加预览模式（旧组缺省既有分页）、给
+/// `photo_set_member` 加可缺省的预览取景中心（旧成员为居中）。原库本身是 v16 时先做
+/// 一致备份并读回校验；更早库已由前序链备份。
+fn migrate_v16_to_v17(
+    conn: &mut Connection,
+    data_dir: &Path,
+    version: i32,
+) -> Result<(), ArchiveError> {
+    if version >= 16 {
+        let backup = consistent_backup(conn, data_dir, version)?;
+        verify_backup(&backup, version)?;
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("photo_set_preview_begin"))?;
+    // 从更早版本沿迁移链上来时，v13 建表已使用当前结构，列可能已经存在；逐列核对后再补齐。
+    let has_column = |table: &str, column: &str| -> Result<bool, ArchiveError> {
+        let mut statement = tx
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(|_| ArchiveError::Init("photo_set_preview_probe"))?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|_| ArchiveError::Init("photo_set_preview_probe"))?;
+        for name in rows {
+            if name.map_err(|_| ArchiveError::Init("photo_set_preview_probe"))? == column {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if !has_column("photo_set", "preview_mode")? {
+        tx.execute(
+            "ALTER TABLE photo_set ADD COLUMN preview_mode TEXT NOT NULL DEFAULT 'pages'",
+            [],
+        )
+        .map_err(|_| ArchiveError::Init("photo_set_preview_schema"))?;
+    }
+    if !has_column("photo_set_member", "preview_cx")? {
+        tx.execute(
+            "ALTER TABLE photo_set_member ADD COLUMN preview_cx REAL",
+            [],
+        )
+        .map_err(|_| ArchiveError::Init("photo_set_preview_schema"))?;
+    }
+    if !has_column("photo_set_member", "preview_cy")? {
+        tx.execute(
+            "ALTER TABLE photo_set_member ADD COLUMN preview_cy REAL",
+            [],
+        )
+        .map_err(|_| ArchiveError::Init("photo_set_preview_schema"))?;
+    }
+    tx.pragma_update(None, "user_version", 17)
+        .map_err(|_| ArchiveError::Init("photo_set_preview_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("photo_set_preview_commit"))
 }
 
 /// v15 → v16：加恢复身份与队列迁移状态／授权表，幂等不改写任何既有对象。

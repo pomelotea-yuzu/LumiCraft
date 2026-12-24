@@ -51,6 +51,7 @@ pub(crate) const CURATION_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS photo_m
      per_page INTEGER NOT NULL DEFAULT 9,
      aspect_mode TEXT NOT NULL DEFAULT 'original',
      target_ratio TEXT NOT NULL DEFAULT '1:1',
+     preview_mode TEXT NOT NULL DEFAULT 'pages',
      last_member_id TEXT,
      created_at INTEGER NOT NULL,
      updated_at INTEGER NOT NULL
@@ -64,6 +65,8 @@ pub(crate) const CURATION_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS photo_m
      display_name TEXT NOT NULL,
      variant_id TEXT NOT NULL DEFAULT '',
      rel_path BLOB,
+     preview_cx REAL,
+     preview_cy REAL,
      PRIMARY KEY (set_id, member_id)
  );
  CREATE INDEX IF NOT EXISTS photo_set_member_order
@@ -554,7 +557,7 @@ impl Archive {
 }
 
 /// 命名组图成员的一条输入，绑定须已验源。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NewPhotoSetMember {
     pub member_id: String,
     pub path: PathBuf,
@@ -563,6 +566,8 @@ pub struct NewPhotoSetMember {
     /// 空串表示原片；否则为确切 variant_id。
     pub variant_id: String,
     pub rel_path: Option<PathBuf>,
+    /// V4-09：组图预览取景中心（相对成像画幅的归一化坐标）；缺省为居中。
+    pub preview_center: Option<(f64, f64)>,
 }
 
 /// 组图布局。
@@ -571,6 +576,26 @@ pub struct PhotoSetLayout {
     pub per_page: u32,
     pub aspect_mode: String,
     pub target_ratio: String,
+    /// V4-09：`pages` 既有分页／`small_square` 小屏方形／`small_original` 小屏原比例。
+    pub preview_mode: String,
+}
+
+/// 合法预览模式常量。
+pub const PREVIEW_MODE_PAGES: &str = "pages";
+pub const PREVIEW_MODE_SMALL_SQUARE: &str = "small_square";
+pub const PREVIEW_MODE_SMALL_ORIGINAL: &str = "small_original";
+
+impl PhotoSetLayout {
+    /// 旧组与未指定时保持既有分页；新建组由调用方显式选小屏方形。
+    #[must_use]
+    pub fn normalized_preview_mode(&self, default: &str) -> String {
+        match self.preview_mode.as_str() {
+            PREVIEW_MODE_PAGES | PREVIEW_MODE_SMALL_SQUARE | PREVIEW_MODE_SMALL_ORIGINAL => {
+                self.preview_mode.clone()
+            }
+            _ => default.to_string(),
+        }
+    }
 }
 
 impl Default for PhotoSetLayout {
@@ -579,12 +604,13 @@ impl Default for PhotoSetLayout {
             per_page: 9,
             aspect_mode: "original".to_string(),
             target_ratio: "1:1".to_string(),
+            preview_mode: PREVIEW_MODE_PAGES.to_string(),
         }
     }
 }
 
 /// 一条组图成员读回值。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PhotoSetMemberRecord {
     pub member_id: String,
     pub ordinal: usize,
@@ -593,10 +619,11 @@ pub struct PhotoSetMemberRecord {
     pub display_name: String,
     pub variant_id: String,
     pub rel_path: Option<PathBuf>,
+    pub preview_center: Option<(f64, f64)>,
 }
 
 /// 一份完整组图快照（只读）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PhotoSetRecord {
     pub set_id: String,
     pub display_name: String,
@@ -627,6 +654,23 @@ impl PhotoSetMemberRecord {
     }
 }
 
+fn checked_preview_center(
+    center: Option<(f64, f64)>,
+) -> Result<(Option<f64>, Option<f64>), ArchiveError> {
+    match center {
+        None => Ok((None, None)),
+        Some((cx, cy))
+            if cx.is_finite()
+                && cy.is_finite()
+                && (0.0..=1.0).contains(&cx)
+                && (0.0..=1.0).contains(&cy) =>
+        {
+            Ok((Some(cx), Some(cy)))
+        }
+        Some(_) => Err(ArchiveError::Write("set_preview_center")),
+    }
+}
+
 impl Archive {
     /// 新建命名组图与全部成员，一次 `BEGIN IMMEDIATE` 全成全退。
     pub fn create_photo_set(
@@ -643,24 +687,26 @@ impl Archive {
         tx.execute(
             "INSERT INTO photo_set
                  (set_id, display_name, revision, per_page, aspect_mode, target_ratio,
-                  last_member_id, created_at, updated_at)
-             VALUES (?1, ?2, 1, ?3, ?4, ?5, NULL, ?6, ?6)",
+                  preview_mode, last_member_id, created_at, updated_at)
+             VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, NULL, ?7, ?7)",
             params![
                 set_id,
                 display_name,
                 i64::from(layout.per_page),
                 layout.aspect_mode,
                 layout.target_ratio,
+                layout.normalized_preview_mode(PREVIEW_MODE_PAGES),
                 super::now_seconds(),
             ],
         )
         .map_err(|_| ArchiveError::Write("set_create_insert"))?;
         for (index, member) in members.iter().enumerate() {
+            let (cx, cy) = checked_preview_center(member.preview_center)?;
             tx.execute(
                 "INSERT INTO photo_set_member
                      (set_id, member_id, ordinal, path_bytes, expected_sha256,
-                      display_name, variant_id, rel_path)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                      display_name, variant_id, rel_path, preview_cx, preview_cy)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     set_id,
                     member.member_id,
@@ -670,6 +716,8 @@ impl Archive {
                     member.display_name,
                     member.variant_id,
                     member.rel_path.as_deref().map(path_bytes),
+                    cx,
+                    cy,
                 ],
             )
             .map_err(|_| ArchiveError::Write("set_create_member"))?;
@@ -704,13 +752,26 @@ impl Archive {
             .map_err(|_| ArchiveError::Write("set_list_rows"))
     }
 
-    /// 只读完整快照；不存在返回 `None`。成员按 `ordinal` 升序。
+    /// 只读完整快照；不存在返回 `None`。组头、预览模式与成员在同一读事务中取得，成员按 `ordinal` 升序。
     pub fn load_photo_set(&self, set_id: &str) -> Result<Option<PhotoSetRecord>, ArchiveError> {
         let conn = self.connection()?;
-        let head: Option<(String, i64, i64, String, String, Option<String>, i64, i64)> = conn
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|_| ArchiveError::Write("set_load_begin"))?;
+        let head: Option<(
+            String,
+            i64,
+            i64,
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+            i64,
+        )> = tx
             .query_row(
                 "SELECT display_name, revision, per_page, aspect_mode, target_ratio,
-                        last_member_id, created_at, updated_at
+                        preview_mode, last_member_id, created_at, updated_at
                    FROM photo_set WHERE set_id = ?1",
                 params![set_id],
                 |row| {
@@ -723,18 +784,23 @@ impl Archive {
                         row.get(5)?,
                         row.get(6)?,
                         row.get(7)?,
+                        row.get(8)?,
                     ))
                 },
             )
             .optional()
             .map_err(|_| ArchiveError::Write("set_load_head"))?;
-        let Some((name, revision, per_page, aspect, ratio, last, created, updated)) = head else {
+        let Some((name, revision, per_page, aspect, ratio, preview_mode, last, created, updated)) =
+            head
+        else {
+            tx.commit()
+                .map_err(|_| ArchiveError::Write("set_load_end"))?;
             return Ok(None);
         };
-        let mut statement = conn
+        let mut statement = tx
             .prepare(
                 "SELECT member_id, ordinal, path_bytes, expected_sha256, display_name,
-                        variant_id, rel_path
+                        variant_id, rel_path, preview_cx, preview_cy
                    FROM photo_set_member WHERE set_id = ?1 ORDER BY ordinal",
             )
             .map_err(|_| ArchiveError::Write("set_members_prepare"))?;
@@ -743,6 +809,14 @@ impl Archive {
                 let ordinal: i64 = row.get(1)?;
                 let path: Vec<u8> = row.get(2)?;
                 let rel: Option<Vec<u8>> = row.get(6)?;
+                let cx: Option<f64> = row.get(7)?;
+                let cy: Option<f64> = row.get(8)?;
+                let preview_center = match (cx, cy) {
+                    (Some(cx), Some(cy)) if cx.is_finite() && cy.is_finite() => {
+                        Some((cx.clamp(0.0, 1.0), cy.clamp(0.0, 1.0)))
+                    }
+                    _ => None,
+                };
                 Ok(PhotoSetMemberRecord {
                     member_id: row.get(0)?,
                     ordinal: usize::try_from(ordinal).unwrap_or(usize::MAX),
@@ -751,11 +825,15 @@ impl Archive {
                     display_name: row.get(4)?,
                     variant_id: row.get(5)?,
                     rel_path: rel.map(|b| path_from_bytes(&b)),
+                    preview_center,
                 })
             })
             .map_err(|_| ArchiveError::Write("set_members_query"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| ArchiveError::Write("set_members_rows"))?;
+        drop(statement);
+        tx.commit()
+            .map_err(|_| ArchiveError::Write("set_load_end"))?;
         Ok(Some(PhotoSetRecord {
             set_id: set_id.to_string(),
             display_name: name,
@@ -764,6 +842,7 @@ impl Archive {
                 per_page: u32::try_from(per_page).unwrap_or(u32::MAX),
                 aspect_mode: aspect,
                 target_ratio: ratio,
+                preview_mode,
             },
             last_member_id: last,
             created_at: created,
@@ -804,11 +883,12 @@ impl Archive {
         )
         .map_err(|_| ArchiveError::Write("set_rewrite_clear"))?;
         for (index, member) in members.iter().enumerate() {
+            let (cx, cy) = checked_preview_center(member.preview_center)?;
             tx.execute(
                 "INSERT INTO photo_set_member
                      (set_id, member_id, ordinal, path_bytes, expected_sha256,
-                      display_name, variant_id, rel_path)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                      display_name, variant_id, rel_path, preview_cx, preview_cy)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     set_id,
                     member.member_id,
@@ -818,6 +898,8 @@ impl Archive {
                     member.display_name,
                     member.variant_id,
                     member.rel_path.as_deref().map(path_bytes),
+                    cx,
+                    cy,
                 ],
             )
             .map_err(|_| ArchiveError::Write("set_rewrite_member"))?;
@@ -826,8 +908,8 @@ impl Archive {
         tx.execute(
             "UPDATE photo_set
                 SET display_name = ?2, revision = ?3, per_page = ?4, aspect_mode = ?5,
-                    target_ratio = ?6, last_member_id = COALESCE(?7, last_member_id),
-                    updated_at = ?8
+                    target_ratio = ?6, preview_mode = ?7, last_member_id = COALESCE(?8, last_member_id),
+                    updated_at = ?9
               WHERE set_id = ?1",
             params![
                 set_id,
@@ -836,6 +918,7 @@ impl Archive {
                 i64::from(layout.per_page),
                 layout.aspect_mode,
                 layout.target_ratio,
+                layout.normalized_preview_mode(PREVIEW_MODE_PAGES),
                 last_member_id,
                 super::now_seconds(),
             ],
@@ -844,6 +927,55 @@ impl Archive {
         tx.commit()
             .map_err(|_| ArchiveError::Write("set_rewrite_commit"))?;
         Ok(next)
+    }
+
+    /// V4-09：最近位置轻量写：按已读组修订与成员存在性核对，只更新 `last_member_id`，
+    /// 不推进组修订、不改成员与布局。
+    pub fn update_photo_set_position(
+        &self,
+        set_id: &str,
+        expected_revision: u64,
+        last_member_id: Option<&str>,
+    ) -> Result<u64, ArchiveError> {
+        let mut conn = self.connection()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ArchiveError::Write("set_position_begin"))?;
+        let current: Option<i64> = tx
+            .query_row(
+                "SELECT revision FROM photo_set WHERE set_id = ?1",
+                params![set_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("set_position_probe"))?;
+        let Some(current) = current else {
+            return Err(ArchiveError::Rejected);
+        };
+        let current = u64::try_from(current).unwrap_or(u64::MAX);
+        if current != expected_revision {
+            return Err(ArchiveError::Rejected);
+        }
+        if let Some(member_id) = last_member_id {
+            let present: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM photo_set_member WHERE set_id = ?1 AND member_id = ?2",
+                    params![set_id, member_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| ArchiveError::Write("set_position_member"))?;
+            if present == 0 {
+                return Err(ArchiveError::Rejected);
+            }
+        }
+        tx.execute(
+            "UPDATE photo_set SET last_member_id = ?2 WHERE set_id = ?1 AND revision = ?3",
+            params![set_id, last_member_id, current as i64],
+        )
+        .map_err(|_| ArchiveError::Write("set_position_update"))?;
+        tx.commit()
+            .map_err(|_| ArchiveError::Write("set_position_commit"))?;
+        Ok(current)
     }
 
     /// 删除组图及其成员，条件写。
@@ -1259,6 +1391,7 @@ mod tests {
             display_name: name.into(),
             variant_id: variant.into(),
             rel_path: None,
+            preview_center: None,
         }
     }
 
@@ -1303,6 +1436,7 @@ mod tests {
                     per_page: 4,
                     aspect_mode: "target".into(),
                     target_ratio: "4:5".into(),
+                    preview_mode: "small_square".into(),
                 },
                 Some("m2"),
                 &[members[1].clone(), members[0].clone()],
@@ -1383,6 +1517,7 @@ mod tests {
             display_name: m.display_name,
             variant_id: String::new(),
             rel_path: None,
+            preview_center: None,
         };
         assert!(rec.expected_binding().is_none());
     }

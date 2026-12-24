@@ -2058,6 +2058,23 @@ fn restore_accepts_v15_old_package_and_upgrades_candidate() {
              DROP TABLE queue_migration_batch;
              DROP TABLE queue_migration_import;
              DROP TABLE restore_identity;
+             DROP TABLE photo_set;
+             DROP TABLE photo_set_member;
+             CREATE TABLE photo_set (set_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, per_page INTEGER NOT NULL DEFAULT 9, aspect_mode TEXT NOT NULL DEFAULT 'original', target_ratio TEXT NOT NULL DEFAULT '1:1', last_member_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE photo_set_member (set_id TEXT NOT NULL, member_id TEXT NOT NULL, ordinal INTEGER NOT NULL, path_bytes BLOB NOT NULL, expected_sha256 TEXT, display_name TEXT NOT NULL, variant_id TEXT NOT NULL DEFAULT '', rel_path BLOB, PRIMARY KEY (set_id, member_id));
+             CREATE INDEX photo_set_member_order ON photo_set_member (set_id, ordinal);
+             CREATE INDEX photo_set_member_path ON photo_set_member (path_bytes);
+             CREATE INDEX photo_set_member_variant ON photo_set_member (set_id, variant_id);
+             INSERT INTO photo_set
+                 (set_id, display_name, revision, per_page, aspect_mode, target_ratio,
+                  last_member_id, created_at, updated_at)
+             VALUES ('set-old-pkg', '旧包组图', 2, 9, 'original', '1:1', 'm-old', 100, 100);
+             INSERT INTO photo_set_member
+                 (set_id, member_id, ordinal, path_bytes, expected_sha256, display_name,
+                  variant_id, rel_path)
+             VALUES ('set-old-pkg', 'm-old', 0, CAST('/tmp/old-pkg.png' AS BLOB),
+                     'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                     'old-pkg.png', '', NULL);
              PRAGMA user_version = 15;",
         )
         .unwrap();
@@ -2083,7 +2100,7 @@ fn restore_accepts_v15_old_package_and_upgrades_candidate() {
     assert_eq!(summary.impact.same_count, 0);
     assert!(summary.source_count >= 1);
 
-    // 私有候选升级到 v16 后接通：迁移状态与数据同时可用。
+    // 私有候选升级到当前结构后接通：迁移状态与数据同时可用。
     let originals_target = seeded.root.join("old-pkg-originals");
     let outcome = service_b
         .bundle_confirm_at(
@@ -2129,9 +2146,81 @@ fn restore_accepts_v15_old_package_and_upgrades_candidate() {
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 16, "恢复后档库为当前 v16 结构");
+    assert_eq!(version, 17, "恢复后档库为当前 v17 结构");
+    let restored_set = service_b
+        .archive()
+        .unwrap()
+        .load_photo_set("set-old-pkg")
+        .unwrap()
+        .expect("旧包组图应保留");
+    assert_eq!(restored_set.display_name, "旧包组图");
+    assert_eq!(restored_set.revision, 2);
+    assert_eq!(
+        restored_set.layout.preview_mode, "pages",
+        "旧包组图缺省既有分页"
+    );
+    assert!(
+        restored_set.members[0].preview_center.is_none(),
+        "旧包取景缺省居中"
+    );
+    assert_eq!(restored_set.members[0].display_name, "old-pkg.png");
     service_b.close_archive().unwrap();
     let _ = seeded.asset_id;
+    std::fs::remove_dir_all(&seeded.root).ok();
+}
+
+#[test]
+fn bundle_roundtrip_preserves_set_preview_mode_and_member_center() {
+    let seeded = seed_source("set-preview-roundtrip");
+    let set_id = "set-v409-roundtrip".to_string();
+    {
+        let archive = seeded.service_a.archive().unwrap();
+        archive
+            .create_photo_set(
+                &set_id,
+                "小屏组",
+                &lumicraft_service::archive::PhotoSetLayout {
+                    per_page: 9,
+                    aspect_mode: "original".into(),
+                    target_ratio: "1:1".into(),
+                    preview_mode: "small_square".into(),
+                },
+                &[lumicraft_service::archive::NewPhotoSetMember {
+                    member_id: "m1".into(),
+                    path: seeded.source_a.canonicalize().unwrap(),
+                    expected_sha256: Some(seeded.sha_a.clone()),
+                    display_name: "A-sample.png".into(),
+                    variant_id: String::new(),
+                    rel_path: None,
+                    preview_center: Some((0.3, 0.5)),
+                }],
+            )
+            .unwrap();
+    }
+    let bundle_dir = seeded.root.join("backup-preview.bundle");
+    seeded
+        .service_a
+        .bundle_publish(&bundle_dir, true, &BTreeMap::new())
+        .unwrap();
+    let data_b = seeded.root.join("data-preview");
+    let service_b = EditorService::new();
+    service_b.set_data_root(data_b.clone());
+    let summary = service_b.bundle_precheck(&bundle_dir).unwrap();
+    let originals = seeded.root.join("roundtrip-originals");
+    service_b
+        .bundle_confirm_at(&summary.ticket, &summary.snapshot_digest, Some(&originals))
+        .unwrap();
+    service_b.boot_and_attach(&data_b).unwrap();
+    let restored = service_b
+        .archive()
+        .unwrap()
+        .load_photo_set(&set_id)
+        .unwrap()
+        .expect("当前包回读组图");
+    assert_eq!(restored.layout.preview_mode, "small_square");
+    assert_eq!(restored.members[0].preview_center, Some((0.3, 0.5)));
+    service_b.close_archive().unwrap();
+    seeded.service_a.close_archive().unwrap();
     std::fs::remove_dir_all(&seeded.root).ok();
 }
 

@@ -47,9 +47,10 @@ pub const LOCK_FILE_NAME: &str = "workspace.lock";
 /// → V3-06 加普通文件标记／撤回与命名组图表升到 13
 /// → V3-23 加排版作品／模板／历史表升到 14
 /// → V3-25 加生成式配置／不可变像素对象与分块表升到 15
-/// → V4-02 加恢复身份／队列迁移状态与授权表升到 16。
+/// → V4-02 加恢复身份／队列迁移状态与授权表升到 16
+/// → V4-09 给组图加预览模式与成员预览取景中心升到 17。
 /// 档库版本与文档版本彼此独立。
-pub const ARCHIVE_USER_VERSION: i32 = 16;
+pub const ARCHIVE_USER_VERSION: i32 = 17;
 /// C04 的库版本，只用于事务性升级判断。
 const PRESET_MIGRATION_FROM: i32 = 1;
 
@@ -108,7 +109,8 @@ pub use pairing::{NewPairGroup, PairGroupRecord, PairWrite, SharedFlag};
 mod curation;
 pub(crate) use curation::CURATION_SCHEMA_SQL;
 pub use curation::{
-    MarkEntity, MarkItem, NewPhotoSetMember, PhotoMarkRecord, PhotoSetLayout, PhotoSetListEntry,
+    MarkEntity, MarkItem, NewPhotoSetMember, PREVIEW_MODE_PAGES, PREVIEW_MODE_SMALL_ORIGINAL,
+    PREVIEW_MODE_SMALL_SQUARE, PhotoMarkRecord, PhotoSetLayout, PhotoSetListEntry,
     PhotoSetMemberRecord, PhotoSetRecord,
 };
 
@@ -1662,7 +1664,7 @@ pub fn upgrade_restore_candidate(db: &Path) -> Result<(), ArchiveError> {
     if version == ARCHIVE_USER_VERSION {
         return Ok(());
     }
-    if version != 15 {
+    if version != 15 && version != 16 {
         return Err(ArchiveError::Unavailable("candidate_version"));
     }
     let staging = db

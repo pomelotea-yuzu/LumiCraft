@@ -310,6 +310,32 @@ impl EditorService {
         prepared: PreparedOpen,
         workspace: Option<Workspace>,
     ) -> Result<OpenInfo, ServiceError> {
+        self.accept_guarded(prepared, workspace, |_| Ok(()))
+    }
+
+    /// V4-09：在短接纳边界内先执行调用方复核（组修订、成员绑定、目标版本、最新意图），
+    /// 通过后才把准备好的会话安装为当前编辑会话。
+    pub(crate) fn accept_guarded(
+        &self,
+        mut prepared: PreparedOpen,
+        workspace: Option<Workspace>,
+        guard: impl FnOnce(&mut PreparedOpen) -> Result<(), ServiceError>,
+    ) -> Result<OpenInfo, ServiceError> {
+        let curation_gate = lock(&self.curation_commit)?;
+        guard(&mut prepared)?;
+        self.accept_under_gate(prepared, workspace, curation_gate)
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "接纳流程须在同一短提交区内完成会话、绑定与选片代次切换"
+    )]
+    fn accept_under_gate(
+        &self,
+        prepared: PreparedOpen,
+        workspace: Option<Workspace>,
+        curation_gate: std::sync::MutexGuard<'_, ()>,
+    ) -> Result<OpenInfo, ServiceError> {
         let PreparedOpen {
             session,
             binding,
@@ -357,8 +383,7 @@ impl EditorService {
         if self.queue.is_dirty(None) {
             let _settled = self.queue.settle(REOPEN_DRAIN_TIMEOUT);
         }
-        // 与选片标记提交互斥：换源/换图落地前等短提交区结束。
-        let curation_gate = lock(&self.curation_commit)?;
+        // 与选片标记提交互斥：换源/换图落地前等短提交区结束（gate 由调用方持有）。
         let mut state = lock(&self.state)?;
         // V3-13/R1：激活前就判断来源是否变化。同一来源进修图不丢检查，只收起展示；
         // 换组/重连（身份或绑定代次变化）才整体失效旧轮。必须在 move workspace 之前算。

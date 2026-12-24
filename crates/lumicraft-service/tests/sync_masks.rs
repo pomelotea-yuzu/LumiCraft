@@ -435,6 +435,7 @@ fn existing_masks_require_explicit_choice_and_copy_keeps_current_version() {
                 per_page: 4,
                 aspect_mode: "original".into(),
                 target_ratio: "1:1".into(),
+                preview_mode: "pages".into(),
             },
             &[lumicraft_service::archive::NewPhotoSetMember {
                 member_id: "photo-b".into(),
@@ -443,6 +444,7 @@ fn existing_masks_require_explicit_choice_and_copy_keeps_current_version() {
                 display_name: "B".into(),
                 variant_id: baseline.variant_id.clone(),
                 rel_path: None,
+                preview_center: None,
             }],
         )
         .unwrap();

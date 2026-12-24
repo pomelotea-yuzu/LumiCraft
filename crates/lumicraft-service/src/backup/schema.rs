@@ -323,33 +323,67 @@ fn whitelist(version: i32) -> BTreeMap<&'static str, TableShape> {
         ]),
     );
     m.insert("mark_undo", shape(&["scope", "payload", "created_at"]));
-    m.insert(
-        "photo_set",
-        shape(&[
-            "set_id",
-            "display_name",
-            "revision",
-            "per_page",
-            "aspect_mode",
-            "target_ratio",
-            "last_member_id",
-            "created_at",
-            "updated_at",
-        ]),
-    );
-    m.insert(
-        "photo_set_member",
-        shape(&[
-            "set_id",
-            "member_id",
-            "ordinal",
-            "path_bytes",
-            "expected_sha256",
-            "display_name",
-            "variant_id",
-            "rel_path",
-        ]),
-    );
+    // V4-09：当前版组图新增预览模式与成员预览取景中心；旧包（v15/v16）保持原形状。
+    if version >= 17 {
+        m.insert(
+            "photo_set",
+            shape(&[
+                "set_id",
+                "display_name",
+                "revision",
+                "per_page",
+                "aspect_mode",
+                "target_ratio",
+                "preview_mode",
+                "last_member_id",
+                "created_at",
+                "updated_at",
+            ]),
+        );
+        m.insert(
+            "photo_set_member",
+            shape(&[
+                "set_id",
+                "member_id",
+                "ordinal",
+                "path_bytes",
+                "expected_sha256",
+                "display_name",
+                "variant_id",
+                "rel_path",
+                "preview_cx",
+                "preview_cy",
+            ]),
+        );
+    } else {
+        m.insert(
+            "photo_set",
+            shape(&[
+                "set_id",
+                "display_name",
+                "revision",
+                "per_page",
+                "aspect_mode",
+                "target_ratio",
+                "last_member_id",
+                "created_at",
+                "updated_at",
+            ]),
+        );
+        m.insert(
+            "photo_set_member",
+            shape(&[
+                "set_id",
+                "member_id",
+                "ordinal",
+                "path_bytes",
+                "expected_sha256",
+                "display_name",
+                "variant_id",
+                "rel_path",
+            ]),
+        );
+    }
     // V3-10：同步撤销凭据与可继续导出队列。
     m.insert("sync_undo", shape(&["batch_id", "payload", "created_at"]));
     m.insert(
@@ -518,7 +552,7 @@ pub fn validate_schema(path: &std::path::Path) -> Result<(), BackupError> {
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|_| BackupError::Schema("version_probe"))?;
-    if version != ARCHIVE_USER_VERSION && version != 15 {
+    if version != ARCHIVE_USER_VERSION && version != 15 && version != 16 {
         return Err(BackupError::Rejected("db_version"));
     }
 
@@ -678,8 +712,8 @@ mod tests {
                  CREATE TABLE pair_exclusion (raw_sha256 TEXT NOT NULL, jpeg_sha256 TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (raw_sha256, jpeg_sha256));
                  CREATE TABLE photo_mark (path_bytes BLOB NOT NULL, source_sha256 TEXT NOT NULL COLLATE NOCASE, flag INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL, PRIMARY KEY (path_bytes, source_sha256));
                  CREATE TABLE mark_undo (scope TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at INTEGER NOT NULL);
-                 CREATE TABLE photo_set (set_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, per_page INTEGER NOT NULL DEFAULT 9, aspect_mode TEXT NOT NULL DEFAULT 'original', target_ratio TEXT NOT NULL DEFAULT '1:1', last_member_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-                 CREATE TABLE photo_set_member (set_id TEXT NOT NULL, member_id TEXT NOT NULL, ordinal INTEGER NOT NULL, path_bytes BLOB NOT NULL, expected_sha256 TEXT, display_name TEXT NOT NULL, variant_id TEXT NOT NULL DEFAULT '', rel_path BLOB, PRIMARY KEY (set_id, member_id));
+                 CREATE TABLE photo_set (set_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, per_page INTEGER NOT NULL DEFAULT 9, aspect_mode TEXT NOT NULL DEFAULT 'original', target_ratio TEXT NOT NULL DEFAULT '1:1', preview_mode TEXT NOT NULL DEFAULT 'pages', last_member_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE photo_set_member (set_id TEXT NOT NULL, member_id TEXT NOT NULL, ordinal INTEGER NOT NULL, path_bytes BLOB NOT NULL, expected_sha256 TEXT, display_name TEXT NOT NULL, variant_id TEXT NOT NULL DEFAULT '', rel_path BLOB, preview_cx REAL, preview_cy REAL, PRIMARY KEY (set_id, member_id));
                  CREATE INDEX photo_set_member_order ON photo_set_member (set_id, ordinal);
                  CREATE INDEX photo_set_member_path ON photo_set_member (path_bytes);
                  CREATE INDEX photo_set_member_variant ON photo_set_member (set_id, variant_id);

@@ -408,7 +408,7 @@ impl EditorService {
     }
 
     /// 本侧裁后 O 尺寸：构图网格 + 裁框算出输出尺寸；非法维度回退到源尺寸。
-    fn o_size_of_snapshot(
+    pub(crate) fn o_size_of_snapshot(
         source: &lumicraft_io::SourceRef,
         snapshot: &ImagingSnapshot,
     ) -> (u32, u32) {

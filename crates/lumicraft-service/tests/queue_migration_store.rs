@@ -190,7 +190,7 @@ fn v15_upgrade_imports_sidecar_and_keeps_completed_facts() {
     .unwrap();
 
     let archive = Archive::open(&ws).unwrap();
-    assert_eq!(ARCHIVE_USER_VERSION, 16);
+    assert_eq!(ARCHIVE_USER_VERSION, 17);
     let state = archive.migration_state().unwrap();
     assert_eq!(state.restore_op_id.as_deref(), Some("op-v327"));
     assert_eq!(state.import_state.as_deref(), Some("imported"));
@@ -242,7 +242,7 @@ fn v15_upgrade_imports_sidecar_and_keeps_completed_facts() {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
         let payload: String = conn
             .query_row(
                 "SELECT payload FROM layout_ticket WHERE batch_id = 'mix-batch'",
@@ -299,11 +299,12 @@ fn v15_upgrade_imports_sidecar_and_keeps_completed_facts() {
         let conn = rusqlite::Connection::open(&newer_db).unwrap();
         conn.execute_batch("CREATE TABLE photo_edit (photo_id INTEGER);")
             .unwrap();
-        conn.pragma_update(None, "user_version", 17).unwrap();
+        conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION + 1)
+            .unwrap();
     }
     assert_eq!(
         Archive::open(&newer_ws).unwrap_err(),
-        ArchiveError::UnknownSchemaVersion(17)
+        ArchiveError::UnknownSchemaVersion(ARCHIVE_USER_VERSION + 1)
     );
     assert!(lumicraft_service::backup::upgrade::needs_upgrade(&newer_db).is_err());
     std::fs::remove_dir_all(&root).ok();

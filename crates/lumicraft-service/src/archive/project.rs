@@ -366,10 +366,116 @@ impl Archive {
         new_root: Option<&Path>,
         relocations: &[Relocation],
     ) -> Result<u64, ArchiveError> {
+        self.relocate_bindings_inner(project_id, new_root, relocations, None)
+            .map(|(generation, _)| generation)
+    }
+
+    /// V4-09/2.4：按组修订与成员旧精确绑定条件重连，原子迁移所有引用同一旧绑定的
+    /// 项目、组图成员与标记；返回该组推进后的修订。
+    pub fn relocate_photo_set_member(
+        &self,
+        set_id: &str,
+        expected_revision: u64,
+        member_id: &str,
+        relocations: &[Relocation],
+    ) -> Result<u64, ArchiveError> {
+        self.relocate_bindings_inner(
+            "",
+            None,
+            relocations,
+            Some((set_id, expected_revision, member_id)),
+        )
+        .map(|(_, revision)| revision)
+    }
+
+    /// 仅读核对目标路径是否可用于重连（与事务内占用检查同一口径）。
+    pub fn relocation_target_available(
+        &self,
+        new_binding: &SourceBinding,
+    ) -> Result<bool, ArchiveError> {
+        let conn = self.connection()?;
+        let path = new_binding.canonical_path.as_os_str().as_bytes();
+        let edit: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM photo_edit WHERE source_path = ?1",
+                params![path],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("relocate_probe_edit"))?;
+        let source: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM photo_source WHERE source_path = ?1",
+                params![path],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("relocate_probe_source"))?;
+        let project: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM project_member WHERE path_bytes = ?1",
+                params![path],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("relocate_probe_project"))?;
+        let set: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM photo_set_member WHERE path_bytes = ?1",
+                params![path],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("relocate_probe_set"))?;
+        let mark: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM photo_mark WHERE path_bytes = ?1",
+                params![path],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("relocate_probe_mark"))?;
+        Ok(edit == 0 && source == 0 && project == 0 && set == 0 && mark == 0)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn relocate_bindings_inner(
+        &self,
+        project_id: &str,
+        new_root: Option<&Path>,
+        relocations: &[Relocation],
+        set_guard: Option<(&str, u64, &str)>,
+    ) -> Result<(u64, u64), ArchiveError> {
         let mut conn = self.connection()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| ArchiveError::Write("relocate_begin"))?;
+        if let Some((set_id, expected_revision, member_id)) = set_guard {
+            let current: Option<i64> = tx
+                .query_row(
+                    "SELECT revision FROM photo_set WHERE set_id = ?1",
+                    params![set_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ArchiveError::Write("relocate_set_probe"))?;
+            if current.map(|v| v as u64) != Some(expected_revision) {
+                return Err(ArchiveError::Rejected);
+            }
+            let old = relocations.first().ok_or(ArchiveError::Rejected)?;
+            let member_ok: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM photo_set_member
+                      WHERE set_id = ?1 AND member_id = ?2
+                        AND path_bytes = ?3 AND expected_sha256 = ?4",
+                    params![
+                        set_id,
+                        member_id,
+                        old.old_binding.canonical_path.as_os_str().as_bytes(),
+                        old.old_binding.sha256
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(|_| ArchiveError::Write("relocate_set_member_probe"))?;
+            if member_ok != 1 {
+                return Err(ArchiveError::Rejected);
+            }
+        }
         let mut touched_projects: Vec<String> = Vec::new();
         for item in relocations {
             // 目的路径不得被另一份档案或"仅成员"绑定占用；按路径查，不靠组合唯一键。
@@ -577,9 +683,19 @@ impl Archive {
             )
             .map_err(|_| ArchiveError::Write("relocate_generation_read"))?
         };
+        let set_revision: i64 = if let Some((set_id, _, _)) = set_guard {
+            tx.query_row(
+                "SELECT revision FROM photo_set WHERE set_id = ?1",
+                params![set_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("relocate_set_revision"))?
+        } else {
+            0
+        };
         tx.commit()
             .map_err(|_| ArchiveError::Write("relocate_commit"))?;
-        Ok(generation as u64)
+        Ok((generation as u64, set_revision as u64))
     }
 
     /// 按旧绑定查 `source_id`；无档案时返回 `None`。
