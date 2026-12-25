@@ -215,7 +215,7 @@
 
 **范围边界**　本项负责独立照片的导出操作和队列反馈。HDR 与色彩细查在 12，跨格切片在 20。
 
-**相关规范与代码**　[导出队列规范](../../openspec/specs/resumable-export-queue/spec.md) · [导出界面](../../apps/desktop/src/export_controller.js) · [预检与批次接收](../../crates/lumicraft-service/src/batch_export/accept.rs)
+**相关提案、规范与代码**　[活动提案](../../openspec/changes/2026-12-25-review-and-export-photo-sets/proposal.md) · [导出队列规范](../../openspec/specs/resumable-export-queue/spec.md) · [导出界面](../../apps/desktop/src/export/export_controller.js) · [预检与批次接收](../../crates/lumicraft-service/src/export_preflight.rs)
 
 **日常使用版联测 · 01–11 一起检查。** 从最近文件夹继续，比较后修一张、同步到多张、调整九宫格顺序、逐张核对并导出。分别试一次同步撤销和中断续跑，重开后检查组图顺序、单张构图和实际文件。
 
