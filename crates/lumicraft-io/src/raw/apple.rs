@@ -726,6 +726,8 @@ impl Opened {
                 color_denoise_supported: filter.isColorNoiseReductionSupported(),
                 sharpen_supported: filter.isSharpnessSupported(),
                 lens_correction_supported: filter.isLensCorrectionSupported(),
+                // V4-12：Apple 只暴露开关是否受支持，不能据此推断独立/联动/已处理。
+                lens_correction_state: lumicraft_core::LensCorrectionState::Unknown,
                 highlight_recovery_default: filter.isHighlightRecoveryEnabled(),
                 luminance_denoise_default: super::amount_to_percent(
                     filter.luminanceNoiseReductionAmount(),

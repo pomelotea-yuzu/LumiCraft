@@ -1,7 +1,9 @@
 //! Native EDR presentation. WebView submits only accepted frame keys and CSS coordinates.
 
 use super::*;
-use lumicraft_service::edr_view::{EdrPixels, EdrView, window_headroom};
+use lumicraft_service::edr_view::{
+    EdrPixels, EdrView, window_display_environment, window_headroom,
+};
 use lumicraft_service::preview_metal::NativeTexture;
 
 /// 待呈现的 EDR 帧：GPU 纹理直达优先，CPU 半精度回退仍保留。
@@ -30,6 +32,53 @@ impl PendingFrame {
         }
         value.take().map(|(_, frame)| frame)
     }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut value) = self.value.lock() {
+            *value = None;
+        }
+    }
+}
+
+/// V4-12/9：窗口所属屏幕/显示配置快照（同 DPR、同 headroom 的换屏或配置变化也可观察）。
+#[tauri::command]
+pub fn prod_display_environment(window: tauri::WebviewWindow) -> serde_json::Value {
+    let env = match window.ns_window() {
+        Ok(native) => window_display_environment(native),
+        Err(_) => lumicraft_service::edr_view::DisplayEnvironment::unknown(),
+    };
+    json!({
+        "valid": env.valid,
+        "displayId": env.display_id,
+        "width": env.width,
+        "height": env.height,
+        "scaleMilli": env.scale_milli,
+        "potentialHeadroom": f64::from(env.potential_headroom_milli) / 1000.0,
+        "currentHeadroom": f64::from(env.current_headroom_milli) / 1000.0,
+        "colorSpace": env.color_space,
+        "signature": env.signature,
+        "reason": if env.valid { serde_json::Value::Null } else { json!("screen.unknown") },
+    })
+}
+
+/// V4-12/9：新视图/面板接管原生 EDR 层；先撤下旧层并作废旧帧。
+#[tauri::command]
+pub fn prod_edr_claim(state: State<'_, ProdState>, owner: String, display_generation: u64) -> bool {
+    let claimed = state
+        .edr_lease
+        .lock()
+        .map(|mut lease| lease.claim(&owner, display_generation))
+        .unwrap_or(false);
+    if !claimed {
+        return false;
+    }
+    if let Ok(slot) = state.edr_view.lock()
+        && let Some(view) = slot.as_ref()
+    {
+        view.set_hidden(true);
+    }
+    state.edr_frame.clear();
+    true
 }
 
 #[tauri::command]
@@ -74,7 +123,19 @@ pub fn prod_edr_present(
     key: String,
     rect: EdrRect,
     headroom: f32,
+    owner: String,
+    display_generation: u64,
 ) -> bool {
+    let allowed = state
+        .edr_lease
+        .lock()
+        .map(|mut lease| lease.allows_present(&owner, display_generation))
+        .unwrap_or(false);
+    if !allowed {
+        // 旧所有者或旧显示代次的晚到提交不得盖上当前层。
+        state.edr_frame.clear();
+        return false;
+    }
     let Some(frame) = state.edr_frame.take(&key) else {
         return false;
     };
@@ -106,7 +167,21 @@ pub fn prod_edr_present(
 }
 
 #[tauri::command]
-pub fn prod_edr_hide(state: State<'_, ProdState>, keep_probe: bool) {
+pub fn prod_edr_hide(
+    state: State<'_, ProdState>,
+    keep_probe: bool,
+    owner: String,
+    display_generation: u64,
+) -> bool {
+    let allowed = state
+        .edr_lease
+        .lock()
+        .map(|lease| lease.allows_hide(&owner, display_generation))
+        .unwrap_or(false);
+    if !allowed {
+        // 旧所有者/旧代次的隐藏不得撤下新层，也不得清掉新层的待呈现帧。
+        return false;
+    }
     if let Ok(mut slot) = state.edr_view.lock() {
         if keep_probe {
             if let Some(view) = slot.as_ref() {
@@ -116,7 +191,6 @@ pub fn prod_edr_hide(state: State<'_, ProdState>, keep_probe: bool) {
             *slot = None;
         }
     }
-    if let Ok(mut frame) = state.edr_frame.value.lock() {
-        *frame = None;
-    }
+    state.edr_frame.clear();
+    true
 }

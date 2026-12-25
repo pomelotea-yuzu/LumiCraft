@@ -1,5 +1,9 @@
 import { frameRejection } from "../shared/frame_gate.js";
-import { SRGB as DISPLAY_SRGB, chooseDisplayTarget, probeDisplayP3 } from "../shared/display_mode.js";
+import { SRGB as DISPLAY_SRGB, probeDisplayP3 } from "../shared/display_mode.js";
+import {
+  chooseDisplayTargetSafe,
+  displayEnvironmentSignature,
+} from "./color_status.js";
 import { contentKind } from "./layers_controller.js";
 import { isAutoKind } from "./auto_mask_controller.js";
 import { withFrameAck, withPreviewDeadline } from "../shared/frame_ack.js";
@@ -15,6 +19,7 @@ import {
 export function createCanvasPreview({
   document: doc, canvas, overlay, state, invoke, frameProbe, showHistogram, syncFitZoom,
   drawOverlay, scheduleViewportRefresh, fix02, fail, clearError, nativeHeadroom, presentNative,
+  onBeforePlan = null, onFrameAccepted = null, onDisplayEnvironmentChanged = null,
 }) {
   // V4-5.5/1.4：原生照片层模式下画布需可透明（露出下方原生层），其余保持不透明最快路径。
   let ctx = canvas.getContext("2d", { alpha: Boolean(state.nativePhoto), colorSpace: DISPLAY_SRGB });
@@ -40,17 +45,46 @@ export function createCanvasPreview({
    * 无广色域屏时 probe 判不可用 → 回退 sRGB，画面与旧行为一致。
    */
   let lastDevicePixelRatio = doc.defaultView.devicePixelRatio || 1;
-  function refreshDisplayEnvironment() {
+  // V4-12/9：显示环境快照签名（同 DPR/同 headroom 的换屏或配置变化也推进代次）。
+  let lastDisplaySignature = null;
+  function refreshDisplayEnvironment(options = {}) {
+    const hasSnapshot = Object.prototype.hasOwnProperty.call(options, "snapshot");
+    const snapshot = hasSnapshot ? options.snapshot : (state.displaySnapshot ?? null);
+    state.displaySnapshot = snapshot;
     const dpr = doc.defaultView.devicePixelRatio || 1;
     const scaleChanged = dpr !== lastDevicePixelRatio;
     const probe = probeDisplayP3(() => doc.createElement("canvas"));
-    const target = chooseDisplayTarget(probe);
-    const changed = state.displayMode.onEnvironmentChange(target, scaleChanged);
+    const safe = chooseDisplayTargetSafe(probe, snapshot);
+    const target = safe.target;
+    const signature = displayEnvironmentSignature(snapshot);
+    const previousSignature = lastDisplaySignature;
+    const signatureChanged = previousSignature !== null && previousSignature !== signature;
+    lastDisplaySignature = signature;
+    const force = Boolean(options.force) || signatureChanged;
+    const changed = state.displayMode.onEnvironmentChange(target, scaleChanged || force);
     lastDevicePixelRatio = dpr;
-    if (!changed) return;
-    // 环境代次推进后旧帧一律作废，按新目标/代次重取主图与各比较视图。
-    ensureCanvasColorSpace(state.displayMode.target);
-    scheduleViewportRefresh();
+    state.displayEnvironment = {
+      snapshot: snapshot ?? null,
+      probe,
+      target,
+      fallbackReason: safe.reason,
+      signature,
+    };
+    onDisplayEnvironmentChanged?.({
+      changed,
+      generation: state.displayMode.generation,
+      target: state.displayMode.target,
+      fallbackReason: safe.reason,
+      signatureChanged,
+      scaleChanged: scaleChanged || force,
+      snapshot: snapshot ?? null,
+    });
+    if (changed) {
+      // 环境代次推进后旧帧一律作废，按新目标/代次重取主图与各比较视图。
+      ensureCanvasColorSpace(state.displayMode.target);
+      scheduleViewportRefresh();
+    }
+    return changed;
   }
 
   /** 按送显目标确保主画布上下文色域匹配；返回是否重建过。 */
@@ -375,6 +409,8 @@ export function createCanvasPreview({
       if (!report.after) throw new Error("构图回执缺失");
       state.geometryReport = report;
       state.editGeneration = report.editGeneration ?? state.editGeneration;
+      // V4-12/7：新几何/畸变报告先核对目标观察点与锚点，再规划本帧取景。
+      onBeforePlan?.(report, vp);
       const plan = targetPlan(vp, report);
       const edrHeadroom = !state.compare && plan.observe === "after" ? nativeHeadroom?.() : null;
       // V4-05/3.1：请求形状与手势候选作用域抽出到严格 TS 边界。
@@ -488,6 +524,8 @@ export function createCanvasPreview({
                 width: meta.width * cssPerBacking,
                 height: meta.height * cssPerBacking,
               },
+              owner: `editor:${state.activationId}:${state.sessionToken}`,
+              displayGeneration: requestedDisplay.displayGeneration,
             },
           }).catch(() => false));
           if (!stillCurrent()) return;
@@ -532,9 +570,27 @@ export function createCanvasPreview({
         }
         if (!stillCurrent()) return;
         state.frame = { width: meta.width, height: meta.height };
+        onFrameAccepted?.({
+          meta,
+          requestedDisplay,
+          edrHeadroom,
+          nativePhotoPresented: state.nativePhoto ? nativePresented : false,
+          frameColorSpace: meta.colorSpace,
+        });
         if (plan.mode === "fit" && state.view === "fit") syncFitZoom(plan.grid, vp);
         state.composition = plan.composition;
         state.compositionMode = plan.compositionMode ?? plan.mode;
+        // V4-12/7：记录服务实际求值区域，与用户目标观察点分开保存。
+        state.viewActual = {
+          mode: plan.mode,
+          x: plan.origin.x,
+          y: plan.origin.y,
+          width: plan.grid.width,
+          height: plan.grid.height,
+          targetWidth: plan.target?.width ?? null,
+          targetHeight: plan.target?.height ?? null,
+          compositionId: plan.composition.compositionId ?? "",
+        };
         state.mapping = frameMapping({
           canvas: { width: canvas.width, height: canvas.height },
           frame: state.frame,

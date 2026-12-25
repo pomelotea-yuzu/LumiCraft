@@ -250,6 +250,8 @@ pub struct RawDevelopCaps {
     pub color_denoise_supported: bool,
     pub sharpen_supported: bool,
     pub lens_correction_supported: bool,
+    /// V4-12：镜头校正依据（未知时不臆断独立/联动/已处理）。
+    pub lens_correction_state: lumicraft_core::LensCorrectionState,
     pub highlight_recovery_default: bool,
     pub luminance_denoise_default: u8,
     pub color_denoise_default: u8,
@@ -266,6 +268,7 @@ impl RawDevelopCaps {
             color_denoise_supported: false,
             sharpen_supported: false,
             lens_correction_supported: false,
+            lens_correction_state: lumicraft_core::LensCorrectionState::Unknown,
             highlight_recovery_default: false,
             luminance_denoise_default: 0,
             color_denoise_default: 0,

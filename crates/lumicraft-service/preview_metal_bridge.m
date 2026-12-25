@@ -48,6 +48,7 @@ enum {
 @property (nonatomic, assign) float appliedColorDenoise;
 @property (nonatomic, assign) float appliedSharpness;
 @property (nonatomic, assign) uint32_t appliedLensCorrection;
+@property (nonatomic, assign) BOOL hasAppliedDevelop;
 @end
 @implementation LCRawFilterBox
 @end
@@ -1537,28 +1538,30 @@ void *lc_raw_develop_texture(void *session_handle, void *raw_handle, const LCRaw
             box.appliedOrientation = params->orientation;
         }
         if (params->has_develop != 0) {
+            BOOL firstDevelop = !box.hasAppliedDevelop;
             if (@available(macOS 26.0, *)) {
-                if (filter.isHighlightRecoverySupported && (first || box.appliedHighlightRecovery != params->highlight_recovery)) {
+                if (filter.isHighlightRecoverySupported && (firstDevelop || box.appliedHighlightRecovery != params->highlight_recovery)) {
                     filter.highlightRecoveryEnabled = params->highlight_recovery != 0;
                     box.appliedHighlightRecovery = params->highlight_recovery;
                 }
             }
-            if (filter.isLuminanceNoiseReductionSupported && (first || box.appliedLuminanceDenoise != params->luminance_denoise)) {
+            if (filter.isLuminanceNoiseReductionSupported && (firstDevelop || box.appliedLuminanceDenoise != params->luminance_denoise)) {
                 filter.luminanceNoiseReductionAmount = params->luminance_denoise;
                 box.appliedLuminanceDenoise = params->luminance_denoise;
             }
-            if (filter.isColorNoiseReductionSupported && (first || box.appliedColorDenoise != params->color_denoise)) {
+            if (filter.isColorNoiseReductionSupported && (firstDevelop || box.appliedColorDenoise != params->color_denoise)) {
                 filter.colorNoiseReductionAmount = params->color_denoise;
                 box.appliedColorDenoise = params->color_denoise;
             }
-            if (filter.isSharpnessSupported && (first || box.appliedSharpness != params->sharpness)) {
+            if (filter.isSharpnessSupported && (firstDevelop || box.appliedSharpness != params->sharpness)) {
                 filter.sharpnessAmount = params->sharpness;
                 box.appliedSharpness = params->sharpness;
             }
-            if (filter.isLensCorrectionSupported && (first || box.appliedLensCorrection != params->lens_correction)) {
+            if (filter.isLensCorrectionSupported && (firstDevelop || box.appliedLensCorrection != params->lens_correction)) {
                 filter.lensCorrectionEnabled = params->lens_correction != 0;
                 box.appliedLensCorrection = params->lens_correction;
             }
+            box.hasAppliedDevelop = YES;
         }
         box.hasApplied = YES;
         CIImage *output = filter.outputImage;

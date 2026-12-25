@@ -54,6 +54,25 @@ import {
   photoSetManifestStale,
 } from "./export_photo_set.js";
 import type { PhotoSetManifestView } from "./export_photo_set.js";
+import {
+  clampUnit,
+  createExportObservationMemory,
+  entryFromMeta,
+  framePercent,
+  moveRegionBy,
+  normalizeHandoff,
+  normalizedCenter,
+  previewObservationMeta,
+  reconcileEntryGeometry,
+  regionForCoords,
+  regionForTarget,
+} from "./export_observation.js";
+import type {
+  ExportHandoffView,
+  ExportPreviewMetaView,
+  Rect4,
+} from "./export_observation.js";
+import { exportColorStatus } from "../develop/color_status.js";
 
 type InvokeFn = (command: string, args?: Record<string, unknown>) => Promise<any>;
 type ListenFn = (event: string, handler: (event: { payload: any }) => void) => unknown;
@@ -147,6 +166,13 @@ export interface ExportControllerDeps {
   invoke: InvokeFn;
   listen: ListenFn;
   readExportContext: () => ExportContextInput;
+  /** V4-12/9：当前显示环境目标/代次与回退原因（屏幕配置变化时刷新）。 */
+  readDisplayState?: (() => {
+    target?: string | null;
+    generation?: number | null;
+    fallbackReason?: string | null;
+    snapshot?: unknown;
+  }) | null;
   beforeOpenExport?: (() => Promise<{ proceed?: boolean; message?: string } | null | undefined>) | null;
   canRequestOpen?: (() => boolean) | null;
   status: (text: string) => void;
@@ -178,6 +204,7 @@ export function createExportController({
   invoke,
   listen,
   readExportContext,
+  readDisplayState = null,
   beforeOpenExport = null,
   canRequestOpen = null,
   status,
@@ -220,6 +247,16 @@ export function createExportController({
     previewRetry: control("export-preview-retry") as HTMLButtonElement | null,
     previewFit: control("export-preview-fit") as HTMLButtonElement | null,
     previewCancel: control("export-preview-cancel") as HTMLButtonElement | null,
+    previewX: control("export-preview-x") as HTMLInputElement | null,
+    previewY: control("export-preview-y") as HTMLInputElement | null,
+    minimap: control("export-preview-minimap"),
+    minimapStage: control("export-preview-minimap-stage"),
+    minimapCanvas: control("export-preview-minimap-canvas") as HTMLCanvasElement | null,
+    minimapFrame: control("export-preview-minimap-frame") as HTMLElement | null,
+    minimapNote: control("export-preview-minimap-note"),
+    colorViewing: control("export-color-viewing"),
+    colorPresentation: control("export-color-presentation"),
+    colorTarget: control("export-color-target"),
     fileRows: control("export-file-rows"),
     fileCount: control("export-file-count"),
     presetNote: control("export-preset-note"),
@@ -254,6 +291,12 @@ export function createExportController({
     actual: boolean;
     density: number;
     tag: string;
+    rowKey: string;
+    source: "fit" | "focus" | "explicit";
+    target?: [number, number];
+    region?: Rect4 | null;
+    specKey: string;
+    displayGeneration: number;
     args: Record<string, any>;
   } | null = null;
   let hdrPreviewTimer: ReturnType<typeof setTimeout> | null = null;
@@ -267,6 +310,25 @@ export function createExportController({
   let blockedReviewId: number | null = null;
   let previewState: "idle" | "loading" | "ready" | "failed" = "idle";
   let nativePresented = false;
+  // V4-12/8：面板会话内的逐行观察点、定位图与当前实际区域。
+  const previewMemory = createExportObservationMemory();
+  const minimapCache = new Map<string, { bindingSha256: string; canvas: HTMLCanvasElement }>();
+  let panelHandoff: ExportHandoffView | null = null;
+  let previewMeta: ExportPreviewMetaView | null = null;
+  let previewMetaSpecKey = "";
+  let activeSpecKey = "";
+  let currentActualRegion: Rect4 | null = null;
+  let nextRegionRequest: { region: Rect4; source: "drag" | "coords" | "key" } | null = null;
+  let minimapPendingKey: string | null = null;
+  let minimapToken = 0;
+  let minimapDrag: { pointerId: number } | null = null;
+  let previewNotice = "";
+  // V4-12/9：导出面板的原生 EDR 所有权、显示代次与呈现回执。
+  let panelOwner = "";
+  let panelOwnerSeq = 0;
+  let exportDisplayUpdating = false;
+  let lastNativeHeadroom: number | null = null;
+  let lastExportPresentation: "hdr" | "simulated" | "sdr" | null = null;
   let timing = {
     openedAt: 0,
     rowsReadyAt: 0,
@@ -457,6 +519,7 @@ export function createExportController({
     if (watermarkSettings) watermarkSettings.hidden = !value("export-watermark").trim();
     const previewRegion = control("export-preview-region");
     if (previewRegion) previewRegion.hidden = !checked("export-preview-actual");
+    syncExportColorStatus();
   }
 
   function exportRequest(captured: PendingExport, settings: ExportSettings): Record<string, unknown> | null {
@@ -782,6 +845,15 @@ export function createExportController({
       return;
     }
     currentRowIndex = next;
+    // 换行保留各行记忆，但清除旧行的实际框与在特定尺寸下的临时元数据。
+    previewMeta = null;
+    previewMetaSpecKey = "";
+    currentActualRegion = null;
+    nextRegionRequest = null;
+    minimapToken += 1;
+    minimapPendingKey = null;
+    minimapDrag = null;
+    renderMinimapFrame();
     renderRowNavigation();
     void refreshPreview();
     el.previewPane?.focus?.();
@@ -890,7 +962,7 @@ export function createExportController({
   function retireIntent(): void {
     if (hdrPreviewTimer) clearTimeout(hdrPreviewTimer);
     if (pendingExport?.format === "heif10" || nativePresented || pendingExport?.hdrSource) {
-      void invoke("prod_edr_hide", { keepProbe: false }).catch(() => {});
+      hideExportEdr(false);
     }
     nativePresented = false;
     defaultCandidate = null;
@@ -1085,6 +1157,17 @@ export function createExportController({
     if (!guardPendingConfirmation()) return;
     try {
       if (pendingExport) retireIntent();
+      previewMemory.clear();
+      minimapCache.clear();
+      panelHandoff = null;
+      previewMeta = null;
+      previewMetaSpecKey = "";
+      activeSpecKey = "";
+      currentActualRegion = null;
+      nextRegionRequest = null;
+      minimapToken += 1;
+      minimapPendingKey = null;
+      minimapDrag = null;
       const context = readExportContext();
       const workspace = input.workspace;
       const workspaceId = workspace?.workspaceId ?? context.workspaceState?.workspaceId ?? null;
@@ -1093,6 +1176,12 @@ export function createExportController({
       const intent = exportIntent + 1;
       exportIntent = intent;
       pickIntent += 1;
+      panelOwner = `export:${intent}:${++panelOwnerSeq}`;
+      nativePresented = false;
+      lastNativeHeadroom = null;
+      lastExportPresentation = null;
+      exportDisplayUpdating = true;
+      claimExportEdr();
       const scope = defaultCullingExportScope(input);
       pendingExport = {
         session: "0",
@@ -1177,6 +1266,13 @@ export function createExportController({
     const canvas = el.previewCanvas;
     if (!canvas) return;
     canvas.hidden = true;
+    if (canvas.style) {
+      canvas.style.width = "";
+      canvas.style.height = "";
+      canvas.style.left = "";
+      canvas.style.top = "";
+      canvas.style.transform = "";
+    }
     try {
       canvas.width = 0;
       canvas.height = 0;
@@ -1195,8 +1291,7 @@ export function createExportController({
   function hideNativePreview(): void {
     if (!pendingExport) return;
     if (pendingExport.hdrSource || pendingExport.format === "heif10" || nativePresented) {
-      void invoke("prod_edr_hide", { keepProbe: pendingExport.format === "heif10" }).catch(() => {});
-      nativePresented = false;
+      hideExportEdr(pendingExport.format === "heif10");
     }
   }
 
@@ -1210,12 +1305,366 @@ export function createExportController({
     hideNativePreview();
   }
 
+  // ---- V4-12/8：成片预览观察点、定位图与物理像素取景 ----
+  function currentSpecKey(settings: { size: unknown; output: ExportSettings["output"] }): string {
+    return JSON.stringify({
+      size: settings.size,
+      encode: settings.output.encode,
+      sharpen: settings.output.sharpen,
+      watermark: settings.output.watermark,
+    });
+  }
+
+  function previewViewport(): [number, number] {
+    const density = doc.defaultView?.devicePixelRatio || 1;
+    const viewport = el.previewCanvas?.parentElement?.getBoundingClientRect?.();
+    return [
+      Math.max(1, Math.floor((viewport?.width || 320) * density)),
+      Math.max(1, Math.floor((viewport?.height || 220) * density)),
+    ];
+  }
+
+  function displayState(): { target: string; generation: number; fallbackReason: string | null } {
+    const value = readDisplayState?.() ?? null;
+    const target = value?.target === "display-p3" ? "display-p3" : "srgb";
+    const raw = Number(value?.generation);
+    const generation = Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 0;
+    return { target, generation, fallbackReason: value?.fallbackReason ?? null };
+  }
+
+  function claimExportEdr(): void {
+    if (!panelOwner) return;
+    const display = displayState();
+    void invoke("prod_edr_claim", {
+      owner: panelOwner,
+      displayGeneration: display.generation,
+    }).catch(() => {});
+  }
+
+  function hideExportEdr(keepProbe: boolean): void {
+    if (!panelOwner) return;
+    const display = displayState();
+    nativePresented = false;
+    lastNativeHeadroom = null;
+    lastExportPresentation = null;
+    void invoke("prod_edr_hide", {
+      keepProbe,
+      owner: panelOwner,
+      displayGeneration: display.generation,
+    }).catch(() => {});
+  }
+
+  function syncExportColorStatus(): void {
+    if (!pendingExport) {
+      if (el.colorViewing) el.colorViewing.textContent = "";
+      if (el.colorPresentation) el.colorPresentation.textContent = "";
+      if (el.colorTarget) el.colorTarget.textContent = "";
+      return;
+    }
+    const settings = exportOptions();
+    const format = settings.output.encode.format ?? pendingExport.format;
+    const row = currentRow();
+    const reviewRow = row ? reviewRowFor(row.key) : null;
+    const dims = previewMeta && row && previewMeta.rowKey === row.key
+      ? previewMeta.dimensions
+      : (Array.isArray(reviewRow?.dimensions) && reviewRow!.dimensions!.length >= 2
+        ? [Number(reviewRow!.dimensions![0]), Number(reviewRow!.dimensions![1])] as [number, number]
+        : null);
+    const display = displayState();
+    const cap = capabilities.find((item) => item.format === format);
+    const hdrOutput = format === "heif10";
+    const hdrAvailable = hdrOutput
+      ? cap?.available !== false && Boolean(pendingExport.hdrSource)
+      : false;
+    const capabilityReason = hdrOutput && cap?.available === false
+      ? "此主机无法编码该格式"
+      : (hdrOutput && !hdrAvailable ? "当前版本不可直接导出 HDR" : null);
+    const ready = previewState === "ready";
+    const model = exportColorStatus({
+      hdrDoc: false,
+      format,
+      color: settings.output.encode.color,
+      depth: settings.output.encode.depth,
+      background: settings.output.encode.background,
+      dimensions: dims,
+      previewReady: ready,
+      previewActual: checked("export-preview-actual"),
+      region: currentActualRegion,
+      nativeEdrAccepted: nativePresented,
+      hdrHeadroom: lastNativeHeadroom,
+      hdrAvailable,
+      capabilityReason,
+      displayTarget: display.target,
+      displayGeneration: display.generation,
+      displayFallbackReason: display.fallbackReason,
+      updating: exportDisplayUpdating || (previewState === "loading" && !ready),
+    });
+    if (el.colorViewing) el.colorViewing.textContent = model.viewing;
+    if (el.colorPresentation) el.colorPresentation.textContent = model.presentation;
+    if (el.colorTarget) el.colorTarget.textContent = model.target;
+  }
+
+  /** V4-12/9：屏幕配置/代次推进后的导出刷新入口（由页面的显示环境回调调用）。 */
+  function handleDisplayEnvironmentChanged(): void {
+    if (!pendingExport || el.dialog.hidden) return;
+    exportDisplayUpdating = true;
+    claimExportEdr();
+    syncExportColorStatus();
+    void refreshPreview();
+  }
+
+  function handoffForRow(rowKey: string): ExportHandoffView | null {
+    const handoff = panelHandoff;
+    if (!handoff || !pendingExport) return null;
+    if (handoff.photoId && handoff.photoId !== rowKey) return null;
+    if (handoff.bindingSha256 && pendingExport.sourceSha256 && handoff.bindingSha256 !== pendingExport.sourceSha256) return null;
+    if (handoff.variantId && (pendingExport.variant?.variantId ?? "") !== handoff.variantId) return null;
+    if (handoff.revision != null && pendingExport.baseRevision !== handoff.revision) return null;
+    return handoff;
+  }
+
+  function targetForRow(rowKey: string): { target: [number, number]; handoff: ExportHandoffView | null } {
+    const entry = previewMemory.get(rowKey);
+    if (entry) return { target: entry.target, handoff: null };
+    const handoff = handoffForRow(rowKey);
+    if (handoff) return { target: handoff.target, handoff };
+    return { target: [0.5, 0.5], handoff: null };
+  }
+
+  function currentOutputDims(): [number, number] | null {
+    const row = currentRow();
+    if (!row || !previewMeta || previewMeta.rowKey !== row.key) return null;
+    if (previewMetaSpecKey !== activeSpecKey) return null;
+    if (!(previewMeta.dimensions[0] > 0 && previewMeta.dimensions[1] > 0)) return null;
+    return previewMeta.dimensions;
+  }
+
+  function parsePreviewPacket(packet: Uint8Array): {
+    identity: Record<string, any> | null;
+    width: number;
+    height: number;
+    pngStart: number;
+    bytes: Uint8Array;
+  } {
+    let width = 0;
+    let height = 0;
+    let pngStart = 8;
+    let identity: Record<string, any> | null = null;
+    if (packet.byteLength >= 4) {
+      const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+      const metaLen = view.getUint32(0, true);
+      if (metaLen > 0 && 4 + metaLen + 8 <= packet.byteLength) {
+        try {
+          identity = JSON.parse(new TextDecoder().decode(packet.subarray(4, 4 + metaLen))) as Record<string, any>;
+        } catch {
+          identity = null;
+        }
+        width = view.getUint32(4 + metaLen, true);
+        height = view.getUint32(4 + metaLen + 4, true);
+        pngStart = 4 + metaLen + 8;
+      } else if (packet.byteLength >= 8) {
+        width = view.getUint32(0, true);
+        height = view.getUint32(4, true);
+      }
+    }
+    return { identity, width, height, pngStart, bytes: packet.subarray(pngStart) };
+  }
+
+  async function decodePreviewPng(bytes: Uint8Array): Promise<HTMLImageElement | null> {
+    if (!bytes.length) return null;
+    const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "image/png" }));
+    try {
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      return img;
+    } catch {
+      return null;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  function storeMinimapFromImage(
+    rowKey: string,
+    specKey: string,
+    bindingSha256: string,
+    img: HTMLImageElement,
+  ): void {
+    const surface = doc.createElement("canvas") as HTMLCanvasElement;
+    surface.width = Math.max(1, img.naturalWidth || 1);
+    surface.height = Math.max(1, img.naturalHeight || 1);
+    const ctx = surface.getContext?.("2d");
+    ctx?.clearRect?.(0, 0, surface.width, surface.height);
+    ctx?.drawImage?.(img, 0, 0);
+    const key = `${rowKey}|${specKey}`;
+    if (!minimapCache.has(key) && minimapCache.size >= 6) {
+      const oldest = minimapCache.keys().next().value;
+      if (oldest !== undefined) minimapCache.delete(oldest);
+    }
+    minimapCache.set(key, { bindingSha256, canvas: surface });
+  }
+
+  function renderMinimapFrame(): void {
+    const frame = el.minimapFrame;
+    if (!frame) return;
+    const row = currentRow();
+    const dims = row && previewMeta && previewMeta.rowKey === row.key && previewMetaSpecKey === activeSpecKey
+      ? previewMeta.dimensions
+      : null;
+    const pct = framePercent(currentActualRegion, dims ?? [0, 0]);
+    if (!currentActualRegion || !pct || !dims) {
+      frame.hidden = true;
+      return;
+    }
+    frame.hidden = false;
+    if (frame.style) {
+      frame.style.left = `${pct.left.toFixed(4)}%`;
+      frame.style.top = `${pct.top.toFixed(4)}%`;
+      frame.style.width = `${pct.width.toFixed(4)}%`;
+      frame.style.height = `${pct.height.toFixed(4)}%`;
+    }
+    if (frame.dataset) {
+      frame.dataset.x = String(currentActualRegion[0]);
+      frame.dataset.y = String(currentActualRegion[1]);
+      frame.dataset.width = String(currentActualRegion[2]);
+      frame.dataset.height = String(currentActualRegion[3]);
+      frame.dataset.outputWidth = String(dims[0]);
+      frame.dataset.outputHeight = String(dims[1]);
+    }
+    frame.setAttribute?.(
+      "aria-valuetext",
+      `实际区域 左 ${currentActualRegion[0]}，上 ${currentActualRegion[1]}，${currentActualRegion[2]}×${currentActualRegion[3]}`,
+    );
+  }
+
+  function syncMinimapVisual(actual: boolean): void {
+    if (!el.minimap) return;
+    el.minimap.hidden = !actual;
+    if (!actual) {
+      if (el.minimapFrame) el.minimapFrame.hidden = true;
+      return;
+    }
+    const row = currentRow();
+    const key = row ? `${row.key}|${activeSpecKey}` : "";
+    const cached = key ? minimapCache.get(key) : undefined;
+    const sameRowMeta = Boolean(row && previewMeta && previewMeta.rowKey === row.key);
+    const allowed = Boolean(
+      cached
+      && !(sameRowMeta && previewMeta?.bindingSha256 && cached.bindingSha256
+        && previewMeta.bindingSha256 !== cached.bindingSha256),
+    );
+    const surface = el.minimapCanvas;
+    if (allowed && cached && surface) {
+      if (surface.width !== cached.canvas.width) surface.width = cached.canvas.width;
+      if (surface.height !== cached.canvas.height) surface.height = cached.canvas.height;
+      const ctx = surface.getContext?.("2d");
+      ctx?.clearRect?.(0, 0, surface.width, surface.height);
+      ctx?.drawImage?.(cached.canvas, 0, 0);
+      surface.hidden = false;
+      if (el.minimapNote) el.minimapNote.textContent = "定位图：拖动框，或聚焦取景框后用方向键移动";
+    } else if (surface) {
+      surface.hidden = true;
+      if (el.minimapNote) el.minimapNote.textContent = "定位图准备中，仍可用坐标或方向键移动取景框";
+    }
+    renderMinimapFrame();
+  }
+
+  function ensureMinimap(rowKey: string, specKey: string, baseArgs: Record<string, any>): void {
+    const key = `${rowKey}|${specKey}`;
+    if (minimapCache.has(key)) {
+      syncMinimapVisual(checked("export-preview-actual"));
+      return;
+    }
+    if (minimapPendingKey === key) return;
+    minimapPendingKey = key;
+    const token = ++minimapToken;
+    const args = {
+      ...baseArgs,
+      view: { clip: Boolean(baseArgs?.view?.clip), region: null, edrHeadroom: null },
+      nativeKey: null,
+      tag: `minimap:${token}`,
+    };
+    void (async () => {
+      try {
+        const packet = new Uint8Array(await invoke("prod_export_row_preview", args));
+        if (token !== minimapToken || !pendingExport) return;
+        const parsed = parsePreviewPacket(packet);
+        if (!parsed.identity || parsed.identity.view !== "fit" || parsed.identity.photoId !== rowKey) return;
+        const img = await decodePreviewPng(parsed.bytes);
+        if (!img || token !== minimapToken || !pendingExport) return;
+        const row = currentRow();
+        if (!row || row.key !== rowKey || activeSpecKey !== specKey) return;
+        storeMinimapFromImage(rowKey, specKey, String(parsed.identity.bindingSha256 ?? ""), img);
+        syncMinimapVisual(checked("export-preview-actual"));
+      } catch {
+        // 定位图是辅助信息：准备失败不遮当前画面，坐标/键盘仍可用。
+      } finally {
+        if (minimapPendingKey === key) minimapPendingKey = null;
+      }
+    })();
+  }
+
+  function submitUserRegion(region: Rect4, source: "drag" | "coords" | "key"): void {
+    const row = currentRow();
+    if (!row) return;
+    const dims = currentOutputDims();
+    if (dims) {
+      const target = normalizedCenter(region, dims);
+      const existing = previewMemory.get(row.key);
+      if (existing) previewMemory.put({ ...existing, target });
+      else if (previewMeta) previewMemory.put(entryFromMeta(previewMeta, row.key, target));
+      currentActualRegion = region;
+      setValue("export-preview-x", region[0]);
+      setValue("export-preview-y", region[1]);
+      renderMinimapFrame();
+    }
+    nextRegionRequest = { region, source };
+    syncOutputForm();
+    void refreshPreview();
+  }
+
+  function releasePreviewObservation(): void {
+    previewToken += 1;
+    minimapToken += 1;
+    minimapPendingKey = null;
+    minimapDrag = null;
+    previewMemory.clear();
+    minimapCache.clear();
+    panelHandoff = null;
+    previewMeta = null;
+    previewMetaSpecKey = "";
+    activeSpecKey = "";
+    currentActualRegion = null;
+    nextRegionRequest = null;
+    if (el.minimap) el.minimap.hidden = true;
+    if (el.minimapFrame) el.minimapFrame.hidden = true;
+    if (el.minimapCanvas) {
+      try {
+        el.minimapCanvas.width = 0;
+        el.minimapCanvas.height = 0;
+      } catch {
+        // 测试替身忽略尺寸重置。
+      }
+    }
+  }
+
   /** V4-11：预览回执与当前行身份不一致时，清旧画面并重新核对清单与预检。 */
   function handleRowIdentityChanged(rowKey: string): void {
+    previewMeta = null;
+    previewMetaSpecKey = "";
+    currentActualRegion = null;
+    nextRegionRequest = null;
+    minimapToken += 1;
+    minimapPendingKey = null;
+    for (const key of [...minimapCache.keys()]) {
+      if (key.startsWith(`${rowKey}|`)) minimapCache.delete(key);
+    }
     clearPreviewSurface();
     previewState = "failed";
     setPreviewActions("failed", false);
     hideNativePreview();
+    syncMinimapVisual(checked("export-preview-actual"));
     const row = expectedRowIdentity(rowKey);
     el.previewNote.textContent = `${row?.name ?? rowKey} 的版本已推进，已清除旧画面并重新核对清单…`;
     recheckRows();
@@ -1254,6 +1703,7 @@ export function createExportController({
       setPreviewActions("none", false);
       el.preview.hidden = true;
       if (el.previewBlocked) el.previewBlocked.hidden = true;
+      syncMinimapVisual(false);
       return;
     }
     if (row?.unavailable) {
@@ -1267,6 +1717,7 @@ export function createExportController({
         el.previewBlocked.textContent = `${row.name} 暂不可导出：${explainExport(row.reason ?? "source.unavailable")}。可检查原片是否可读或版本是否已变化，或继续核对其他行。`;
       }
       el.previewNote.textContent = "";
+      syncMinimapVisual(false);
       return;
     }
     const reviewRow = reviewRowFor(photoId);
@@ -1281,26 +1732,91 @@ export function createExportController({
     hideNativePreview();
     const actual = checked("export-preview-actual");
     const density = doc.defaultView?.devicePixelRatio || 1;
-    const viewport = el.previewCanvas?.parentElement?.getBoundingClientRect?.();
-    const region = actual ? [
-      Math.max(0, Math.floor(Number(value("export-preview-x")) || 0)),
-      Math.max(0, Math.floor(Number(value("export-preview-y")) || 0)),
-      Math.max(1, Math.floor((viewport?.width || 320) * density)),
-      Math.max(1, Math.floor((viewport?.height || 220) * density)),
-    ] : null;
+    const viewport = previewViewport();
     const { size, output } = exportOptions();
-    // 新请求开始即清除旧画面；晚回包按面板、行与规格身份丢弃。
+    const specKey = currentSpecKey({ size, output });
+    activeSpecKey = specKey;
+    const display = displayState();
+    const previousState = previewState;
+    const clip = checked("export-preview-clip");
+    let view: Record<string, unknown> = { clip, region: null };
+    let source: "fit" | "focus" | "explicit" = "fit";
+    let plannedTarget: [number, number] | undefined;
+    let plannedRegion: Rect4 | null = null;
+    if (actual) {
+      const explicit = nextRegionRequest;
+      nextRegionRequest = null;
+      const dims = currentOutputDims();
+      if (explicit) {
+        plannedRegion = regionForCoords(
+          explicit.region[0],
+          explicit.region[1],
+          [explicit.region[2], explicit.region[3]],
+          dims,
+        );
+        view = { clip, region: plannedRegion, viewport };
+        source = "explicit";
+      } else {
+        const choice = targetForRow(photoId);
+        plannedTarget = choice.target;
+        if (choice.handoff && !previewMemory.get(photoId)) {
+          // 交接锚点先按修图身份入档；回执若与绑定/几何不符会清回中心。
+          previewMemory.put({
+            rowKey: photoId,
+            bindingSha256: choice.handoff.bindingSha256,
+            compositionId: choice.handoff.compositionId,
+            cropDimensions: [
+              choice.handoff.cropDimensions[0],
+              choice.handoff.cropDimensions[1],
+            ],
+            target: choice.target,
+          });
+        }
+        const knownSameSpec = Boolean(
+          previewMeta
+          && previewMeta.rowKey === photoId
+          && previewMetaSpecKey === specKey
+          && previewMeta.dimensions[0] > 0
+          && previewMeta.dimensions[1] > 0,
+        );
+        const hasObservation = Boolean(previewMemory.get(photoId));
+        if (knownSameSpec) {
+          plannedRegion = regionForTarget(choice.target, previewMeta!.dimensions, viewport);
+          view = { clip, region: plannedRegion, focus: choice.target, viewport };
+          source = "focus";
+        } else if (previousState === "failed" && !hasObservation) {
+          // V4-11 兼容：适窗失败后直接切 100% 仍按当前输入发显式区域，回执再补全尺寸与定位图。
+          const x = Math.max(0, Math.floor(Number(value("export-preview-x")) || 0));
+          const y = Math.max(0, Math.floor(Number(value("export-preview-y")) || 0));
+          plannedRegion = regionForCoords(x, y, viewport, null);
+          view = { clip, region: plannedRegion, viewport };
+          source = "explicit";
+        } else {
+          // 由服务按实际输出尺寸映射观察点并居中（行切换、改尺寸、修订重核、首次进入）。
+          view = { clip, region: null, focus: choice.target, viewport };
+          source = "focus";
+        }
+      }
+    } else {
+      nextRegionRequest = null;
+    }
+    view.displayGeneration = display.generation;
+    // 新请求开始即清除旧画面；晚回包按面板、行、规格与显示代次身份丢弃。
     clearPreviewSurface();
+    currentActualRegion = actual ? plannedRegion : null;
     previewState = "loading";
     setPreviewActions("loading", actual);
     el.preview.hidden = false;
-    el.previewNote.textContent = "正在生成成片预览…";
-    const clip = checked("export-preview-clip");
+    el.previewNote.textContent = previewNotice || "正在生成成片预览…";
+    previewNotice = "";
+    syncMinimapVisual(actual);
+    syncExportColorStatus();
     const tag = `${token}:${photoId}:${actual ? "region" : "fit"}:${clip ? 1 : 0}`;
     nextPreview = {
-      token, actual, density, tag, args: {
+      token, actual, density, tag, rowKey: photoId, source, target: plannedTarget,
+      region: plannedRegion, specKey, displayGeneration: display.generation, args: {
         photoId, revision: previewRevisionFor(), manifestId: manifest?.manifestId,
-        size, output, view: { clip, region }, tag,
+        size, output, view, tag,
       },
     };
     if (!previewRunning) void runPreview();
@@ -1311,7 +1827,8 @@ export function createExportController({
     if (!request) return;
     nextPreview = null;
     previewRunning = true;
-    const current = (): boolean => request.token === previewToken && !el.dialog.hidden;
+    const current = (): boolean => request.token === previewToken && !el.dialog.hidden
+      && displayState().generation === request.displayGeneration;
     try {
       const hdr = request.args.output.encode.format === "heif10";
       const nativeKey = `export:${request.token}`;
@@ -1326,33 +1843,21 @@ export function createExportController({
       const packet = new Uint8Array(await invoke("prod_export_row_preview", request.args));
       if (!current()) return;
       // V4-11：回执带行键、绑定、修订与规格身份；与当前请求或行身份不符即丢弃。
-      let width = 0;
-      let height = 0;
-      let pngStart = 8;
-      let identity: Record<string, any> | null = null;
-      if (packet.byteLength >= 4) {
-        const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
-        const metaLen = view.getUint32(0, true);
-        if (metaLen > 0 && 4 + metaLen + 8 <= packet.byteLength) {
-          try {
-            identity = JSON.parse(new TextDecoder().decode(packet.subarray(4, 4 + metaLen))) as Record<string, any>;
-          } catch {
-            identity = null;
-          }
-          width = view.getUint32(4 + metaLen, true);
-          height = view.getUint32(4 + metaLen + 4, true);
-          pngStart = 4 + metaLen + 8;
-        } else if (packet.byteLength >= 8) {
-          width = view.getUint32(0, true);
-          height = view.getUint32(4, true);
-        }
-      }
+      const parsed = parsePreviewPacket(packet);
+      const { identity, width, height, pngStart } = parsed;
       if (identity) {
         const expected = expectedRowIdentity(request.args.photoId);
         const tagOk = identity.tag === request.tag;
         const viewOk = identity.view === (request.actual ? "region" : "fit")
           && Boolean(identity.clip) === Boolean(request.args.view.clip);
         if (!tagOk || identity.photoId !== request.args.photoId || !viewOk) return;
+        if (
+          identity.displayGeneration != null
+          && Number(identity.displayGeneration) !== request.displayGeneration
+        ) {
+          // 旧显示环境迟到的回执不得绘制或覆盖当前目标。
+          return;
+        }
         const revisionMoved = Boolean(expected) && (
           (expected?.revision != null && typeof identity.revision === "number" && identity.revision !== expected.revision)
           || (Boolean(expected?.revisionToken) && identity.revisionToken !== expected?.revisionToken)
@@ -1361,6 +1866,48 @@ export function createExportController({
           handleRowIdentityChanged(request.args.photoId);
           return;
         }
+      }
+      let observationMeta: ExportPreviewMetaView | null = null;
+      let actualRegion: Rect4 | null = null;
+      if (identity) {
+        observationMeta = previewObservationMeta(identity, request.rowKey);
+        if (request.actual) {
+          if (Array.isArray(identity.region) && identity.region.length === 4) {
+            actualRegion = identity.region.map((value: unknown) => Number(value)) as Rect4;
+          } else if (request.region) {
+            actualRegion = request.region;
+          } else {
+            actualRegion = regionForCoords(0, 0, previewViewport(), observationMeta.dimensions);
+          }
+          const stored = previewMemory.get(request.rowKey);
+          const compat = stored ? reconcileEntryGeometry(stored, observationMeta) : null;
+          if (compat && !compat.compatible) {
+            // 行修订推进/换版后绑定或几何不能承接：清回中心并重新申请，不绘制旧取景。
+            previewMemory.put(entryFromMeta(observationMeta, request.rowKey, [0.5, 0.5]));
+            currentActualRegion = null;
+            nextRegionRequest = null;
+            previewState = "loading";
+            setPreviewActions("loading", true);
+            previewNotice = compat.reason === "binding"
+              ? "原片绑定已变化，已从画面中心重新查看 100% 局部…"
+              : "构图已变化，已从画面中心重新查看 100% 局部…";
+            el.previewNote.textContent = previewNotice;
+            syncMinimapVisual(true);
+            void refreshPreview();
+            return;
+          }
+          const target = request.source === "explicit" || !request.target
+            ? normalizedCenter(actualRegion, observationMeta.dimensions)
+            : request.target;
+          previewMemory.put(entryFromMeta(observationMeta, request.rowKey, target));
+        } else {
+          const stored = previewMemory.get(request.rowKey);
+          if (stored && !reconcileEntryGeometry(stored, observationMeta).compatible) {
+            previewMemory.put(entryFromMeta(observationMeta, request.rowKey, [0.5, 0.5]));
+          }
+        }
+      } else if (request.actual) {
+        actualRegion = request.region ?? regionForCoords(0, 0, previewViewport(), null);
       }
       const bytes = packet.subarray(pngStart);
       if (!bytes.length) throw new Error("empty preview");
@@ -1389,26 +1936,65 @@ export function createExportController({
         if (!ctx) return;
         surface.width = img.naturalWidth;
         surface.height = img.naturalHeight;
-        surface.style.width = request.actual ? `${img.naturalWidth / request.density}px` : "";
-        surface.style.height = request.actual ? `${img.naturalHeight / request.density}px` : "";
+        if (request.actual) {
+          // 100%：一个成片像素对应一个设备像素（CSS 尺寸按 DPR 折算），不缩放。
+          surface.style.width = `${img.naturalWidth / request.density}px`;
+          surface.style.height = `${img.naturalHeight / request.density}px`;
+          surface.style.left = "50%";
+          surface.style.top = "50%";
+          surface.style.transform = "translate(-50%, -50%)";
+        } else {
+          surface.style.width = "";
+          surface.style.height = "";
+          surface.style.left = "";
+          surface.style.top = "";
+          surface.style.transform = "";
+        }
         ctx.drawImage(img, 0, 0);
         surface.hidden = false;
+        if (observationMeta) {
+          previewMeta = observationMeta;
+          previewMetaSpecKey = request.specKey;
+        }
+        if (request.actual && actualRegion) {
+          currentActualRegion = actualRegion;
+          setValue("export-preview-x", actualRegion[0]);
+          setValue("export-preview-y", actualRegion[1]);
+          syncMinimapVisual(true);
+        } else if (!request.actual) {
+          currentActualRegion = null;
+          if (observationMeta) {
+            storeMinimapFromImage(
+              request.rowKey,
+              request.specKey,
+              observationMeta.bindingSha256,
+              img,
+            );
+          }
+          syncMinimapVisual(false);
+        }
         let native = false;
         if (headroom) {
           const rect = surface.getBoundingClientRect();
           if (rect.width > 0 && rect.height > 0 && current()) {
             native = await invoke("prod_edr_present", {
-              key: nativeKey, headroom,
+              key: nativeKey, headroom, owner: panelOwner,
+              displayGeneration: request.displayGeneration,
               rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
             }).catch(() => false);
           }
           if (!current()) return;
         }
         nativePresented = Boolean(native);
-        if (hdr && !native) void invoke("prod_edr_hide", { keepProbe: true }).catch(() => {});
+        lastNativeHeadroom = native ? headroom : null;
+        lastExportPresentation = hdr ? (native ? "hdr" : "simulated") : "sdr";
+        if (hdr && !native) hideExportEdr(true);
+        exportDisplayUpdating = false;
         el.previewMeta.textContent = `${hdr ? "HDR HEIC · BT.2020 PQ · 10 位" : `${p3 ? "Display P3" : "sRGB"} · SDR`} · ${width} × ${height}`;
         el.previewNote.textContent = [
-          request.actual ? "100% 局部" : "适窗预览",
+          request.actual && actualRegion
+            ? `100% 局部 · 实际区域 左 ${actualRegion[0]} 上 ${actualRegion[1]} · ${actualRegion[2]}×${actualRegion[3]} · 1 像素 = 1 设备像素`
+            : "适窗预览",
           p3 && !p3Screen ? "当前屏幕按 sRGB 显示" : "",
           hdr ? (native ? "原生 EDR" : "HDR 成片 · SDR 模拟") : "",
           lossyPreviewNote(request.args.output.encode.format),
@@ -1416,6 +2002,10 @@ export function createExportController({
         previewState = "ready";
         setPreviewActions("none", request.actual);
         markPreviewReady();
+        syncExportColorStatus();
+        if (request.actual && !minimapCache.has(`${request.rowKey}|${request.specKey}`)) {
+          ensureMinimap(request.rowKey, request.specKey, request.args);
+        }
         if (hdr && !request.args.view.clip) {
           const onScreen = async (): Promise<void> => {
             if (!current()) return;
@@ -1432,12 +2022,19 @@ export function createExportController({
     } catch (error: any) {
       if (current()) {
         previewState = "failed";
+        exportDisplayUpdating = false;
         clearPreviewSurface();
+        if (request.actual) {
+          currentActualRegion = null;
+          renderMinimapFrame();
+          syncMinimapVisual(true);
+        }
         setPreviewActions("failed", request.actual);
         const reason = explainExport(error?.message ?? error);
         el.previewNote.textContent = request.actual
-          ? `100% 局部无法生成：${reason} 可重试、回到适窗，或按有效计划继续导出。`
+          ? `100% 局部无法生成：${reason} 可重试、回到适窗，或按有效计划继续导出。目标位置已保留。`
           : `成片预览暂未生成：${reason} 可重试，或按有效计划继续导出。`;
+        syncExportColorStatus();
       }
     } finally {
       previewRunning = false;
@@ -1535,11 +2132,25 @@ export function createExportController({
       return;
     }
     try {
+      const fresh = el.dialog.hidden || !pendingExport;
       if (pendingExport) retireIntent();
       refreshPresetList();
       const context = readExportContext();
       if (!context.sessionToken) throw new Error("service.session.none");
       const captured = openExportContext(context);
+      if (fresh) {
+        previewMemory.clear();
+        minimapCache.clear();
+        panelHandoff = normalizeHandoff(context.observation);
+      }
+      previewMeta = null;
+      previewMetaSpecKey = "";
+      activeSpecKey = "";
+      currentActualRegion = null;
+      nextRegionRequest = null;
+      minimapToken += 1;
+      minimapPendingKey = null;
+      minimapDrag = null;
       const scope = (radioValue("export-scope", "current") ?? "current") as ExportScopeName;
       const intent = exportIntent + 1;
       exportIntent = intent;
@@ -1554,6 +2165,16 @@ export function createExportController({
         // UI03 D3：新开面板不继承上次目录；关面板作废意图。
         chosenDir: null,
       };
+      if (fresh) {
+        panelOwner = `export:${intent}:${++panelOwnerSeq}`;
+        nativePresented = false;
+        lastNativeHeadroom = null;
+        lastExportPresentation = null;
+        exportDisplayUpdating = true;
+        claimExportEdr();
+      } else {
+        exportDisplayUpdating = false;
+      }
       manifest = null;
       cullingPlan = null;
       preparingIntent = 0;
@@ -1622,10 +2243,27 @@ export function createExportController({
     let opened = false;
     try {
       if (pendingExport) retireIntent();
+      previewMemory.clear();
+      minimapCache.clear();
+      panelHandoff = null;
+      previewMeta = null;
+      previewMetaSpecKey = "";
+      activeSpecKey = "";
+      currentActualRegion = null;
+      nextRegionRequest = null;
+      minimapToken += 1;
+      minimapPendingKey = null;
+      minimapDrag = null;
       refreshPresetList();
       const intent = exportIntent + 1;
       exportIntent = intent;
       pickIntent += 1;
+      panelOwner = `export:${intent}:${++panelOwnerSeq}`;
+      nativePresented = false;
+      lastNativeHeadroom = null;
+      lastExportPresentation = null;
+      exportDisplayUpdating = true;
+      claimExportEdr();
       pendingExport = {
         session: "0",
         sourceSha256: null,
@@ -1906,6 +2544,8 @@ export function createExportController({
       return;
     }
     el.dialog.hidden = true;
+    hideExportEdr(false);
+    releasePreviewObservation();
     onDialogClose?.();
     pendingExport = null;
     cullingPlan = null;
@@ -2034,6 +2674,8 @@ export function createExportController({
 
   /** UI03 D3：取消当前草案并关面板；迟到的选址／清单回执不得复活。送交后关闭保留在途请求。 */
   function closeDialog(): void {
+    hideExportEdr(false);
+    releasePreviewObservation();
     const returnToSet = pendingExport?.returnToSet;
     const wasCulling = Boolean(pendingExport?.culling);
     if (submitting && submitFlight && pendingExport) {
@@ -2237,6 +2879,15 @@ export function createExportController({
     if (!pendingExport) return;
     const presetNote = control("export-preset-note");
     if (presetNote) presetNote.textContent = "";
+    // 尺寸/格式/颜色变化：旧的实际区域与临时尺寸作废，保留逐行观察点由服务重新映射。
+    previewMeta = null;
+    previewMetaSpecKey = "";
+    currentActualRegion = null;
+    nextRegionRequest = null;
+    minimapToken += 1;
+    minimapPendingKey = null;
+    minimapDrag = null;
+    renderMinimapFrame();
     syncOutputForm(changeFormat);
     updateNote();
     refreshReview();
@@ -2316,12 +2967,109 @@ export function createExportController({
     ]) {
       control(`export-${id}`)?.addEventListener("change", () => settingsChanged());
     }
-    for (const id of ["preview-actual", "preview-clip", "preview-row", "preview-x", "preview-y"]) {
+    control("export-preview-actual")?.addEventListener("change", () => {
+      nextRegionRequest = null;
+      syncOutputForm();
+      void refreshPreview();
+    });
+    control("export-preview-clip")?.addEventListener("change", () => {
+      syncOutputForm();
+      void refreshPreview();
+    });
+    control("export-preview-row")?.addEventListener("change", () => {
+      syncOutputForm();
+      void refreshPreview();
+    });
+    for (const id of ["preview-x", "preview-y"]) {
       control(`export-${id}`)?.addEventListener("change", () => {
+        if (!pendingExport) return;
+        if (checked("export-preview-actual")) {
+          const region = regionForCoords(
+            Number(value("export-preview-x")) || 0,
+            Number(value("export-preview-y")) || 0,
+            previewViewport(),
+            currentOutputDims(),
+          );
+          submitUserRegion(region, "coords");
+          return;
+        }
         syncOutputForm();
         void refreshPreview();
       });
     }
+    // 定位图：拖动取景框/点击定位；取景框聚焦后方向键按输出像素移动（Shift 10 像素）。
+    const minimapStage = el.minimapStage;
+    if (minimapStage) {
+      const fractionAt = (event: any): [number, number] | null => {
+        const rect = el.minimapCanvas?.getBoundingClientRect?.()
+          ?? minimapStage.getBoundingClientRect?.();
+        if (!rect || !rect.width || !rect.height) return null;
+        return [
+          clampUnit((Number(event.clientX) - rect.left) / rect.width),
+          clampUnit((Number(event.clientY) - rect.top) / rect.height),
+        ];
+      };
+      const dragMove = (event: any): void => {
+        if (!minimapDrag) return;
+        if ((event.pointerId ?? 0) !== minimapDrag.pointerId) return;
+        const dims = currentOutputDims();
+        if (!dims) return;
+        const fraction = fractionAt(event);
+        if (!fraction) return;
+        event.preventDefault?.();
+        const region = regionForTarget(fraction, dims, previewViewport());
+        submitUserRegion(region, "drag");
+      };
+      const startDrag = (event: any): void => {
+        if (minimapDrag) return;
+        if (event.button != null && event.button !== 0) return;
+        if (!checked("export-preview-actual") || !currentOutputDims()) return;
+        const id = event.pointerId ?? 0;
+        minimapDrag = { pointerId: id };
+        try {
+          minimapStage.setPointerCapture?.(id);
+        } catch {
+          // 测试替身或不支持捕获的环境仍可按 move/up 事件拖动。
+        }
+        event.preventDefault?.();
+        dragMove(event);
+      };
+      const endDrag = (event: any): void => {
+        if (!minimapDrag) return;
+        const id = event.pointerId ?? 0;
+        if (id !== minimapDrag.pointerId) return;
+        minimapDrag = null;
+        try {
+          minimapStage.releasePointerCapture?.(id);
+        } catch {
+          // 捕获已释放。
+        }
+      };
+      minimapStage.addEventListener?.("pointerdown", startDrag);
+      minimapStage.addEventListener?.("pointermove", dragMove);
+      minimapStage.addEventListener?.("pointerup", endDrag);
+      minimapStage.addEventListener?.("pointercancel", endDrag);
+      minimapStage.addEventListener?.("lostpointercapture", endDrag);
+    }
+    el.minimapFrame?.addEventListener?.("keydown", (event: KeyboardEvent) => {
+      if (!checked("export-preview-actual") || !pendingExport) return;
+      const dims = currentOutputDims();
+      const row = currentRow();
+      if (!dims || !row) return;
+      const current = currentActualRegion
+        ?? regionForTarget(targetForRow(row.key).target, dims, previewViewport());
+      const step = event.shiftKey ? 10 : 1;
+      let dx = 0;
+      let dy = 0;
+      if (event.key === "ArrowLeft") dx = -step;
+      else if (event.key === "ArrowRight") dx = step;
+      else if (event.key === "ArrowUp") dy = -step;
+      else if (event.key === "ArrowDown") dy = step;
+      if (!dx && !dy) return;
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      submitUserRegion(moveRegionBy(current, dx, dy, dims), "key");
+    });
     el.pickDir?.addEventListener("click", () => {
       pickDirectory().catch((error: any) => fail(error?.message || String(error)));
     });
@@ -2351,6 +3099,7 @@ export function createExportController({
       const target = event.target as HTMLElement | null;
       const tag = target?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+      if (target?.id === "export-preview-minimap-frame" || target?.closest?.(".export-minimap")) return;
       let direction = 0;
       if (event.key === "ArrowLeft" || event.key === "ArrowUp") direction = -1;
       else if (event.key === "ArrowRight" || event.key === "ArrowDown") direction = 1;
@@ -2370,7 +3119,12 @@ export function createExportController({
   function bindEvents(): void {
     if (eventsBound) return;
     eventsBound = true;
-    listen("prod-display-change", () => { if (pendingExport) void refreshPreview(); });
+    listen("prod-display-change", () => {
+      if (!pendingExport) return;
+      // 具体代次由页面刷新显示环境后经 handleDisplayEnvironmentChanged 传入；先标更新中。
+      exportDisplayUpdating = true;
+      syncExportColorStatus();
+    });
     listen("prod-export-batch", (event) => {
       const update = event.payload;
       if (update.batch && update.status === "accepted") adoptBatch(update.batch);
@@ -2413,6 +3167,7 @@ export function createExportController({
     get manifest(): (ExportManifestView & { manifestId: number }) | null { return manifest; },
     get intent(): number { return exportIntent; },
     get previewState(): typeof previewState { return previewState; },
+    handleDisplayEnvironmentChanged,
     timings: () => ({ ...timing }),
   };
 }

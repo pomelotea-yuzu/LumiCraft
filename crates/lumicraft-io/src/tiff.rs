@@ -33,6 +33,8 @@ pub struct TiffMeta {
     pub date_time_original: Option<String>,
     /// V3-05/3.1：`BodySerialNumber`（EXIF tag 0xA431），机身序号，供配对佐证。
     pub body_serial: Option<String>,
+    /// V4-12：镜头型号（EXIF tag 0xA434），供「文件与色彩」说明镜头数据来源。
+    pub lens_model: Option<String>,
 }
 
 const TAG_MAKE: u16 = 0x010F;
@@ -42,6 +44,7 @@ const TAG_EXIF_IFD: u16 = 0x8769;
 const TAG_COLOR_SPACE: u16 = 0xA001;
 const TAG_DATE_TIME_ORIGINAL: u16 = 0x9003;
 const TAG_BODY_SERIAL: u16 = 0xA431;
+const TAG_LENS_MODEL: u16 = 0xA434;
 
 /// C25：IFD0 主图的像素结构结论（探测与解码共用同一份字节）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -476,7 +479,7 @@ fn read_ifd(bytes: &[u8], endian: Endian, ifd_off: usize, follow_exif: bool) -> 
                 // SHORT、count=1：内联在 e[8..10]，字节序随容器。
                 meta.color_space = endian.u16(&e[8..10]);
             }
-            TAG_MAKE | TAG_MODEL | TAG_DATE_TIME_ORIGINAL | TAG_BODY_SERIAL => {
+            TAG_MAKE | TAG_MODEL | TAG_DATE_TIME_ORIGINAL | TAG_BODY_SERIAL | TAG_LENS_MODEL => {
                 let raw = read_entry_value(endian, bytes, typ, count, &e[8..12])?;
                 let s = String::from_utf8_lossy(&raw).trim_matches('\0').to_string();
                 match tag {
@@ -484,6 +487,7 @@ fn read_ifd(bytes: &[u8], endian: Endian, ifd_off: usize, follow_exif: bool) -> 
                     TAG_MODEL => meta.model = Some(s),
                     TAG_DATE_TIME_ORIGINAL if !s.is_empty() => meta.date_time_original = Some(s),
                     TAG_BODY_SERIAL if !s.is_empty() => meta.body_serial = Some(s),
+                    TAG_LENS_MODEL if !s.is_empty() => meta.lens_model = Some(s),
                     _ => {}
                 }
             }
@@ -506,6 +510,9 @@ fn read_ifd(bytes: &[u8], endian: Endian, ifd_off: usize, follow_exif: bool) -> 
                     }
                     if meta.body_serial.is_none() {
                         meta.body_serial = extra.body_serial;
+                    }
+                    if meta.lens_model.is_none() {
+                        meta.lens_model = extra.lens_model;
                     }
                 }
             }

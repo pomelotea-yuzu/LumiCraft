@@ -1,6 +1,13 @@
 // FIX04 D3 · 工作区开图与组图命令：与 open_json 同组，入口由 production.rs 登记。
 use super::*;
 
+/// V4-12：把 EXIF 有理数换成可展示的数值；分母为 0 视为缺失。
+fn ratio_value(ratio: Option<lumicraft_io::exif::Rational>) -> Option<f64> {
+    ratio
+        .filter(|value| value.denominator != 0)
+        .map(|value| f64::from(value.numerator) / f64::from(value.denominator))
+}
+
 /// 开图回执的公共组装：单图与组图必须完全一致，只有 `workspace` 不同。
 pub(crate) fn open_json(state: &ProdState, path: &Path) -> serde_json::Value {
     let snapshot = state.service.committed();
@@ -60,9 +67,26 @@ pub(crate) fn open_json(state: &ProdState, path: &Path) -> serde_json::Value {
             "colorDenoiseSupported": d.color_denoise_supported,
             "sharpenSupported": d.sharpen_supported,
             "lensCorrectionSupported": d.lens_correction_supported,
+            "lensCorrectionBasis": match d.lens_correction_state {
+                lumicraft_core::LensCorrectionState::Independent => "independent",
+                lumicraft_core::LensCorrectionState::SystemLinked => "systemLinked",
+                lumicraft_core::LensCorrectionState::AlreadyApplied => "alreadyApplied",
+                lumicraft_core::LensCorrectionState::NoData => "missingData",
+                lumicraft_core::LensCorrectionState::Unknown => "unknown",
+            },
+            "lateralCaSupported": d.lateral_ca_supported,
+            "highlightRecoveryDefault": d.highlight_recovery_default,
             "luminanceDenoiseDefault": d.luminance_denoise_default,
             "colorDenoiseDefault": d.color_denoise_default,
             "sharpenDefault": d.sharpen_default,
+            "camera": d.camera,
+            "lensModel": d.lens_model,
+            "shooting": {
+                "exposureSeconds": ratio_value(d.shooting.exposure_time),
+                "fNumber": ratio_value(d.shooting.f_number),
+                "iso": d.shooting.iso,
+                "focalLengthMm": ratio_value(d.shooting.focal_length),
+            },
         })),
         "archive": archive,
         "variant": state.service.variant_info(),

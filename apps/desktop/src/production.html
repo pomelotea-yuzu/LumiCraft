@@ -152,12 +152,18 @@
         <button id="compare-view-mode" title="切换适窗/100%">适窗</button>
         <button id="compare-close" title="关闭比较（Esc）">关闭</button>
       </div>
+      <div id="compare-direct-banner" class="compare-direct-banner" role="status" hidden>
+        <span id="compare-direct-text"></span>
+        <button id="compare-direct-retry" type="button">重试直出</button>
+        <button id="compare-direct-return" type="button">返回修图</button>
+      </div>
       <section id="variant-left-side" data-side="0" tabindex="-1"><header><strong id="variant-left-name">—</strong><span id="variant-left-mark" class="compare-mark-state" hidden></span><button id="variant-choose-left">用这侧续修</button></header><canvas id="variant-left-canvas"></canvas></section>
       <section id="variant-right-side" data-side="1" tabindex="-1"><header><strong id="variant-right-name">—</strong><span id="variant-right-mark" class="compare-mark-state" hidden></span><button id="variant-choose-right">用这侧续修</button></header><canvas id="variant-right-canvas"></canvas></section>
     </section>
     <section id="stage-wrap" data-tool="view">
       <div id="stage-header">
         <span id="file-name" hidden><span class="saved-dot" id="file-saved-dot"></span><span id="file-title"></span></span>
+        <span id="editor-color-status" class="color-status" role="status" aria-live="polite"></span>
         <button id="photo-set-return" type="button" hidden>返回组图</button>
         <div id="variant-bar" hidden>
           <select id="variant-select" aria-label="当前版本：选择接下来编辑的版本" title="版本：选择接下来编辑的版本"></select>
@@ -856,8 +862,10 @@
         <p id="develop-unavailable" class="tool-hint">只有 RAW 原片提供显影参数；这张照片的曝光、色彩、锐化与降噪可在「光色」中调整。<button id="develop-to-view" type="button" class="link-button">去光色调整</button></p>
           <fieldset id="raw-develop-box" class="tool-group" hidden>
             <legend>显影</legend>
-            <p class="develop-meta">显影来源 <span id="raw-develop-decoder"></span></p>
-            <p class="develop-meta">白平衡 <span id="raw-develop-wb"></span> · <span id="raw-develop-style"></span></p>
+            <p class="develop-meta">白平衡 <span id="raw-develop-wb"></span> <button id="raw-develop-wb-go" type="button" class="link-button">前往光色</button> · <span id="raw-develop-style"></span></p>
+            <p class="develop-meta" id="raw-develop-basis"></p>
+            <p class="develop-meta" id="raw-develop-extra"></p>
+            <p class="tool-hint develop-limits" id="raw-develop-limits" hidden></p>
             <div class="tool-row develop-row" data-develop="highlightRecovery">
               <label><input type="checkbox" /> 高光恢复</label>
               <button type="button" class="develop-reset" disabled>复位</button>
@@ -1463,7 +1471,19 @@
           <div id="export-preview" class="export-preview" hidden aria-label="成片预览">
             <div class="export-preview-head"><strong>成片预览</strong><span id="export-preview-meta">sRGB · SDR</span></div>
             <div class="export-canvas"><canvas id="export-preview-canvas" hidden aria-label="成片预览画面"></canvas></div>
+            <div id="export-preview-minimap" class="export-minimap" hidden aria-label="整幅定位图">
+              <div id="export-preview-minimap-stage" class="export-minimap-stage">
+                <canvas id="export-preview-minimap-canvas" aria-label="同一行适窗缩图"></canvas>
+                <div id="export-preview-minimap-frame" class="export-minimap-frame" tabindex="0" role="slider" aria-label="100% 取景框，方向键移动"></div>
+              </div>
+              <p id="export-preview-minimap-note" class="export-minimap-note"></p>
+            </div>
             <p id="export-preview-note" class="dlg-note"></p>
+            <div id="export-color-status" class="export-color-status" role="status" aria-live="polite">
+              <p id="export-color-viewing"></p>
+              <p id="export-color-presentation"></p>
+              <p id="export-color-target"></p>
+            </div>
           </div>
           <div id="export-preview-actions" class="dlg-row export-preview-actions" hidden>
             <button id="export-preview-retry" type="button">重试预览</button>

@@ -111,10 +111,23 @@ pub struct CompareViewInfo {
     /// C22 D2/R12：确认身份（方案 + 修订 token），供「续修」核确切目标。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision_token: Option<String>,
+    /// V4-12：画面来源标记（`rawDevelop` 当前确认修订 / `cameraJpeg` 原片基线）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<&'static str>,
 }
 
 /// 双照片开场逐侧准备结果：Ok 为可用视图，Err 为（原因，不可用回执）。
 type PreparedSide = Result<(CompareView, CompareViewInfo), (&'static str, CompareViewInfo)>;
+
+/// V4-12：直出查看定位工作区条目。文件不可读（已被移走/删除）时仍按规范化父目录
+/// 找回原条目，让失败归因落在该侧读取失败而不是「不在工作区」。
+fn direct_resolved_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    path.canonicalize().ok().or_else(|| {
+        let name = path.file_name()?;
+        let parent = path.parent()?.canonicalize().ok()?;
+        Some(parent.join(name))
+    })
+}
 
 impl EditorService {
     /// 把一个已冻结的 `CompareView` 解析出全部附件（外部输入、LUT、人物、皮肤、
@@ -426,6 +439,10 @@ impl EditorService {
 
     /// 由视图构造逐侧开场信息。
     fn view_info(view: &CompareView) -> CompareViewInfo {
+        Self::view_info_origin(view, None)
+    }
+
+    fn view_info_origin(view: &CompareView, origin: Option<&'static str>) -> CompareViewInfo {
         CompareViewInfo {
             variant_id: view.info.variant_id.clone(),
             name: view.info.name.clone(),
@@ -436,11 +453,21 @@ impl EditorService {
             o_height: Some(view.o_size.1),
             reason: None,
             revision_token: Some(view.info.revision_token.clone()),
+            origin,
         }
     }
 
     /// 构造一个「不可用侧」的开场信息（R12：一侧坏档不影响另一侧）。
     fn unavailable_view_info(photo_id: &str, name: &str, reason: &'static str) -> CompareViewInfo {
+        Self::unavailable_view_info_origin(photo_id, name, reason, None)
+    }
+
+    fn unavailable_view_info_origin(
+        photo_id: &str,
+        name: &str,
+        reason: &'static str,
+        origin: Option<&'static str>,
+    ) -> CompareViewInfo {
         CompareViewInfo {
             variant_id: String::new(),
             name: name.to_string(),
@@ -451,6 +478,7 @@ impl EditorService {
             o_height: None,
             reason: Some(reason),
             revision_token: None,
+            origin,
         }
     }
 
@@ -579,6 +607,216 @@ impl EditorService {
             activation_id: activation,
             installed: !both_unavailable,
         })
+    }
+
+    /// V4-12：临时「看直出」只读比较会话。服务按当前工作区、已确认配对与两侧文件绑定
+    /// 解析输入：RAW 侧取当前确认修订，JPEG 侧固定以原文件基线打开（忽略已保存的 JPEG
+    /// 编辑）。配对未确认、已解除、成员不在当前工作区或某侧读取失败时，逐侧给出原因；
+    /// 不改当前编辑文件、不写历史，退出后仍可继续编辑和按 RAW 修订出片。
+    ///
+    /// # Errors
+    ///
+    /// 工作区/当前照片不符、当前源不是 RAW、档库未连接或配对未确认/已解除时返回稳定码。
+    pub fn compare_open_direct(
+        &self,
+        workspace_id: &str,
+        raw_photo_id: &str,
+    ) -> Result<ComparePhotosOpen, ServiceError> {
+        let open_generation = self
+            .activation_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (activation, group, current_session, current_binding, current_variant) = {
+            let state = lock(&self.state)?;
+            let group = state
+                .workspace
+                .as_ref()
+                .filter(|group| group.id == workspace_id)
+                .cloned()
+                .ok_or(ServiceError::Stale("compare.workspace"))?;
+            if group.current.as_deref() != Some(raw_photo_id) {
+                return Err(ServiceError::Stale("compare.photo"));
+            }
+            if state.session.is_none() || self.sync_occupies(raw_photo_id) {
+                return Err(ServiceError::Busy("compare.photo"));
+            }
+            state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+            if session.source.source_kind() != SourceKind::Raw {
+                return Err(ServiceError::Fault("compare.not_raw"));
+            }
+            let binding = state
+                .binding
+                .clone()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            (
+                state.activation_id,
+                group,
+                session,
+                binding,
+                state.variant.clone(),
+            )
+        };
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let pair = archive
+            .load_pair_by_sha(&current_binding.sha256)
+            .map_err(|_| ServiceError::Fault("pair.unreadable"))?
+            .filter(|pair| pair.raw == current_binding)
+            .ok_or(ServiceError::Fault("compare.pair_missing"))?;
+        if archive
+            .is_pair_excluded(&pair.raw.sha256, &pair.jpeg.sha256)
+            .map_err(|_| ServiceError::Fault("pair.unreadable"))?
+        {
+            return Err(ServiceError::Fault("compare.pair_missing"));
+        }
+        let raw_entry = group
+            .find(raw_photo_id)
+            .cloned()
+            .ok_or(ServiceError::Fault("compare.photo_missing"))?;
+        let left: PreparedSide = match self.prepare_compare_side(
+            &raw_entry,
+            true,
+            &current_session,
+            &current_binding,
+            current_variant.as_ref(),
+            open_generation,
+        ) {
+            Ok(view) => {
+                let info = Self::view_info_origin(&view, Some("rawDevelop"));
+                Ok((view, info))
+            }
+            Err(reason) => Err((
+                reason,
+                Self::unavailable_view_info_origin(
+                    raw_photo_id,
+                    &raw_entry.name,
+                    reason,
+                    Some("rawDevelop"),
+                ),
+            )),
+        };
+        let jpeg_name = pair
+            .jpeg
+            .canonical_path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().to_string());
+        let jpeg_entry = group.entries.iter().find(|entry| {
+            direct_resolved_path(&entry.path).is_some_and(|path| path == pair.jpeg.canonical_path)
+        });
+        let right: PreparedSide = match jpeg_entry {
+            None => Err((
+                "pair.member_missing",
+                Self::unavailable_view_info_origin(
+                    "",
+                    &jpeg_name,
+                    "pair.member_missing",
+                    Some("cameraJpeg"),
+                ),
+            )),
+            Some(entry) => match self.prepare_direct_jpeg_side(entry, &pair.jpeg) {
+                Ok(view) => {
+                    let info = Self::view_info_origin(&view, Some("cameraJpeg"));
+                    Ok((view, info))
+                }
+                Err(reason) => Err((
+                    reason,
+                    Self::unavailable_view_info_origin(
+                        &entry.photo_id,
+                        &entry.name,
+                        reason,
+                        Some("cameraJpeg"),
+                    ),
+                )),
+            },
+        };
+        {
+            let state = lock(&self.state)?;
+            if state.activation_id != activation
+                || state
+                    .workspace
+                    .as_ref()
+                    .is_none_or(|group| group.id != workspace_id)
+            {
+                return Err(ServiceError::Stale("compare_activation"));
+            }
+        }
+        let both_unavailable = left.is_err() && right.is_err();
+        let session_id = open_generation;
+        let info_of = |result: &PreparedSide| match result {
+            Ok((_, info)) | Err((_, info)) => info.clone(),
+        };
+        let left_info = info_of(&left);
+        let right_info = info_of(&right);
+        if !both_unavailable {
+            let mk_view = |result: Result<(CompareView, CompareViewInfo), _>| match result {
+                Ok((view, _)) => view,
+                Err(_) => Self::placeholder_view(&current_session),
+            };
+            *lock(&self.compare)? = Some(CompareState {
+                id: session_id,
+                open_generation,
+                activation_id: activation,
+                views: [mk_view(left), mk_view(right)],
+            });
+        }
+        Ok(ComparePhotosOpen {
+            session_id,
+            left: left_info,
+            right: right_info,
+            activation_id: activation,
+            installed: !both_unavailable,
+        })
+    }
+
+    /// V4-12：直出查看的 JPEG 侧——校验绑定后以**原文件基线**打开，不读取已保存编辑。
+    fn prepare_direct_jpeg_side(
+        &self,
+        entry: &crate::WorkspaceEntry,
+        expected: &crate::archive::SourceBinding,
+    ) -> Result<CompareView, &'static str> {
+        let prepared = match self.prepare_source_expected(&entry.path, Some(expected)) {
+            Ok(prepared) => prepared,
+            Err(ServiceError::Fault("source.identity_mismatch")) => return Err("pair.stale"),
+            Err(_) => return Err("source.unavailable"),
+        };
+        if prepared.session.source.container != lumicraft_io::Container::Jpeg {
+            return Err("pair.invalid");
+        }
+        let document = lumicraft_core::EditDocument::baseline();
+        let snapshot = lumicraft_io::snapshot_with_document(&prepared.session.source, &document, 0);
+        snapshot.validate_params().map_err(|_| "compare.invalid")?;
+        let o_size = Self::o_size_of_snapshot(prepared.session.source(), &snapshot);
+        let mut view = CompareView {
+            info: VariantEntry {
+                variant_id: String::new(),
+                name: String::new(),
+                revision: 0,
+                revision_token: String::new(),
+                current: false,
+            },
+            session: Arc::clone(&prepared.session),
+            photo_id: entry.photo_id.clone(),
+            file_name: entry.name.clone(),
+            o_size,
+            snapshot: self.capture_external(&snapshot),
+            inputs: Vec::new(),
+            local_lut: None,
+            person: None,
+            skin: None,
+            skin_slot: None,
+            warp: None,
+            warp_slot: None,
+            makeup: None,
+            makeup_slot: None,
+            auto: None,
+            composition: None,
+            lens: None,
+            intent_high: 0,
+        };
+        self.prepare_view_attachments(&mut view)
+            .map_err(|_| "compare.attach")?;
+        Ok(view)
     }
 
     /// 准备一侧：当前侧用会话内真实账本；非当前侧限额验源 + 严格当前指针读档。

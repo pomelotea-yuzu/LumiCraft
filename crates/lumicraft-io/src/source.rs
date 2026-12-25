@@ -88,6 +88,10 @@ pub struct RawInfo {
     pub neutral: crate::raw::RawNeutral,
     /// V3-04：白平衡依据。当前仅在能核验拍摄记录时才置 AsShot；缺记录一律 Estimated。
     pub wb_basis: lumicraft_core::WhiteBalanceBasis,
+    /// V4-12：镜头型号（来源 EXIF，未知为 `None`）。
+    pub lens_model: Option<String>,
+    /// V4-12：四项拍摄参数（来源 EXIF；缺失字段保持 `None`）。
+    pub shooting: crate::exif::ShootingMeta,
 }
 
 /// 版本标记：任一项变化都要能在计划身份上区分出来（任务 4.1）。

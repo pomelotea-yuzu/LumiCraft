@@ -80,6 +80,7 @@ unsafe extern "C-unwind" {
     fn lc_edr_potential_headroom() -> f64;
     fn lc_edr_current_headroom(screen_index: u32) -> f64;
     fn lc_edr_window_headroom(window: *mut core::ffi::c_void, potential: bool) -> f64;
+    fn lc_window_display_info(window: *mut core::ffi::c_void, out: *mut LcDisplayInfo);
     fn lc_edr_view_create(scale: f64) -> *mut core::ffi::c_void;
     fn lc_edr_view_destroy(handle: *mut core::ffi::c_void);
     fn lc_edr_view_attach(handle: *mut core::ffi::c_void, host_view: *mut core::ffi::c_void);
@@ -95,6 +96,109 @@ unsafe extern "C-unwind" {
         handle: *mut core::ffi::c_void,
         preview_tex_handle: *mut core::ffi::c_void,
     ) -> i32;
+}
+
+#[repr(C)]
+struct LcDisplayInfo {
+    display_id: u32,
+    width: f64,
+    height: f64,
+    scale: f64,
+    potential_headroom: f64,
+    current_headroom: f64,
+    color_space: [u8; 64],
+    valid: i32,
+}
+
+impl Default for LcDisplayInfo {
+    fn default() -> Self {
+        Self {
+            display_id: 0,
+            width: 0.0,
+            height: 0.0,
+            scale: 1.0,
+            potential_headroom: 1.0,
+            current_headroom: 1.0,
+            color_space: [0; 64],
+            valid: 0,
+        }
+    }
+}
+
+/// V4-12/9：窗口所属屏幕与显示配置快照；不可用时 `valid=false`（前端回退 sRGB SDR）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayEnvironment {
+    pub valid: bool,
+    pub display_id: u32,
+    pub width: f64,
+    pub height: f64,
+    pub scale_milli: u32,
+    pub potential_headroom_milli: u32,
+    pub current_headroom_milli: u32,
+    pub color_space: String,
+    pub signature: String,
+}
+
+impl DisplayEnvironment {
+    #[must_use]
+    pub fn unknown() -> Self {
+        Self {
+            valid: false,
+            display_id: 0,
+            width: 0.0,
+            height: 0.0,
+            scale_milli: 0,
+            potential_headroom_milli: 1000,
+            current_headroom_milli: 1000,
+            color_space: String::new(),
+            signature: "unknown".to_string(),
+        }
+    }
+}
+
+/// 读取窗口所属屏幕的显示环境快照。非 macOS 或窗口未挂屏返回 `valid=false`。
+#[must_use]
+pub fn window_display_environment(window: *mut core::ffi::c_void) -> DisplayEnvironment {
+    #[cfg(target_os = "macos")]
+    {
+        let mut raw = LcDisplayInfo::default();
+        unsafe { lc_window_display_info(window, &mut raw) };
+        if raw.valid == 0 {
+            return DisplayEnvironment::unknown();
+        }
+        let color_space = unsafe { core::ffi::CStr::from_ptr(raw.color_space.as_ptr().cast()) }
+            .to_string_lossy()
+            .into_owned();
+        let scale_milli = (raw.scale * 1000.0).round().max(0.0) as u32;
+        let potential_headroom_milli = (raw.potential_headroom.max(1.0) * 1000.0).round() as u32;
+        let current_headroom_milli = (raw.current_headroom.max(1.0) * 1000.0).round() as u32;
+        let signature = format!(
+            "{}:{}x{}:{}:{}:{}:{}",
+            raw.display_id,
+            raw.width.round() as i64,
+            raw.height.round() as i64,
+            scale_milli,
+            potential_headroom_milli,
+            current_headroom_milli,
+            color_space
+        );
+        DisplayEnvironment {
+            valid: true,
+            display_id: raw.display_id,
+            width: raw.width,
+            height: raw.height,
+            scale_milli,
+            potential_headroom_milli,
+            current_headroom_milli,
+            color_space,
+            signature,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        DisplayEnvironment::unknown()
+    }
 }
 
 /// Read the actual or potential EDR capability of the calling window's current screen.

@@ -647,6 +647,8 @@ fn inspect_raw(p: &Probe, bytes: &VerifiedBytes, limits: &Limits) -> Result<Sour
             } else {
                 lumicraft_core::WhiteBalanceBasis::Estimated
             },
+            lens_model: p.meta.as_ref().and_then(|m| m.lens_model.clone()),
+            shooting: crate::exif::shooting_meta_from_tiff(bytes.bytes()).unwrap_or_default(),
         }),
         versions: raw_versions(),
         input_profile: None,

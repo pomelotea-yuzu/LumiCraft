@@ -232,7 +232,7 @@ fn confirmed_16_bit_output_resumes_with_same_pixels_and_no_duplicate_queue() {
             PreviewView {
                 clip: false,
                 region: Some([78, 47, 23, 17]),
-                edr_headroom: None,
+                ..PreviewView::default()
             },
             None,
         )

@@ -1768,6 +1768,8 @@ pub(crate) fn interpret_record_variant(
             | lumicraft_core::COMPOSITION_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::FILM_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::LENS_DOCUMENT_SCHEMA_VERSION
+            // V4-12：RAW 显影段文档（schema v14）也要能随档重开，不能只写不读。
+            | lumicraft_core::RAW_DEVELOP_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::FRAME_EXTRAS_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::LIGHT_COLOR_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::MANUAL_MASK_DOCUMENT_SCHEMA_VERSION

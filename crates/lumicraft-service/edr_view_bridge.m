@@ -49,6 +49,45 @@ double lc_edr_window_headroom(void *handle, BOOL potential) {
                      : screen.maximumExtendedDynamicRangeColorComponentValue;
 }
 
+typedef struct {
+    uint32_t display_id;
+    double width;
+    double height;
+    double scale;
+    double potential_headroom;
+    double current_headroom;
+    char color_space[64];
+    int32_t valid;
+} LCDisplayInfo;
+
+/// V4-12/9：窗口所属屏幕与配置快照（同 DPR、同 headroom 的换屏/配置变化也能被观察到）。
+void lc_window_display_info(void *handle, LCDisplayInfo *out) {
+    if (out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    if (handle == NULL) return;
+    NSWindow *window = (__bridge NSWindow *)handle;
+    NSScreen *screen = window.screen;
+    if (screen == nil) return;
+    NSNumber *number = screen.deviceDescription[@"NSScreenNumber"];
+    if (number == nil) return;
+    out->display_id = number.unsignedIntValue;
+    NSRect frame = screen.frame;
+    out->width = frame.size.width;
+    out->height = frame.size.height;
+    out->scale = screen.backingScaleFactor;
+    out->potential_headroom = 1.0;
+    out->current_headroom = 1.0;
+    if (@available(macOS 10.15, *)) {
+        out->potential_headroom = screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
+        out->current_headroom = screen.maximumExtendedDynamicRangeColorComponentValue;
+    }
+    NSString *name = screen.colorSpace.localizedName ?: @"";
+    const char *utf8 = name.UTF8String ?: "";
+    strncpy(out->color_space, utf8, sizeof(out->color_space) - 1);
+    out->color_space[sizeof(out->color_space) - 1] = '\0';
+    out->valid = 1;
+}
+
 // EDR 视图：NSView 承载 CAMetalLayer，全屏三角形采样一张 RGBA16Float 纹理。
 @interface LCEdrView : NSView
 @property (nonatomic, strong) id<MTLDevice> device;

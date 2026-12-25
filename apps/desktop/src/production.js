@@ -156,6 +156,18 @@ import { createCreativeStyleController } from "./develop/creative_style_controll
 import { createReferenceView } from "./develop/reference_view.js";
 import { matchRows, selectionOf, anyAvailable } from "./develop/match_panel.js";
 import { createRawDevelopController } from "./develop/raw_develop_controller.js";
+import { developDetailRows } from "./develop/develop_summary.js";
+import { editorColorStatus } from "./develop/color_status.js";
+import {
+  createObservationMemory,
+  observationBinding,
+  observationCenter,
+  observationReasonText,
+  observationSlot,
+  reconcileObservation,
+  resolveObservation,
+  viewFromObservation,
+} from "./develop/view_observation.js";
 import { createLensController } from "./develop/lens_controller.js";
 import { createPhotoBlurController } from "./develop/photo_blur_controller.js";
 import {
@@ -448,6 +460,7 @@ const hdrViewBar = document.getElementById("hdr-view-bar");
 const hdrViewSdr = document.getElementById("hdr-view-sdr");
 const hdrViewHdr = document.getElementById("hdr-view-hdr");
 const hdrViewNote = document.getElementById("hdr-view-note");
+const editorColorStatusEl = document.getElementById("editor-color-status");
 const histogramCanvas = document.getElementById("histogram-canvas");
 const histogramPlot = document.getElementById("histogram-plot");
 const histogramNote = document.getElementById("histogram-note");
@@ -652,6 +665,11 @@ const state = {
   lastFrameSeq: 0,
   // V3-03/3.4：送显模式（目标 + 显示环境代次）。默认 sRGB，探测到可靠 P3 才切换。
   displayMode: createDisplayMode(DISPLAY_SRGB),
+  // V4-12/9：显示环境快照、回退原因、实际呈现回执与更新状态。
+  displaySnapshot: null,
+  displayEnvironment: null,
+  presentationReceipt: null,
+  presentationUpdating: true,
   // V3-03/1.2：布局状态（专注查看/右栏/照片带收起），只在本窗口内保存。
   layout: initialLayout(),
   // V4-08/1.3：本机工作区偏好（栏宽、显隐、直方图高度、固定项目）。
@@ -678,7 +696,12 @@ const state = {
   // 中间倍率：目标物理像素 / 成片像素（1=100%）；pan 仍是成片 O 网格左上角。
   zoom: 1,
   // V4-08/2.1：画布中心下的成片点（O 网格）；布局变化时据此重算 pan。
+  // V4-12/7：保留用户目标锚点，服务夹紧后的实际区域另记 viewActual。
   viewAnchor: null,
+  viewGeometry: null,
+  viewActual: null,
+  pendingObservation: null,
+  observationSlot: "",
   // V4-08/2.2：临时抓手（下次按下起接管平移）与在途平移。
   tempHand: false,
   panDrag: null,
@@ -693,6 +716,9 @@ const state = {
   cropOriginView: null,
   cropGView: null,
   cropBaseComposition: null,
+  cropBaseDistortion: false,
+  cropSavedComposition: null,
+  cropSavedDistortion: false,
   checkingFinal: false,
   save: "detached",
   saveRetry: null,
@@ -757,6 +783,10 @@ const createDiagnostics = (enabled) => createSwitchDiagnostics({
 state.switchDiagnostics = createDiagnostics(
   diagnosticsEnabled({ search: window.location?.search, host: window }),
 );
+// V4-12/7：同一次页面会话内的观察点记忆（按照片身份 + 版本，有界淘汰）。
+const observationMemory = createObservationMemory();
+// V4-12/9：编辑器原生 EDR 层最近一次 claim 的所有者与显示代次。
+let editorEdrClaim = { owner: "", generation: -1 };
 if (state.switchDiagnostics.enabled) {
   window.__LUMICRAFT_DIAGNOSTICS_SNAPSHOT__ = () => state.switchDiagnostics.snapshot();
   // V4-04/3.4：缩略图请求、并发、驻留与释放观察值（诊断开启时只读暴露）。
@@ -882,10 +912,22 @@ exitEl.stop.addEventListener("click", () => { void chooseExit("stop"); });
 exitEl.stay.addEventListener("click", () => { void chooseExit("stay"); });
 
 // V3-03/3.4：原生窗口层报告的像素比例/屏幕变化；推进显示代次并重取帧。
-// 与 resize 触发的 refreshDisplayEnvironment 幂等：同一次变化只推进一代。
-listen("prod-display-change", () => {
-  refreshDisplayEnvironment();
+// V4-12/9：事件与显示环境快照一起推进代次（同 DPR/同 headroom 的换屏或配置变化也生效）。
+listen("prod-display-change", async () => {
+  const snapshot = await invoke("prod_display_environment").catch(() => null);
+  refreshDisplayEnvironment({ snapshot });
 });
+let displayPollBusy = false;
+async function pollDisplayEnvironment() {
+  if (displayPollBusy) return;
+  displayPollBusy = true;
+  try {
+    const snapshot = await invoke("prod_display_environment").catch(() => null);
+    refreshDisplayEnvironment({ snapshot });
+  } finally {
+    displayPollBusy = false;
+  }
+}
 
 listen("prod-exit", (event) => {
   const verdict = event.payload;
@@ -908,6 +950,37 @@ const {
   refreshDisplayEnvironment, frameDigest, photoLayerTransformed,
 } = createCanvasPreview({
   document, canvas, overlay, state, invoke, frameProbe, showHistogram, drawOverlay,
+  onBeforePlan: (report, vp) => reconcileViewForReport(report, vp),
+  onFrameAccepted: (accepted) => {
+    // V4-12/9：实际呈现回执只取自分发的有效帧与呈现结果。
+    state.presentationReceipt = {
+      frameColorSpace: accepted.frameColorSpace ?? accepted.meta?.colorSpace ?? null,
+      displayTarget: accepted.requestedDisplay?.displayTarget ?? state.displayMode.target,
+      displayGeneration: accepted.requestedDisplay?.displayGeneration ?? state.displayMode.generation,
+      frameSeq: accepted.meta?.seq ?? null,
+      nativePhoto: Boolean(accepted.nativePhotoPresented),
+      edr: Boolean(accepted.edrHeadroom),
+    };
+    state.presentationUpdating = false;
+    syncColorStatus();
+  },
+  onDisplayEnvironmentChanged: (env) => {
+    state.displayEnvironment = {
+      snapshot: env.snapshot ?? null,
+      target: env.target,
+      fallbackReason: env.fallbackReason ?? null,
+      generation: env.generation,
+      changed: Boolean(env.changed),
+    };
+    if (env.changed) {
+      handleDisplayEnvironmentChanged(env);
+      if (exportController && !document.getElementById("export-dialog")?.hidden) {
+        exportController.handleDisplayEnvironmentChanged?.();
+      }
+    } else {
+      syncColorStatus();
+    }
+  },
   syncFitZoom: (output, viewport) => {
     state.zoom = computeFitZoom(output, viewport);
     syncViewTabs();
@@ -915,9 +988,28 @@ const {
   scheduleViewportRefresh, fix02, fail, clearError,
   nativeHeadroom: () => canvasHdrAllowed() && hdrViewState.view === VIEW_HDR ? hdrViewState.headroom : null,
   presentNative: async (key, rect, headroom) => {
-    const result = await invoke("prod_edr_present", { key, rect, headroom }).catch(() => false);
+    await ensureEditorEdrClaim();
+    const owner = editorLayerOwner();
+    const generation = currentDisplayGeneration();
+    const result = await invoke("prod_edr_present", {
+      key, rect, headroom, owner, displayGeneration: generation,
+    }).catch(() => false);
+    if (!result && canvasHdrAllowed() && hdrViewState.selected === VIEW_HDR) {
+      // 原生 EDR 未被接纳：先退到已标注的 SDR 模拟，稍后按所选模式重新申请恢复。
+      hdrCapabilityReason = "原生 EDR 暂未接纳，按 SDR 模拟查看";
+      hdrNativeFallbackUntil = performance.now() + 650;
+      nativeEdrActive = false;
+      void invoke("prod_edr_hide", { keepProbe: true, owner, displayGeneration: generation }).catch(() => {});
+      hdrViewState.onDisplayChange(false, 1);
+      updateHdrLabel(VIEW_SIMULATED);
+      setTimeout(() => { void requestPreview(); }, 0);
+      syncColorStatus();
+      return false;
+    }
     nativeEdrActive = result && canvasHdrAllowed() && hdrViewState.selected === VIEW_HDR;
+    if (nativeEdrActive) hdrCapabilityReason = null;
     if (canvasHdrAllowed()) updateHdrLabel(nativeEdrActive ? VIEW_HDR : VIEW_SIMULATED);
+    syncColorStatus();
   },
 });
 invoke("prod_fix07_probe_config")
@@ -949,6 +1041,8 @@ const readEditorContext = () => ({
   doc: state.doc,
   sourceSize: state.size ?? null,
   sourceHex: state.sourceId ?? "",
+  // V4-12/8：导出预览交接已结算的裁后观察点；构图草稿/改框网格不作为成片坐标。
+  observation: editorObservationHandoff(),
 });
 
 // FIX07：首存后服务侧才按档库回填方案 ID／修订令牌；开图与每次确认后都从
@@ -957,7 +1051,17 @@ async function refreshVariantIdentity() {
   const activation = state.activationId;
   try {
     const identity = await invoke("prod_variant_identity");
-    if (activation === state.activationId && identity?.variantId) state.variant = identity;
+    if (activation === state.activationId && identity?.variantId) {
+      const previousSlot = state.observationSlot;
+      state.variant = identity;
+      // V4-12/7：首存后方案 ID 才回填；把当前观察点迁到新槽，避免返回该版本找不到记忆。
+      if (state.viewAnchor && state.geometryReport?.after && canRememberObservation()) {
+        rememberCurrentObservation();
+        if (previousSlot && previousSlot !== state.observationSlot) {
+          observationMemory.forget(previousSlot);
+        }
+      }
+    }
   } catch {
     // 无会话时保留既有身份，下一次确认会再取。
   }
@@ -1104,12 +1208,31 @@ async function resumeEditingForSync() {
   await refreshVariantIdentity();
 }
 
+/** V4-12/8：导出前先按既有规则结算未完成构图草稿；仍在裁剪视图时交接按无锚点处理。 */
+async function guardExportOpen() {
+  if (state.cropDraft) {
+    if (cropDraftChanged(state.cropDraft)) {
+      if (!(await resolveCropDraftDecision())) return { proceed: false };
+    } else {
+      await completeCropDraft();
+    }
+    if (state.cropDraft) return { proceed: false };
+  }
+  return guardExportEntry();
+}
+
 exportController = createExportController({
   document,
   invoke,
   listen,
   readExportContext: readEditorContext,
-  beforeOpenExport: () => guardExportEntry(),
+  readDisplayState: () => ({
+    target: state.displayMode.target,
+    generation: state.displayMode.generation,
+    fallbackReason: state.displayEnvironment?.fallbackReason ?? null,
+    snapshot: state.displayEnvironment?.snapshot ?? state.displaySnapshot ?? null,
+  }),
+  beforeOpenExport: () => guardExportOpen(),
   canRequestOpen: () => !state.gridOpen && !dialogs.active,
   status: (text) => status(text),
   clearError: () => clearError(),
@@ -1123,6 +1246,13 @@ exportController = createExportController({
   },
   onDialogClose: () => {
     closeTopLayer(document.getElementById("export-dialog"));
+    // V4-12/9：导出层退出后作废旧所有权，按当前显示代次与所选 HDR 模式重领原生层。
+    invalidateEditorEdrClaim();
+    void syncHdrViewPresentation().catch(() => {});
+    if (state.sourceId && !state.gridOpen) {
+      void requestPreview().catch(() => {});
+    }
+    syncColorStatus();
   },
   onBatchRefresh: (batch) => {
     if (!batch) return;
@@ -3128,6 +3258,199 @@ async function setTool(tool) {
     });
 }
 
+// ---- V4-12/7：观察点、几何核对与会话内记忆 ----
+function rawDevelopSegment(doc) {
+  return doc?.raw_develop ?? doc?.rawDevelop ?? null;
+}
+
+/** 当前确认文档的镜头畸变校正是否生效（像素内容呈非线性位移，映射无法按几何核实）。 */
+function effectiveDistortion(doc) {
+  const lens = rawDevelopSegment(doc)?.lens ?? {};
+  return (lens.distortion_correction ?? lens.distortionCorrection) === true;
+}
+
+function currentObservationContext() {
+  return {
+    workspaceId: state.workspaceState?.workspaceId ?? "",
+    photoId: state.currentPhotoId ?? "",
+    sourcePath: state.sourcePath ?? "",
+    sourceSha256: state.sourceSha256 ?? "",
+    sourceId: state.sourceId ?? "",
+    variantId: state.variant?.variantId ?? "",
+  };
+}
+
+/** V4-12/8：交给导出预览的裁后观察点与几何身份；未结算的构图/草稿不交接。 */
+function editorObservationHandoff() {
+  const composition = state.geometryReport?.after;
+  if (!state.sourceId || !composition) return null;
+  const ctx = currentObservationContext();
+  const draftOpen = state.tool === "crop" || Boolean(state.cropDraft) || state.checkingFinal;
+  return {
+    photoId: state.currentPhotoId ?? "",
+    bindingSha256: ctx.sourceSha256,
+    variantId: ctx.variantId,
+    revision: state.revision,
+    compositionId: composition.compositionId ?? "",
+    crop: [composition.output.width, composition.output.height],
+    anchor: draftOpen || !state.viewAnchor
+      ? null
+      : [state.viewAnchor.x, state.viewAnchor.y],
+    draftOpen,
+  };
+}
+
+/** V4-12/9：原生呈现层的编辑器所有者与显示代次。 */
+function editorLayerOwner() {
+  return `editor:${state.activationId}:${state.sessionToken}`;
+}
+
+function currentDisplayGeneration() {
+  return state.displayMode.snapshot().generation;
+}
+
+async function ensureEditorEdrClaim(force = false) {
+  if (!state.sourceId) return;
+  const owner = editorLayerOwner();
+  const generation = currentDisplayGeneration();
+  if (!force && editorEdrClaim.owner === owner && editorEdrClaim.generation === generation) return;
+  editorEdrClaim = { owner, generation };
+  await invoke("prod_edr_claim", { owner, displayGeneration: generation }).catch(() => {});
+}
+
+function invalidateEditorEdrClaim() {
+  editorEdrClaim = { owner: "", generation: -1 };
+}
+
+function canRememberObservation() {
+  // 构图工具（改框 G / 未确认草稿）与「前」对照不改写成片观察点记忆。
+  return Boolean(state.sourceId && !state.compare && state.tool !== "crop");
+}
+
+function announceObservation(reason) {
+  const text = observationReasonText(reason);
+  if (text) status(text);
+}
+
+function rememberCurrentObservation() {
+  if (!canRememberObservation()) return;
+  const composition = state.geometryReport?.after;
+  if (!composition || !state.viewAnchor) return;
+  const ctx = currentObservationContext();
+  const key = observationSlot(ctx);
+  const saved = observationMemory.remember({
+    key,
+    binding: observationBinding(ctx),
+    anchor: { x: state.viewAnchor.x, y: state.viewAnchor.y },
+    compositionId: composition.compositionId ?? "",
+    composition,
+    distortion: effectiveDistortion(state.doc),
+  });
+  if (saved) state.observationSlot = key;
+}
+
+/** 按目标锚点重算当前视口 pan（保留目标锚点本身；实际区域随帧回执记入 viewActual）。 */
+function applyObservationToView(vp, composition, cropview) {
+  if (!state.viewAnchor) return null;
+  const z = viewZoom(state.view, state.zoom);
+  const applied = viewFromObservation({
+    anchor: state.viewAnchor,
+    composition,
+    canvas: vp,
+    zoom: z,
+    mode: cropview ? "cropview" : "output",
+  });
+  state.pan = applied.pan;
+  return applied;
+}
+
+/** 每次几何报告到达后核对目标观察点：跨构图投影、裁掉/畸变/绑定变化回中心并提示。 */
+function reconcileViewForReport(report, vp) {
+  if (!state.sourceId || state.compare) return;
+  const cropview = state.tool === "crop" && !state.checkingFinal;
+  const composition = cropview ? report.cropView : report.after;
+  if (!composition) return;
+  const mode = cropview ? "cropview" : "output";
+  const binding = state.sourceSha256 || "";
+  const distortion = cropview ? false : effectiveDistortion(state.doc);
+  const current = {
+    mode,
+    composition,
+    compositionId: composition.compositionId ?? "",
+    distortion,
+    binding,
+  };
+  if (state.pendingObservation && mode === "output") {
+    const entry = state.pendingObservation.entry;
+    state.pendingObservation = null;
+    const resolved = resolveObservation({
+      entry,
+      binding,
+      composition,
+      compositionId: current.compositionId,
+      distortion,
+      mode: "output",
+    });
+    state.viewAnchor = resolved.anchor;
+    if (resolved.reason) announceObservation(resolved.reason);
+    if (state.view !== "fit") applyObservationToView(vp, composition, false);
+    state.viewGeometry = current;
+    rememberCurrentObservation();
+    return;
+  }
+  const previous = state.viewGeometry;
+  if (cropview) {
+    if (previous?.mode === "cropview") {
+      if (previous.compositionId !== current.compositionId && state.viewAnchor) {
+        const rec = reconcileObservation({
+          anchor: state.viewAnchor, previous, current, mode: "cropview",
+        });
+        state.viewAnchor = rec.anchor;
+        if (rec.reason) announceObservation(rec.reason);
+        if (state.view !== "fit") applyObservationToView(vp, composition, true);
+      } else if (state.view !== "fit" && state.viewAnchor) {
+        applyObservationToView(vp, composition, true);
+      }
+    }
+    state.viewGeometry = current;
+    return;
+  }
+  if (!previous || previous.mode !== "output") {
+    state.viewGeometry = current;
+    if (state.view !== "fit") {
+      if (!state.viewAnchor) state.viewAnchor = observationCenter(composition, "output");
+      applyObservationToView(vp, composition, false);
+      rememberCurrentObservation();
+    } else if (state.viewAnchor) {
+      rememberCurrentObservation();
+    }
+    return;
+  }
+  const geometryChanged = previous.compositionId !== current.compositionId;
+  const distortionChanged = Boolean(previous.distortion) !== Boolean(current.distortion);
+  const bindingChanged = Boolean(
+    previous.binding && current.binding && previous.binding !== current.binding,
+  );
+  if (geometryChanged || distortionChanged || bindingChanged) {
+    if (state.viewAnchor) {
+      const rec = reconcileObservation({
+        anchor: state.viewAnchor, previous, current, mode: "output",
+      });
+      state.viewAnchor = rec.anchor;
+      if (rec.changed) {
+        if (rec.reason) announceObservation(rec.reason);
+        if (state.view !== "fit") applyObservationToView(vp, composition, false);
+        rememberCurrentObservation();
+      }
+    } else if (state.view !== "fit") {
+      state.viewAnchor = observationCenter(composition, "output");
+      applyObservationToView(vp, composition, false);
+      rememberCurrentObservation();
+    }
+  }
+  state.viewGeometry = current;
+}
+
 /** 视图切换：画布边缘适窗/100%。同值点击也刷新——工具视图（如裁剪的棋盘格示意）
     占着画面时，用户点「适窗」的期待是回到成片视图，不能因为状态相同而静默无动作。
     取景变化同样是新的编辑上下文（C07 D4）。 */
@@ -3143,8 +3466,17 @@ async function setView(view) {
     const vp = resizeSurfaces();
     const grid = active.grid;
     const anchor = state.viewAnchor ?? { x: grid.width / 2, y: grid.height / 2 };
-    state.pan = panFromAnchor(anchor, grid, vp, 1);
-    state.viewAnchor = anchorFromPan(state.pan, vp, 1, grid);
+    // V4-12/7：保留目标锚点，只按视口夹紧实际 pan。
+    const applied = viewFromObservation({
+      anchor,
+      composition: active.composition,
+      canvas: vp,
+      zoom: 1,
+      mode: active.cropMode ? "cropview" : "output",
+    });
+    state.pan = applied.pan;
+    state.viewAnchor = applied.anchor;
+    rememberCurrentObservation();
   } else if (view === "fit" && active) {
     const vp = resizeSurfaces();
     state.zoom = computeFitZoom(active.grid, vp);
@@ -3183,11 +3515,25 @@ async function setZoom(nextZoom, anchor = null) {
     ? { x: Math.max(0, (output.width - vp.width / Math.max(before, 1e-6)) / 2),
         y: Math.max(0, (output.height - vp.height / Math.max(before, 1e-6)) / 2) }
     : state.pan;
-  const next = clampPan(output, vp, panAfterZoom(pan, before, z, vp, anchor), z);
-  state.pan = next;
+  const nextPan = panAfterZoom(pan, before, z, vp, anchor);
+  // V4-12/7：目标观察点取未夹紧视图的中心，实际 pan 再按视口夹紧；临时夹紧不覆盖目标。
+  const intended = anchorFromPan(nextPan, vp, z, output);
+  const target = {
+    x: Math.max(0, Math.min(output.width, intended.x)),
+    y: Math.max(0, Math.min(output.height, intended.y)),
+  };
+  const applied = viewFromObservation({
+    anchor: target,
+    composition: active.composition,
+    canvas: vp,
+    zoom: z,
+    mode: active.cropMode ? "cropview" : "output",
+  });
+  state.pan = applied.pan;
   state.zoom = z;
   state.view = "custom";
-  state.viewAnchor = anchorFromPan(next, vp, z, output);
+  state.viewAnchor = applied.anchor;
+  rememberCurrentObservation();
   syncViewTabs();
   syncPanUi();
   state.lastFrameSeq = 0;
@@ -3489,7 +3835,10 @@ function setCompareOverlayActive(active) {
   state.compareOverlay = next;
   if (next) {
     state.displayMode.onEnvironmentChange(state.displayMode.target, true);
-    if (state.nativePhoto) void invoke("prod_photo_hide").catch(() => {});
+    if (state.nativePhoto) void invoke("prod_photo_hide", {
+      owner: editorLayerOwner(),
+      displayGeneration: currentDisplayGeneration(),
+    }).catch(() => {});
     void hideNativeHdr();
   } else {
     state.lastFrameSeq = 0;
@@ -3540,6 +3889,7 @@ function captureViewAnchor() {
   const pan = clampPan(active.grid, vp, state.pan, z);
   state.pan = pan;
   state.viewAnchor = anchorFromPan(pan, vp, z, active.grid);
+  rememberCurrentObservation();
 }
 
 function onLayoutResize() {
@@ -3863,47 +4213,79 @@ function syncFitZoomNow() {
 }
 
 /** 旧构图锚点 → 新构图；越界或无法映射时取新成片中心。 */
-function mapAnchorAcross(oldAnchor, oldComposition, newComposition) {
-  const grid = outputSize(newComposition);
-  const center = { x: grid.width / 2, y: grid.height / 2 };
-  if (!oldAnchor || !oldComposition) return center;
-  try {
-    const source = visibleToSource(oldComposition, oldAnchor, "after");
-    if (!Number.isFinite(source.x) || !Number.isFinite(source.y)) return center;
-    const mapped = geometrySourceToVisible(newComposition, source, "after");
-    if (!Number.isFinite(mapped.x) || !Number.isFinite(mapped.y)) return center;
-    if (mapped.x < 0 || mapped.y < 0 || mapped.x > grid.width || mapped.y > grid.height) return center;
-    return mapped;
-  } catch {
-    return center;
-  }
+function mapAnchorAcross(oldAnchor, oldComposition, newComposition, oldDistortion = false) {
+  if (!oldAnchor || !oldComposition || !newComposition) return null;
+  const binding = observationBinding(currentObservationContext());
+  const current = {
+    composition: newComposition,
+    compositionId: newComposition.compositionId ?? "",
+    distortion: effectiveDistortion(state.doc),
+    binding,
+  };
+  const previous = {
+    composition: oldComposition,
+    compositionId: oldComposition.compositionId ?? "",
+    distortion: Boolean(oldDistortion),
+    binding,
+  };
+  return reconcileObservation({ anchor: oldAnchor, previous, current, mode: "output" });
 }
 
 /** 离开裁剪工具时恢复普通查看取景；完成后的新构图按映射夹紧。 */
 function restoreSavedViewAfterCrop() {
   const saved = state.cropSavedView;
-  const oldComp = state.cropBaseComposition;
+  const oldComp = state.cropSavedComposition ?? state.cropBaseComposition;
+  const oldDistortion = state.cropSavedComposition
+    ? state.cropSavedDistortion
+    : state.cropBaseDistortion;
   state.cropSavedView = null;
   state.cropOriginView = null;
   state.cropBaseComposition = null;
+  state.cropBaseDistortion = false;
+  state.cropSavedComposition = null;
+  state.cropSavedDistortion = false;
   state.cropGView = null;
   state.checkingFinal = false;
   document.body.dataset.checkingFinal = "0";
-  if (!saved) return;
+  if (!saved) {
+    state.viewGeometry = null;
+    return;
+  }
   restoreView(saved);
   const composition = state.geometryReport?.after;
-  if (state.view !== "fit" && composition) {
-    const output = outputSize(composition);
-    const mapped = mapAnchorAcross(saved.viewAnchor, oldComp, composition);
-    const anchor = {
-      x: Math.max(0, Math.min(output.width, mapped.x)),
-      y: Math.max(0, Math.min(output.height, mapped.y)),
-    };
-    const vp = resizeSurfaces();
-    const z = viewZoom(state.view, state.zoom);
-    state.pan = panFromAnchor(anchor, output, vp, z);
-    state.viewAnchor = anchorFromPan(state.pan, vp, z, output);
+  if (!composition) {
+    state.viewGeometry = null;
+    syncFitZoomNow();
+    syncViewTabs();
+    syncPanUi();
+    return;
   }
+  const ctx = currentObservationContext();
+  const current = {
+    mode: "output",
+    composition,
+    compositionId: composition.compositionId ?? "",
+    distortion: effectiveDistortion(state.doc),
+    binding: observationBinding(ctx),
+  };
+  if (saved.viewAnchor) {
+    const rec = mapAnchorAcross(saved.viewAnchor, oldComp, composition, oldDistortion);
+    if (rec) {
+      if (rec.changed && rec.reason) announceObservation(rec.reason);
+      state.viewAnchor = rec.anchor;
+    } else {
+      state.viewAnchor = state.view !== "fit"
+        ? observationCenter(composition, "output")
+        : saved.viewAnchor;
+    }
+  } else if (state.view !== "fit") {
+    state.viewAnchor = observationCenter(composition, "output");
+  }
+  if (state.view !== "fit" && state.viewAnchor) {
+    applyObservationToView(resizeSurfaces(), composition, false);
+  }
+  state.viewGeometry = current;
+  rememberCurrentObservation();
   syncFitZoomNow();
   syncViewTabs();
   syncPanUi();
@@ -3914,6 +4296,12 @@ function exitCheckingFinal() {
   if (!state.checkingFinal) return;
   if (state.cropDraft) {
     state.cropSavedView = snapshotView();
+    state.cropSavedComposition = state.viewGeometry?.mode === "output"
+      ? state.viewGeometry.composition
+      : state.geometryReport?.after ?? null;
+    state.cropSavedDistortion = state.viewGeometry?.mode === "output"
+      ? Boolean(state.viewGeometry.distortion)
+      : effectiveDistortion(state.doc);
     if (state.cropGView) restoreView(state.cropGView);
   }
   state.cropGView = null;
@@ -3932,17 +4320,17 @@ function enterCropDraft() {
     state.cropSavedView = snapshotView();
     state.cropOriginView = snapshotView();
     state.cropBaseComposition = state.geometryReport?.after ?? null;
+    state.cropBaseDistortion = effectiveDistortion(state.doc);
+    state.cropSavedComposition = state.cropBaseComposition;
+    state.cropSavedDistortion = state.cropBaseDistortion;
     state.cropGView = null;
     state.view = "fit";
     state.pan = { x: 0, y: 0 };
     state.viewAnchor = null;
     state.tempHand = false;
     state.panDrag = null;
-    state.cropSavedView = null;
-    state.cropOriginView = null;
-    state.cropGView = null;
-    state.cropBaseComposition = null;
-    state.viewAnchor = null;
+    state.viewGeometry = null;
+    state.viewActual = null;
     syncFitZoomNow();
     syncViewTabs();
     syncPanUi();
@@ -3983,6 +4371,12 @@ async function abandonCropDraft() {
   if (state.cropOriginView) state.cropSavedView = state.cropOriginView;
   state.cropDraft = null;
   resetCropComposeQueue();
+  // 取消恢复进入构图前的普通查看取景（裁后检查期间的临时取景不保留）。
+  if (state.cropOriginView) {
+    state.cropSavedView = state.cropOriginView;
+    state.cropSavedComposition = state.cropBaseComposition;
+    state.cropSavedDistortion = state.cropBaseDistortion;
+  }
   await cancelGesture().catch(() => {});
   await requestPreviewFinal();
 }
@@ -6992,6 +7386,7 @@ canvas.addEventListener("wheel", async (event) => {
   };
   state.pan = clampPan(active.grid, vp, want, z);
   state.viewAnchor = anchorFromPan(state.pan, vp, z, active.grid);
+  rememberCurrentObservation();
   state.lastFrameSeq = 0;
   await requestPreview();
 }, { passive: false });
@@ -7220,9 +7615,15 @@ let hdrPresentationIntent = 0;
 let hdrScreenPoll = null;
 let hdrProbing = false;
 let nativeEdrActive = false;
+let hdrCapabilityReason = null;
+let hdrNativeFallbackUntil = 0;
 function hideNativeHdr(keepProbe = false) {
   nativeEdrActive = false;
-  return invoke("prod_edr_hide", { keepProbe }).catch(() => {});
+  return invoke("prod_edr_hide", {
+    keepProbe,
+    owner: editorLayerOwner(),
+    displayGeneration: currentDisplayGeneration(),
+  }).catch(() => {});
 }
 
 function canvasHdrAllowed() {
@@ -7238,6 +7639,7 @@ function updateHdrLabel(view) {
     if (active) button.dataset.active = "1"; else delete button.dataset.active;
   }
   if (hdrViewNote) hdrViewNote.textContent = EDR_VIEW_LABEL[view] ?? "";
+  syncColorStatus();
 }
 
 async function syncHdrViewPresentation() {
@@ -7247,6 +7649,8 @@ async function syncHdrViewPresentation() {
     hdrScreenPoll = null;
     if (!dialogs.active && (hdrProbing || nativeEdrActive)) await hideNativeHdr();
     hdrProbing = false;
+    hdrCapabilityReason = null;
+    hdrNativeFallbackUntil = 0;
     updateHdrLabel(hdrViewState.selected === VIEW_HDR ? VIEW_SIMULATED : VIEW_SDR);
     return;
   }
@@ -7254,10 +7658,20 @@ async function syncHdrViewPresentation() {
   if (intent !== hdrPresentationIntent || !canvasHdrAllowed() || hdrViewState.selected !== VIEW_HDR) return;
   const previous = hdrViewState.snapshot();
   hdrProbing = true;
-  const available = caps?.edrAvailable === true;
-  const headroom = Number(caps?.currentHeadroom ?? 1);
+  const inFallback = performance.now() < hdrNativeFallbackUntil;
+  const rawAvailable = caps?.edrAvailable === true;
+  const rawHeadroom = Number(caps?.currentHeadroom ?? 1);
+  const available = rawAvailable && !inFallback;
+  const headroom = available ? rawHeadroom : 1;
+  if (!caps) hdrCapabilityReason = "EDR 能力未知，按 SDR 模拟查看";
+  else if (inFallback) hdrCapabilityReason = "原生 EDR 暂未接纳，按 SDR 模拟查看";
+  else if (!rawAvailable) hdrCapabilityReason = "当前显示未提供 EDR，按 SDR 模拟查看";
+  else if (!(rawHeadroom > 1)) hdrCapabilityReason = "当前屏幕 headroom 不足，按 SDR 模拟查看";
+  else hdrCapabilityReason = null;
   if (available !== previous.edrAvailable || Math.abs(headroom - previous.headroom) > 0.01) {
     hdrViewState.onDisplayChange(available, headroom);
+    await ensureEditorEdrClaim();
+    if (intent !== hdrPresentationIntent || !canvasHdrAllowed() || hdrViewState.selected !== VIEW_HDR) return;
     await hideNativeHdr(available);
     if (intent !== hdrPresentationIntent) return;
     void requestPreview();
@@ -7265,6 +7679,67 @@ async function syncHdrViewPresentation() {
   updateHdrLabel(nativeEdrActive ? VIEW_HDR : VIEW_SIMULATED);
   clearTimeout(hdrScreenPoll);
   hdrScreenPoll = setTimeout(() => void syncHdrViewPresentation(), 650);
+}
+
+/** V4-12/9：修图紧凑色彩状态与「文件与色彩」呈现回执明细。 */
+function currentEditorColorStatus() {
+  const receipt = state.presentationReceipt;
+  return editorColorStatus({
+    sourceKind: state.sourceKind ?? null,
+    container: state.colorInfo?.container ?? null,
+    fileName: document.getElementById("file-title")?.textContent
+      || String(state.sourcePath ?? "").split(/[\\/]/).pop()
+      || null,
+    hdrDoc: Boolean(state.doc?.hdr),
+    hdrSelected: hdrViewState.selected,
+    hdrView: hdrViewState.view,
+    hdrHeadroom: hdrViewState.headroom,
+    nativeEdrActive,
+    displayTarget: state.displayMode.target,
+    displayGeneration: state.displayMode.generation,
+    fallbackReason: state.displayEnvironment?.fallbackReason ?? null,
+    hdrCapabilityReason,
+    displaySnapshot: state.displayEnvironment?.snapshot ?? state.displaySnapshot ?? null,
+    hasFrame: Boolean(receipt),
+    frameColorSpace: receipt?.frameColorSpace ?? null,
+    nativePhoto: state.nativePhoto,
+    updating: Boolean(state.sourceId)
+      && (state.presentationUpdating || (Boolean(state.doc?.hdr) && hdrProbing)),
+  });
+}
+
+function syncColorStatus() {
+  const model = currentEditorColorStatus();
+  if (editorColorStatusEl && editorColorStatusEl.textContent !== model.text) {
+    editorColorStatusEl.textContent = model.text;
+  }
+  if (typeof colorInfoPanel !== "undefined" && colorInfoPanel && !colorInfoPanel.hidden) {
+    renderColorInfo();
+  }
+}
+
+/** V4-12/9：显示代次推进：撤下/重领原生层，按所选 HDR 查看模式重新申请。 */
+function handleDisplayEnvironmentChanged(env) {
+  state.presentationUpdating = true;
+  if (state.sourceId) {
+    if (state.nativePhoto) {
+      void invoke("prod_photo_claim", {
+        owner: editorLayerOwner(),
+        displayGeneration: env.generation,
+      }).catch(() => {});
+    }
+    if (!dialogs.active) {
+      invalidateEditorEdrClaim();
+      if (canvasHdrAllowed() && hdrViewState.selected === VIEW_HDR) {
+        // 同 DPR/同 headroom 的换屏/配置变化也推进 HDR 查看代次并重新申请所选模式。
+        hdrViewState.onDisplayChange(false, 1);
+        updateHdrLabel(VIEW_SIMULATED);
+      }
+      void syncHdrViewPresentation().catch(() => {});
+    }
+  }
+  syncColorStatus();
+  void scheduleViewportRefresh();
 }
 
 hdrViewSdr?.addEventListener("click", () => {
@@ -7621,16 +8096,19 @@ document.getElementById("compare").addEventListener("click", async () => {
 });
 
 toolBackBtn.addEventListener("click", () => selectToolCategory("view").catch((error) => fail(error?.message || String(error))));
-// V4-08/1.2：JPEG 等无 RAW 显影参数的照片可从显影页直接跳到光色实际控件。
-document.getElementById("develop-to-view")?.addEventListener("click", async () => {
-  try {
-    if (!(await selectToolCategory("view"))) return;
-    const target = panelEl.querySelector('input[data-param="exposure.ev"]');
-    target?.scrollIntoView({ block: "center" });
-    target?.focus({ preventScroll: true });
-  } catch (error) {
-    fail(error?.message || String(error));
-  }
+// V4-08/1.2 / V4-12/3：显影页直达光色实际控件（普通 JPEG 与 RAW 白平衡依据入口）。
+async function goToLightColorControl(key = "color.temperature") {
+  if (!(await selectToolCategory("view"))) return;
+  const target = panelEl.querySelector(`input[data-param="${key}"]`)
+    ?? panelEl.querySelector('input[data-param="exposure.ev"]');
+  target?.scrollIntoView({ block: "center" });
+  target?.focus({ preventScroll: true });
+}
+document.getElementById("develop-to-view")?.addEventListener("click", () => {
+  void goToLightColorControl("color.temperature").catch((error) => fail(error?.message || String(error)));
+});
+document.getElementById("raw-develop-wb-go")?.addEventListener("click", () => {
+  void goToLightColorControl("color.temperature").catch((error) => fail(error?.message || String(error)));
 });
 saveRetryBtn.addEventListener("click", async () => {
   if (await saveStatus.retry()) {
@@ -7705,8 +8183,13 @@ const colorInfoClose = document.getElementById("color-info-close");
 
 function renderColorInfo() {
   if (!colorInfoRowsEl) return;
+  const rows = [
+    ...colorInfoRows(state.colorInfo),
+    ...developDetailRows(state.developInfo ?? null, state.doc ?? null),
+    ...currentEditorColorStatus().rows,
+  ];
   colorInfoRowsEl.replaceChildren(
-    ...colorInfoRows(state.colorInfo).map(({ label, value }) => {
+    ...rows.map(({ label, value }) => {
       const row = document.createElement("div");
       const dt = document.createElement("dt");
       const dd = document.createElement("dd");
@@ -7826,10 +8309,35 @@ document.getElementById("check-final").addEventListener("click", async () => {
   if (state.tool === "crop" && state.cropDraft) {
     if (nextChecking) {
       state.cropGView = snapshotView();
+      // V4-12/7：恢复进检查前的成片取景，并按该取景所属成片几何核对；新草稿构图由报告映射。
       if (state.cropSavedView) restoreView(state.cropSavedView);
+      const savedComposition = state.cropSavedComposition ?? state.cropBaseComposition;
+      state.viewGeometry = savedComposition ? {
+        mode: "output",
+        composition: savedComposition,
+        compositionId: savedComposition.compositionId ?? "",
+        distortion: state.cropSavedComposition
+          ? Boolean(state.cropSavedDistortion)
+          : Boolean(state.cropBaseDistortion),
+        binding: observationBinding(currentObservationContext()),
+      } : null;
     } else {
       state.cropSavedView = snapshotView();
+      state.cropSavedComposition = state.viewGeometry?.mode === "output"
+        ? state.viewGeometry.composition
+        : state.geometryReport?.after ?? null;
+      state.cropSavedDistortion = state.viewGeometry?.mode === "output"
+        ? Boolean(state.viewGeometry.distortion)
+        : effectiveDistortion(state.doc);
       if (state.cropGView) restoreView(state.cropGView);
+      const cropView = state.geometryReport?.cropView ?? null;
+      state.viewGeometry = cropView ? {
+        mode: "cropview",
+        composition: cropView,
+        compositionId: cropView.compositionId ?? "",
+        distortion: false,
+        binding: observationBinding(currentObservationContext()),
+      } : null;
     }
   }
   state.checkingFinal = nextChecking;
@@ -7907,6 +8415,10 @@ async function openPath(path, opts = {}) {
 
 /** 接纳后的唯一状态落地路径：单图与组图共用，不让组图走兼容旁路。 */
 async function adoptOpenInfo(info, path) {
+    // V4-12/7：离开当前切片/版本前先把最近观察点记入会话记忆。
+    rememberCurrentObservation();
+    // V4-12/9：先按旧所有权撤下旧原生 EDR 层，避免新上下文撤销不到旧层。
+    if (nativeEdrActive || hdrProbing) void hideNativeHdr(false);
     clearReferenceMatch();
     const previousWorkspaceId = state.workspaceState?.workspaceId;
     if (state.gridOpen) gridScrollTop = gridSlotEl.scrollTop;
@@ -7928,12 +8440,37 @@ async function adoptOpenInfo(info, path) {
     state.currentPhotoId = info.currentPhotoId || info.workspace?.currentPhotoId || "";
     state.sessionToken = String(info.activationId ?? 0);
     state.activationId = info.activationId ?? 0;
+    state.presentationReceipt = null;
+    state.presentationUpdating = true;
+    hdrCapabilityReason = null;
+    hdrNativeFallbackUntil = 0;
+    invalidateEditorEdrClaim();
+    if (state.nativePhoto) {
+      void invoke("prod_photo_claim", {
+        owner: editorLayerOwner(),
+        displayGeneration: currentDisplayGeneration(),
+      }).catch(() => {});
+    }
     // V3-09：切图后刷新 LUT 失联恢复标注（画布明确提示未应用 LUT）。
     void lutPanel.refreshRecovery();
     state.editContext = info.editContext ?? 0;
     state.sourceDir = info.sourceDir || null;
   state.variant = info.variant ?? null;
+  // 新画面尚未拿到几何报告：先清空旧取景锚点，等首个报告按新绑定/版本恢复。
+  state.viewAnchor = null;
+  state.viewGeometry = null;
+  state.viewActual = null;
+  state.pendingObservation = null;
+  state.observationSlot = "";
   await refreshVariantIdentity();
+  {
+    const observationCtx = currentObservationContext();
+    const remembered = observationMemory.recall(observationSlot(observationCtx));
+    if (remembered) {
+      state.pendingObservation = { entry: remembered };
+      state.observationSlot = observationSlot(observationCtx);
+    }
+  }
   state.size = { width: info.width, height: info.height };
     state.viewIntent = 0;
     state.publishedView = null;
@@ -7954,6 +8491,9 @@ async function adoptOpenInfo(info, path) {
     state.cropSavedView = null;
     state.cropGView = null;
     state.cropBaseComposition = null;
+    state.cropBaseDistortion = false;
+    state.cropSavedComposition = null;
+    state.cropSavedDistortion = false;
     gestureController.resetLocal();
     state.patchSeq = 0;
     state.draft = null;
@@ -8093,7 +8633,10 @@ function setGridOpen(on) {
   void syncHdrViewPresentation();
   state.workspaceState = setWorkspaceView(state.workspaceState, on ? "grid" : "strip");
   // V4-5.5/1.4：回到网格时隐藏下方原生照片层，避免网页透明区露出旧照片。
-  if (state.nativePhoto) void invoke("prod_photo_hide").catch(() => {});
+  if (state.nativePhoto) void invoke("prod_photo_hide", {
+    owner: editorLayerOwner(),
+    displayGeneration: currentDisplayGeneration(),
+  }).catch(() => {});
   workspaceView.render();
   void workspaceView.refreshThumbs();
   // V3-06：网格打开时显示查询/标记条，并加载已存标记与初始结果。
@@ -8740,6 +9283,13 @@ function geometrySnapshot() {
       : null,
     frame: state.frame,
     region: state.region,
+    // V4-12/7：用户目标观察点与实际求值区域分开回报（GUI 核对夹紧/映射/回中心）。
+    view: {
+      mode: state.view,
+      zoom: state.zoom,
+      target: state.viewAnchor ? { x: state.viewAnchor.x, y: state.viewAnchor.y } : null,
+      actual: state.viewActual ? { ...state.viewActual } : null,
+    },
   };
 }
 
@@ -9431,3 +9981,8 @@ if (boot?.autoBrowse) {
   if (browsePaths.length) await openBrowse(browsePaths, browsePaths.length > 1 ? "files" : "directory");
 }
 void refreshRecentList();
+// V4-12/9：周期性读取显示环境快照（捕获同 DPR/同 headroom 的换屏与显示配置变化），
+// 与原生事件共同推进显示代次。
+setInterval(() => void pollDisplayEnvironment(), 900);
+setTimeout(() => void pollDisplayEnvironment(), 0);
+syncColorStatus();

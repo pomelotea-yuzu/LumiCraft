@@ -50,6 +50,9 @@ function mockDom() {
     "raw-develop-decoder": element(),
     "raw-develop-wb": element(),
     "raw-develop-style": element(),
+    "raw-develop-basis": element(),
+    "raw-develop-extra": element(),
+    "raw-develop-limits": element(),
   };
   return {
     box, rows, ids,
@@ -99,16 +102,32 @@ function harness(info = developInfo(), doc = {}) {
   return { dom, calls, ctx, c, get revision() { return revision; } };
 }
 
-test("syncFromContext 构建规格并回填：解码器/白平衡/风格/本片初值", () => {
+test("syncFromContext 构建规格并回填：白平衡/风格/本片初值与摘要", () => {
   const h = harness();
   h.c.syncFromContext();
   assert.equal(h.dom.ids["raw-develop-box"].hidden, false);
-  assert.equal(h.dom.ids["raw-develop-decoder"].textContent, "com.nikon.raw-image|8");
+  // V4-12：技术解码器标识移入「文件与色彩」，显影摘要先显示白平衡依据与入口。
+  assert.equal(h.c.spec.decoder, "com.nikon.raw-image|8");
+  assert.equal(h.dom.ids["raw-develop-decoder"].textContent, "");
   assert.equal(h.dom.ids["raw-develop-wb"].textContent, "拍摄值 · 5000K");
   assert.equal(h.dom.ids["raw-develop-style"].textContent, "风格 · 无");
+  assert.match(h.dom.ids["raw-develop-basis"].textContent, /镜头校正依据：/);
+  assert.match(h.dom.ids["raw-develop-extra"].textContent, /额外细节：未启用/);
+  assert.ok(h.dom.ids["raw-develop-limits"].textContent.includes("已知限制"));
   // 亮度降噪继承初值 30；锐化初值 100（满）
   assert.equal(h.dom.rows.luminanceDenoise.input.value, "30");
   assert.equal(h.dom.rows.sharpen.input.value, "100");
+});
+
+test("高光恢复本片初值为开时按初值显示，覆盖/复位沿用继承语义", () => {
+  const h = harness(developInfo({ highlightRecoveryDefault: true }));
+  h.c.syncFromContext();
+  assert.equal(h.dom.rows.highlightRecovery.input.checked, true);
+  const off = harness(developInfo({ highlightRecoveryDefault: true }), {
+    raw_develop: { overrides: { highlightRecovery: false } },
+  });
+  off.c.syncFromContext();
+  assert.equal(off.dom.rows.highlightRecovery.input.checked, false, "显式关闭覆盖本片初值");
 });
 
 test("受限项禁用并给出说明，暗角/紫边自研恒可用", () => {

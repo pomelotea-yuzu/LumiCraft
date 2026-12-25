@@ -100,3 +100,22 @@ test("developValues 与 developRequest 互逆（重开回填）", () => {
   assert.equal(req.lateralCa, false);
   assert.equal(req.luminanceDenoise, null, "未覆盖项继承初值");
 });
+
+test("存档 snake_case 文档重开也回填覆盖值", () => {
+  // 真实 Tauri/core 文档是 snake_case：覆盖与镜头项都必须按同一份回显。
+  const doc = {
+    raw_develop: {
+      overrides: { color_denoise: 0, highlight_recovery: false },
+      lens: { distortion_correction: true, vignette: 40 },
+    },
+  };
+  const values = developValues(doc);
+  assert.deepEqual(values, {
+    highlightRecovery: false, colorDenoise: 0, distortionCorrection: true, vignette: 40,
+  });
+  const spec = buildDevelopSpec(developInfo({ lensCorrectionSupported: true }), doc);
+  assert.equal(spec.knobs.find((k) => k.key === "colorDenoise").initial, 0);
+  assert.equal(spec.knobs.find((k) => k.key === "highlightRecovery").initial, false);
+  assert.equal(spec.lens.find((l) => l.key === "distortionCorrection").initial, true);
+  assert.equal(spec.lens.find((l) => l.key === "vignette").initial, 40);
+});

@@ -17,6 +17,20 @@ pub fn prod_photo_compare_open(
         .map(|open| serde_json::to_value(open).unwrap_or(serde_json::Value::Null))
 }
 
+/// V4-12：临时「看直出」只读比较会话。服务按当前工作区与已确认配对解析两侧输入。
+#[tauri::command]
+pub fn prod_photo_compare_direct(
+    state: State<'_, ProdState>,
+    workspace_id: String,
+    raw_photo_id: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .compare_open_direct(&workspace_id, &raw_photo_id)
+        .map_err(|e| state.fail(e))
+        .map(|open| serde_json::to_value(open).unwrap_or(serde_json::Value::Null))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompareFrameReq {

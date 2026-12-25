@@ -55,8 +55,9 @@ pub(crate) mod layout;
 pub(crate) mod lens;
 pub(crate) mod lut;
 pub(crate) mod makeup;
-pub(crate) mod person;
 /// V4-5.5/1.4 · 原生照片层与按需取色命令。
+pub(crate) mod native_lease;
+pub(crate) mod person;
 pub(crate) mod photo;
 /// V3-21 · 景深与动态模糊命令。
 pub(crate) mod photo_blur;
@@ -135,10 +136,14 @@ pub struct ProdState {
     /// V3-19：原生 EDR 呈现视图句柄（按需创建，附着到主窗口内容视图）。
     pub edr_view: Mutex<Option<lumicraft_service::edr_view::EdrView>>,
     pub edr_frame: edr::PendingFrame,
+    /// V4-12/9：原生 EDR 层所有者与显示代次栅栏。
+    pub edr_lease: Mutex<native_lease::NativeLease>,
     /// V4-5.5/1.4：WebView 下方的原生照片层（`LUMICRAFT_PHOTO_LAYER=1` 启用）。
     pub photo_layer: Mutex<Option<lumicraft_service::photo_layer::PhotoLayer>>,
     /// V4-5.5/1.4：预览已接纳帧暂存（供原生层呈现）。
     pub photo_stage: Arc<photo::PhotoStage>,
+    /// V4-12/9：原生照片层所有者与显示代次栅栏。
+    pub photo_lease: Mutex<native_lease::NativeLease>,
     /// V4-05：主画布预览调度（一个执行槽 + 一个可替换待办）。
     pub preview_scheduler: Arc<preview::PreviewScheduler>,
     /// V4-06/1.2：本机最近工作记录仓库（串行读写与隐藏状态）。
@@ -174,8 +179,10 @@ impl ProdState {
             clock_origin,
             edr_view: Mutex::new(None),
             edr_frame: edr::PendingFrame::default(),
+            edr_lease: Mutex::new(native_lease::NativeLease::default()),
             photo_layer: Mutex::new(None),
             photo_stage,
+            photo_lease: Mutex::new(native_lease::NativeLease::default()),
             recent_store: Arc::new(recent::RecentStore::new()),
         }
     }

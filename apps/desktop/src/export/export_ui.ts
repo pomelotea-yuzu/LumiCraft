@@ -27,6 +27,17 @@ export interface ExportWorkspaceStateView {
   entries?: ExportEntryView[];
 }
 
+export interface ExportObservationHandoff {
+  photoId?: string | null;
+  bindingSha256?: string | null;
+  variantId?: string | null;
+  revision?: number | null;
+  compositionId?: string | null;
+  crop?: number[] | null;
+  anchor?: number[] | null;
+  draftOpen?: boolean;
+}
+
 export interface ExportContextInput {
   sourceDir?: string | null;
   sourceSha256?: string | null;
@@ -39,6 +50,7 @@ export interface ExportContextInput {
   workspaceState?: ExportWorkspaceStateView | null;
   sessionToken?: string | null;
   doc?: { hdr?: { blocked?: boolean } | null } | null;
+  observation?: ExportObservationHandoff | null;
   [key: string]: unknown;
 }
 

@@ -449,10 +449,19 @@ pub struct RawDevelopInfo {
     pub color_denoise_supported: bool,
     pub sharpen_supported: bool,
     pub lens_correction_supported: bool,
-    /// 系统初值（整数百分比），供面板显示"本片初值"。
+    /// V4-12：镜头校正的实际依据；证据不足为 `Unknown`。
+    pub lens_correction_state: lumicraft_core::LensCorrectionState,
+    /// V4-12：横向色差是否有可独立执行的可靠算子；当前为 `false`（缺少分通道数据）。
+    pub lateral_ca_supported: bool,
+    /// 系统初值（整数百分比或开关），供面板显示"本片初值"。
+    pub highlight_recovery_default: bool,
     pub luminance_denoise_default: u8,
     pub color_denoise_default: u8,
     pub sharpen_default: u8,
+    /// V4-12：镜头/拍摄数据来源（来自同一份已核验字节的 EXIF）。
+    pub camera: Option<String>,
+    pub lens_model: Option<String>,
+    pub shooting: lumicraft_io::exif::ShootingMeta,
 }
 
 /// V3-04/2.4：文档是否含依赖源位置、会因畸变切换而错位的编辑。
@@ -486,9 +495,21 @@ impl RawDevelopInfo {
             color_denoise_supported: caps.color_denoise_supported,
             sharpen_supported: caps.sharpen_supported,
             lens_correction_supported: caps.lens_correction_supported,
+            lens_correction_state: caps.lens_correction_state,
+            // V4-12：当前没有可靠的独立分通道数据与算子，不宣称可自动校正。
+            lateral_ca_supported: false,
+            highlight_recovery_default: caps.highlight_recovery_default,
             luminance_denoise_default: caps.luminance_denoise_default,
             color_denoise_default: caps.color_denoise_default,
             sharpen_default: caps.sharpen_default,
+            camera: match (raw.make.as_deref(), raw.model.as_deref()) {
+                (Some(make), Some(model)) => Some(format!("{make} {model}")),
+                (Some(make), None) => Some(make.to_string()),
+                (None, Some(model)) => Some(model.to_string()),
+                (None, None) => None,
+            },
+            lens_model: raw.lens_model.clone(),
+            shooting: raw.shooting,
         })
     }
 }
@@ -1615,8 +1636,7 @@ impl EditorService {
                 luminance_denoise: caps.luminance_denoise_default,
                 color_denoise: caps.color_denoise_default,
                 sharpen: caps.sharpen_default,
-                // 本机未提供可独立应用的镜头数据证据时保守取 NoData，横向色差不自动开。
-                lens_state: lumicraft_core::LensCorrectionState::NoData,
+                lens_state: caps.lens_correction_state,
             },
             |seg| seg.baseline.clone(),
         );
@@ -1691,7 +1711,7 @@ impl EditorService {
                     luminance_denoise: caps.luminance_denoise_default,
                     color_denoise: caps.color_denoise_default,
                     sharpen: caps.sharpen_default,
-                    lens_state: lumicraft_core::LensCorrectionState::NoData,
+                    lens_state: caps.lens_correction_state,
                 },
                 |seg| seg.baseline.clone(),
             );
@@ -3717,11 +3737,7 @@ impl EditorService {
             exposure_ev: ev.exposure_ev,
             temperature_offset: ev.temperature,
             tint_offset: ev.tint,
-            develop: plan
-                .snapshot
-                .raw_develop
-                .as_ref()
-                .map(|seg| lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective())),
+            develop: raw_develop_spec(source, plan),
         };
         settings.validate()?;
         // V3-04/2.5：暗角/紫边须在整幅浮点图上以未裁剪坐标施加（邻域与半径语义），
@@ -3812,9 +3828,7 @@ impl EditorService {
                     exposure_ev: ev.exposure_ev,
                     temperature_offset: ev.temperature,
                     tint_offset: ev.tint,
-                    develop: plan.snapshot.raw_develop.as_ref().map(|seg| {
-                        lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective())
-                    }),
+                    develop: raw_develop_spec(source, plan),
                 };
                 settings.validate()?;
                 let exif_orientation = match source.orientation {
@@ -3966,9 +3980,7 @@ impl EditorService {
                     exposure_ev: ev.exposure_ev,
                     temperature_offset: ev.temperature,
                     tint_offset: ev.tint,
-                    develop: plan.snapshot.raw_develop.as_ref().map(|seg| {
-                        lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective())
-                    }),
+                    develop: raw_develop_spec(source, plan),
                 };
                 settings.validate()?;
                 let exif_orientation = match source.orientation {
@@ -4074,11 +4086,7 @@ impl EditorService {
             exposure_ev: ev.exposure_ev,
             temperature_offset: ev.temperature,
             tint_offset: ev.tint,
-            develop: plan
-                .snapshot
-                .raw_develop
-                .as_ref()
-                .map(|seg| lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective())),
+            develop: raw_develop_spec(source, plan),
         };
         settings.validate()?;
         let exif_orientation = match source.orientation {
@@ -4691,9 +4699,7 @@ impl EditorService {
                     exposure_ev: ev.exposure_ev,
                     temperature_offset: ev.temperature,
                     tint_offset: ev.tint,
-                    develop: plan.snapshot.raw_develop.as_ref().map(|seg| {
-                        lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective())
-                    }),
+                    develop: raw_develop_spec(source, plan),
                 };
                 settings.validate()?;
                 let exif_orientation = match source.orientation {
@@ -4987,21 +4993,18 @@ impl EditorService {
         // 上游 EV 与 RAW 两轴都从计划一次性取出：缓存键与显影参数同源。
         let upstream = plan.develop_inputs();
         let exposure = exposure_plan(source, upstream.exposure_ev)?;
-        let axes =
-            match source.source_kind() {
-                lumicraft_core::SourceKind::Raw => RawAxes {
-                    temperature_offset: upstream.temperature,
-                    tint_offset: upstream.tint,
-                    develop: plan.snapshot.raw_develop.as_ref().map(|seg| {
-                        lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective())
-                    }),
-                },
-                lumicraft_core::SourceKind::Ordinary => RawAxes {
-                    temperature_offset: 0.0,
-                    tint_offset: 0.0,
-                    develop: None,
-                },
-            };
+        let axes = match source.source_kind() {
+            lumicraft_core::SourceKind::Raw => RawAxes {
+                temperature_offset: upstream.temperature,
+                tint_offset: upstream.tint,
+                develop: raw_develop_spec(source, plan),
+            },
+            lumicraft_core::SourceKind::Ordinary => RawAxes {
+                temperature_offset: 0.0,
+                tint_offset: 0.0,
+                develop: None,
+            },
+        };
         let image = working_with_axes(
             source,
             bytes,
@@ -7664,10 +7667,23 @@ fn raw_develop_spec(
     if source.source_kind() != lumicraft_core::SourceKind::Raw {
         return None;
     }
-    plan.snapshot
-        .raw_develop
-        .as_ref()
-        .map(|seg| lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective()))
+    if let Some(seg) = plan.snapshot.raw_develop.as_ref() {
+        return Some(lumicraft_io::raw::RawDevelopSpec::from_effective(
+            &seg.effective(),
+        ));
+    }
+    // V4-12：未手动调整的基线也显式传入本片初值，避免缓存的解码滤镜沿用上一组旋钮
+    //（例如把高光恢复从关切回基线时残留）。与解码器刚建好时的系统初值一致。
+    let caps = source.raw.as_ref()?.develop_caps;
+    Some(lumicraft_io::raw::RawDevelopSpec {
+        highlight_recovery: caps.highlight_recovery_default,
+        luminance_denoise: caps.luminance_denoise_default,
+        color_denoise: caps.color_denoise_default,
+        sharpen: caps.sharpen_default,
+        distortion_correction: false,
+        vignette: 0,
+        defringe: 0,
+    })
 }
 
 /// 去紫边按右/下邻域品红度判定，ROI 需各扩一格保证核心邻域完整。

@@ -4,11 +4,31 @@
 
 /** 四项基础旋钮的 key / 中文名 / 回执能力字段 / 初值字段。 */
 const KNOBS = [
-  { key: "highlightRecovery", label: "高光恢复", supported: "highlightRecoverySupported" },
+  { key: "highlightRecovery", label: "高光恢复", supported: "highlightRecoverySupported", default: "highlightRecoveryDefault" },
   { key: "luminanceDenoise", label: "亮度降噪", supported: "luminanceDenoiseSupported", default: "luminanceDenoiseDefault" },
   { key: "colorDenoise", label: "彩色降噪", supported: "colorDenoiseSupported", default: "colorDenoiseDefault" },
   { key: "sharpen", label: "基础锐化", supported: "sharpenSupported", default: "sharpenDefault" },
 ];
+
+// 存档文档是 core serde 的 snake_case；线上/测试夹具可能已是 camelCase，两边都认。
+const OVERRIDE_FIELDS = {
+  highlightRecovery: "highlight_recovery",
+  luminanceDenoise: "luminance_denoise",
+  colorDenoise: "color_denoise",
+  sharpen: "sharpen",
+};
+const LENS_FIELDS = {
+  distortionCorrection: "distortion_correction",
+  lateralCa: "lateral_ca",
+  vignette: "vignette",
+  defringe: "defringe",
+};
+
+function wireField(record, camel, snake) {
+  if (!record || typeof record !== "object") return undefined;
+  if (record[camel] !== undefined) return record[camel];
+  return record[snake];
+}
 
 /** 镜头/暗角/紫边三项：初值恒关/零，能力由 lensCorrectionSupported 与手动项决定。 */
 const LENS_ITEMS = [
@@ -28,16 +48,16 @@ export function buildDevelopSpec(developInfo, document) {
   if (!developInfo) {
     return null;
   }
-  const seg = document?.raw_develop ?? null;
-  const override = (key) => seg?.overrides?.[key] ?? null;
-  const lensValue = (key) => seg?.lens?.[key] ?? null;
+  const seg = document?.raw_develop ?? document?.rawDevelop ?? null;
+  const override = (key) => wireField(seg?.overrides, key, OVERRIDE_FIELDS[key]) ?? null;
+  const lensValue = (key) => wireField(seg?.lens, key, LENS_FIELDS[key]) ?? null;
 
   const knobs = KNOBS.map((k) => ({
     key: k.key,
     label: k.label,
     supported: developInfo[k.supported] !== false,
     // 用户覆盖优先；否则显示本片初值（能力不支持时初值仍展示，但控件禁用）。
-    initial: override(k.key) ?? developInfo[k.default] ?? (k.key === "highlightRecovery" ? null : 0),
+    initial: override(k.key) ?? developInfo[k.default] ?? (k.key === "highlightRecovery" ? false : 0),
   }));
   const lens = LENS_ITEMS.map((item) => ({
     key: item.key,
@@ -120,20 +140,18 @@ export function developRequest(values, activation) {
 
 /** 从当前段反向构造控件值（用于重开/切版后回填），与 developRequest 互逆。 */
 export function developValues(document) {
-  const seg = document?.raw_develop;
+  const seg = document?.raw_develop ?? document?.rawDevelop;
   if (!seg) {
     return {};
   }
   const out = {};
   for (const k of ["highlightRecovery", "luminanceDenoise", "colorDenoise", "sharpen"]) {
-    if (seg.overrides?.[k] !== undefined && seg.overrides[k] !== null) {
-      out[k] = seg.overrides[k];
-    }
+    const value = wireField(seg.overrides, k, OVERRIDE_FIELDS[k]);
+    if (value !== undefined && value !== null) out[k] = value;
   }
   for (const k of ["distortionCorrection", "lateralCa", "vignette", "defringe"]) {
-    if (seg.lens?.[k] !== undefined && seg.lens[k] !== null) {
-      out[k] = seg.lens[k];
-    }
+    const value = wireField(seg.lens, k, LENS_FIELDS[k]);
+    if (value !== undefined && value !== null) out[k] = value;
   }
   return out;
 }

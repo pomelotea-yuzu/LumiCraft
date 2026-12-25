@@ -256,6 +256,15 @@
     #variant-pair header strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     #compare-toolbar { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
     #compare-toolbar select { max-width: 160px; }
+    /* V4-12：直出查看失败/单侧不可用时在对照层内说明原因，可重试或返回修图。 */
+    #variant-pair[data-direct-banner="1"] { grid-template-rows: auto auto minmax(0, 1fr); }
+    .compare-direct-banner {
+      grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+      padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px;
+      background: var(--surface); color: var(--text); font-size: 12px;
+    }
+    .compare-direct-banner[hidden] { display: none; }
+    .compare-direct-banner span { flex: 1 1 240px; min-width: 0; }
     /* V3-03/2.2：同图分割对照——覆盖舞台，左基准右当前，分界线只合成不改编辑 */
     #split-compare { position: absolute; inset: 0; z-index: 6; background: var(--canvas-bg); }
     #split-compare[hidden] { display: none; }
@@ -1691,6 +1700,42 @@
       max-width: none; max-height: none; margin: 0; object-fit: contain;
     }
     #export-preview-canvas[hidden] { display: none; }
+    /* V4-12/8：同一行 100% 局部与整幅定位图/可拖动取景框 */
+    .export-minimap {
+      display: flex; flex-direction: column; align-items: center; gap: 4px;
+      margin-top: 6px; width: 100%;
+    }
+    .export-minimap[hidden] { display: none; }
+    .export-minimap-stage {
+      position: relative; display: inline-block; max-width: min(100%, 280px);
+      line-height: 0; border-radius: 4px; overflow: hidden;
+      background: var(--canvas-bg); touch-action: none;
+    }
+    .export-minimap-stage canvas {
+      display: block; max-width: min(100%, 280px); max-height: 140px;
+      width: auto; height: auto;
+    }
+    .export-minimap-frame {
+      position: absolute; box-sizing: border-box; min-width: 6px; min-height: 6px;
+      border: 2px solid #f5c04a; background: rgba(245, 192, 74, 0.16);
+      cursor: move; border-radius: 1px;
+    }
+    .export-minimap-frame[hidden] { display: none; }
+    .export-minimap-frame:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .export-minimap-note { margin: 0; font-size: 10px; color: var(--muted); }
+    /* V4-12/9：修图紧凑色彩状态与导出三分状态 */
+    .color-status {
+      flex: 0 1 auto; min-width: 0; padding: 2px 8px; border: 1px solid var(--line);
+      border-radius: 999px; background: var(--inset); color: var(--muted);
+      font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .color-status:empty { display: none; }
+    .export-color-status {
+      margin-top: 6px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
+      background: var(--inset); display: flex; flex-direction: column; gap: 2px;
+    }
+    .export-color-status p { margin: 0; font-size: 11px; color: var(--text-2, var(--text)); overflow-wrap: anywhere; }
+    #export-color-target { color: var(--muted); }
     #export-reviewed-plan { white-space: pre-wrap; overflow-wrap: anywhere; }
     #export-dialog .dlg-row { flex-wrap: wrap; }
     #export-dialog .dlg-row[hidden], #export-dialog .fmt[hidden] { display: none; }

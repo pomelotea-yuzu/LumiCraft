@@ -4,6 +4,9 @@ import { classifyCullingKey } from "../culling/culling_keys.js";
 import { withFrameAck } from "../shared/frame_ack.js";
 import { regionForZoom } from "../shared/zoom_view.js";
 import {
+  directFailureNote, directLeftLabel, directReasonText, directRightLabel,
+} from "./direct_source.js";
+import {
   canUseBefore,
   clampFraction,
   createSplitCompareState,
@@ -334,7 +337,7 @@ export function createComparisonController({
   /** 双照片取帧：复用比较帧协议与收包 ACK，左右独立意图，逐侧核会话/侧别/意图。 */
   async function refreshPhotoCompareFrames() {
     const pc = photoCompare;
-    if (!pc) return;
+    if (!pc || pc.failed || !pc.sessionId) return;
     const mode = pc.view === "full100" ? "full100" : "fit";
     for (const side of [0, 1]) {
       const canvas = document.getElementById(side === 0 ? "variant-left-canvas" : "variant-right-canvas");
@@ -364,7 +367,12 @@ export function createComparisonController({
         });
       } catch (error) {
         // 单侧失败只标该侧，不遮掉另一侧；状态行说明原因。
-        status(`${info.fileName || "一侧"}：${error?.message || error}`);
+        const label = info.fileName || "一侧";
+        status(`${label}：${error?.message || error}`);
+        if (pc.directView) {
+          const sideLabel = side === 0 ? "RAW 画面" : "相机直出";
+          showDirectBanner(`${sideLabel}暂不可用：${error?.message || error}。可重试或返回修图；当前编辑保持不变。`);
+        }
       }
     }
   }
@@ -383,46 +391,127 @@ export function createComparisonController({
         status("两张照片都不可用，无法比较");
         return;
       }
-      photoCompare = {
-        sessionId: open.sessionId,
-        workspaceId: ws.workspaceId,
-        left: open.left, right: open.right,
-        leftId, rightId,
-        view: "fit",
-        origin: [{ x: 0, y: 0 }, { x: 0, y: 0 }],
-        selectionMode,
-        directView: false,
-        activeSide: open.left.reason ? 1 : 0,
-      };
-      compareIntent = [0, 0];
-      document.getElementById("variant-left-name").textContent =
-        `${open.left.fileName || "左"}${open.left.reason ? `（${open.left.reason}）` : ""}`;
-      document.getElementById("variant-right-name").textContent =
-        `${open.right.fileName || "右"}${open.right.reason ? `（${open.right.reason}）` : ""}`;
-      variantPair.dataset.open = "1";
-      syncPhotoCompareSides();
-      // C22 R03：比较查看层先退掉网格的最上层占用，再独占键盘；Esc 只退比较这一层。
-      // V4-04/2.2：选片双图打开时聚焦第一张可用照片（当前侧）；修图页沿用聚焦关闭按钮。
-      const initial = selectionMode
-        ? photoCompareSideSection(photoCompare.activeSide)
-        : document.getElementById("compare-close");
-      openTopLayer(variantPair, initial,
-        () => document.getElementById("compare-close").click());
-      if (selectionMode) {
-        status("选片双图：点击或聚焦左右侧切换当前侧；1 初选 / 2 精选 / X 淘汰 / D 清除，⌘Z 撤回，Esc 退出");
-      }
-      await refreshPhotoCompareFrames();
+      await installPhotoCompare(open, {
+        workspaceId: ws.workspaceId, leftId, rightId, selectionMode, direct: false,
+      });
     } catch (error) {
       fail(error?.message || String(error));
     }
   }
 
+  // V4-12：直出查看原因与逐侧来源标签由严格 TS 纯函数投影（服务回执驱动，不猜测）。
+  function hideDirectBanner() {
+    const banner = document.getElementById("compare-direct-banner");
+    if (banner) banner.hidden = true;
+    delete variantPair.dataset.directBanner;
+  }
+  function showDirectBanner(text) {
+    const banner = document.getElementById("compare-direct-banner");
+    const label = document.getElementById("compare-direct-text");
+    if (label) label.textContent = text;
+    if (banner) banner.hidden = false;
+    variantPair.dataset.directBanner = "1";
+  }
+
+  async function installPhotoCompare(open, { workspaceId, leftId, rightId, selectionMode, direct }) {
+    photoCompare = {
+      sessionId: open.sessionId ?? null,
+      workspaceId,
+      left: open.left, right: open.right,
+      leftId, rightId,
+      view: "fit",
+      origin: [{ x: 0, y: 0 }, { x: 0, y: 0 }],
+      selectionMode,
+      directView: Boolean(direct),
+      failed: false,
+      activeSide: open.left?.reason ? 1 : 0,
+    };
+    compareIntent = [0, 0];
+    if (direct) {
+      document.getElementById("variant-left-name").textContent = directLeftLabel(open.left);
+      document.getElementById("variant-right-name").textContent = directRightLabel(open.right);
+    } else {
+      document.getElementById("variant-left-name").textContent =
+        `${open.left.fileName || "左"}${open.left.reason ? `（${open.left.reason}）` : ""}`;
+      document.getElementById("variant-right-name").textContent =
+        `${open.right.fileName || "右"}${open.right.reason ? `（${open.right.reason}）` : ""}`;
+    }
+    variantPair.dataset.open = "1";
+    syncPhotoCompareSides();
+    // C22 R03：比较查看层先退掉网格的最上层占用，再独占键盘；Esc 只退比较这一层。
+    // V4-04/2.2：选片双图打开时聚焦第一张可用照片（当前侧）；修图页沿用聚焦关闭按钮。
+    const initial = direct
+      ? document.getElementById("compare-close")
+      : selectionMode
+        ? photoCompareSideSection(photoCompare.activeSide)
+        : document.getElementById("compare-close");
+    openTopLayer(variantPair, initial,
+      () => document.getElementById("compare-close").click());
+    if (direct) {
+      // 直出侧禁止续修：查看只换画面，不把编辑文件切到 JPEG。
+      const chooseRight = document.getElementById("variant-choose-right");
+      if (chooseRight) {
+        chooseRight.disabled = true;
+        chooseRight.title = "查看直出不会切换编辑文件";
+      }
+      const failedSide = open.right?.reason
+        ? { info: open.right, side: "right" }
+        : open.left?.reason ? { info: open.left, side: "left" } : null;
+      if (failedSide) showDirectBanner(directFailureNote(failedSide.info, failedSide.side));
+      else hideDirectBanner();
+      status("正在查看相机直出 · 编辑仍在 RAW，按 Esc 返回");
+    } else {
+      hideDirectBanner();
+    }
+    if (selectionMode) {
+      status("选片双图：点击或聚焦左右侧切换当前侧；1 初选 / 2 精选 / X 淘汰 / D 清除，⌘Z 撤回，Esc 退出");
+    }
+    if (photoCompare.sessionId) await refreshPhotoCompareFrames();
+  }
+
+  async function showDirectFailure(reason) {
+    const ctx = readContext();
+    if (ctx?.workspace?.workspaceId == null && ctx?.gridOpen) return;
+    photoCompare = {
+      sessionId: null,
+      workspaceId: ctx?.workspace?.workspaceId ?? null,
+      left: { fileName: "RAW", reason: null },
+      right: { fileName: "相机直出", reason: null },
+      leftId: ctx?.photoId ?? "",
+      rightId: "",
+      view: "fit",
+      origin: [{ x: 0, y: 0 }, { x: 0, y: 0 }],
+      selectionMode: false,
+      directView: true,
+      failed: true,
+      activeSide: 0,
+    };
+    compareIntent = [0, 0];
+    document.getElementById("variant-left-name").textContent = "RAW 当前修订";
+    document.getElementById("variant-right-name").textContent = "相机直出 · 不可用";
+    variantPair.dataset.open = "1";
+    syncPhotoCompareSides();
+    const chooseRight = document.getElementById("variant-choose-right");
+    if (chooseRight) {
+      chooseRight.disabled = true;
+      chooseRight.title = "查看直出不会切换编辑文件";
+    }
+    const initial = document.getElementById("compare-direct-retry")
+      ?? document.getElementById("compare-close");
+    openTopLayer(variantPair, initial, () => document.getElementById("compare-close").click());
+    showDirectBanner(`无法查看相机直出：${directReasonText(reason)}。可重试或返回修图；当前编辑保持不变。`);
+    status(`无法查看相机直出：${directReasonText(reason)}`);
+  }
+
   async function closePhotoCompare() {
     const pc = photoCompare;
     if (!pc) return;
-    await invoke("prod_variant_compare_close", { sessionId: pc.sessionId }).catch(() => false);
+    if (pc.sessionId) {
+      await invoke("prod_variant_compare_close", { sessionId: pc.sessionId }).catch(() => false);
+    }
     photoCompare = null;
     variantPair.dataset.open = "0";
+    hideDirectBanner();
     clearPhotoCompareSideUi();
     // 直出查看禁用过「续修」按钮，退出后恢复默认可用态（下一次比较会重设）。
     const chooseRight = document.getElementById("variant-choose-right");
@@ -437,31 +526,42 @@ export function createComparisonController({
   }
 
   /**
-   * V3-05/3.3：临时查看配对 JPEG 的相机直出。复用比较会话（只读、退出恢复取景、
-   * 迟到帧按代次隔离），右侧标「相机直出」并禁用续修，确保不切换编辑文件。
+   * V4-12：临时查看相机直出。服务按当前工作区、已确认配对与两侧文件绑定解析输入：
+   * RAW 侧取当前确认修订，JPEG 侧固定为原文件基线（忽略已保存编辑）。配对失效或
+   * 单侧失败时在对照层说明原因并可重试/返回，编辑文件保持不变。
    */
   async function viewDirectJpeg() {
-    const jpegId = directJpegFor(readContext().pairs, readContext().photoId);
-    const rawId = readContext().photoId;
-    if (!jpegId || !rawId) {
+    const ctx = readContext();
+    const rawId = ctx.photoId;
+    if (!rawId || !ctx.sourceId) {
       status("当前照片没有可查看的配对直出");
       return;
     }
-    await openPhotoCompare(rawId, jpegId);
-    if (!photoCompare) return;
-    photoCompare.directView = true;
-    // 查看直出沿用修图域键盘职责：不启用选片改标与当前侧。
-    photoCompare.selectionMode = false;
-    syncPhotoCompareSides();
-    const rightName = document.getElementById("variant-right-name");
-    if (rightName) rightName.textContent = `${rightName.textContent}（相机直出 · 未修改）`;
-    // 直出侧禁止续修：查看只换画面，不把编辑文件切到 JPEG。
-    const chooseRight = document.getElementById("variant-choose-right");
-    if (chooseRight) {
-      chooseRight.disabled = true;
-      chooseRight.title = "查看直出不会切换编辑文件";
+    const ws = ctx.workspace;
+    if (!ws?.workspaceId) {
+      status("当前照片没有可查看的配对直出");
+      return;
     }
-    status("正在查看相机直出 · 编辑仍在 RAW，按 Esc 返回");
+    if (variantSession) await closeVariantCompare();
+    if (photoCompare) await closePhotoCompare();
+    try {
+      const open = await invoke("prod_photo_compare_direct", {
+        workspaceId: ws.workspaceId, rawPhotoId: rawId,
+      });
+      if (!open?.installed) {
+        await showDirectFailure(open?.right?.reason ?? open?.left?.reason ?? "compare.pair_missing");
+        return;
+      }
+      await installPhotoCompare(open, {
+        workspaceId: ws.workspaceId,
+        leftId: rawId,
+        rightId: open.right?.photoId ?? "",
+        selectionMode: false,
+        direct: true,
+      });
+    } catch (error) {
+      await showDirectFailure(error?.message || String(error));
+    }
   }
 
   /** 更新「看直出」按钮：仅当正在修某个合并对的 RAW 时可用。 */
@@ -824,6 +924,13 @@ export function createComparisonController({
     if (photoCompare) closePhotoCompare().catch((e) => fail(e?.message || String(e)));
     else closeVariantCompare().catch((e) => fail(e?.message || String(e)));
   });
+  // V4-12：直出查看失败或单侧不可用时的重试与返回（保留原编辑）。
+  document.getElementById("compare-direct-retry")?.addEventListener("click", () => {
+    viewDirectJpeg().catch((e) => fail(e?.message || String(e)));
+  });
+  document.getElementById("compare-direct-return")?.addEventListener("click", () => {
+    closePhotoCompare().catch((e) => fail(e?.message || String(e)));
+  });
 
   function reset() {
     const hadOverlay = variantPair.dataset.open === "1" || split.active;
@@ -838,6 +945,7 @@ export function createComparisonController({
     splitEl.hidden = true;
     splitEl.dataset.open = "0";
     variantPair.dataset.open = "0";
+    hideDirectBanner();
     clearPhotoCompareSideUi();
     document.getElementById("variant-compare").setAttribute("aria-pressed", "false");
     document.getElementById("split-compare-open").setAttribute("aria-pressed", "false");

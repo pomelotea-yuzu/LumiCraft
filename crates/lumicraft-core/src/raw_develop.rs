@@ -46,6 +46,22 @@ pub enum LensCorrectionState {
     AlreadyApplied,
     /// 有可独立读取的通道位移数据。
     Independent,
+    /// V4-12：能力或处理状态无法核实（证据不足时不臆断独立/联动/已处理）。
+    Unknown,
+}
+
+impl LensCorrectionState {
+    /// 稳定诊断串（与存档/身份规范一致，小写下划线）。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoData => "no_data",
+            Self::SystemLinked => "system_linked",
+            Self::AlreadyApplied => "already_applied",
+            Self::Independent => "independent",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// 解码器实际生效的基础显影值。逐片不同，建立版本时从后端回读写入。
@@ -320,13 +336,7 @@ impl RawDevelopSegment {
             }
             .to_string(),
             "lens_state".to_string(),
-            match e.lens_state {
-                LensCorrectionState::NoData => "no_data",
-                LensCorrectionState::SystemLinked => "system_linked",
-                LensCorrectionState::AlreadyApplied => "already_applied",
-                LensCorrectionState::Independent => "independent",
-            }
-            .to_string(),
+            e.lens_state.as_str().to_string(),
             "neutral".to_string(),
             canonical_f32(self.baseline.neutral_temperature),
             canonical_f32(self.baseline.neutral_tint),
@@ -489,5 +499,39 @@ mod tests {
         let mut seg = segment();
         seg.lens.vignette = Some(200);
         assert_eq!(seg.validate(), Err(RawDevelopError::StrengthOutOfRange));
+    }
+
+    #[test]
+    fn lens_state_contract_covers_unknown_and_keeps_legacy_no_data() {
+        for (state, text) in [
+            (LensCorrectionState::NoData, "no_data"),
+            (LensCorrectionState::SystemLinked, "system_linked"),
+            (LensCorrectionState::AlreadyApplied, "already_applied"),
+            (LensCorrectionState::Independent, "independent"),
+            (LensCorrectionState::Unknown, "unknown"),
+        ] {
+            let mut seg = segment();
+            seg.baseline.lens_state = state;
+            assert_eq!(state.as_str(), text);
+            let json = serde_json::to_string(&seg).unwrap();
+            assert!(
+                json.contains(&format!("\"lens_state\":\"{text}\"")),
+                "{json}"
+            );
+            let back: RawDevelopSegment = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.baseline.lens_state, state);
+            assert!(seg.canonical().contains(&text.to_string()));
+            // 只有可独立读取的通道位移数据才默认自动校正横向色差。
+            assert_eq!(
+                seg.effective().lateral_ca,
+                matches!(state, LensCorrectionState::Independent)
+            );
+        }
+        // V3-04 旧档只写 no_data；新增 unknown 不改变旧段读取与默认行为。
+        let legacy = r#"{"version":1,"baseline":{"version":1,"decoder_id":"d|1","wb_basis":"estimated","neutral_temperature":5500.0,"neutral_tint":0.0,"highlight_recovery":true,"luminance_denoise":30,"color_denoise":50,"sharpen":100,"lens_state":"no_data"},"overrides":{},"lens":{}}"#;
+        let parsed: RawDevelopSegment = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.baseline.lens_state, LensCorrectionState::NoData);
+        assert!(!parsed.effective().lateral_ca);
+        assert_eq!(parsed.baseline.sharpen, 100);
     }
 }

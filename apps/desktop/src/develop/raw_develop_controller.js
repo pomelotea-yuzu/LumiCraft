@@ -1,7 +1,8 @@
 // V3-04 · 显影面板控制器：把控件变更经 prod_set_raw_develop + prod_commit 落成一次修订。
 // 纯 DOM 绑定与状态回填，可在 mock DOM 上单测；数据变换委托 raw_develop_panel.js。
 
-import { buildDevelopSpec, developRequest, developValues, limitationText } from "./raw_develop_panel.js";
+import { developRequest, developValues } from "./raw_develop_panel.js";
+import { developSummary } from "./develop_summary.js";
 import { validateDevelopNumber } from "../shared/develop_number.js";
 
 const KNOBS = ["highlightRecovery", "luminanceDenoise", "colorDenoise", "sharpen"];
@@ -33,9 +34,11 @@ export function createRawDevelopController({
       });
     }
   }
-  const decoderEl = doc.getElementById("raw-develop-decoder");
   const wbEl = doc.getElementById("raw-develop-wb");
   const styleEl = doc.getElementById("raw-develop-style");
+  const basisEl = doc.getElementById("raw-develop-basis");
+  const extraEl = doc.getElementById("raw-develop-extra");
+  const limitsEl = doc.getElementById("raw-develop-limits");
 
   let spec = null;
   let values = {};
@@ -48,8 +51,12 @@ export function createRawDevelopController({
     return key === "highlightRecovery" || key === "distortionCorrection" || key === "lateralCa";
   }
 
+  function summaryItems() {
+    return [...(spec?.base ?? []), ...(spec?.lens ?? [])];
+  }
+
   function itemInitial(key) {
-    const item = [...(spec?.knobs ?? []), ...(spec?.lens ?? [])].find((i) => i.key === key);
+    const item = summaryItems().find((i) => i.key === key);
     return item?.initial ?? 0;
   }
 
@@ -66,16 +73,23 @@ export function createRawDevelopController({
       return;
     }
     if (box) box.hidden = false;
-    if (decoderEl) decoderEl.textContent = spec.decoder;
-    if (wbEl) wbEl.textContent = `${spec.wbText} · ${spec.neutralTemperatureK}K`;
+    if (wbEl) wbEl.textContent = `${spec.wb.label} · ${spec.wb.temperatureK}K`;
     if (styleEl) styleEl.textContent = `风格 · ${spec.style}`;
+    if (basisEl) {
+      basisEl.textContent = `镜头校正依据：${spec.lensBasis.label} · ${spec.lensBasis.note}`;
+    }
+    if (extraEl) extraEl.textContent = `额外细节：${spec.extra.summary}`;
+    if (limitsEl) {
+      const text = spec.limits.length ? `已知限制：${spec.limits.join("；")}` : "";
+      limitsEl.textContent = text;
+      limitsEl.hidden = !text;
+    }
 
-    // 把旋钮/镜头项按规格渲染：当前值优先、否则本片初值；受限项禁用并说明。
-    const all = [...spec.knobs, ...spec.lens];
-    for (const item of all) {
+    // 把旋钮/镜头项按投影渲染：当前值优先、否则本片初值；受限项禁用并说明已知限制。
+    for (const item of summaryItems()) {
       const r = rows.get(item.key);
       if (!r) continue;
-      const supported = item.supported !== false;
+      const supported = item.supported === true;
       r.row.hidden = false;
       if (r.input) {
         r.input.disabled = !supported;
@@ -84,6 +98,7 @@ export function createRawDevelopController({
         } else {
           r.input.value = String(values[item.key] ?? item.initial ?? 0);
         }
+        r.input.title = item.note ?? "";
       }
       if (r.output && !isBool(item.key)) {
         r.output.textContent = String(values[item.key] ?? item.initial ?? 0);
@@ -92,8 +107,8 @@ export function createRawDevelopController({
         r.number.disabled = !supported;
         r.number.value = String(values[item.key] ?? item.initial ?? 0);
       }
-      const reason = limitationText(item.key, readContext()?.developInfo);
       if (r.limit) {
+        const reason = supported ? null : item.limit;
         r.limit.textContent = reason ?? "";
         r.limit.hidden = !reason;
       }
@@ -106,8 +121,9 @@ export function createRawDevelopController({
 
   function syncFromContext() {
     const ctx = readContext() ?? {};
-    spec = buildDevelopSpec(ctx.developInfo, ctx.document ?? doc.__document);
-    values = developValues(ctx.document ?? {});
+    const document = ctx.document ?? ctx.doc ?? {};
+    spec = developSummary(ctx.developInfo, document);
+    values = developValues(document);
     paint();
   }
 

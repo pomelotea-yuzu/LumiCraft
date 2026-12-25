@@ -13,6 +13,7 @@ use crate::batch_export::{
     BatchExportRequest, BatchStart, ExportScope, OutputSize, allocate_named, strict_scope_ids,
     verify_current_identity,
 };
+use crate::budget::{BudgetKind, ResourceBudget};
 use crate::export_finish::{FrozenOutput, OutputOptions};
 use crate::export_manifest::ManifestRow;
 use crate::{EditorService, OutputFormat, ServiceError, Session, lock};
@@ -134,6 +135,7 @@ pub struct ExportReview {
 }
 
 /// V4-11：成片预览回执身份。前端据此丢弃晚帧并发现行版本推进。
+/// V4-12/8：补充裁后画幅、构图身份与 100% 实际区域，供定位框、精确坐标与观察点承接。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportPreviewIdentity {
@@ -148,7 +150,17 @@ pub struct ExportPreviewIdentity {
     pub format: &'static str,
     pub size: String,
     pub dimensions: (u32, u32),
+    /// 裁后（含扩展）全幅尺寸；改变输出尺寸时按它与目标输出映射观察点。
+    pub crop_dimensions: (u32, u32),
+    /// 与修图几何回执同口径的构图身份；用于核对行修订推进后能否承接取景。
+    pub composition_id: String,
     pub view: &'static str,
+    /// 100% 区域视图实际求值区域 [x,y,w,h]（服务夹紧/限宽后的边界）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<[u32; 4]>,
+    /// V4-12/9：发起预览时的显示代次，供前端拒收旧屏幕环境晚到的回执。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_generation: Option<u64>,
     pub clip: bool,
 }
 
@@ -176,19 +188,81 @@ struct ManifestLookup {
     photo_set: Option<(String, u64)>,
 }
 
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewView {
     #[serde(default)]
     pub clip: bool,
+    /// 显式区域 [x,y,w,h]（输出像素）：拖框、键盘与精确坐标输入使用。
     pub region: Option<[u32; 4]>,
+    /// V4-12/8：裁后归一化观察点 [u,v]（0..1，未量化）；服务按实际输出尺寸映射后居中。
+    pub focus: Option<[f64; 2]>,
+    /// V4-12/8：100% 视口物理像素宽高；服务据此取区域并夹紧。
+    pub viewport: Option<[u32; 2]>,
+    /// V4-12/9：显示环境代次（回执原样回传，供导出预览接纳键核对）。
+    pub display_generation: Option<u64>,
     pub edr_headroom: Option<f32>,
+}
+
+fn clamp_preview_region(region: [u32; 4], extent: (u32, u32)) -> [u32; 4] {
+    let width = region[2].min(extent.0).clamp(1, 1200);
+    let height = region[3].min(extent.1).clamp(1, 1200);
+    let x = region[0].min(extent.0.saturating_sub(width));
+    let y = region[1].min(extent.1.saturating_sub(height));
+    [x, y, width, height]
+}
+
+/// 将裁后归一化观察点按输出像素格映射，仅对区域边界取整并夹紧。
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "归一化观察点已夹在 [0,1]，结果再钳进输出像素范围"
+)]
+fn focus_preview_region(focus: [f64; 2], viewport: [u32; 2], extent: (u32, u32)) -> [u32; 4] {
+    let u = if focus[0].is_finite() {
+        focus[0].clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let v = if focus[1].is_finite() {
+        focus[1].clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let width = viewport[0].max(1).min(extent.0).clamp(1, 1200);
+    let height = viewport[1].max(1).min(extent.1).clamp(1, 1200);
+    let center_x = u * f64::from(extent.0);
+    let center_y = v * f64::from(extent.1);
+    let max_x = f64::from(extent.0.saturating_sub(width));
+    let max_y = f64::from(extent.1.saturating_sub(height));
+    let left = (center_x - f64::from(width) / 2.0)
+        .round()
+        .clamp(0.0, max_x) as u32;
+    let top = (center_y - f64::from(height) / 2.0)
+        .round()
+        .clamp(0.0, max_y) as u32;
+    [left, top, width, height]
+}
+
+fn preview_composition_id(
+    snapshot: &lumicraft_core::ImagingSnapshot,
+    source: &crate::SourceRef,
+) -> Result<String, ServiceError> {
+    let (width, height) = source.effective_size;
+    let extent = lumicraft_core::Extent::new(width, height);
+    let extras = snapshot.frame_extras.clone();
+    let geometry = if snapshot.crop.is_some() {
+        lumicraft_core::FrameGeometry::new_extras(extent, snapshot.framing, snapshot.crop, extras)
+    } else {
+        lumicraft_core::FrameGeometry::grid_of_extras(extent, snapshot.framing, extras)
+    }
+    .map_err(ServiceError::Document)?;
+    Ok(geometry.composition_id())
 }
 
 pub(crate) struct PreviewFinish<'a> {
     pub output: &'a FrozenOutput,
     pub view: PreviewView,
-    pub extent: (u32, u32),
     pub edr_pixels: &'a mut Option<crate::edr_view::EdrPixels>,
 }
 
@@ -1334,7 +1408,29 @@ impl EditorService {
         let snapshot = lumicraft_io::snapshot_with_document(session.source(), &document, revision);
         let (exact, extent) = size.resolve(&snapshot, session.source(), format)?;
         output.validate_extent(extent)?;
-        let target = if view.region.is_some() {
+        let (_, crop_dimensions) =
+            OutputSize::Original.resolve(&snapshot, session.source(), OutputFormat::Png)?;
+        let composition_id = preview_composition_id(&snapshot, session.source())?;
+        // V4-12/8：100% 局部可由显式区域或裁后归一化观察点 + 物理视口解析；服务返回实际边界。
+        let mut view = view;
+        let actual_region = if let Some(region) = view.region {
+            Some(clamp_preview_region(region, extent))
+        } else if let (Some(focus), Some(viewport)) = (view.focus, view.viewport) {
+            Some(focus_preview_region(focus, viewport, extent))
+        } else {
+            None
+        };
+        view.region = actual_region;
+        if actual_region.is_some() {
+            // 整幅精确求值前核对完整成本：超硬上限时不进入上游渲染，保留真实定位供适窗回退。
+            let output_bytes = ResourceBudget::estimate_work_bytes(extent.0, extent.1)?;
+            let crop_bytes =
+                ResourceBudget::estimate_work_bytes(crop_dimensions.0, crop_dimensions.1)?;
+            if output_bytes.max(crop_bytes) > self.budget.limit(BudgetKind::Work) {
+                return Err(ServiceError::BudgetOverLimit("preview_region"));
+            }
+        }
+        let target = if actual_region.is_some() {
             exact
         } else {
             // An overview uses the window-scale image. The explicit pixel view uses the exact plan.
@@ -1348,14 +1444,12 @@ impl EditorService {
             if fitted == extent {
                 exact
             } else {
-                let (_, crop) =
-                    OutputSize::Original.resolve(&snapshot, session.source(), OutputFormat::Png)?;
                 RenderTarget::Scaled {
                     region: PixelRegion {
                         x: 0,
                         y: 0,
-                        width: crop.0,
-                        height: crop.1,
+                        width: crop_dimensions.0,
+                        height: crop_dimensions.1,
                     },
                     width: fitted.0,
                     height: fitted.1,
@@ -1372,11 +1466,15 @@ impl EditorService {
             format: format.as_str(),
             size: size.spec_string(),
             dimensions: extent,
-            view: if view.region.is_some() {
+            crop_dimensions,
+            composition_id,
+            view: if actual_region.is_some() {
                 "region"
             } else {
                 "fit"
             },
+            region: actual_region,
+            display_generation: view.display_generation,
             clip: view.clip,
         };
         let mut edr_pixels = None;
@@ -1390,7 +1488,6 @@ impl EditorService {
             Some(PreviewFinish {
                 output: &output,
                 view,
-                extent,
                 edr_pixels: &mut edr_pixels,
             }),
         )?;
@@ -1415,14 +1512,12 @@ pub(crate) fn apply_preview_finish(
     let format = OutputFormat::from_encode_format(spec.format);
     let target = hdr.then(|| crate::export_finish::hdr_target(format, spec.color));
     finish.output.finish(&mut image, actual, 0, target)?;
-    if let Some([x, y, w, h]) = finish.view.region {
-        let width = w.min(finish.extent.0).clamp(1, 1200);
-        let height = h.min(finish.extent.1).clamp(1, 1200);
+    if let Some([x, y, width, height]) = finish.view.region {
         image = lumicraft_core::execute(
             &image,
             &RenderTarget::Region(PixelRegion {
-                x: x.min(finish.extent.0 - width),
-                y: y.min(finish.extent.1 - height),
+                x,
+                y,
                 width,
                 height,
             }),

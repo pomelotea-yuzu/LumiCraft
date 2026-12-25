@@ -1298,3 +1298,51 @@ fn v3_20_creative_style_survives_round_trip() {
     );
     std::fs::remove_dir_all(&d).ok();
 }
+
+#[test]
+fn raw_develop_document_schema_roundtrips_through_archive() {
+    use lumicraft_core::{
+        LensCorrectionState, RAW_DEVELOP_DOCUMENT_SCHEMA_VERSION, RawDevelopSegment,
+        WhiteBalanceBasis,
+    };
+    let d = dir("rawdev");
+    let a = Archive::open(&d).unwrap();
+    let bind = binding("/tmp/rawdev.NEF", &"4".repeat(64));
+    let mut doc = EditDocument::baseline();
+    doc.raw_develop = Some(RawDevelopSegment::baseline_for(
+        "com.nikon.raw-image|8",
+        WhiteBalanceBasis::Estimated,
+        7121.0,
+        11.0,
+        true,
+        0,
+        50,
+        100,
+        LensCorrectionState::Unknown,
+    ));
+    doc.schema = RAW_DEVELOP_DOCUMENT_SCHEMA_VERSION;
+    let json = doc.to_json().unwrap();
+    assert!(json.contains("\"schema\":14"), "{json}");
+    let mut doc_versions = versions();
+    doc_versions.engine = lumicraft_core::RAW_DEVELOP_ENGINE_VERSION.into();
+    insert_row(
+        &a,
+        &bind,
+        1,
+        RAW_DEVELOP_DOCUMENT_SCHEMA_VERSION,
+        &doc_versions,
+        &json,
+    );
+    match a.lookup(&bind, SourceKind::Raw, (1000, 1000)).unwrap() {
+        Lookup::Matched(record) => {
+            assert_eq!(record.document_schema, RAW_DEVELOP_DOCUMENT_SCHEMA_VERSION);
+            let segment = record.document.raw_develop.expect("RAW 显影段应随档重开");
+            assert_eq!(segment.baseline.decoder_id, "com.nikon.raw-image|8");
+            assert_eq!(segment.baseline.lens_state, LensCorrectionState::Unknown);
+            assert!(segment.baseline.highlight_recovery);
+            assert_eq!(segment.baseline.color_denoise, 50);
+        }
+        other => panic!("RAW 显影段文档应可重开，实际 {other:?}"),
+    }
+    std::fs::remove_dir_all(&d).ok();
+}

@@ -142,6 +142,9 @@ pub struct PhotoPresentReq {
     pub rect: WireRect,
     #[serde(default)]
     pub background: Option<String>,
+    /// V4-12/9：原生层所有权与显示代次栅栏。
+    pub owner: String,
+    pub display_generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -167,6 +170,30 @@ fn parse_hex_color(text: &str) -> Option<(f32, f32, f32)> {
     ))
 }
 
+/// V4-12/9：新照片/新上下文接管原生照片层；先撤下旧层并作废旧帧。
+#[tauri::command]
+pub fn prod_photo_claim(
+    state: State<'_, ProdState>,
+    owner: String,
+    display_generation: u64,
+) -> bool {
+    let claimed = state
+        .photo_lease
+        .lock()
+        .map(|mut lease| lease.claim(&owner, display_generation))
+        .unwrap_or(false);
+    if !claimed {
+        return false;
+    }
+    state.photo_stage.clear();
+    if let Ok(slot) = state.photo_layer.lock()
+        && let Some(layer) = slot.as_ref()
+    {
+        layer.set_hidden(true);
+    }
+    true
+}
+
 /// 呈现一帧到原生照片层（窗口 WebView 下方）：懒创建视图并让 WebView/页面照片区透明。
 #[tauri::command]
 pub fn prod_photo_present(
@@ -182,6 +209,15 @@ pub fn prod_photo_present(
         || req.rect.height <= 0.0
     {
         return Err("photo.present_rect".to_string());
+    }
+    let allowed = state
+        .photo_lease
+        .lock()
+        .map(|mut lease| lease.allows_present(&req.owner, req.display_generation))
+        .unwrap_or(false);
+    if !allowed {
+        // 旧照片/旧面板或旧显示代次的晚到呈现不得覆盖当前原生层。
+        return Ok(false);
     }
     let host = window.ns_view().map_err(|error| error.to_string())?;
     let stage = Arc::clone(&state.photo_stage);
@@ -232,7 +268,20 @@ pub fn prod_photo_present(
 
 /// 隐藏原生照片层（切到无照片界面/离开修图时调用）。
 #[tauri::command]
-pub fn prod_photo_hide(state: State<'_, ProdState>) -> bool {
+pub fn prod_photo_hide(
+    state: State<'_, ProdState>,
+    owner: String,
+    display_generation: u64,
+) -> bool {
+    let allowed = state
+        .photo_lease
+        .lock()
+        .map(|lease| lease.allows_hide(&owner, display_generation))
+        .unwrap_or(false);
+    if !allowed {
+        // 旧照片/旧面板的晚到隐藏不得撤下新层，也不得清掉新层待呈现帧。
+        return false;
+    }
     state.photo_stage.clear();
     if let Ok(slot) = state.photo_layer.lock()
         && let Some(layer) = slot.as_ref()

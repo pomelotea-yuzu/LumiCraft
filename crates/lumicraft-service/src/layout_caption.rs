@@ -389,6 +389,7 @@ mod tests {
             color_space: None,
             date_time_original: Some("2026:12:21 10:30:00".to_string()),
             body_serial: Some("SN123".to_string()),
+            lens_model: None,
         };
         assert_eq!(
             identity_field_text(Some(&m), ExifFieldKind::Camera),
