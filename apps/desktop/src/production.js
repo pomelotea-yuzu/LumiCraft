@@ -9379,6 +9379,8 @@ if (boot?.dev) document.body.dataset.dev = "1";
 if (boot?.diagnostics && !state.switchDiagnostics.enabled) {
   state.switchDiagnostics = createDiagnostics(true);
   window.__LUMICRAFT_DIAGNOSTICS_SNAPSHOT__ = () => state.switchDiagnostics.snapshot();
+  // V4-11：记录导出首开、正确画面与预检就绪等待（诊断开启时只读暴露）。
+  window.__LUMICRAFT_EXPORT_TIMINGS__ = () => exportController.timings?.();
   // V4-04/3.4：缩略图请求、并发、驻留与释放观察值（诊断开启时只读暴露）。
   window.__LUMICRAFT_THUMB_SNAPSHOT__ = () => workspaceView.thumbStats();
   // V4-5.5/1.2：诊断开启时记录窗口内容区与画布矩形（供显示探针按照片区域取证）。

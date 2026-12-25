@@ -782,6 +782,10 @@ pub struct EditorService {
     manifest: Mutex<export_manifest::ManifestState>,
     queue_resume: Mutex<()>,
     output_review: Mutex<(u64, Option<export_preflight::PreparedExport>)>,
+    /// V4-11：同一份计划的最近预检基线；用于标出单行修订或冲突变化。
+    review_baselines: Mutex<std::collections::HashMap<String, export_preflight::ReviewBaseline>>,
+    /// V4-11：确认标识 → 接纳状态（正在接纳/确定未接纳/已持久接纳）；支持重发与回执查询。
+    accept_log: Mutex<std::collections::HashMap<u64, export_preflight::AcceptRecord>>,
     /// C27 D4：绑定迁移代次与已失效的旧绑定集合。清单发布、装批与当前／单张入槽
     /// 在最终点核对代次与旧绑定，旧票只认原冻结定位。
     binding_generation: AtomicU64,
@@ -940,6 +944,26 @@ pub struct EditorService {
 pub struct ExportDirectoryDefault {
     pub path: String,
     pub available: bool,
+    /// V4-11：规范路径 + 卷/目录身份（dev:ino）；仅有路径的旧偏好为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    /// V4-11：记录的目录身份是否与当前同路径目录一致；旧偏好或换绑为 false。
+    pub identity_matches: bool,
+}
+
+/// V4-11：计算规范路径与卷/目录身份（dev:ino），供导出计划与队列复核同路径换绑。
+pub(crate) fn directory_identity(path: &Path) -> Result<(PathBuf, String), ServiceError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|_| ServiceError::Fault("export_directory.unavailable"))?;
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|_| ServiceError::Fault("export_directory.unavailable"))?;
+    if !meta.is_dir() {
+        return Err(ServiceError::Fault("export_directory.unavailable"));
+    }
+    let canonical_text = canonical.to_string_lossy().to_string();
+    let identity = format!("{canonical_text}:{}:{}", meta.dev(), meta.ino());
+    Ok((canonical, identity))
 }
 
 impl EditorService {
@@ -1017,6 +1041,8 @@ impl EditorService {
             manifest: Mutex::new(export_manifest::ManifestState::default()),
             queue_resume: Mutex::default(),
             output_review: Mutex::default(),
+            review_baselines: Mutex::default(),
+            accept_log: Mutex::default(),
             binding_generation: AtomicU64::new(1),
             invalidated_bindings: Mutex::new(std::collections::HashSet::new()),
             exit: Mutex::new(exit_flow::ExitState::default()),
@@ -5262,19 +5288,17 @@ impl EditorService {
         let Some(pref) = self.export_directory_pref() else {
             return Ok(());
         };
-        let canonical = std::fs::canonicalize(dir)
+        let (canonical, identity) = directory_identity(dir)
             .map_err(|_| ServiceError::Fault("export_directory.unavailable"))?;
-        if !canonical.is_dir() {
-            return Err(ServiceError::Fault("export_directory.unavailable"));
-        }
         let Some(root) = pref.parent() else {
             return Ok(());
         };
         std::fs::create_dir_all(root)
             .map_err(|_| ServiceError::Fault("export_directory.persist"))?;
         let body = serde_json::json!({
-            "version": 1,
+            "version": 2,
             "lastConfirmedDir": canonical.to_string_lossy(),
+            "dirIdentity": identity,
         })
         .to_string();
         let tmp = root.join(format!(".export-directory.json.tmp-{}", std::process::id()));
@@ -5286,6 +5310,7 @@ impl EditorService {
     }
 
     /// V4-02：本机上次确认的日常导出目录；目录离线时保留路径并标记不可用。
+    /// V4-11：同时给出记录的目录身份及其是否仍与同路径目录一致。
     #[must_use]
     pub fn default_export_directory(&self) -> Option<ExportDirectoryDefault> {
         let pref = self.export_directory_pref()?;
@@ -5295,9 +5320,43 @@ impl EditorService {
         if path.is_empty() {
             return None;
         }
+        let identity = value
+            .get("dirIdentity")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let available = Path::new(path).is_dir();
+        let identity_matches = available
+            && identity.as_ref().is_some_and(|recorded| {
+                directory_identity(Path::new(path)).is_ok_and(|(_, current)| current == *recorded)
+            });
         Some(ExportDirectoryDefault {
             path: path.to_string(),
-            available: Path::new(path).is_dir(),
+            available,
+            identity,
+            identity_matches,
+        })
+    }
+
+    /// V4-11：用户确认使用某个位置（含仅有路径的旧偏好）：核验并绑定当前目录身份。
+    ///
+    /// # Errors
+    ///
+    /// 目录不可用或身份偏好写入失败。
+    pub fn confirm_export_directory(
+        &self,
+        dir: &Path,
+    ) -> Result<ExportDirectoryDefault, ServiceError> {
+        let (canonical, identity) = directory_identity(dir)?;
+        self.remember_export_directory(dir)?;
+        if let Some(default) = self.default_export_directory() {
+            return Ok(default);
+        }
+        Ok(ExportDirectoryDefault {
+            path: canonical.to_string_lossy().to_string(),
+            available: true,
+            identity: Some(identity),
+            identity_matches: true,
         })
     }
 

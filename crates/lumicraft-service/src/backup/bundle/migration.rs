@@ -1971,6 +1971,7 @@ mod tests {
                 item(None, 3, QueueItemState::NeedsReconcile, None),
             ],
             stopped: false,
+            target_dir_identity: None,
         };
         archive
             .put_export_queue(&record, QueueState::Stopped)

@@ -1,7 +1,12 @@
 //! V4-11 · 选片纯浏览与命名组图来源的清单、预检、预览与接纳回归。
 //! 使用真实临时文件与档库，不跑 GUI。
 
-#![allow(clippy::doc_markdown, clippy::unwrap_used, clippy::too_many_lines)]
+#![allow(
+    clippy::doc_markdown,
+    clippy::unwrap_used,
+    clippy::too_many_lines,
+    clippy::similar_names
+)]
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -214,6 +219,23 @@ fn culling_manifest_preflight_preview_and_accept_use_saved_versions() {
         )
         .unwrap();
     assert_eq!(preview.dimensions, (32, 18), "预览取该行确认配方与尺寸");
+    assert_eq!(preview.identity.row_key, b);
+    assert_eq!(preview.identity.photo_id, b);
+    assert_eq!(preview.identity.revision, manifest.rows[3].revision);
+    assert_eq!(
+        preview.identity.revision_token,
+        manifest.rows[3].revision_token.clone()
+    );
+    assert_eq!(
+        preview.identity.variant_id,
+        manifest.rows[3].variant_id.clone()
+    );
+    assert_eq!(preview.identity.binding_sha256.len(), 64);
+    assert_eq!(preview.identity.format, "png");
+    assert_eq!(preview.identity.size, "original");
+    assert_eq!(preview.identity.dimensions, (32, 18));
+    assert_eq!(preview.identity.view, "fit");
+    assert!(!preview.identity.clip);
 
     let id = review_json["id"].as_u64().unwrap();
     let BatchStart::Accepted(batch) = service.accept_output_review(&request, id).unwrap() else {
@@ -540,5 +562,361 @@ fn photo_set_manifest_marks_missing_source_unavailable() {
     assert_eq!(manifest.rows[1].kind, "unavailable");
     assert_eq!(manifest.rows[1].reason, Some("source.unavailable"));
     assert_eq!(manifest.rows[1].photo_id, "m-b", "缺件成员仍保留原序位");
+    close_service(&service);
+}
+
+#[test]
+fn culling_export_upscale_and_representative_readback() {
+    use lumicraft_service::batch_export::{ResizeMode, ResizeSpec};
+
+    let root = temp_dir("culling-upscale");
+    let out = temp_dir("culling-upscale-out");
+    std::fs::write(root.join("a.png"), png(24, 16, 51)).unwrap();
+    std::fs::write(root.join("b.png"), png(32, 18, 52)).unwrap();
+    let service = EditorService::new();
+    service.attach_archive(&root.join("data")).unwrap();
+    let opened = service
+        .accept_browse(std::slice::from_ref(&root), OpenSource::Directory)
+        .unwrap();
+    let ws = &opened["workspace"];
+    let ws_id = ws["workspaceId"].as_str().unwrap().to_string();
+    let binding = ws["bindingGeneration"].as_u64().unwrap_or(0);
+    let ids: Vec<String> = ws["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["photoId"].as_str().unwrap().to_string())
+        .collect();
+    let manifest = service
+        .prepare_desktop_export_manifest(&ExportManifestRequest {
+            workspace_id: ws_id.clone(),
+            current_photo_id: String::new(),
+            activation_id: 0,
+            scope: ExportScope::Culling {
+                ordered_ids: ids.clone(),
+                binding_generation: binding,
+            },
+            intent: next_intent(),
+        })
+        .unwrap();
+    let mut request = culling_request(&ws_id, binding, &ids, manifest.manifest_id, &out);
+    request.size = OutputSize::Custom(ResizeSpec {
+        mode: ResizeMode::LongEdge(200),
+        allow_upscale: true,
+    });
+    let review = service
+        .prepare_output_review(&request, &output_options(), None)
+        .unwrap();
+    let review_json = serde_json::to_value(&review).unwrap();
+    let rows = review_json["rows"].as_array().unwrap();
+    assert_eq!(
+        rows[0]["dimensions"],
+        serde_json::json!([200, 133]),
+        "允许放大后长边 200"
+    );
+    assert_eq!(rows[1]["dimensions"], serde_json::json!([200, 113]));
+    let id = review_json["id"].as_u64().unwrap();
+    let BatchStart::Accepted(batch) = service.accept_output_review(&request, id).unwrap() else {
+        panic!("放大成片应可接纳");
+    };
+    let done = service.export_drive(batch.id).unwrap();
+    assert!(
+        done.items
+            .iter()
+            .all(|item| matches!(item.state, BatchItemState::Published { .. })),
+        "{:?}",
+        done.items
+    );
+    assert_eq!(
+        image::image_dimensions(out.join("a.png")).unwrap(),
+        (200, 133),
+        "回读成片尺寸与预检一致"
+    );
+    assert_eq!(
+        image::image_dimensions(out.join("b.png")).unwrap(),
+        (200, 113)
+    );
+
+    // 规格组合非法：JPEG 不支持 16 位，预检直接给出稳定原因。
+    let fresh_manifest = service
+        .prepare_desktop_export_manifest(&ExportManifestRequest {
+            workspace_id: ws_id.clone(),
+            current_photo_id: String::new(),
+            activation_id: 0,
+            scope: ExportScope::Culling {
+                ordered_ids: ids.clone(),
+                binding_generation: binding,
+            },
+            intent: next_intent(),
+        })
+        .unwrap();
+    let mut invalid = culling_request(&ws_id, binding, &ids, fresh_manifest.manifest_id, &out);
+    invalid.format = OutputFormat::Jpeg;
+    let mut bad_output = output_options();
+    bad_output.encode.format = EncodeFormat::Jpeg;
+    bad_output.encode.depth = ColorDepth::Sixteen;
+    let error = service
+        .prepare_output_review(&invalid, &bad_output, None)
+        .unwrap_err();
+    assert!(
+        error.stable_code().ends_with("export.output.combination"),
+        "{}",
+        error.stable_code()
+    );
+    close_service(&service);
+}
+
+#[test]
+fn photo_set_hdr_member_is_blocked_while_sdr_rows_export() {
+    use lumicraft_core::{EditDocument, HdrBranch, SdrBase};
+    use lumicraft_service::archive::SourceBinding;
+
+    let root = temp_dir("photoset-hdr");
+    let out = temp_dir("photoset-hdr-out");
+    std::fs::write(root.join("sdr.png"), png(24, 16, 61)).unwrap();
+    std::fs::write(root.join("hdr.png"), png(20, 12, 62)).unwrap();
+    let service = EditorService::new();
+    service.attach_archive(&root.join("data")).unwrap();
+    let path_hdr = root.join("hdr.png").canonicalize().unwrap();
+    let path_sdr = root.join("sdr.png").canonicalize().unwrap();
+    // 为一个普通源保存带 HDR 段的版本，模拟组内 HDR 成员。
+    service.open(&path_hdr).unwrap();
+    let versions = service.committed().unwrap().versions.clone();
+    let candidates = service
+        .prepare_photo_set_file_candidates(&[path_hdr.to_string_lossy().to_string()])
+        .unwrap();
+    let sha_hdr = candidates["candidates"][0]["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let binding_hdr = SourceBinding::new(path_hdr.clone(), sha_hdr.clone());
+    let document = EditDocument::baseline_for_hdr(HdrBranch::PqMaster, SdrBase::Verified);
+    let versions = versions.for_document(&document);
+    service
+        .archive()
+        .unwrap()
+        .save(&binding_hdr, 1, &document, &versions)
+        .unwrap();
+    let hdr_variant = service
+        .archive()
+        .unwrap()
+        .lookup_variant(
+            &binding_hdr,
+            None,
+            lumicraft_core::SourceKind::Ordinary,
+            (20, 12),
+            true,
+        )
+        .unwrap();
+    let lumicraft_service::archive::Lookup::Matched(hdr_record) = hdr_variant else {
+        panic!("HDR 版本应已落档");
+    };
+    let sdr_candidates = service
+        .prepare_photo_set_file_candidates(&[path_sdr.to_string_lossy().to_string()])
+        .unwrap();
+    let sha_sdr = sdr_candidates["candidates"][0]["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let layout = PhotoSetLayout {
+        per_page: 9,
+        aspect_mode: "original".to_string(),
+        target_ratio: "1:1".to_string(),
+        preview_mode: "original".to_string(),
+    };
+    let created = service
+        .create_photo_set(
+            "HDR 混排组",
+            &layout,
+            &[
+                serde_json::json!({
+                    "memberId": "m-sdr",
+                    "path": path_sdr.to_string_lossy(),
+                    "sha256": sha_sdr,
+                    "displayName": "sdr.png",
+                    "variantId": "",
+                }),
+                serde_json::json!({
+                    "memberId": "m-hdr",
+                    "path": path_hdr.to_string_lossy(),
+                    "sha256": sha_hdr,
+                    "displayName": "hdr.png",
+                    "variantId": hdr_record.variant_id,
+                }),
+            ],
+        )
+        .unwrap();
+    let set_id = created["setId"].as_str().unwrap().to_string();
+    let manifest = service
+        .prepare_desktop_export_manifest(&ExportManifestRequest {
+            workspace_id: String::new(),
+            current_photo_id: String::new(),
+            activation_id: 0,
+            scope: ExportScope::PhotoSet {
+                set_id: set_id.clone(),
+                revision: 1,
+            },
+            intent: next_intent(),
+        })
+        .unwrap();
+    assert_eq!(manifest.rows[1].kind, "archiveConfirmed");
+    let request = BatchExportRequest {
+        workspace_id: String::new(),
+        current_photo_id: String::new(),
+        activation_id: 0,
+        base_revision: 0,
+        variant_id: None,
+        base_revision_token: None,
+        current_confirmation: None,
+        target_variants: Vec::new(),
+        scope: ExportScope::PhotoSet {
+            set_id,
+            revision: 1,
+        },
+        format: OutputFormat::Png,
+        size: OutputSize::Original,
+        target_dir: out.clone(),
+        target_file: None,
+        manifest_id: Some(manifest.manifest_id),
+        naming: None,
+        privacy: None,
+    };
+    let review = service
+        .prepare_output_review(&request, &output_options(), None)
+        .unwrap();
+    let review_json = serde_json::to_value(&review).unwrap();
+    let rows = review_json["rows"].as_array().unwrap();
+    assert!(rows[0]["reason"].is_null(), "SDR 行应可导出");
+    assert!(
+        rows[1]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.ends_with("export.hdr.single_only")),
+        "组内 HDR 行提示去修图单独出片：{}",
+        rows[1]["reason"]
+    );
+    let id = review_json["id"].as_u64().unwrap();
+    let BatchStart::Accepted(batch) = service.accept_output_review(&request, id).unwrap() else {
+        panic!("SDR 余项应可提交");
+    };
+    let done = service.export_drive(batch.id).unwrap();
+    assert!(matches!(
+        done.items[0].state,
+        BatchItemState::Published { .. }
+    ));
+    assert!(matches!(done.items[1].state, BatchItemState::Failed { .. }));
+    assert!(out.join("sdr.png").exists());
+    assert!(!out.join("hdr.png").exists());
+    close_service(&service);
+}
+
+#[test]
+fn photo_set_original_member_with_saved_archive_previews_and_exports_baseline() {
+    let root = temp_dir("photoset-original");
+    let out = temp_dir("photoset-original-out");
+    std::fs::write(root.join("a.png"), png(24, 16, 71)).unwrap();
+    let service = EditorService::new();
+    service.attach_archive(&root.join("data")).unwrap();
+    let path_a = root.join("a.png").canonicalize().unwrap();
+    service.open(&path_a).unwrap();
+    service
+        .set_param("tone.contrast", ParamValue::F32(0.4))
+        .unwrap();
+    service.commit().unwrap();
+    let _ = service.flush_saves(Duration::from_secs(2));
+    let sha = service.current_binding().unwrap().sha256;
+    let layout = PhotoSetLayout {
+        per_page: 9,
+        aspect_mode: "original".to_string(),
+        target_ratio: "1:1".to_string(),
+        preview_mode: "original".to_string(),
+    };
+    // 组图成员明确取原片起点（variantId 为空），即使档库已有保存版本。
+    let created = service
+        .create_photo_set(
+            "原片成员组",
+            &layout,
+            &[serde_json::json!({
+                "memberId": "m-a",
+                "path": path_a.to_string_lossy(),
+                "sha256": sha,
+                "displayName": "a.png",
+                "variantId": "",
+            })],
+        )
+        .unwrap();
+    let set_id = created["setId"].as_str().unwrap().to_string();
+    let manifest = service
+        .prepare_desktop_export_manifest(&ExportManifestRequest {
+            workspace_id: String::new(),
+            current_photo_id: String::new(),
+            activation_id: 0,
+            scope: ExportScope::PhotoSet {
+                set_id: set_id.clone(),
+                revision: 1,
+            },
+            intent: next_intent(),
+        })
+        .unwrap();
+    assert_eq!(manifest.rows[0].kind, "noRecord", "原片成员沿用原片起点");
+    let preview = service
+        .preview_output_row(
+            Some(manifest.manifest_id),
+            "m-a",
+            0,
+            OutputSize::Original,
+            &output_options(),
+            PreviewView::default(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(preview.dimensions, (24, 16));
+    assert_eq!(preview.identity.revision, 0, "预览按原片起点而非已保存版本");
+    assert_eq!(preview.identity.variant_id, None);
+    let request = BatchExportRequest {
+        workspace_id: String::new(),
+        current_photo_id: String::new(),
+        activation_id: 0,
+        base_revision: 0,
+        variant_id: None,
+        base_revision_token: None,
+        current_confirmation: None,
+        target_variants: Vec::new(),
+        scope: ExportScope::PhotoSet {
+            set_id,
+            revision: 1,
+        },
+        format: OutputFormat::Png,
+        size: OutputSize::Original,
+        target_dir: out.clone(),
+        target_file: None,
+        manifest_id: Some(manifest.manifest_id),
+        naming: None,
+        privacy: None,
+    };
+    let review = service
+        .prepare_output_review(&request, &output_options(), None)
+        .unwrap();
+    let review_json = serde_json::to_value(&review).unwrap();
+    assert!(
+        review_json["rows"][0]["reason"].is_null(),
+        "原片成员不应误判过期"
+    );
+    assert_eq!(review_json["rows"][0]["kind"], "noRecord");
+    let id = review_json["id"].as_u64().unwrap();
+    let BatchStart::Accepted(batch) = service.accept_output_review(&request, id).unwrap() else {
+        panic!("原片成员组应可接纳");
+    };
+    let done = service.export_drive(batch.id).unwrap();
+    assert!(matches!(
+        done.items[0].state,
+        BatchItemState::Published { .. }
+    ));
+    let exported = image::load_from_memory(&std::fs::read(out.join("a.png")).unwrap())
+        .unwrap()
+        .to_rgb8();
+    let original = image::load_from_memory(&std::fs::read(&path_a).unwrap())
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(exported, original, "成片保持原片像素而非档库保存版本");
     close_service(&service);
 }

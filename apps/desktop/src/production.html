@@ -1465,6 +1465,11 @@
             <div class="export-canvas"><canvas id="export-preview-canvas" hidden aria-label="成片预览画面"></canvas></div>
             <p id="export-preview-note" class="dlg-note"></p>
           </div>
+          <div id="export-preview-actions" class="dlg-row export-preview-actions" hidden>
+            <button id="export-preview-retry" type="button">重试预览</button>
+            <button id="export-preview-fit" type="button" hidden>回到适窗</button>
+            <button id="export-preview-cancel" type="button" hidden>取消生成</button>
+          </div>
           <p id="export-preview-blocked" class="export-blocked" hidden></p>
           <details id="export-check-options" class="fold export-check-options">
             <summary>检查</summary>
@@ -1498,11 +1503,16 @@
             <div class="dlg-row">
               <span class="export-label">位置</span>
               <span id="export-location-text" class="export-location-text">尚未选择文件夹</span>
+              <button id="export-use-default" type="button" hidden>使用上次位置</button>
               <button id="export-pick-dir" type="button">选择文件夹…</button>
             </div>
             <p class="dlg-note" id="export-location" hidden aria-label="所选位置"></p>
           </div>
           <p class="dlg-note export-count-note" id="export-note" role="status" aria-live="polite"></p>
+          <div id="export-changed-actions" class="dlg-row export-changed-actions" hidden>
+            <span id="export-changed-note" class="dlg-note"></span>
+            <button id="export-exclude-changed" type="button" aria-pressed="false">排除变化行</button>
+          </div>
         </aside>
       </div>
       <details id="export-advanced" class="fold export-advanced">

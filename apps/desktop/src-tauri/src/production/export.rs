@@ -238,6 +238,7 @@ pub async fn prod_export_row_preview(
     named_set: Option<lumicraft_service::export_preflight::NamedExportSet>,
     view: lumicraft_service::export_preflight::PreviewView,
     native_key: Option<String>,
+    tag: Option<String>,
 ) -> Result<tauri::ipc::Response, String> {
     let service = state.service.clone();
     let (packet, native) = tauri::async_runtime::spawn_blocking(move || {
@@ -251,7 +252,18 @@ pub async fn prod_export_row_preview(
             named_set.as_ref(),
         )?;
         let png = lumicraft_io::encode_png_with(&preview.pixels, preview.color, 3)?;
-        let mut packet = Vec::with_capacity(8 + png.len());
+        let mut meta = serde_json::to_value(&preview.identity)
+            .map_err(|_| ServiceError::Fault("export.preview.identity"))?;
+        if let Some(tag) = tag {
+            meta["tag"] = serde_json::Value::String(tag);
+        }
+        let meta_bytes = serde_json::to_vec(&meta)
+            .map_err(|_| ServiceError::Fault("export.preview.identity"))?;
+        let meta_len = u32::try_from(meta_bytes.len())
+            .map_err(|_| ServiceError::Budget("export.preview.identity"))?;
+        let mut packet = Vec::with_capacity(4 + meta_bytes.len() + 8 + png.len());
+        packet.extend(meta_len.to_le_bytes());
+        packet.extend(meta_bytes);
         packet.extend(preview.dimensions.0.to_le_bytes());
         packet.extend(preview.dimensions.1.to_le_bytes());
         packet.extend(png);
@@ -269,6 +281,7 @@ pub async fn prod_export_row_preview(
 }
 
 /// V4-02：本机上次确认的日常导出目录；未设置返回 null，离线时 available=false。
+/// V4-11：附带目录身份与是否仍与同路径目录一致（仅有路径的旧偏好 identity 为 null）。
 #[tauri::command]
 pub fn prod_export_directory_default(
     state: State<'_, ProdState>,
@@ -280,8 +293,28 @@ pub fn prod_export_directory_default(
             json!({
                 "path": default.path,
                 "available": default.available,
+                "identity": default.identity,
+                "identityMatches": default.identity_matches,
             })
         }))
+}
+
+/// V4-11：用户确认使用某个位置（含仅有路径的旧偏好），核验并绑定当前目录身份。
+#[tauri::command]
+pub fn prod_export_directory_confirm(
+    state: State<'_, ProdState>,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    let default = state
+        .service
+        .confirm_export_directory(std::path::Path::new(&path))
+        .map_err(|error| state.fail(error))?;
+    Ok(json!({
+        "path": default.path,
+        "available": default.available,
+        "identity": default.identity,
+        "identityMatches": default.identity_matches,
+    }))
 }
 
 /// C11：确认范围后接纳一批导出。前端只给 ID、格式、尺寸与目标目录，不接受源路径。
@@ -291,17 +324,32 @@ pub fn prod_export_begin(
     state: State<'_, ProdState>,
     req: lumicraft_service::batch_export::BatchExportRequest,
     preflight_id: Option<u64>,
+    excluded_rows: Option<Vec<String>>,
 ) -> Result<serde_json::Value, String> {
     use lumicraft_service::batch_export::BatchStart;
-    let started = match preflight_id {
-        Some(id) => state.service.accept_output_review(&req, id),
-        None => state.service.export_begin(&req),
+    let excluded = excluded_rows.unwrap_or_default();
+    let (started, newly_accepted) = match preflight_id {
+        Some(id) => state
+            .service
+            .accept_output_review_tracked(&req, id, &excluded)
+            .map_err(|error| state.fail(error))?,
+        None => (
+            state
+                .service
+                .export_begin(&req)
+                .map_err(|error| state.fail(error))?,
+            true,
+        ),
     };
-    let batch = match started.map_err(|error| state.fail(error))? {
+    let batch = match started {
         BatchStart::Accepted(batch) => batch,
         BatchStart::Busy => return Err(state.fail(ServiceError::Busy("batch"))),
     };
     let id = batch.id;
+    // V4-11：同一确认标识的重复提交读取已接纳记录，不再启动第二个工作线程。
+    if !newly_accepted {
+        return Ok(batch.wire());
+    }
     super::fix07_probe::record_ticket(&format!("accepted-{id}"), || {
         state.service.export_identity_for_evidence(id)
     });
@@ -395,6 +443,18 @@ pub fn prod_export_status(
         None => state.service.export_last(),
     };
     Ok(batch.map_or(serde_json::Value::Null, |b| b.wire()))
+}
+
+/// V4-11：按预检确认标识查询接纳状态（正在接纳/确定未接纳/已持久接纳与队列身份）。
+#[tauri::command]
+pub fn prod_export_accept_state(
+    state: State<'_, ProdState>,
+    preflight_id: u64,
+) -> Result<serde_json::Value, String> {
+    Ok(state.service.export_accept_state(preflight_id).map_or_else(
+        || json!({ "state": "unknown" }),
+        |view| serde_json::to_value(view).unwrap_or_else(|_| json!({ "state": "unknown" })),
+    ))
 }
 
 #[tauri::command]

@@ -240,6 +240,9 @@ pub struct ExportQueueRecord {
     pub items: Vec<QueueItem>,
     /// 批次是否已停止接项。
     pub stopped: bool,
+    /// V4-11：接纳时绑定的目标目录身份（规范路径 + dev:ino）；旧队列为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dir_identity: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1194,6 +1197,7 @@ mod tests {
                 bytes: None,
             }],
             stopped: false,
+            target_dir_identity: None,
         };
         let json = serde_json::to_string(&record).unwrap();
         let back: ExportQueueRecord = serde_json::from_str(&json).unwrap();

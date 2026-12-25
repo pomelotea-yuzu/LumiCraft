@@ -1,5 +1,6 @@
 //! Service-owned export confirmation and on-demand row previews.
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -23,6 +24,70 @@ pub(crate) struct PreparedExport {
     output: Arc<FrozenOutput>,
     rows: Vec<ExportReviewRow>,
     named_set: Option<NamedExportSet>,
+    /// V4-11：同一计划的签名，用于关联变化行基线。
+    signature: String,
+    /// V4-11：预检时绑定的目标目录身份；接纳时复核同路径未被替换。
+    target_dir_identity: Option<String>,
+}
+
+/// V4-11：一行上次预检的身份快照，供同计划再次预检时标出变化。
+#[derive(Debug, Clone)]
+pub(crate) struct ReviewBaselineRow {
+    photo_id: String,
+    file_name: String,
+    dimensions: Option<(u32, u32)>,
+    reason: Option<String>,
+    revision: Option<u64>,
+    revision_token: Option<String>,
+    variant_id: Option<String>,
+    kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ReviewBaseline {
+    rows: Vec<ReviewBaselineRow>,
+}
+
+/// V4-11：按确认标识查询的接纳状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportAcceptStateView {
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum AcceptRecordState {
+    Accepting,
+    NotAccepted,
+    Accepted {
+        batch_id: u64,
+        queue_id: Option<String>,
+        batch: crate::batch_export::ExportBatch,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AcceptRecord {
+    pub(crate) state: AcceptRecordState,
+}
+
+impl From<&ExportReviewRow> for ReviewBaselineRow {
+    fn from(row: &ExportReviewRow) -> Self {
+        Self {
+            photo_id: row.photo_id.clone(),
+            file_name: row.file_name.clone(),
+            dimensions: row.dimensions,
+            reason: row.reason.clone(),
+            revision: row.revision,
+            revision_token: row.revision_token.clone(),
+            variant_id: row.variant_id.clone(),
+            kind: row.kind.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -68,11 +133,41 @@ pub struct ExportReview {
     rows: Vec<ExportReviewRow>,
 }
 
+/// V4-11：成片预览回执身份。前端据此丢弃晚帧并发现行版本推进。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportPreviewIdentity {
+    pub row_key: String,
+    pub photo_id: String,
+    pub binding_sha256: String,
+    pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant_id: Option<String>,
+    pub format: &'static str,
+    pub size: String,
+    pub dimensions: (u32, u32),
+    pub view: &'static str,
+    pub clip: bool,
+}
+
 pub struct ExportPreview {
     pub pixels: Srgb8,
     pub dimensions: (u32, u32),
     pub color: OutputColor,
     pub edr_pixels: Option<crate::edr_view::EdrPixels>,
+    pub identity: ExportPreviewIdentity,
+}
+
+/// 已解析的一行：会话、文档、修订与来源绑定/版本身份。
+struct ResolvedRow {
+    session: Arc<Session>,
+    document: EditDocument,
+    revision: u64,
+    revision_token: Option<String>,
+    binding: SourceBinding,
+    variant_id: Option<String>,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -89,6 +184,92 @@ pub(crate) struct PreviewFinish<'a> {
     pub view: PreviewView,
     pub extent: (u32, u32),
     pub edr_pixels: &'a mut Option<crate::edr_view::EdrPixels>,
+}
+
+fn scope_signature(scope: &ExportScope) -> String {
+    match scope {
+        ExportScope::Current => "current".to_string(),
+        ExportScope::Selected { selected_ids } => format!("selected:{}", selected_ids.join(",")),
+        ExportScope::All => "all".to_string(),
+        ExportScope::Stars => "stars".to_string(),
+        ExportScope::Culling {
+            ordered_ids,
+            binding_generation,
+        } => format!("culling:{binding_generation}:{}", ordered_ids.join(",")),
+        ExportScope::PhotoSet { set_id, revision } => format!("photoSet:{set_id}:{revision}"),
+    }
+}
+
+fn plan_signature(
+    req: &BatchExportRequest,
+    output: &OutputOptions,
+    named_set: Option<&NamedExportSet>,
+) -> String {
+    let encode = serde_json::to_string(&output.encode).unwrap_or_default();
+    let privacy = req
+        .privacy
+        .as_ref()
+        .map(|privacy| {
+            privacy
+                .keep
+                .iter()
+                .map(|tag| tag.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let mut signature = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{privacy}|{encode}|{:?}|{}",
+        req.workspace_id,
+        req.current_photo_id,
+        req.activation_id,
+        req.base_revision,
+        scope_signature(&req.scope),
+        req.format.as_str(),
+        req.size.spec_string(),
+        req.target_dir.to_string_lossy(),
+        req.naming,
+        output.watermark,
+        output.sharpen,
+    );
+    if let Some(named) = named_set {
+        let _ = write!(signature, "|set:{}:{}", named.set_id, named.revision);
+    }
+    signature
+}
+
+fn classify_row_change(
+    previous: &ReviewBaselineRow,
+    row: &ExportReviewRow,
+) -> (bool, Option<String>) {
+    if previous.revision != row.revision
+        || previous.revision_token != row.revision_token
+        || previous.variant_id != row.variant_id
+    {
+        return (true, Some("revision".to_string()));
+    }
+    if previous.reason != row.reason {
+        let is_conflict =
+            |reason: &Option<String>| reason.as_deref() == Some("export.target_exists");
+        let change = if is_conflict(&row.reason) && previous.reason.is_none() {
+            "conflict"
+        } else if is_conflict(&previous.reason) && row.reason.is_none() {
+            "conflict_cleared"
+        } else {
+            "reason"
+        };
+        return (true, Some(change.to_string()));
+    }
+    if previous.file_name != row.file_name {
+        return (true, Some("name".to_string()));
+    }
+    if previous.dimensions != row.dimensions {
+        return (true, Some("size".to_string()));
+    }
+    if previous.kind != row.kind {
+        return (true, Some("kind".to_string()));
+    }
+    (false, None)
 }
 
 type NamedRowSource = (
@@ -124,6 +305,7 @@ impl EditorService {
                 return Err(ServiceError::Fault("export.hdr.unavailable"));
             }
         }
+        let signature = plan_signature(req, options, named_set);
         let set = named_set.map(|named| self.export_set(named)).transpose()?;
         let manifest_entries = if set.is_some() {
             None
@@ -173,6 +355,11 @@ impl EditorService {
         if !req.target_dir.is_dir() {
             return Err(ServiceError::Fault("target_directory"));
         }
+        let target_dir_identity = Some(
+            crate::directory_identity(&req.target_dir)
+                .map_err(|_| ServiceError::Fault("target_directory"))?
+                .1,
+        );
         if req
             .privacy
             .as_ref()
@@ -198,14 +385,33 @@ impl EditorService {
                 single_target.map_or_else(|| req.target_dir.join(&file_name), Path::to_path_buf);
             let resolved = if let Some(set) = &set {
                 self.export_set_row(set, &entry.photo_id).map(
-                    |(session, document, revision, _, token)| (session, document, revision, token),
+                    |(session, document, revision, binding, token)| {
+                        let variant_id = set
+                            .members
+                            .iter()
+                            .find(|member| member.member_id == entry.photo_id)
+                            .map(|member| member.variant_id.clone())
+                            .filter(|id| !id.is_empty());
+                        ResolvedRow {
+                            session,
+                            document,
+                            revision,
+                            revision_token: token,
+                            binding,
+                            variant_id,
+                        }
+                    },
                 )
             } else {
                 self.export_row(req.manifest_id, &entry.photo_id, req.base_revision)
             }
-            .and_then(|(session, document, revision, token)| {
+            .and_then(|row| {
+                let session = &row.session;
+                let document = &row.document;
+                let revision = row.revision;
+                let token = row.revision_token.clone();
                 let snapshot =
-                    lumicraft_io::snapshot_with_document(session.source(), &document, revision);
+                    lumicraft_io::snapshot_with_document(session.source(), document, revision);
                 // V3-19：HDR 目标要求该版本带有效 HDR 解释；受阻修订不能据旁路效果出片。
                 if document.hdr.is_some()
                     && (set.is_some() || !matches!(req.scope, ExportScope::Current))
@@ -232,7 +438,7 @@ impl EditorService {
                 }
                 let (_, dimensions) = req.size.resolve(&snapshot, session.source(), req.format)?;
                 output.validate_extent(dimensions)?;
-                self.check_export_dependencies(session.source(), &document, &snapshot)?;
+                self.check_export_dependencies(session.source(), document, &snapshot)?;
                 Ok((dimensions, revision, token))
             });
             let (variant_id, variant_name, kind) =
@@ -260,6 +466,32 @@ impl EditorService {
                 excluded: false,
             });
         }
+        // V4-11：同一份计划再次预检时，相对上次展示计划标出变化行。
+        {
+            let mut baselines = lock(&self.review_baselines)?;
+            if let Some(previous) = baselines.get(&signature) {
+                for row in &mut rows {
+                    if let Some(prev) = previous
+                        .rows
+                        .iter()
+                        .find(|candidate| candidate.photo_id == row.photo_id)
+                    {
+                        let (changed, change) = classify_row_change(prev, row);
+                        row.changed = changed;
+                        row.change = change;
+                    } else {
+                        row.changed = true;
+                        row.change = Some("added".to_string());
+                    }
+                }
+            }
+            baselines.insert(
+                signature.clone(),
+                ReviewBaseline {
+                    rows: rows.iter().map(ReviewBaselineRow::from).collect(),
+                },
+            );
+        }
         let mut review = lock(&self.output_review)?;
         if review.0 != id {
             return Err(ServiceError::Stale("export.review"));
@@ -270,6 +502,8 @@ impl EditorService {
             output,
             rows: rows.clone(),
             named_set: named_set.cloned(),
+            signature,
+            target_dir_identity,
         });
         Ok(ExportReview { id, rows })
     }
@@ -284,23 +518,227 @@ impl EditorService {
         req: &BatchExportRequest,
         id: u64,
     ) -> Result<BatchStart, ServiceError> {
+        self.accept_output_review_excluding(req, id, &[])
+    }
+
+    /// V4-11：接纳已核对计划；`excluded` 只允许已标为变化且仍有效的行，其余行保留原序位、
+    /// 文件名与编号。成功后清掉该计划的变化基线。
+    ///
+    /// # Errors
+    ///
+    /// 确认标识或请求不符、排除项非法、已确认行变化或批次无法持久接纳。
+    pub fn accept_output_review_excluding(
+        &self,
+        req: &BatchExportRequest,
+        id: u64,
+        excluded: &[String],
+    ) -> Result<BatchStart, ServiceError> {
         let review = {
             let mut state = lock(&self.output_review)?;
-            if state
+            let Some(prepared) = state
                 .1
                 .as_ref()
-                .is_none_or(|review| review.id != id || review.request != *req)
-            {
+                .filter(|review| review.id == id && review.request == *req)
+            else {
+                return Err(ServiceError::Stale("export.review"));
+            };
+            if matches!(req.scope, ExportScope::Current) && !excluded.is_empty() {
+                return Err(ServiceError::Stale("export.review"));
+            }
+            if let Some(expected) = prepared.target_dir_identity.as_deref() {
+                let current = crate::directory_identity(&prepared.request.target_dir)
+                    .ok()
+                    .map(|(_, identity)| identity);
+                if current.as_deref() != Some(expected) {
+                    return Err(ServiceError::Stale("export.directory_changed"));
+                }
+            }
+            if excluded.iter().any(|key| {
+                prepared
+                    .rows
+                    .iter()
+                    .find(|row| row.photo_id == *key)
+                    .is_none_or(|row| !row.changed)
+            }) {
                 return Err(ServiceError::Stale("export.review"));
             }
             state.1.take().ok_or(ServiceError::Stale("export.review"))?
         };
-        let result = if let Some(named) = &review.named_set {
-            self.begin_named_output(req, named, &review.output, &review.rows)
-        } else {
-            self.export_begin_inner(req, Some(&review.output), Some(&review.rows))
+        self.perform_review_accept(review, req, excluded)
+    }
+
+    /// V4-11：桌面接纳入口。以预检确认标识记录在办／未接纳／已接纳并关联队列身份；
+    /// 重复请求或回执失联后的查询读取同一条记录，只持久接纳一次。
+    ///
+    /// # Errors
+    ///
+    /// 确认标识已在接纳中、请求不符、排除项非法、目录换绑或批次无法接纳。
+    #[allow(clippy::too_many_lines)]
+    pub fn accept_output_review_tracked(
+        &self,
+        req: &BatchExportRequest,
+        id: u64,
+        excluded: &[String],
+    ) -> Result<(BatchStart, bool), ServiceError> {
+        if let Ok(log) = self.accept_log.lock()
+            && let Some(record) = log.get(&id)
+        {
+            match &record.state {
+                AcceptRecordState::Accepted { batch, .. } => {
+                    return Ok((BatchStart::Accepted(batch.clone()), false));
+                }
+                AcceptRecordState::Accepting => {
+                    return Err(ServiceError::Busy("export.accepting"));
+                }
+                AcceptRecordState::NotAccepted => {}
+            }
+        }
+        let review = {
+            let mut state = lock(&self.output_review)?;
+            let Some(prepared) = state
+                .1
+                .as_ref()
+                .filter(|review| review.id == id && review.request == *req)
+            else {
+                return Err(ServiceError::Stale("export.review"));
+            };
+            let dir_rejected = prepared
+                .target_dir_identity
+                .as_deref()
+                .is_some_and(|expected| {
+                    let current = crate::directory_identity(&prepared.request.target_dir)
+                        .ok()
+                        .map(|(_, identity)| identity);
+                    current.as_deref() != Some(expected)
+                });
+            let excluded_rejected = (matches!(req.scope, ExportScope::Current)
+                && !excluded.is_empty())
+                || excluded.iter().any(|key| {
+                    prepared
+                        .rows
+                        .iter()
+                        .find(|row| row.photo_id == *key)
+                        .is_none_or(|row| !row.changed)
+                });
+            if dir_rejected || excluded_rejected {
+                if let Ok(mut log) = self.accept_log.lock() {
+                    log.insert(
+                        id,
+                        AcceptRecord {
+                            state: AcceptRecordState::NotAccepted,
+                        },
+                    );
+                }
+                return Err(if dir_rejected {
+                    ServiceError::Stale("export.directory_changed")
+                } else {
+                    ServiceError::Stale("export.review")
+                });
+            }
+            if let Ok(mut log) = self.accept_log.lock() {
+                log.insert(
+                    id,
+                    AcceptRecord {
+                        state: AcceptRecordState::Accepting,
+                    },
+                );
+            }
+            state.1.take().ok_or(ServiceError::Stale("export.review"))?
         };
-        if !matches!(result, Ok(BatchStart::Accepted(_))) {
+        let result = self.perform_review_accept(review, req, excluded);
+        match result {
+            Ok(BatchStart::Accepted(batch)) => {
+                let queue_id = self.active_queue_id_for(batch.id);
+                if let Ok(mut log) = self.accept_log.lock() {
+                    log.insert(
+                        id,
+                        AcceptRecord {
+                            state: AcceptRecordState::Accepted {
+                                batch_id: batch.id,
+                                queue_id,
+                                batch: batch.clone(),
+                            },
+                        },
+                    );
+                }
+                Ok((BatchStart::Accepted(batch), true))
+            }
+            Ok(BatchStart::Busy) => {
+                if let Ok(mut log) = self.accept_log.lock() {
+                    log.insert(
+                        id,
+                        AcceptRecord {
+                            state: AcceptRecordState::NotAccepted,
+                        },
+                    );
+                }
+                Ok((BatchStart::Busy, false))
+            }
+            Err(error) => {
+                if let Ok(mut log) = self.accept_log.lock() {
+                    log.insert(
+                        id,
+                        AcceptRecord {
+                            state: AcceptRecordState::NotAccepted,
+                        },
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// V4-11：按确认标识查询接纳状态；未记录返回 `None`。
+    #[must_use]
+    pub fn export_accept_state(&self, review_id: u64) -> Option<ExportAcceptStateView> {
+        let log = self.accept_log.lock().ok()?;
+        let record = log.get(&review_id)?;
+        Some(match &record.state {
+            AcceptRecordState::Accepting => ExportAcceptStateView {
+                state: "accepting",
+                batch_id: None,
+                queue_id: None,
+            },
+            AcceptRecordState::NotAccepted => ExportAcceptStateView {
+                state: "notAccepted",
+                batch_id: None,
+                queue_id: None,
+            },
+            AcceptRecordState::Accepted {
+                batch_id, queue_id, ..
+            } => ExportAcceptStateView {
+                state: "accepted",
+                batch_id: Some(*batch_id),
+                queue_id: queue_id.clone(),
+            },
+        })
+    }
+
+    fn active_queue_id_for(&self, batch_id: u64) -> Option<String> {
+        self.batch.lock().ok().and_then(|slot| {
+            slot.as_ref()
+                .filter(|active| active.id == batch_id)
+                .and_then(|active| active.queue_id.clone())
+        })
+    }
+
+    fn perform_review_accept(
+        &self,
+        review: PreparedExport,
+        req: &BatchExportRequest,
+        excluded: &[String],
+    ) -> Result<BatchStart, ServiceError> {
+        let id = review.id;
+        let result = if let Some(named) = &review.named_set {
+            self.begin_named_output(req, named, &review.output, &review.rows, excluded)
+        } else {
+            self.export_begin_inner(req, Some(&review.output), Some(&review.rows), excluded)
+        };
+        if matches!(&result, Ok(BatchStart::Accepted(_))) {
+            if let Ok(mut baselines) = self.review_baselines.lock() {
+                baselines.remove(&review.signature);
+            }
+        } else {
             let mut state = lock(&self.output_review)?;
             if state.0 == id && state.1.is_none() {
                 state.1 = Some(review);
@@ -335,7 +773,7 @@ impl EditorService {
         }
     }
 
-    fn export_set_row(
+    pub(crate) fn export_set_row(
         &self,
         set: &crate::archive::PhotoSetRecord,
         photo_id: &str,
@@ -386,6 +824,7 @@ impl EditorService {
         named: &NamedExportSet,
         output: &Arc<FrozenOutput>,
         rows: &[ExportReviewRow],
+        excluded: &[String],
     ) -> Result<BatchStart, ServiceError> {
         use crate::batch_export::{
             ActiveBatch, BatchItem, BatchItemState, ExportBatch, failed_ticket,
@@ -401,6 +840,9 @@ impl EditorService {
         for (row, member) in rows.iter().zip(&set.members) {
             if row.photo_id != member.member_id {
                 return Err(ServiceError::Stale("export.photo_set"));
+            }
+            if excluded.contains(&row.photo_id) {
+                continue;
             }
             if let Some(reason) = &row.reason {
                 tickets.push(failed_ticket(
@@ -551,34 +993,43 @@ impl EditorService {
         manifest_id: Option<u64>,
         photo_id: &str,
         base_revision: u64,
-    ) -> Result<(Arc<Session>, EditDocument, u64, Option<String>), ServiceError> {
-        let manifest_row: Option<(ManifestRow, SourceBinding)> = if let Some(id) = manifest_id {
-            let guard = lock(&self.manifest)?;
-            let manifest = guard
-                .current
-                .as_ref()
-                .filter(|manifest| {
-                    manifest.manifest_id == id && manifest.base_revision == base_revision
-                })
-                .ok_or(ServiceError::Stale("manifest.id"))?;
-            let index = manifest
-                .rows
-                .iter()
-                .position(|row| row.photo_id == photo_id)
-                .ok_or(ServiceError::Stale("manifest.row"))?;
-            let row = &manifest.rows[index];
-            let binding =
-                guard
-                    .bindings
-                    .get(index)
-                    .and_then(Clone::clone)
-                    .ok_or(ServiceError::Fault(
-                        row.reason.unwrap_or("source.unavailable"),
-                    ))?;
-            Some((row.clone(), binding))
-        } else {
-            None
-        };
+    ) -> Result<ResolvedRow, ServiceError> {
+        let manifest_row: Option<(ManifestRow, SourceBinding, Option<(String, u64)>)> =
+            if let Some(id) = manifest_id {
+                let guard = lock(&self.manifest)?;
+                let manifest = guard
+                    .current
+                    .as_ref()
+                    .filter(|manifest| {
+                        manifest.manifest_id == id && manifest.base_revision == base_revision
+                    })
+                    .ok_or(ServiceError::Stale("manifest.id"))?;
+                let index = manifest
+                    .rows
+                    .iter()
+                    .position(|row| row.photo_id == photo_id)
+                    .ok_or(ServiceError::Stale("manifest.row"))?;
+                let row = manifest.rows[index].clone();
+                let binding =
+                    guard
+                        .bindings
+                        .get(index)
+                        .and_then(Clone::clone)
+                        .ok_or(ServiceError::Fault(
+                            row.reason.unwrap_or("source.unavailable"),
+                        ))?;
+                let photo_set = if manifest.source == "photoSet" {
+                    manifest
+                        .photo_set_id
+                        .clone()
+                        .zip(manifest.photo_set_revision)
+                } else {
+                    None
+                };
+                Some((row, binding, photo_set))
+            } else {
+                None
+            };
         {
             let state = lock(&self.state)?;
             if state
@@ -588,22 +1039,41 @@ impl EditorService {
                 == Some(photo_id)
                 && manifest_row
                     .as_ref()
-                    .is_none_or(|(row, _)| row.kind == "currentConfirmed")
+                    .is_none_or(|(row, _, _)| row.kind == "currentConfirmed")
             {
                 let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
                 if ledger.has_draft() || ledger.revision() != base_revision {
                     return Err(ServiceError::Stale("export.current"));
                 }
                 let session = state.session.clone().ok_or(ServiceError::NoSession)?;
-                return Ok((
+                let binding = state
+                    .binding
+                    .clone()
+                    .ok_or(ServiceError::Fault("archive.detached"))?;
+                return Ok(ResolvedRow {
                     session,
-                    ledger.confirmed().clone(),
-                    ledger.revision(),
-                    state.variant.as_ref().map(|v| v.revision_token.clone()),
-                ));
+                    document: ledger.confirmed().clone(),
+                    revision: ledger.revision(),
+                    revision_token: state.variant.as_ref().map(|v| v.revision_token.clone()),
+                    binding,
+                    variant_id: state.variant.as_ref().map(|v| v.variant_id.clone()),
+                });
             }
         }
-        let (row, binding) = manifest_row.ok_or(ServiceError::Stale("manifest.row"))?;
+        let (row, binding, photo_set) = manifest_row.ok_or(ServiceError::Stale("manifest.row"))?;
+        if let Some((set_id, revision)) = photo_set {
+            let set = self.export_set(&NamedExportSet { set_id, revision })?;
+            let (session, document, revision, binding, revision_token) =
+                self.export_set_row(&set, photo_id)?;
+            return Ok(ResolvedRow {
+                session,
+                document,
+                revision,
+                revision_token,
+                binding,
+                variant_id: row.variant_id.clone(),
+            });
+        }
         if let Some(reason) = row.reason {
             return Err(ServiceError::Fault(reason));
         }
@@ -629,12 +1099,14 @@ impl EditorService {
         Arc::get_mut(&mut prepared.session)
             .ok_or(ServiceError::Fault("export.source_shared"))?
             .set_input_profile(document.input_profile);
-        Ok((
-            prepared.session,
+        Ok(ResolvedRow {
+            session: prepared.session,
             document,
-            row.revision,
-            row.revision_token.clone(),
-        ))
+            revision: row.revision,
+            revision_token: row.revision_token.clone(),
+            binding,
+            variant_id: row.variant_id.clone(),
+        })
     }
 
     /// V4-11：清单来源为选片纯浏览或命名组图时，按清单核对当前状态并给出有序条目；
@@ -776,7 +1248,7 @@ impl EditorService {
     /// # Errors
     ///
     /// The row, options, render budget, or viewport do not support the request.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn preview_output_row(
         &self,
         manifest_id: Option<u64>,
@@ -787,15 +1259,35 @@ impl EditorService {
         view: PreviewView,
         named_set: Option<&NamedExportSet>,
     ) -> Result<ExportPreview, ServiceError> {
-        let (session, document, revision) = if let Some(named) = named_set {
-            let (session, document, revision, _, _) =
-                self.export_set_row(&self.export_set(named)?, photo_id)?;
-            (session, document, revision)
+        let row = if let Some(named) = named_set {
+            let set = self.export_set(named)?;
+            let (session, document, revision, binding, token) =
+                self.export_set_row(&set, photo_id)?;
+            let variant_id = set
+                .members
+                .iter()
+                .find(|member| member.member_id == photo_id)
+                .map(|member| member.variant_id.clone())
+                .filter(|id| !id.is_empty());
+            ResolvedRow {
+                session,
+                document,
+                revision,
+                revision_token: token,
+                binding,
+                variant_id,
+            }
         } else {
-            let (session, document, revision, _) =
-                self.export_row(manifest_id, photo_id, revision)?;
-            (session, document, revision)
+            self.export_row(manifest_id, photo_id, revision)?
         };
+        let ResolvedRow {
+            session,
+            document,
+            revision,
+            revision_token,
+            binding,
+            variant_id,
+        } = row;
         let format = OutputFormat::from_encode_format(options.encode.format);
         if format.is_hdr()
             && (named_set.is_some() || manifest_id.is_some() || document.hdr.is_none())
@@ -834,6 +1326,23 @@ impl EditorService {
                 }
             }
         };
+        let identity = ExportPreviewIdentity {
+            row_key: photo_id.to_string(),
+            photo_id: photo_id.to_string(),
+            binding_sha256: binding.sha256.clone(),
+            revision,
+            revision_token,
+            variant_id,
+            format: format.as_str(),
+            size: size.spec_string(),
+            dimensions: extent,
+            view: if view.region.is_some() {
+                "region"
+            } else {
+                "fit"
+            },
+            clip: view.clip,
+        };
         let mut edr_pixels = None;
         let pixels = self.render_document_preview(
             &session,
@@ -854,6 +1363,7 @@ impl EditorService {
             dimensions: extent,
             color: output.encode.color,
             edr_pixels,
+            identity,
         })
     }
 }

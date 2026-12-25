@@ -126,6 +126,7 @@ impl EditorService {
             size: frozen.size,
             items,
             stopped: batch.stopped,
+            target_dir_identity: frozen.target_dir_identity,
         };
         let state = if batch.stopped || has_pending {
             QueueState::Stopped
@@ -901,6 +902,9 @@ impl EditorService {
         if items.is_empty() {
             return Ok(());
         }
+        let target_dir_identity = crate::directory_identity(&target_dir)
+            .ok()
+            .map(|(_, identity)| identity);
         let record = ExportQueueRecord {
             batch_id: batch_id.clone(),
             target_dir: target_dir.clone(),
@@ -908,6 +912,7 @@ impl EditorService {
             format: active.batch.format.as_str().into(),
             size: active.batch.size.spec_string(),
             stopped: false,
+            target_dir_identity,
         };
         archive
             .put_export_queue(&record, QueueState::Running)
@@ -920,11 +925,22 @@ impl EditorService {
     }
 
     /// Release an admitted in-memory worker slot if the thread could not be started.
+    /// V4-11：已持久接纳的队列保持未开工并转为可继续的停止态，等待任务入口继续。
     pub fn release_unstarted_export(&self, batch_id: u64) {
-        if let Ok(mut slot) = self.batch.lock()
-            && slot.as_ref().is_some_and(|batch| batch.id == batch_id)
+        let queue_id = if let Ok(mut slot) = self.batch.lock() {
+            if slot.as_ref().is_some_and(|batch| batch.id == batch_id) {
+                slot.take().and_then(|active| active.queue_id)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(queue_id) = queue_id
+            && let Some(archive) = self.archive_handle()
+            && let Ok(Some(record)) = archive.export_queue(&queue_id)
         {
-            *slot = None;
+            let _ = archive.put_export_queue(&record, QueueState::Stopped);
         }
     }
 
@@ -951,6 +967,15 @@ impl EditorService {
             .export_queue(queue_id)
             .map_err(|_| ServiceError::Fault("queue.read"))?
             .ok_or(ServiceError::Fault("queue.none"))?;
+        // V4-11：领取时复核目标目录身份；同路径换绑时不写发布意图，令该行等待重新核对。
+        if let Some(expected) = record.target_dir_identity.as_deref() {
+            let current = crate::directory_identity(&record.target_dir)
+                .ok()
+                .map(|(_, identity)| identity);
+            if current.as_deref() != Some(expected) {
+                return Err(ServiceError::Fault("queue.directory_changed"));
+            }
+        }
         let row = record
             .items
             .iter_mut()

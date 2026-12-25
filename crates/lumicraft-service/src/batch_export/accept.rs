@@ -18,7 +18,7 @@ impl EditorService {
     /// 无会话、无存档、令牌过期、范围为空或越组、目录非法、已有批次在跑。
     #[allow(clippy::too_many_lines)]
     pub fn export_begin(&self, req: &BatchExportRequest) -> Result<BatchStart, ServiceError> {
-        self.export_begin_inner(req, None, None)
+        self.export_begin_inner(req, None, None, &[])
     }
 
     #[allow(clippy::too_many_lines)]
@@ -27,6 +27,7 @@ impl EditorService {
         req: &BatchExportRequest,
         output: Option<&Arc<crate::export_finish::FrozenOutput>>,
         reviewed: Option<&[crate::export_preflight::ExportReviewRow]>,
+        excluded: &[String],
     ) -> Result<BatchStart, ServiceError> {
         // V3-10：非法长边在提交前说明，不用回落到别的规格冒充成功。
         if let OutputSize::MaxLongEdge(edge) = req.size
@@ -67,7 +68,7 @@ impl EditorService {
                 return Err(ServiceError::Fault("target_directory"));
             }
             self.begin_manifest_verify()?;
-            let result = self.export_begin_with_manifest(req, output, reviewed);
+            let result = self.export_begin_with_manifest(req, output, reviewed, excluded);
             self.end_manifest_verify();
             return result;
         }
@@ -431,7 +432,8 @@ impl EditorService {
                 migration_guard: None,
             });
         }
-        Self::verify_reviewed_tickets(reviewed, &mut tickets)?;
+        let filtered = Self::reviewed_without_excluded(reviewed, excluded);
+        Self::verify_reviewed_tickets(filtered.as_deref(), &mut tickets)?;
         let id = self.batch_seq.fetch_add(1, Ordering::SeqCst);
         let batch = ExportBatch {
             id,
@@ -494,6 +496,7 @@ impl EditorService {
         req: &BatchExportRequest,
         output: Option<&Arc<crate::export_finish::FrozenOutput>>,
         reviewed: Option<&[crate::export_preflight::ExportReviewRow]>,
+        excluded: &[String],
     ) -> Result<BatchStart, ServiceError> {
         let wanted_id = req
             .manifest_id
@@ -526,6 +529,7 @@ impl EditorService {
                 &stored_bindings,
                 output,
                 reviewed,
+                excluded,
             );
         }
         let (
@@ -636,6 +640,10 @@ impl EditorService {
         let mut verified: Vec<Option<PreparedSource>> = Vec::with_capacity(entries.len());
         let mut source_failures: Vec<Option<String>> = vec![None; entries.len()];
         for (index, entry) in entries.iter().enumerate() {
+            if excluded.contains(&entry.photo_id) {
+                verified.push(None);
+                continue;
+            }
             // C22 D3/R16：准备时已展示为不可用的行保留原原因，绝不重新解释为可出项。
             if manifest
                 .row(&entry.photo_id)
@@ -715,6 +723,7 @@ impl EditorService {
         let mut requests = Vec::new();
         for (index, entry) in entries.iter().enumerate() {
             if entry.photo_id == req.current_photo_id
+                || excluded.contains(&entry.photo_id)
                 || source_failures[index].is_some()
                 || manifest
                     .row(&entry.photo_id)
@@ -749,6 +758,9 @@ impl EditorService {
         let mut metadata = 0usize;
         let mut tickets = Vec::with_capacity(entries.len());
         for (index, (entry, file_name)) in entries.iter().zip(names).enumerate() {
+            if excluded.contains(&entry.photo_id) {
+                continue;
+            }
             if let Some(reason) = &source_failures[index] {
                 tickets.push(failed_ticket(entry, req, file_name, reason.clone()));
                 continue;
@@ -819,7 +831,8 @@ impl EditorService {
                 &mut tickets,
             )?;
         }
-        Self::verify_reviewed_tickets(reviewed, &mut tickets)?;
+        let filtered = Self::reviewed_without_excluded(reviewed, excluded);
+        Self::verify_reviewed_tickets(filtered.as_deref(), &mut tickets)?;
         let id = self.batch_seq.fetch_add(1, Ordering::SeqCst);
         let batch = ExportBatch {
             id,
@@ -907,6 +920,7 @@ impl EditorService {
         stored_bindings: &[Option<SourceBinding>],
         output: Option<&Arc<crate::export_finish::FrozenOutput>>,
         reviewed: Option<&[crate::export_preflight::ExportReviewRow]>,
+        excluded: &[String],
     ) -> Result<BatchStart, ServiceError> {
         if manifest.workspace_id != req.workspace_id
             || manifest.current_photo_id != req.current_photo_id
@@ -917,71 +931,73 @@ impl EditorService {
         {
             return Err(ServiceError::Stale("manifest.header"));
         }
-        let entries: Vec<WorkspaceEntry> = match (&req.scope, manifest.source) {
-            (
-                ExportScope::Culling {
-                    ordered_ids,
-                    binding_generation,
-                },
-                "culling",
-            ) => {
-                if manifest.binding_generation != Some(*binding_generation)
-                    || *ordered_ids != manifest.photo_ids()
-                {
-                    return Err(ServiceError::Stale("manifest.scope"));
+        let (entries, photo_set): (Vec<WorkspaceEntry>, Option<crate::archive::PhotoSetRecord>) =
+            match (&req.scope, manifest.source) {
+                (
+                    ExportScope::Culling {
+                        ordered_ids,
+                        binding_generation,
+                    },
+                    "culling",
+                ) => {
+                    if manifest.binding_generation != Some(*binding_generation)
+                        || *ordered_ids != manifest.photo_ids()
+                    {
+                        return Err(ServiceError::Stale("manifest.scope"));
+                    }
+                    let state = lock(&self.state)?;
+                    let group = state
+                        .workspace
+                        .clone()
+                        .ok_or(ServiceError::Fault("workspace.none"))?;
+                    if group.id != manifest.workspace_id
+                        || group.binding_generation != *binding_generation
+                    {
+                        return Err(ServiceError::Stale("manifest.binding"));
+                    }
+                    let entries = manifest
+                        .photo_ids()
+                        .iter()
+                        .map(|id| {
+                            group
+                                .find(id)
+                                .cloned()
+                                .ok_or(ServiceError::Stale("workspace.photo"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    (entries, None)
                 }
-                let state = lock(&self.state)?;
-                let group = state
-                    .workspace
-                    .clone()
-                    .ok_or(ServiceError::Fault("workspace.none"))?;
-                if group.id != manifest.workspace_id
-                    || group.binding_generation != *binding_generation
-                {
-                    return Err(ServiceError::Stale("manifest.binding"));
+                (ExportScope::PhotoSet { set_id, revision }, "photoSet") => {
+                    if manifest.photo_set_id.as_deref() != Some(set_id.as_str())
+                        || manifest.photo_set_revision != Some(*revision)
+                    {
+                        return Err(ServiceError::Stale("manifest.scope"));
+                    }
+                    let archive = self
+                        .archive_handle()
+                        .ok_or(ServiceError::Fault("archive.detached"))?;
+                    let set = archive
+                        .load_photo_set(set_id)
+                        .map_err(|_| ServiceError::Fault("export.photo_set"))?
+                        .filter(|set| set.revision == *revision)
+                        .ok_or(ServiceError::Stale("export.photo_set"))?;
+                    let entries: Vec<WorkspaceEntry> = set
+                        .members
+                        .iter()
+                        .map(crate::export_manifest::photo_set_entry)
+                        .collect();
+                    if entries
+                        .iter()
+                        .map(|e| e.photo_id.clone())
+                        .collect::<Vec<_>>()
+                        != manifest.photo_ids()
+                    {
+                        return Err(ServiceError::Stale("export.photo_set"));
+                    }
+                    (entries, Some(set))
                 }
-                manifest
-                    .photo_ids()
-                    .iter()
-                    .map(|id| {
-                        group
-                            .find(id)
-                            .cloned()
-                            .ok_or(ServiceError::Stale("workspace.photo"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-            }
-            (ExportScope::PhotoSet { set_id, revision }, "photoSet") => {
-                if manifest.photo_set_id.as_deref() != Some(set_id.as_str())
-                    || manifest.photo_set_revision != Some(*revision)
-                {
-                    return Err(ServiceError::Stale("manifest.scope"));
-                }
-                let archive = self
-                    .archive_handle()
-                    .ok_or(ServiceError::Fault("archive.detached"))?;
-                let set = archive
-                    .load_photo_set(set_id)
-                    .map_err(|_| ServiceError::Fault("export.photo_set"))?
-                    .filter(|set| set.revision == *revision)
-                    .ok_or(ServiceError::Stale("export.photo_set"))?;
-                let entries: Vec<WorkspaceEntry> = set
-                    .members
-                    .iter()
-                    .map(crate::export_manifest::photo_set_entry)
-                    .collect();
-                if entries
-                    .iter()
-                    .map(|e| e.photo_id.clone())
-                    .collect::<Vec<_>>()
-                    != manifest.photo_ids()
-                {
-                    return Err(ServiceError::Stale("export.photo_set"));
-                }
-                entries
-            }
-            _ => return Err(ServiceError::Stale("manifest.scope")),
-        };
+                _ => return Err(ServiceError::Stale("manifest.scope")),
+            };
         let wanted_id = manifest.manifest_id;
         let still_live = || {
             lock(&self.manifest).is_ok_and(|state| {
@@ -995,6 +1011,10 @@ impl EditorService {
         let mut verified: Vec<Option<PreparedSource>> = Vec::with_capacity(entries.len());
         let mut source_failures: Vec<Option<String>> = vec![None; entries.len()];
         for (index, entry) in entries.iter().enumerate() {
+            if excluded.contains(&entry.photo_id) {
+                verified.push(None);
+                continue;
+            }
             if manifest
                 .row(&entry.photo_id)
                 .is_some_and(|row| row.kind == "unavailable")
@@ -1035,27 +1055,30 @@ impl EditorService {
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;
         let mut requests = Vec::new();
-        for (index, entry) in entries.iter().enumerate() {
-            if source_failures[index].is_some()
-                || manifest
+        if photo_set.is_none() {
+            for (index, entry) in entries.iter().enumerate() {
+                if excluded.contains(&entry.photo_id)
+                    || source_failures[index].is_some()
+                    || manifest
+                        .row(&entry.photo_id)
+                        .is_some_and(|row| row.kind == "unavailable")
+                {
+                    continue;
+                }
+                let row = manifest
                     .row(&entry.photo_id)
-                    .is_some_and(|row| row.kind == "unavailable")
-            {
-                continue;
+                    .ok_or(ServiceError::Stale("manifest.row"))?;
+                let prepared = verified[index]
+                    .as_ref()
+                    .ok_or(ServiceError::Fault("source.unavailable"))?;
+                requests.push(StrictRequest {
+                    binding: prepared.binding.clone(),
+                    variant_id: row.variant_id.clone().unwrap_or_default(),
+                    revision_token: row.revision_token.clone().unwrap_or_default(),
+                    kind: prepared.info.source_kind,
+                    extent: prepared.info.effective_size,
+                });
             }
-            let row = manifest
-                .row(&entry.photo_id)
-                .ok_or(ServiceError::Stale("manifest.row"))?;
-            let prepared = verified[index]
-                .as_ref()
-                .ok_or(ServiceError::Fault("source.unavailable"))?;
-            requests.push(StrictRequest {
-                binding: prepared.binding.clone(),
-                variant_id: row.variant_id.clone().unwrap_or_default(),
-                revision_token: row.revision_token.clone().unwrap_or_default(),
-                kind: prepared.info.source_kind,
-                extent: prepared.info.effective_size,
-            });
         }
         let frozen = if requests.is_empty() {
             Vec::new()
@@ -1069,6 +1092,9 @@ impl EditorService {
         let mut metadata = 0usize;
         let mut tickets = Vec::with_capacity(entries.len());
         for (index, (entry, file_name)) in entries.iter().zip(names).enumerate() {
+            if excluded.contains(&entry.photo_id) {
+                continue;
+            }
             if let Some(reason) = &source_failures[index] {
                 tickets.push(failed_ticket(entry, req, file_name, reason.clone()));
                 continue;
@@ -1085,33 +1111,50 @@ impl EditorService {
                 ));
                 continue;
             }
-            let source = verified[index]
-                .as_ref()
-                .ok_or(ServiceError::Fault("source.unavailable"))?;
-            let prepared = match frozen_iter.next() {
-                Some(StrictFrozenRow::Matched(record)) => PreparedItem {
-                    source: source.session.source.clone(),
-                    binding: source.binding.clone(),
+            let prepared = if let Some(set) = &photo_set {
+                let (session, document, revision, binding, revision_token) = self
+                    .export_set_row(set, &entry.photo_id)
+                    .map_err(|_| ServiceError::Stale("export.review_changed"))?;
+                if row.revision != revision || row.revision_token != revision_token {
+                    return Err(ServiceError::Stale("export.review_changed"));
+                }
+                PreparedItem {
+                    source: session.source().clone(),
+                    binding,
                     variant_id: row.variant_id.clone(),
-                    revision_token: Some(record.revision_token.clone()),
-                    document: record.document,
-                    revision: record.revision,
-                },
-                Some(StrictFrozenRow::NoRecord) if row.kind == "noRecord" => PreparedItem {
-                    source: source.session.source.clone(),
-                    binding: source.binding.clone(),
-                    variant_id: None,
-                    revision_token: None,
-                    document: EditDocument::baseline(),
-                    revision: 0,
-                },
-                other => {
-                    let reason = match other {
-                        Some(StrictFrozenRow::Unavailable(code)) => code,
-                        _ => "variant.stale",
-                    };
-                    tickets.push(failed_ticket(entry, req, file_name, reason.to_string()));
-                    continue;
+                    revision_token,
+                    document,
+                    revision,
+                }
+            } else {
+                let source = verified[index]
+                    .as_ref()
+                    .ok_or(ServiceError::Fault("source.unavailable"))?;
+                match frozen_iter.next() {
+                    Some(StrictFrozenRow::Matched(record)) => PreparedItem {
+                        source: source.session.source.clone(),
+                        binding: source.binding.clone(),
+                        variant_id: row.variant_id.clone(),
+                        revision_token: Some(record.revision_token.clone()),
+                        document: record.document,
+                        revision: record.revision,
+                    },
+                    Some(StrictFrozenRow::NoRecord) if row.kind == "noRecord" => PreparedItem {
+                        source: source.session.source.clone(),
+                        binding: source.binding.clone(),
+                        variant_id: None,
+                        revision_token: None,
+                        document: EditDocument::baseline(),
+                        revision: 0,
+                    },
+                    other => {
+                        let reason = match other {
+                            Some(StrictFrozenRow::Unavailable(code)) => code,
+                            _ => "variant.stale",
+                        };
+                        tickets.push(failed_ticket(entry, req, file_name, reason.to_string()));
+                        continue;
+                    }
                 }
             };
             self.push_manifest_ticket(
@@ -1124,7 +1167,8 @@ impl EditorService {
                 &mut tickets,
             )?;
         }
-        Self::verify_reviewed_tickets(reviewed, &mut tickets)?;
+        let filtered = Self::reviewed_without_excluded(reviewed, excluded);
+        Self::verify_reviewed_tickets(filtered.as_deref(), &mut tickets)?;
         let id = self.batch_seq.fetch_add(1, Ordering::SeqCst);
         let batch = ExportBatch {
             id,
@@ -1412,6 +1456,18 @@ impl EditorService {
             migration_guard: None,
         });
         Ok(())
+    }
+
+    fn reviewed_without_excluded(
+        reviewed: Option<&[crate::export_preflight::ExportReviewRow]>,
+        excluded: &[String],
+    ) -> Option<Vec<crate::export_preflight::ExportReviewRow>> {
+        reviewed.map(|rows| {
+            rows.iter()
+                .filter(|row| !excluded.contains(&row.photo_id))
+                .cloned()
+                .collect()
+        })
     }
 
     fn verify_reviewed_tickets(

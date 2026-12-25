@@ -822,6 +822,9 @@ impl EditorService {
 
     /// 作废所指代次及更旧的准备；新意图与已接纳批次不受影响。
     pub fn cancel_export_manifest(&self, intent: u64) {
+        if let Ok(mut baselines) = self.review_baselines.lock() {
+            baselines.clear();
+        }
         if let Ok(mut state) = lock(&self.manifest) {
             if intent >= state.intent_high {
                 state.intent_high = intent.saturating_add(1);
