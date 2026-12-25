@@ -17,9 +17,10 @@ concurrency:
 jobs:
   gates:
     # 仅 macOS：本项目依赖 Vision/CoreML/Metal 桥接，Linux 无对应平台符号。
-    name: Rust gates (macos-latest)
-    runs-on: macos-latest
-    timeout-minutes: 30
+    # 同为 macOS 26 镜像；arm64 标准 runner 高峰排队会在 15 分钟取消。
+    name: Rust gates (macos-26-intel)
+    runs-on: macos-26-intel
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
