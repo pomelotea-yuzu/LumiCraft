@@ -1187,6 +1187,8 @@ pub fn save_as_confirm(
             item.journal_key = None;
             item.bytes = None;
             item.reason = None;
+            record.target_dir = PathBuf::from(&canonical_dir);
+            record.target_dir_identity = Some(dir_identity.clone());
             record.stopped = false;
             archive
                 .update_migration_batch_with_queue(
@@ -1772,6 +1774,7 @@ pub fn confirm_target(
                 .map_err(|_| ServiceError::Fault("migration.queue_load"))?
                 .ok_or(ServiceError::Fault("migration.queue_missing"))?;
             record.target_dir = PathBuf::from(&plan.target_dir);
+            record.target_dir_identity = Some(plan.dir_identity.clone());
             record.stopped = false;
             for plan_row in &plan.rows {
                 let Some(item) = record

@@ -170,6 +170,12 @@ struct ResolvedRow {
     variant_id: Option<String>,
 }
 
+struct ManifestLookup {
+    row: ManifestRow,
+    binding: SourceBinding,
+    photo_set: Option<(String, u64)>,
+}
+
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewView {
@@ -999,42 +1005,7 @@ impl EditorService {
         photo_id: &str,
         base_revision: u64,
     ) -> Result<ResolvedRow, ServiceError> {
-        let manifest_row: Option<(ManifestRow, SourceBinding, Option<(String, u64)>)> =
-            if let Some(id) = manifest_id {
-                let guard = lock(&self.manifest)?;
-                let manifest = guard
-                    .current
-                    .as_ref()
-                    .filter(|manifest| {
-                        manifest.manifest_id == id && manifest.base_revision == base_revision
-                    })
-                    .ok_or(ServiceError::Stale("manifest.id"))?;
-                let index = manifest
-                    .rows
-                    .iter()
-                    .position(|row| row.photo_id == photo_id)
-                    .ok_or(ServiceError::Stale("manifest.row"))?;
-                let row = manifest.rows[index].clone();
-                let binding =
-                    guard
-                        .bindings
-                        .get(index)
-                        .and_then(Clone::clone)
-                        .ok_or(ServiceError::Fault(
-                            row.reason.unwrap_or("source.unavailable"),
-                        ))?;
-                let photo_set = if manifest.source == "photoSet" {
-                    manifest
-                        .photo_set_id
-                        .clone()
-                        .zip(manifest.photo_set_revision)
-                } else {
-                    None
-                };
-                Some((row, binding, photo_set))
-            } else {
-                None
-            };
+        let manifest_row = self.manifest_lookup(manifest_id, photo_id, base_revision)?;
         {
             let state = lock(&self.state)?;
             if state
@@ -1044,7 +1015,7 @@ impl EditorService {
                 == Some(photo_id)
                 && manifest_row
                     .as_ref()
-                    .is_none_or(|(row, _, _)| row.kind == "currentConfirmed")
+                    .is_none_or(|lookup| lookup.row.kind == "currentConfirmed")
             {
                 let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
                 if ledger.has_draft() || ledger.revision() != base_revision {
@@ -1065,19 +1036,13 @@ impl EditorService {
                 });
             }
         }
-        let (row, binding, photo_set) = manifest_row.ok_or(ServiceError::Stale("manifest.row"))?;
-        if let Some((set_id, revision)) = photo_set {
-            let set = self.export_set(&NamedExportSet { set_id, revision })?;
-            let (session, document, revision, binding, revision_token) =
-                self.export_set_row(&set, photo_id)?;
-            return Ok(ResolvedRow {
-                session,
-                document,
-                revision,
-                revision_token,
-                binding,
-                variant_id: row.variant_id.clone(),
-            });
+        let ManifestLookup {
+            row,
+            binding,
+            photo_set,
+        } = manifest_row.ok_or(ServiceError::Stale("manifest.row"))?;
+        if let Some(photo_set) = photo_set {
+            return self.resolve_photo_set_row(photo_set, &row, photo_id);
         }
         if let Some(reason) = row.reason {
             return Err(ServiceError::Fault(reason));
@@ -1109,6 +1074,72 @@ impl EditorService {
             document,
             revision: row.revision,
             revision_token: row.revision_token.clone(),
+            binding,
+            variant_id: row.variant_id.clone(),
+        })
+    }
+
+    fn manifest_lookup(
+        &self,
+        manifest_id: Option<u64>,
+        photo_id: &str,
+        base_revision: u64,
+    ) -> Result<Option<ManifestLookup>, ServiceError> {
+        let Some(id) = manifest_id else {
+            return Ok(None);
+        };
+        let guard = lock(&self.manifest)?;
+        let manifest = guard
+            .current
+            .as_ref()
+            .filter(|manifest| {
+                manifest.manifest_id == id && manifest.base_revision == base_revision
+            })
+            .ok_or(ServiceError::Stale("manifest.id"))?;
+        let index = manifest
+            .rows
+            .iter()
+            .position(|row| row.photo_id == photo_id)
+            .ok_or(ServiceError::Stale("manifest.row"))?;
+        let row = manifest.rows[index].clone();
+        let binding =
+            guard
+                .bindings
+                .get(index)
+                .and_then(Clone::clone)
+                .ok_or(ServiceError::Fault(
+                    row.reason.unwrap_or("source.unavailable"),
+                ))?;
+        let photo_set = if manifest.source == "photoSet" {
+            manifest
+                .photo_set_id
+                .clone()
+                .zip(manifest.photo_set_revision)
+        } else {
+            None
+        };
+        Ok(Some(ManifestLookup {
+            row,
+            binding,
+            photo_set,
+        }))
+    }
+
+    fn resolve_photo_set_row(
+        &self,
+        photo_set: (String, u64),
+        row: &ManifestRow,
+        photo_id: &str,
+    ) -> Result<ResolvedRow, ServiceError> {
+        let (set_id, revision) = photo_set;
+        let set = self.export_set(&NamedExportSet { set_id, revision })?;
+        let (session, document, revision, binding, revision_token) =
+            self.export_set_row(&set, photo_id)?;
+        Ok(ResolvedRow {
+            session,
+            document,
+            revision,
+            revision_token,
             binding,
             variant_id: row.variant_id.clone(),
         })
