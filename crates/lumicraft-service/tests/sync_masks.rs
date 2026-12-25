@@ -766,6 +766,7 @@ fn replace_keeps_target_refine_and_lut_reference() {
     let refine = masks.masks[1].refine.clone();
     service.set_manual_masks(Some(masks)).unwrap();
     service.commit().unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
     let baseline = doc_for(&service, &b_path, None);
     assert_eq!(baseline.document.local_lut, Some(lut_ref.clone()));
 
