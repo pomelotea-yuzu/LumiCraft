@@ -86,6 +86,7 @@ unsafe extern "C-unwind" {
     fn lc_edr_view_attach(handle: *mut core::ffi::c_void, host_view: *mut core::ffi::c_void);
     fn lc_edr_view_place(handle: *mut core::ffi::c_void, x: f64, y: f64, w: f64, h: f64);
     fn lc_edr_view_set_hidden(handle: *mut core::ffi::c_void, hidden: bool);
+    fn lc_edr_view_show_probe(handle: *mut core::ffi::c_void, x: f64, y: f64, w: f64, h: f64);
     fn lc_edr_view_upload(
         handle: *mut core::ffi::c_void,
         samples: *const u16,
@@ -378,6 +379,24 @@ impl EdrView {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = hidden;
+        }
+    }
+
+    /// 显示透明探测层以维持 AppKit 对窗口 EDR headroom 的更新；清掉旧帧可见内容。
+    pub fn show_probe(&self, x: f32, y: f32, width: f32, height: f32) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            lc_edr_view_show_probe(
+                self.handle,
+                f64::from(x),
+                f64::from(y),
+                f64::from(width),
+                f64::from(height),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (x, y, width, height);
         }
     }
 

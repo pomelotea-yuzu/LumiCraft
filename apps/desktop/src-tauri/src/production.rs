@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -138,6 +138,8 @@ pub struct ProdState {
     /// V3-19：原生 EDR 呈现视图句柄（按需创建，附着到主窗口内容视图）。
     pub edr_view: Mutex<Option<lumicraft_service::edr_view::EdrView>>,
     pub edr_frame: edr::PendingFrame,
+    /// V4-12：当前 EDR 视图是否正在呈现照片帧（false 时保持透明探测层）。
+    pub edr_showing: AtomicBool,
     /// V4-12/9：原生 EDR 层所有者与显示代次栅栏。
     pub edr_lease: Mutex<native_lease::NativeLease>,
     /// V4-5.5/1.4：WebView 下方的原生照片层（`LUMICRAFT_PHOTO_LAYER=1` 启用）。
@@ -186,6 +188,7 @@ impl ProdState {
             clock_origin,
             edr_view: Mutex::new(None),
             edr_frame: edr::PendingFrame::default(),
+            edr_showing: AtomicBool::new(false),
             edr_lease: Mutex::new(native_lease::NativeLease::default()),
             photo_layer: Mutex::new(None),
             photo_stage,

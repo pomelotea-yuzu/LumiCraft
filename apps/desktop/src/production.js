@@ -7985,8 +7985,9 @@ async function syncHdrViewPresentation() {
     const entering = !hdrCheckViewMode;
     hdrCheckViewMode = true;
     const previous = hdrViewState.snapshot();
-    if (hdrProbing || nativeEdrActive || previous.edrAvailable) {
-      hdrProbing = false;
+    const hadNative = hdrProbing || nativeEdrActive || previous.edrAvailable;
+    hdrProbing = false;
+    if (hadNative) {
       await hideNativeHdr(false);
       if (intent !== hdrPresentationIntent || !canvasHdrAllowed()
         || hdrViewState.selected !== VIEW_HDR || !diagnosticCheckActive()) return;
@@ -8005,10 +8006,14 @@ async function syncHdrViewPresentation() {
     hdrCheckViewMode = false;
     hdrCapabilityReason = null;
   }
-  const caps = await invoke("prod_edr_capabilities", { probe: true }).catch(() => null);
-  if (intent !== hdrPresentationIntent || !canvasHdrAllowed() || hdrViewState.selected !== VIEW_HDR) return;
-  const previous = hdrViewState.snapshot();
   hdrProbing = true;
+  const caps = await invoke("prod_edr_capabilities", { probe: true }).catch(() => null);
+  if (intent !== hdrPresentationIntent || !canvasHdrAllowed() || hdrViewState.selected !== VIEW_HDR) {
+    if (intent === hdrPresentationIntent) hdrProbing = false;
+    return;
+  }
+  hdrProbing = false;
+  const previous = hdrViewState.snapshot();
   const inFallback = performance.now() < hdrNativeFallbackUntil;
   const rawAvailable = caps?.edrAvailable === true;
   const rawHeadroom = Number(caps?.currentHeadroom ?? 1);

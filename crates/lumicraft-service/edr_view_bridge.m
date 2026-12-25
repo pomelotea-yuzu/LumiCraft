@@ -10,6 +10,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <Metal/Metal.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <WebKit/WebKit.h>
 
 #include <stdint.h>
 #include <string.h>
@@ -101,6 +102,35 @@ void lc_window_display_info(void *handle, LCDisplayInfo *out) {
 // 预览桥：取得（retained）MTLTexture 引用；同库链接。
 void *lc_preview_texture_mtl_retain(void *tex_handle);
 
+static WKWebView *LCEdrFindWebView(NSView *root) {
+    if (root == nil) return nil;
+    if ([root isKindOfClass:[WKWebView class]]) return (WKWebView *)root;
+    for (NSView *sub in root.subviews) {
+        WKWebView *found = LCEdrFindWebView(sub);
+        if (found != nil) return found;
+    }
+    return nil;
+}
+
+/// 网页视口 CSS 坐标 → 宿主 NSView 坐标（与照片原生层同一换算：WebView 内缩与安全区）。
+static NSRect LCEdrHostRect(NSView *host, double x, double y, double w, double h) {
+    WKWebView *web = LCEdrFindWebView(host);
+    NSRect webRect = (web != nil && (web == host || web.superview == host))
+        ? web.frame
+        : host.bounds;
+    double webTopInHost = host.isFlipped
+        ? webRect.origin.y
+        : NSHeight(host.bounds) - (webRect.origin.y + webRect.size.height);
+    NSEdgeInsets safe = NSEdgeInsetsMake(0, 0, 0, 0);
+    if (@available(macOS 11.0, *)) {
+        safe = web != nil ? web.safeAreaInsets : safe;
+    }
+    double left = webRect.origin.x + x;
+    double topFromHostTop = webTopInHost + safe.top + y;
+    double top = host.isFlipped ? topFromHostTop : NSHeight(host.bounds) - topFromHostTop - h;
+    return NSMakeRect(left, top, w, h);
+}
+
 @implementation LCEdrView
 
 - (CALayer *)makeBackingLayer {
@@ -162,8 +192,37 @@ void *lc_preview_texture_mtl_retain(void *tex_handle);
     return self;
 }
 
-- (BOOL)presentTexture:(id<MTLTexture>)tex width:(NSUInteger)w height:(NSUInteger)h {
-    if (self.device == nil || self.pipeline == nil || self.window == nil) return NO;
+- (BOOL)showProbeX:(double)x y:(double)y w:(double)w h:(double)h {
+    NSView *host = self.superview;
+    if (host != nil) {
+        [self setFrame:LCEdrHostRect(host, x, y, w, h)];
+        CAMetalLayer *layer = (CAMetalLayer *)self.layer;
+        layer.contentsScale = self.window.backingScaleFactor;
+        layer.drawableSize = CGSizeMake(w * layer.contentsScale, h * layer.contentsScale);
+    }
+    self.texture = nil;
+    self.hidden = NO;
+    if (self.device == nil || self.window == nil) return NO;
+    if (self.pending != nil && self.pending.status < MTLCommandBufferStatusCompleted) return NO;
+    CAMetalLayer *layer = (CAMetalLayer *)self.layer;
+    id<CAMetalDrawable> drawable = [layer nextDrawable];
+    if (drawable == nil) return NO;
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = drawable.texture;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [self.queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (enc == nil) return NO;
+    [enc endEncoding];
+    [cb presentDrawable:drawable];
+    [cb commit];
+    self.pending = cb;
+    return YES;
+}
+
+- (BOOL)presentTexture:(id<MTLTexture>)tex width:(NSUInteger)w height:(NSUInteger)h {    if (self.device == nil || self.pipeline == nil || self.window == nil) return NO;
     if (w == 0 || h == 0 || tex == nil) return NO;
     CAMetalLayer *layer = (CAMetalLayer *)self.layer;
     if (self.pending != nil && self.pending.status < MTLCommandBufferStatusCompleted) return NO;
@@ -235,14 +294,13 @@ void lc_edr_view_attach(void *handle, void *host_view) {
     [host addSubview:view positioned:NSWindowAbove relativeTo:nil];
 }
 
-/// 放置视图矩形（宿主视口左上为原点，单位为点）。
+/// 放置视图矩形（网页视口左上为原点，单位为点）。
 void lc_edr_view_place(void *handle, double x, double y, double w, double h) {
     if (handle == NULL) return;
     LCEdrView *view = (__bridge LCEdrView *)handle;
     NSView *host = view.superview;
     if (host == nil) return;
-    double top = host.isFlipped ? y : NSHeight(host.bounds) - y - h;
-    [view setFrame:NSMakeRect(x, top, w, h)];
+    [view setFrame:LCEdrHostRect(host, x, y, w, h)];
     CAMetalLayer *layer = (CAMetalLayer *)view.layer;
     layer.contentsScale = view.window.backingScaleFactor;
     layer.drawableSize = CGSizeMake(w * layer.contentsScale, h * layer.contentsScale);
@@ -251,6 +309,12 @@ void lc_edr_view_place(void *handle, double x, double y, double w, double h) {
 void lc_edr_view_set_hidden(void *handle, BOOL hidden) {
     if (handle == NULL) return;
     [(__bridge LCEdrView *)handle setHidden:hidden];
+}
+
+/// 透明探测层：保持视图可见让 AppKit 更新窗口当前 headroom，但不显示旧帧。
+void lc_edr_view_show_probe(void *handle, double x, double y, double w, double h) {
+    if (handle == NULL) return;
+    [(__bridge LCEdrView *)handle showProbeX:x y:y w:w h:h];
 }
 
 /// 上传 RGBA16Float 帧（samples 为 w*h*4 个 uint16，主机序）。

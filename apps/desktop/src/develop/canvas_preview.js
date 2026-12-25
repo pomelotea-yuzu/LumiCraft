@@ -11,7 +11,7 @@ import {
 import { contentKind } from "./layers_controller.js";
 import { isAutoKind } from "./auto_mask_controller.js";
 import { withFrameAck, withPreviewDeadline } from "../shared/frame_ack.js";
-import { regionForZoom } from "../shared/zoom_view.js";
+import { regionForZoom, scaledTargetSize } from "../shared/zoom_view.js";
 import { compareTarget, frameMapping } from "../shared/region.js";
 import { buildPreviewRequest, gestureScopeIntent } from "./preview_request.js";
 import { clampOutputRegion, outputSize, visibleGrid } from "../shared/geometry.js";
@@ -293,10 +293,7 @@ export function createCanvasPreview({
           grid: { width: region.width, height: region.height },
           origin: { x: region.x, y: region.y },
           region: { width: region.width, height: region.height },
-          target: {
-            width: Math.max(1, Math.round(region.width * state.zoom)),
-            height: Math.max(1, Math.round(region.height * state.zoom)),
-          },
+          target: scaledTargetSize(region, vp, state.zoom),
           compositionMode: "cropview",
         };
       }
@@ -329,10 +326,7 @@ export function createCanvasPreview({
         grid: { width: region.width, height: region.height },
         origin: { x: region.x, y: region.y },
         region: { width: region.width, height: region.height },
-        target: {
-          width: Math.max(1, Math.round(region.width * state.zoom)),
-          height: Math.max(1, Math.round(region.height * state.zoom)),
-        },
+        target: scaledTargetSize(region, vp, state.zoom),
       };
     }
     // FIX08/R03：从变换过的合成层返回修边时，取未叠层变换的工具帧，落笔才落在正确 S 坐标。

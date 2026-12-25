@@ -476,3 +476,28 @@ test("2.1 ensure() 等待 begin 回执并给出带令牌的激活视图", async 
   assert.equal(gestures.at(-1).session, 1, "令牌回来后通知激活视图");
   await controller.cancel();
 });
+
+test("2.1 曲线/混色/光色/高光保持全局手势候选作用域，几何补丁退出", async () => {
+  const globalPatches = [
+    { kind: "curve", channel: "rgb", curve: null },
+    { kind: "mix", band: "red", adjust: null },
+    { kind: "lightColor", lightColor: { luma_curve: null } },
+    { kind: "hdr", highlightEv: 100, enabled: true },
+  ];
+  for (const item of globalPatches) {
+    const h = createHarness();
+    const { controller, events } = h.controller();
+    controller.apply([item]);
+    await tick();
+    await tick();
+    assert.equal(events.gestures.filter(Boolean).at(-1).globalOnly, true, item.kind);
+    await controller.cancel();
+  }
+  const h = createHarness();
+  const { controller, events } = h.controller();
+  controller.apply([{ kind: "crop", rect: null }]);
+  await tick();
+  await tick();
+  assert.equal(events.gestures.filter(Boolean).at(-1).globalOnly, false);
+  await controller.cancel();
+});

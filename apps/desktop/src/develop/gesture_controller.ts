@@ -166,6 +166,8 @@ const SETTLE_STATUSES: readonly SettleStatus[] = [
   "unknown",
 ];
 
+const GLOBAL_GESTURE_KINDS = new Set(["global", "curve", "mix", "lightColor", "hdr"]);
+
 export function createGestureController(deps: GestureControllerDeps): GestureController {
   let intentCounter = 0;
   let inputVersionCounter = 0;
@@ -508,7 +510,9 @@ export function createGestureController(deps: GestureControllerDeps): GestureCon
     const g = ensureInputGesture();
     inputVersionCounter += 1;
     g.inputVersion = inputVersionCounter;
-    if (!patches.every((patch) => patch.kind === "global")) g.globalOnly = false;
+    // 光色视图里的全局参数、曲线、混色、光色段与 HDR 高光都是全图逐像素项；
+    // 它们沿用同一手势候选接纳，避免拖动中间补丁推进编辑代次把在途帧全部作废。
+    if (!patches.every((patch) => GLOBAL_GESTURE_KINDS.has(patch.kind))) g.globalOnly = false;
     const kinds = patches.map((patch) => patch.kind).join(",");
     deps.trace?.("candidate", {
       intent: g.intent, seq: g.seq + 1, phase: "enqueued", kinds,

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  fitZoom, regionForZoom, panAfterZoom, pointerAnchor, clampZoom, viewRequest,
+  fitZoom, regionForZoom, panAfterZoom, pointerAnchor, clampZoom, viewRequest, scaledTargetSize,
 } from "../../src/shared/zoom_view.js";
 
 const output = { width: 4000, height: 3000 };
@@ -65,5 +65,18 @@ test("取帧请求按档位分派 fit / full100 / scaled", () => {
   assert.deepEqual(viewRequest("custom", 2, 0.25, output, canvas, { x: 0, y: 0 }), {
     mode: "scaled", x: 0, y: 0, regionWidth: 500, regionHeight: 400,
     width: 1000, height: 800,
+  });
+});
+
+test("自定倍率目标输出尺寸钳在画布物理尺寸内", () => {
+  const vp = { width: 1820, height: 1216 };
+  assert.deepEqual(scaledTargetSize({ width: 1213, height: 811 }, vp, 1.5), {
+    width: 1820, height: 1216,
+  });
+  assert.deepEqual(scaledTargetSize({ width: 500, height: 400 }, vp, 2), {
+    width: 1000, height: 800,
+  });
+  assert.deepEqual(scaledTargetSize({ width: 30, height: 20 }, vp, 1), {
+    width: 30, height: 20,
   });
 });

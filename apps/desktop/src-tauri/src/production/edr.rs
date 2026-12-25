@@ -72,6 +72,7 @@ pub fn prod_edr_claim(state: State<'_, ProdState>, owner: String, display_genera
     if !claimed {
         return false;
     }
+    state.edr_showing.store(false, Ordering::SeqCst);
     if let Ok(slot) = state.edr_view.lock()
         && let Some(view) = slot.as_ref()
     {
@@ -95,10 +96,13 @@ pub fn prod_edr_capabilities(
             let host = window.ns_view().map_err(|error| error.to_string())?;
             let view = EdrView::create(1.0).ok_or("edr.view_unavailable")?;
             view.attach(host);
-            // An enabled layer lets AppKit update the window's real headroom.
-            view.place(0.0, 0.0, 1.0, 1.0);
-            view.set_hidden(false);
             *slot = Some(view);
+        }
+        if !state.edr_showing.load(Ordering::SeqCst)
+            && let Some(view) = slot.as_ref()
+        {
+            // 可见透明探测层让 AppKit 持续按窗口真实 headroom 回报，而非屏外/隐藏时回落 1。
+            view.show_probe(0.0, 0.0, 64.0, 64.0);
         }
     }
     Ok(json!({
@@ -156,14 +160,17 @@ pub fn prod_edr_present(
         || rect.width <= 0.0
         || rect.height <= 0.0
     {
+        state.edr_showing.store(false, Ordering::SeqCst);
         view.set_hidden(true);
         return false;
     }
     view.place(rect.x, rect.y, rect.width, rect.height);
-    match &frame {
+    let presented = match &frame {
         EdrFrame::Pixels(pixels) => view.present(pixels).is_ok(),
         EdrFrame::Native(texture) => view.present_native(texture).is_ok(),
-    }
+    };
+    state.edr_showing.store(presented, Ordering::SeqCst);
+    presented
 }
 
 #[tauri::command]
@@ -183,14 +190,17 @@ pub fn prod_edr_hide(
         return false;
     }
     if let Ok(mut slot) = state.edr_view.lock() {
-        if keep_probe {
-            if let Some(view) = slot.as_ref() {
-                view.place(-2.0, -2.0, 1.0, 1.0);
-            }
-        } else {
+        let mut keep_alive = false;
+        if keep_probe && let Some(view) = slot.as_ref() {
+            // 保持可见透明探测层以保留窗口真实 EDR headroom，同时清掉旧帧。
+            view.show_probe(0.0, 0.0, 64.0, 64.0);
+            keep_alive = true;
+        }
+        if !keep_alive {
             *slot = None;
         }
     }
+    state.edr_showing.store(false, Ordering::SeqCst);
     state.edr_frame.clear();
     true
 }

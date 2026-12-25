@@ -27,6 +27,17 @@ export function regionForZoom(output, canvas, pan, zoom) {
   return { x, y, width, height };
 }
 
+/** V4-12：自定倍率输出像素尺寸；整幅取整后必须钳在物理画布内，避免 1px 溢出被帧闸拒绝。 */
+export function scaledTargetSize(region, canvas, zoom) {
+  const z = Math.max(0.01, Number(zoom) || 1);
+  const maxW = Math.max(1, Math.round(Number(canvas?.width) || 1));
+  const maxH = Math.max(1, Math.round(Number(canvas?.height) || 1));
+  return {
+    width: Math.max(1, Math.min(maxW, Math.round((Number(region?.width) || 0) * z))),
+    height: Math.max(1, Math.min(maxH, Math.round((Number(region?.height) || 0) * z))),
+  };
+}
+
 function clampPanValue(value, extent, region) {
   const max = Math.max(0, extent - region);
   if (region >= extent) return 0; // 小图居中：可见矩形覆盖整幅时没有平移空间
