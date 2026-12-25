@@ -473,6 +473,7 @@ impl EditorService {
             plan_id: constraint.plan_id,
             file_name: constraint.file_name,
             target,
+            preflight_skip: false,
             prepare_failure: None,
             privacy: constraint.privacy.clone(),
             output: constraint.output,
@@ -549,7 +550,7 @@ impl EditorService {
         let mut tickets: Vec<RetiredTicket> = active
             .tickets
             .iter()
-            .filter(|ticket| ticket.prepare_failure.is_none())
+            .filter(|ticket| ticket.prepare_failure.is_none() || ticket.preflight_skip)
             .map(|ticket| RetiredTicket {
                 photo_id: ticket.photo_id.clone(),
                 row_id: ticket.row_id.clone(),

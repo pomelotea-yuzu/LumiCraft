@@ -2082,3 +2082,16 @@ body[data-panning="1"] #view-canvas { cursor: grabbing !important; }
 }
 .export-preview-actions { align-items: center; gap: 8px; }
 .export-preview-actions[hidden] { display: none; }
+
+/* V4-11 任务导出结果 */
+.task-export-head { align-items: flex-start; gap: 8px; }
+.task-export-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.task-export-paused { color: var(--warn); font-weight: 600; }
+#task-export-rows { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+#task-export-rows .task-row { flex-wrap: wrap; align-items: flex-start; }
+.task-row-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0; flex: 1 1 160px; }
+.task-row-actions { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.task-row-actions button { height: 24px; padding-inline: 8px; font-size: 11px; }
+.task-row-error { flex-basis: 100%; color: var(--danger); font-size: 11px; }
+.task-row-error[hidden] { display: none; }
+#task-recent-export { margin-bottom: 6px; }

@@ -579,6 +579,7 @@ impl EditorService {
                 .ok_or(ServiceError::Fault("queue.file_name"))?
                 .into(),
             target: destination,
+            preflight_skip: false,
             prepare_failure: None,
             privacy,
             output,
@@ -1009,5 +1010,582 @@ impl EditorService {
                 let _ = self.export_queue_settle(batch, record);
             }
         }
+    }
+}
+
+/// V4-11：任务视图中一行照片的实际状态与可用动作来源。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportTaskRowView {
+    pub row_key: String,
+    pub photo_id: String,
+    pub name: Option<String>,
+    pub file_name: Option<String>,
+    pub status: &'static str,
+    pub reason: Option<String>,
+    pub attempt: Option<u64>,
+    pub retryable: bool,
+    pub variant_id: Option<String>,
+    pub revision: Option<u64>,
+    pub revision_token: Option<String>,
+    pub published_path: Option<String>,
+    pub planned_path: Option<String>,
+    pub location_confirmed: bool,
+    pub resumable: bool,
+    pub note: Option<String>,
+}
+
+/// V4-11：统一任务视图：按批次或队列身份返回有序行、汇总与可继续条件。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportTaskView {
+    pub batch_id: Option<u64>,
+    pub queue_id: Option<String>,
+    pub state: &'static str,
+    pub done: bool,
+    pub total: usize,
+    pub published: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub pending: usize,
+    pub expired: bool,
+    pub can_continue: bool,
+    pub paused_reason: Option<String>,
+    pub rows: Vec<ExportTaskRowView>,
+}
+
+impl ExportTaskView {
+    fn expired(batch_id: Option<u64>, queue_id: Option<String>) -> Self {
+        Self {
+            batch_id,
+            queue_id,
+            state: "expired",
+            done: true,
+            total: 0,
+            published: 0,
+            failed: 0,
+            skipped: 0,
+            pending: 0,
+            expired: true,
+            can_continue: false,
+            paused_reason: None,
+            rows: Vec::new(),
+        }
+    }
+
+    fn summarize(mut self) -> Self {
+        self.total = self.rows.len();
+        self.published = self
+            .rows
+            .iter()
+            .filter(|row| row.status == "published")
+            .count();
+        self.failed = self
+            .rows
+            .iter()
+            .filter(|row| row.status == "failed")
+            .count();
+        self.skipped = self
+            .rows
+            .iter()
+            .filter(|row| row.status == "skipped")
+            .count();
+        self.pending = self
+            .total
+            .saturating_sub(self.published + self.failed + self.skipped);
+        self
+    }
+}
+
+fn batch_status_label(state: &crate::batch_export::BatchItemState) -> &'static str {
+    use crate::batch_export::BatchItemState as S;
+    match state {
+        S::Pending => "pending",
+        S::Running => "running",
+        S::Published { .. } => "published",
+        S::ReceiptPending { .. } => "receiptPending",
+        S::Failed { .. } => "failed",
+        S::Cancelled { .. } => "cancelled",
+        S::NotRun => "notRun",
+        S::Skipped { .. } => "skipped",
+    }
+}
+
+fn queue_status_label(state: QueueItemState) -> &'static str {
+    match state {
+        QueueItemState::Pending => "pending",
+        QueueItemState::Published => "published",
+        QueueItemState::Skipped => "skipped",
+        QueueItemState::Failed => "failed",
+        QueueItemState::NotRun => "notRun",
+        QueueItemState::NeedsReconcile => "receiptPending",
+    }
+}
+
+/// 在办/退役行的统一投影；票可能因已跳过而被保留（含计划路径与编号）。
+#[allow(clippy::too_many_arguments)]
+fn batch_row_view(
+    item: &crate::batch_export::BatchItem,
+    planned: Option<&std::path::Path>,
+    ticket: Option<(&Option<String>, Option<u64>, Option<String>)>,
+) -> ExportTaskRowView {
+    use crate::batch_export::BatchItemState as S;
+    let (reason, attempt, retryable, note, resumable) = match &item.state {
+        S::Published { .. } | S::Pending | S::Running => (None, None, false, None, false),
+        S::ReceiptPending { .. } => (
+            Some("queue.publish_receipt_pending".to_string()),
+            None,
+            false,
+            Some("发布结果待核对，可只读核对后补记回执".to_string()),
+            false,
+        ),
+        S::Failed {
+            reason,
+            retryable,
+            attempt,
+        } => (
+            Some(reason.clone()),
+            Some(*attempt),
+            *retryable,
+            Some(if *retryable {
+                "可在原位置重试或换目录重试".to_string()
+            } else {
+                "可按当前版本另发新导出".to_string()
+            }),
+            false,
+        ),
+        S::Cancelled { attempt } => (
+            None,
+            Some(*attempt),
+            false,
+            Some("已停止未执行，可通过继续处理".to_string()),
+            false,
+        ),
+        S::NotRun => (
+            None,
+            None,
+            false,
+            Some("已停止未执行，可通过继续处理".to_string()),
+            false,
+        ),
+        S::Skipped { reason } => (
+            Some(reason.clone()),
+            None,
+            false,
+            Some("预检已跳过；需要时请另发新导出".to_string()),
+            false,
+        ),
+    };
+    let file_name = match &item.state {
+        S::Published { file_name, .. } | S::ReceiptPending { file_name, .. } => {
+            Some(file_name.clone())
+        }
+        _ => planned
+            .and_then(std::path::Path::file_name)
+            .map(|name| name.to_string_lossy().to_string()),
+    };
+    let published = matches!(item.state, S::Published { .. });
+    let planned_text = planned.map(|path| path.to_string_lossy().to_string());
+    let location_confirmed =
+        published && planned.is_some_and(|path| std::fs::symlink_metadata(path).is_ok());
+    let (variant_id, revision, revision_token) = match ticket {
+        Some((variant_id, revision, token)) => (variant_id.clone(), revision, token),
+        None => (None, None, None),
+    };
+    ExportTaskRowView {
+        row_key: item.identity().to_string(),
+        photo_id: item.photo_id.clone(),
+        name: file_name.clone(),
+        file_name,
+        status: batch_status_label(&item.state),
+        reason,
+        attempt,
+        retryable,
+        variant_id,
+        revision,
+        revision_token,
+        published_path: if published {
+            planned_text.clone()
+        } else {
+            None
+        },
+        planned_path: planned_text,
+        location_confirmed,
+        resumable,
+        note,
+    }
+}
+
+impl EditorService {
+    fn can_continue_queue(&self, queue_id: &str) -> bool {
+        self.archive_handle()
+            .and_then(|archive| archive.export_queue(queue_id).ok().flatten())
+            .is_some_and(|record| {
+                record.items.iter().any(|item| {
+                    matches!(
+                        item.state,
+                        QueueItemState::Pending
+                            | QueueItemState::Failed
+                            | QueueItemState::NotRun
+                            | QueueItemState::NeedsReconcile
+                    )
+                })
+            })
+    }
+
+    fn view_from_active(&self, active: &crate::batch_export::ActiveBatch) -> ExportTaskView {
+        let rows = active
+            .batch
+            .items
+            .iter()
+            .map(|item| {
+                let ticket = active
+                    .tickets
+                    .iter()
+                    .find(|ticket| ticket.identity() == item.identity());
+                let planned = ticket.map(|ticket| ticket.target.as_path());
+                let info = ticket.map(|ticket| {
+                    (
+                        &ticket.variant_id,
+                        Some(ticket.snapshot.revision),
+                        ticket.revision_token.clone(),
+                    )
+                });
+                batch_row_view(item, planned, info)
+            })
+            .collect();
+        let queue_id = active.queue_id.clone();
+        let can_continue = queue_id
+            .as_deref()
+            .is_some_and(|queue_id| self.can_continue_queue(queue_id));
+        ExportTaskView {
+            batch_id: Some(active.batch.id),
+            queue_id,
+            state: if active.batch.done { "done" } else { "active" },
+            done: active.batch.done,
+            expired: false,
+            can_continue,
+            paused_reason: None,
+            rows,
+            ..ExportTaskView::expired(None, None)
+        }
+        .summarize()
+    }
+
+    fn view_from_retired(&self, retired: &crate::batch_export::RetiredBatch) -> ExportTaskView {
+        let rows = retired
+            .batch
+            .items
+            .iter()
+            .map(|item| {
+                let ticket = retired
+                    .tickets
+                    .iter()
+                    .find(|ticket| ticket.identity() == item.identity());
+                let planned = ticket.map(|ticket| ticket.target.as_path());
+                let info = ticket.map(|ticket| {
+                    (
+                        &ticket.variant_id,
+                        Some(ticket.snapshot.revision),
+                        ticket.revision_token.clone(),
+                    )
+                });
+                batch_row_view(item, planned, info)
+            })
+            .collect();
+        let queue_id = retired.queue_id.clone();
+        let can_continue = queue_id
+            .as_deref()
+            .is_some_and(|queue_id| self.can_continue_queue(queue_id));
+        let state = if retired.batch.stopped {
+            "stopped"
+        } else {
+            "done"
+        };
+        ExportTaskView {
+            batch_id: Some(retired.batch.id),
+            queue_id,
+            state,
+            done: true,
+            expired: false,
+            can_continue,
+            paused_reason: None,
+            rows,
+            ..ExportTaskView::expired(None, None)
+        }
+        .summarize()
+    }
+
+    fn view_from_batch_only(batch: &crate::batch_export::ExportBatch) -> ExportTaskView {
+        let rows = batch
+            .items
+            .iter()
+            .map(|item| batch_row_view(item, None, None))
+            .collect();
+        ExportTaskView {
+            batch_id: Some(batch.id),
+            queue_id: None,
+            state: if batch.stopped { "stopped" } else { "done" },
+            done: true,
+            expired: false,
+            can_continue: false,
+            paused_reason: None,
+            rows,
+            ..ExportTaskView::expired(None, None)
+        }
+        .summarize()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn durable_queue_view(&self, queue_id: &str) -> Option<ExportTaskView> {
+        use crate::backup::bundle::migration::{MigrationAccess, access};
+        let archive = self.archive_handle()?;
+        let record = archive.export_queue(queue_id).ok().flatten()?;
+        let paused = match access(&archive, "photo", queue_id) {
+            Ok(MigrationAccess::Paused(reason)) => Some(reason),
+            _ => None,
+        };
+        let workspace = self.workspace_snapshot();
+        let mut rows = Vec::with_capacity(record.items.len());
+        for item in &record.items {
+            let planned = item
+                .destination
+                .clone()
+                .unwrap_or_else(|| record.target_dir.join(&item.file_name));
+            let published = item.state == QueueItemState::Published;
+            let published_path = if published {
+                Some(planned.to_string_lossy().to_string())
+            } else {
+                None
+            };
+            let location_confirmed = published && std::fs::symlink_metadata(&planned).is_ok();
+            let input_available = if item.row_id.is_some() && item.binding_sha256.is_empty() {
+                true
+            } else {
+                let path = item.source_path.clone().or_else(|| {
+                    workspace
+                        .as_ref()
+                        .and_then(|ws| ws.find(&item.photo_id).map(|entry| entry.path.clone()))
+                });
+                match path {
+                    Some(path) => path.is_file(),
+                    None => !item.binding_sha256.is_empty(),
+                }
+            };
+            let (resumable, note) = if let Some(reason) = &paused {
+                if matches!(
+                    item.state,
+                    QueueItemState::Published | QueueItemState::Skipped
+                ) {
+                    (false, None)
+                } else {
+                    (
+                        false,
+                        Some(format!("迁移已暂停：{reason}，目标授权前不会写入")),
+                    )
+                }
+            } else {
+                match item.state {
+                    QueueItemState::Pending | QueueItemState::Failed | QueueItemState::NotRun => {
+                        if input_available {
+                            (
+                                true,
+                                Some(if item.state == QueueItemState::Failed {
+                                    "可继续重试该行".to_string()
+                                } else {
+                                    "可继续派工".to_string()
+                                }),
+                            )
+                        } else {
+                            (false, Some("原片或所需资源当前不可用（离线）".to_string()))
+                        }
+                    }
+                    QueueItemState::NeedsReconcile => (
+                        false,
+                        Some("发布结果待核对，可只读核对后补记回执".to_string()),
+                    ),
+                    QueueItemState::Published => (false, None),
+                    QueueItemState::Skipped => {
+                        (false, Some("预检已跳过；需要时请另发新导出".to_string()))
+                    }
+                }
+            };
+            rows.push(ExportTaskRowView {
+                row_key: item.identity().to_string(),
+                photo_id: item.photo_id.clone(),
+                name: Some(item.file_name.clone()),
+                file_name: Some(item.file_name.clone()),
+                status: queue_status_label(item.state),
+                reason: item.reason.clone(),
+                attempt: None,
+                retryable: false,
+                variant_id: item.variant_id.clone(),
+                revision: None,
+                revision_token: item.revision_token.clone(),
+                published_path,
+                planned_path: Some(planned.to_string_lossy().to_string()),
+                location_confirmed,
+                resumable,
+                note,
+            });
+        }
+        let can_continue = paused.is_none() && rows.iter().any(|row| row.resumable);
+        Some(
+            ExportTaskView {
+                batch_id: None,
+                queue_id: Some(record.batch_id.clone()),
+                state: "durable",
+                done: true,
+                expired: false,
+                can_continue,
+                paused_reason: paused.map(str::to_owned),
+                rows,
+                ..ExportTaskView::expired(None, None)
+            }
+            .summarize(),
+        )
+    }
+
+    /// V4-11：按批次或队列身份返回任务视图；原批已超出可查范围时返回过期。
+    #[must_use]
+    pub fn export_task_view(
+        &self,
+        batch_id: Option<u64>,
+        queue_id: Option<&str>,
+    ) -> ExportTaskView {
+        if let Some(queue_id) = queue_id {
+            if let Ok(slot) = self.batch.lock()
+                && let Some(active) = slot
+                    .as_ref()
+                    .filter(|active| active.queue_id.as_deref() == Some(queue_id))
+            {
+                return self.view_from_active(active);
+            }
+            // 持久未完成队列优先：给出逐行可继续性与暂停原因；完成后转由内存批次定位。
+            if let Some(view) = self.durable_queue_view(queue_id) {
+                return view;
+            }
+            if let Ok(retired) = self.retired_batch.lock()
+                && let Some(retired) = retired
+                    .as_ref()
+                    .filter(|retired| retired.queue_id.as_deref() == Some(queue_id))
+            {
+                return self.view_from_retired(retired);
+            }
+            return ExportTaskView::expired(batch_id, Some(queue_id.to_string()));
+        }
+        let Some(id) = batch_id else {
+            return ExportTaskView::expired(None, None);
+        };
+        if let Ok(slot) = self.batch.lock()
+            && let Some(active) = slot.as_ref().filter(|active| active.id == id)
+        {
+            return self.view_from_active(active);
+        }
+        if let Ok(retired) = self.retired_batch.lock()
+            && let Some(retired) = retired.as_ref().filter(|retired| retired.batch.id == id)
+        {
+            return self.view_from_retired(retired);
+        }
+        if let Some(batch) = self.export_last().filter(|batch| batch.id == id) {
+            return Self::view_from_batch_only(&batch);
+        }
+        ExportTaskView::expired(Some(id), None)
+    }
+
+    /// V4-11：由批次或队列身份与稳定行键查出该行已证实的发布位置。
+    ///
+    /// # Errors
+    ///
+    /// 原批过期、行不存在、未发布或成片文件已不在该位置。
+    pub fn export_row_location(
+        &self,
+        batch_id: Option<u64>,
+        queue_id: Option<&str>,
+        row_key: &str,
+    ) -> Result<std::path::PathBuf, ServiceError> {
+        let view = self.export_task_view(batch_id, queue_id);
+        if view.expired {
+            return Err(ServiceError::Fault("export.reveal.expired"));
+        }
+        let row = view
+            .rows
+            .iter()
+            .find(|row| row.row_key == row_key)
+            .ok_or(ServiceError::Fault("export.reveal.row"))?;
+        if row.status != "published" {
+            return Err(ServiceError::Fault("export.reveal.not_published"));
+        }
+        let text = row
+            .published_path
+            .as_deref()
+            .ok_or(ServiceError::Fault("export.reveal.missing"))?;
+        let path = std::path::PathBuf::from(text);
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|_| ServiceError::Fault("export.reveal.missing"))?;
+        if !meta.is_file() {
+            return Err(ServiceError::Fault("export.reveal.missing"));
+        }
+        Ok(path)
+    }
+
+    /// V4-11：换目录重试前核对目标目录、计划文件名与同名冲突。
+    ///
+    /// # Errors
+    ///
+    /// 批次或失败行不存在，或目标目录不可用。
+    pub fn export_retry_target_check(
+        &self,
+        id: u64,
+        photo_id: &str,
+        target_dir: &std::path::Path,
+    ) -> Result<serde_json::Value, ServiceError> {
+        let file_name = {
+            let from_active = {
+                let slot = self
+                    .batch
+                    .lock()
+                    .map_err(|_| ServiceError::Fault("batch.lock"))?;
+                slot.as_ref()
+                    .filter(|active| active.id == id)
+                    .and_then(|active| {
+                        active
+                            .tickets
+                            .iter()
+                            .find(|ticket| ticket.identity() == photo_id)
+                            .map(|ticket| ticket.file_name.clone())
+                    })
+            };
+            if let Some(name) = from_active {
+                name
+            } else {
+                let retired = self
+                    .retired_batch
+                    .lock()
+                    .map_err(|_| ServiceError::Fault("batch.lock"))?;
+                retired
+                    .as_ref()
+                    .filter(|retired| retired.batch.id == id)
+                    .and_then(|retired| {
+                        retired
+                            .tickets
+                            .iter()
+                            .find(|ticket| ticket.identity() == photo_id)
+                            .map(|ticket| ticket.file_name.clone())
+                    })
+                    .ok_or(ServiceError::Stale("batch"))?
+            }
+        };
+        if !target_dir.is_dir() {
+            return Err(ServiceError::Fault("target_directory"));
+        }
+        let target = target_dir.join(&file_name);
+        let exists = target.symlink_metadata().is_ok();
+        Ok(serde_json::json!({
+            "target": target.to_string_lossy(),
+            "fileName": file_name,
+            "exists": exists,
+            "ready": !exists,
+        }))
     }
 }

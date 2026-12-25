@@ -96,7 +96,8 @@ import { compareShortageText, resolveCompareCandidates } from "./compare_candida
 export function createCurationWorkspace({
   document, window, invoke, openTopLayer, closeTopLayer, readWorkspace,
   readPairs, readGridOpen, readActivation, view, tasks,
-  setGridOpen, openModels, adoptOpened, adoptVariantReceipt, openNamedSetSync, openNamedSetExport, mayLeave, status, fail,
+  setGridOpen, openModels, adoptOpened, adoptVariantReceipt, openNamedSetSync, openNamedSetExport,
+  openExportResult, mayLeave, status, fail,
   refreshPairs, onQueryChange, onContinueFromCompare, layoutBridge,
 }) {
   const state = {
@@ -123,6 +124,7 @@ export function createCurationWorkspace({
     photoSetNote: "",
     photoSetCreateScope: null,
     photoSetCreateChoices: {},
+    lastExportBatchId: null,
     photoSetCreateNote: "",
     photoSetCreateBusy: false,
     photoSetVersions: null,
@@ -1239,6 +1241,8 @@ export function createCurationWorkspace({
     const inspectKey = inspectMember ? `inspect:${inspectMember.memberId}` : null;
     const inspectState = inspectKey ? (state.photoSetPreviewStates[inspectKey] ?? null) : null;
     const inspectMeta = inspectState?.status === "ready" ? inspectState.meta : state.photoSetInspectMeta;
+    const viewExportResult = document.getElementById("photo-set-view-result");
+    if (viewExportResult) viewExportResult.hidden = !(state.photoSetOpen && state.lastExportBatchId);
     photoSetView.renderEdit({
       state: state.photoSet,
       previewStates: state.photoSetPreviewStates,
@@ -2064,8 +2068,23 @@ export function createCurationWorkspace({
     photoSetPreviewLoader.releaseAll();
     state.photoSetPreviewStates = {};
     // V4-11/3：按组 ID 与组修订交由导出控制器读取全组清单；成员顺序与版本以档库为准。
-    openNamedSetExport({ setId, revision, displayName }, () => {
+    openNamedSetExport({ setId, revision, displayName }, (batch) => {
+      if (batch?.batchId != null) state.lastExportBatchId = batch.batchId;
       void resumePhotoSetFromExternal(anchor);
+    });
+  }
+
+  /** V4-11/11：从组图主动打开导出结果时挂起组图并保留返回锚点，关结果回原组。 */
+  function openSetExportResult() {
+    const batchId = state.lastExportBatchId;
+    if (!batchId || !openExportResult) return;
+    const anchor = photoSetSnapshotUi();
+    photoSetView.suspendEdit();
+    photoSetPreviewLoader.releaseAll();
+    state.photoSetPreviewStates = {};
+    openExportResult({
+      batchId,
+      returnTo: () => { void resumePhotoSetFromExternal(anchor); },
     });
   }
 
@@ -2790,6 +2809,7 @@ export function createCurationWorkspace({
     state.photoSetLeave = null;
     state.photoSetConflict = false;
     state.photoSetConflictDetail = null;
+    state.lastExportBatchId = null;
     state.photoSetCreateScope = null;
     state.photoSetCreateChoices = {};
     state.photoSetCreateNote = "";
@@ -2816,6 +2836,7 @@ export function createCurationWorkspace({
   }
 
   document.getElementById("photo-set-open").addEventListener("click", () => void refreshPhotoSetList());
+  document.getElementById("photo-set-view-result")?.addEventListener("click", () => openSetExportResult());
   document.getElementById("photo-set-return").addEventListener("click", () => { void returnToPhotoSet(); });
 
   return {

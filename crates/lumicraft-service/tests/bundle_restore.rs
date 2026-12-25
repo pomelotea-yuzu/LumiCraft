@@ -3913,6 +3913,28 @@ fn daily_export_remembers_confirmed_dir_and_restore_still_requires_new_target() 
         "service.fault.migration.paused",
         "完整恢复的队列仍须先确认新目标"
     );
+    // V4-11/14：任务视图复用同一迁移判定：暂停队列逐行说明、不承诺继续且只读核对不写入旧目录。
+    let old_entries = std::fs::read_dir(&pause_dir).unwrap().flatten().count();
+    let paused_view = service_b.export_task_view(None, Some(&photo_batch));
+    assert_eq!(paused_view.state, "durable");
+    assert!(paused_view.paused_reason.is_some());
+    assert!(!paused_view.can_continue);
+    assert!(
+        paused_view
+            .rows
+            .iter()
+            .filter(|row| row.status != "published")
+            .all(|row| !row.resumable
+                && row
+                    .note
+                    .as_deref()
+                    .is_some_and(|note| note.contains("迁移已暂停")))
+    );
+    assert_eq!(
+        std::fs::read_dir(&pause_dir).unwrap().flatten().count(),
+        old_entries,
+        "暂停迁移的只读任务视图不向旧目录写入"
+    );
     let err = service_b.layout_export_run("mix-batch").err().unwrap();
     assert_eq!(err.stable_code(), "service.fault.migration.paused");
     service_b.close_archive().unwrap();

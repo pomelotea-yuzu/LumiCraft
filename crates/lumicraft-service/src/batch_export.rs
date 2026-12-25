@@ -359,6 +359,8 @@ pub struct ExportTicket {
     pub target: PathBuf,
     /// 准备失败原因（稳定码）。有值的项不会被派工，重试也不可用。
     pub prepare_failure: Option<String>,
+    /// V4-11：该失败来自预检时已展示的受阻原因（预检跳过），区别于接纳或派工期失败。
+    pub preflight_skip: bool,
     /// V3-10：接纳时冻结的导出隐私白名单；执行时只保留其中列出的拍摄参数。
     pub privacy: crate::export_privacy::PrivacySpec,
     pub(crate) output: Option<Arc<crate::export_finish::FrozenOutput>>,
@@ -840,6 +842,7 @@ pub(crate) fn failed_ticket(
         plan_id: String::new(),
         file_name,
         target: PathBuf::new(),
+        preflight_skip: false,
         prepare_failure: Some(reason),
         privacy: req.privacy.clone().unwrap_or_default(),
         output: None,

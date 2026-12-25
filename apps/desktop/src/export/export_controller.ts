@@ -110,7 +110,7 @@ interface PendingExport extends ExportCapturedContext {
   scope: ExportScopeName;
   intent: number;
   chosenDir: string | null;
-  returnToSet?: (() => void) | null;
+  returnToSet?: ((batch?: unknown) => void) | null;
   /** V4-11：命名组图来源；按组 ID 与组修订从档库读取全组清单。 */
   photoSet?: { setId: string; revision: number; displayName: string };
   /** V4-11：选片纯浏览来源；与编辑器来源共用面板控件，但清单与预检走选片协议。 */
@@ -1511,7 +1511,7 @@ export function createExportController({
   }
 
   /** V4-05/2.4：正式单张导出按钮与 ⌘E 共用同一异步结算入口。先过确认结算闸口，再捕获预检上下文。 */
-  async function requestOpenExport(named: NamedSetArg | null = null, returnToSet: (() => void) | null = null): Promise<void> {
+  async function requestOpenExport(named: NamedSetArg | null = null, returnToSet: ((batch?: unknown) => void) | null = null): Promise<void> {
     if (!named && beforeOpenExport) {
       let verdict: { proceed?: boolean; message?: string } | null = null;
       try {
@@ -1528,7 +1528,7 @@ export function createExportController({
     openExportDialog(named, returnToSet);
   }
 
-  function openExportDialog(named: NamedSetArg | null = null, returnToSet: (() => void) | null = null): void {
+  function openExportDialog(named: NamedSetArg | null = null, returnToSet: ((batch?: unknown) => void) | null = null): void {
     if (!guardPendingConfirmation()) return;
     if (named?.setId) {
       openPhotoSetExport(named, returnToSet);
@@ -1617,7 +1617,7 @@ export function createExportController({
   }
 
   /** V4-11/3：命名组图导出。按组 ID 与组修订读取全组清单；开窗失败或组已变化时交还组图。 */
-  function openPhotoSetExport(named: NamedSetArg, returnToSet: (() => void) | null): void {
+  function openPhotoSetExport(named: NamedSetArg, returnToSet: ((batch?: unknown) => void) | null): void {
     if (!guardPendingConfirmation()) return;
     let opened = false;
     try {
@@ -1895,7 +1895,7 @@ export function createExportController({
     }
   }
 
-  function closePanelAfterAccept(captured: PendingExport, wasCulling: boolean): void {
+  function closePanelAfterAccept(captured: PendingExport, wasCulling: boolean, batch?: unknown): void {
     if (pendingExport !== captured) return;
     if (submitFlight?.closed) {
       pendingExport = null;
@@ -1910,7 +1910,7 @@ export function createExportController({
     pendingExport = null;
     cullingPlan = null;
     if (wasCulling) restoreCullingOrigin();
-    captured.returnToSet?.();
+    captured.returnToSet?.(batch ?? null);
     manifest = null;
     renderManifest(null);
     pickIntent += 1;
@@ -1934,7 +1934,10 @@ export function createExportController({
       if (!wire) exportTaskState("已接纳导出 · 可在任务中继续");
       status(`已接纳导出 ${preflight.valid} 张：${wire ? "正在后台执行" : "尚未开始，可在任务中继续"}`);
       clearError();
-      if (!closed) closePanelAfterAccept(captured, wasCulling);
+      if (!closed) {
+        const acceptedBatch = wire ?? (batchId != null ? { batchId } : null);
+        closePanelAfterAccept(captured, wasCulling, acceptedBatch);
+      }
       return;
     }
     if (state?.state === "notAccepted") {
@@ -2003,7 +2006,7 @@ export function createExportController({
       adoptBatch(batch);
       status(`导出${formatScope(scope)} ${batch.items?.length ?? 0} 张 → ${captured.chosenDir}`);
       clearError();
-      closePanelAfterAccept(captured, wasCulling);
+      closePanelAfterAccept(captured, wasCulling, batch);
     } catch (error: any) {
       const message = String(error?.message ?? error);
       if (message.includes("stale")) {

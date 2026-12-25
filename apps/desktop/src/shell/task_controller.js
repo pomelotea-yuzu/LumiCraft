@@ -1,9 +1,20 @@
 // 源码模块边界整理 · 桌面批：任务区投影、换目录重试与有界刷新。
 // 只持有当前批、代次与轮询；照片、编辑与保存状态仍由页面拥有。
-import { acceptsResult, canRetrySync, projectBatch, projectSync } from "./task_panel.js";
+import {
+  acceptsResult,
+  canRetrySync,
+  projectBatch,
+  projectSync,
+  exportRowStatusLabel,
+  taskReasonLabel,
+  exportTaskSummary,
+} from "./task_panel.js";
 import { syncRowResultText, syncUndoActionLabel, syncUndoReasonLabel } from "../shared/sync_results.js";
 
-export function createTaskController({ document: doc, invoke, status, fail, onSyncUndo, onPanelOpen }) {
+export function createTaskController({
+  document: doc, invoke, status, fail, onSyncUndo, onPanelOpen,
+  readCurrentExportBatch = null, onNewExportRow = null, runReconcile = null,
+}) {
   const panel = doc.getElementById("task-panel");
   const rowsEl = doc.getElementById("task-rows");
   const stopBtn = doc.getElementById("task-stop");
@@ -22,6 +33,16 @@ export function createTaskController({ document: doc, invoke, status, fail, onSy
   const emptyEl = doc.getElementById("task-empty");
   const progressButton = doc.getElementById("export-task");
   const reconcileEl = doc.getElementById("export-reconcile");
+  const exportViewEl = doc.getElementById("task-export-view");
+  const exportTitle = doc.getElementById("task-export-title");
+  const exportSummaryEl = doc.getElementById("task-export-summary");
+  const exportPaused = doc.getElementById("task-export-paused");
+  const exportRowsEl = doc.getElementById("task-export-rows");
+  const exportStopBtn = doc.getElementById("task-export-stop");
+  const exportContinueBtn = doc.getElementById("task-export-continue");
+  const exportReconcileBtn = doc.getElementById("task-export-reconcile");
+  const exportBackBtn = doc.getElementById("task-export-back");
+  const recentExportBtn = doc.getElementById("task-recent-export");
   const auxRows = new Map();
   const names = new Map();
   const versionNames = new Map();
@@ -32,6 +53,9 @@ export function createTaskController({ document: doc, invoke, status, fail, onSy
   let timer = null;
   let openSyncRetry;
   let undoPreview = null;
+  let viewed = null;
+  let viewTimer = null;
+  let viewToken = 0;
 
   const reportError = (error) => fail(error?.message || String(error));
 
@@ -44,7 +68,7 @@ export function createTaskController({ document: doc, invoke, status, fail, onSy
   }
 
   function renderEmpty() {
-    emptyEl.hidden = Boolean(current || auxRows.size || !unfinishedEl.hidden || !reconcileEl.hidden);
+    emptyEl.hidden = Boolean(current || auxRows.size || !unfinishedEl.hidden || !reconcileEl.hidden || viewed);
   }
 
   function noticeBatchFailure(batchId) {
@@ -58,6 +82,14 @@ export function createTaskController({ document: doc, invoke, status, fail, onSy
 
   /** UI03 D4：把一批权威回执投影到固定任务区；后台刷新不移动焦点。 */
   function show(spec) {
+    // V4-11/11：正在查看某一批结果时，其他批次或同步进度不替换当前视图。
+    if (viewed) {
+      const sameExport = spec.kind === "export" && viewed.batchId != null && spec.batch != null
+        && (spec.batch.batchId ?? spec.batch.id) === viewed.batchId;
+      if (!sameExport) return;
+      void refreshExportResult().catch(reportError);
+      return;
+    }
     const { kind, batch, generation: seen } = spec;
     if (kind === "sync") {
       for (const item of batch?.items ?? []) {
@@ -207,17 +239,17 @@ export function createTaskController({ document: doc, invoke, status, fail, onSy
       } else {
         line.append(name);
       }
+      const viewResult = doc.createElement("button");
+      viewResult.textContent = "查看结果";
+      viewResult.addEventListener("click", () => openExportResult({ queueId: queue.batchId }));
+      line.append(viewResult);
       const resume = doc.createElement("button");
       resume.textContent = "继续导出";
       resume.addEventListener("click", () => {
         invoke("prod_export_continue", { batchId: queue.batchId })
           .then((result) => {
             status(`已继续导出批次 #${result?.batchId ?? ""}`);
-            const id = result?.batchId;
-            if (id != null) {
-              show({ kind: "export", batch: { batchId: id, done: false, items: [] }, generation });
-              refreshAfterRetry(id, generation);
-            }
+            openExportResult({ queueId: queue.batchId });
             return loadUnfinished();
           })
           .catch((error) => {
@@ -369,15 +401,45 @@ export function createTaskController({ document: doc, invoke, status, fail, onSy
   function setOpen(open) {
     panel.hidden = !open;
     openBtn.setAttribute?.("aria-expanded", String(open));
-    (open ? closeBtn : openBtn).focus();
-    if (open) {
-      void loadUnfinished().catch(reportError);
-      if (recentUndoBtn) void refreshRecentSyncUndo().catch(reportError);
-      onPanelOpen?.();
+    if (!open) {
+      clearTimeout(viewTimer);
+      const ret = viewed?.returnTo;
+      viewed = null;
+      if (exportViewEl) exportViewEl.hidden = true;
+      if (batchEl) batchEl.hidden = false;
+      renderEmpty();
+      if (typeof ret === "function") {
+        ret();
+        return;
+      }
+      openBtn.focus();
+      return;
     }
+    closeBtn.focus();
+    void loadUnfinished().catch(reportError);
+    if (recentUndoBtn) void refreshRecentSyncUndo().catch(reportError);
+    if (recentExportBtn) {
+      recentExportBtn.hidden = Boolean(viewed) || readCurrentExportBatch?.()?.batchId == null;
+    }
+    if (viewed) {
+      if (exportViewEl) exportViewEl.hidden = false;
+      if (batchEl) batchEl.hidden = true;
+      void refreshExportResult().catch(reportError);
+    } else if (exportViewEl) {
+      exportViewEl.hidden = true;
+    }
+    onPanelOpen?.();
   }
   openBtn.addEventListener("click", () => setOpen(panel.hidden));
-  progressButton?.addEventListener("click", () => setOpen(true));
+  progressButton?.addEventListener("click", () => {
+    const batch = readCurrentExportBatch?.();
+    if (batch?.batchId != null) openExportResult({ batchId: batch.batchId });
+    else setOpen(true);
+  });
+  recentExportBtn?.addEventListener("click", () => {
+    const batch = readCurrentExportBatch?.();
+    if (batch?.batchId != null) openExportResult({ batchId: batch.batchId });
+  });
   closeBtn.addEventListener("click", () => setOpen(false));
   panel.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !event.isComposing) {
@@ -394,6 +456,283 @@ export function createTaskController({ document: doc, invoke, status, fail, onSy
       .then(() => status(`已请求停止批次 #${current.batchId}`))
       .catch(reportError);
   });
+
+  /** V4-11/11-14：统一照片导出任务视图（按批次或队列身份），可固定查看不被其他批次替换。 */
+  function openExportResult(spec = {}) {
+    clearTimeout(viewTimer);
+    viewToken += 1;
+    viewed = {
+      batchId: spec.batchId ?? null,
+      queueId: spec.queueId ?? null,
+      returnTo: spec.returnTo ?? null,
+      view: null,
+    };
+    panel.hidden = false;
+    openBtn.setAttribute?.("aria-expanded", "true");
+    if (batchEl) batchEl.hidden = true;
+    if (exportViewEl) exportViewEl.hidden = false;
+    if (recentExportBtn) recentExportBtn.hidden = true;
+    closeBtn.focus();
+    void refreshExportResult().catch(reportError);
+  }
+
+  async function refreshExportResult() {
+    const target = viewed;
+    if (!target) return;
+    const token = ++viewToken;
+    const args = {};
+    if (target.batchId != null) args.batchId = target.batchId;
+    if (target.queueId != null) args.queueId = target.queueId;
+    const view = await invoke("prod_export_task", args);
+    if (viewed !== target || token !== viewToken) return;
+    target.view = view;
+    renderExportResult(view);
+    clearTimeout(viewTimer);
+    if (view?.state === "active" && !view.done) {
+      viewTimer = setTimeout(() => {
+        if (viewed === target) void refreshExportResult().catch(reportError);
+      }, 400);
+    }
+  }
+
+  function findRowError(rowKey) {
+    const stack = [exportRowsEl];
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node) continue;
+      if (node.className === "task-row-error" && node.dataset?.rowKey === rowKey) return node;
+      for (const child of node.children ?? []) stack.push(child);
+    }
+    return null;
+  }
+
+  function setRowError(rowKey, text) {
+    const node = findRowError(rowKey);
+    if (node) {
+      node.hidden = !text;
+      node.textContent = text || "";
+    }
+    if (text) status(text);
+  }
+
+  function renderExportResult(view) {
+    if (!exportViewEl) return;
+    if (!view) {
+      exportViewEl.hidden = true;
+      return;
+    }
+    exportViewEl.hidden = false;
+    if (batchEl) batchEl.hidden = true;
+    if (unfinishedEl) unfinishedEl.hidden = true;
+    emptyEl.hidden = true;
+    const summary = exportTaskSummary(view);
+    if (exportTitle) exportTitle.textContent = view.expired ? "导出结果已过期" : `导出结果 · ${summary.stateLabel}`;
+    if (exportSummaryEl) exportSummaryEl.textContent = summary.text;
+    if (exportPaused) {
+      exportPaused.hidden = !view.pausedReason;
+      exportPaused.textContent = view.pausedReason
+        ? `已暂停：${view.pausedReason}。目标授权前不会写出，可只读核对发布结果。`
+        : "";
+    }
+    const focused = doc.activeElement;
+    const focusAction = focused?.dataset?.action ?? null;
+    const focusRow = focused?.dataset?.rowKey ?? null;
+    const rows = view.rows ?? [];
+    if (exportStopBtn) {
+      exportStopBtn.hidden = !(view.state === "active"
+        && rows.some((row) => row.status === "pending" || row.status === "running"));
+    }
+    if (exportContinueBtn) exportContinueBtn.hidden = !view.canContinue || Boolean(view.pausedReason);
+    if (exportReconcileBtn) {
+      exportReconcileBtn.hidden = !(view.pausedReason || rows.some((row) => row.status === "receiptPending"));
+    }
+    if (exportBackBtn) exportBackBtn.hidden = !view.expired;
+    if (!exportRowsEl) return;
+    exportRowsEl.replaceChildren();
+    for (const row of rows) {
+      const line = doc.createElement("div");
+      line.className = "task-row";
+      line.dataset.status = row.status;
+      line.dataset.rowKey = row.rowKey;
+      line.setAttribute?.("role", "listitem");
+      const main = doc.createElement("div");
+      main.className = "task-row-main";
+      const name = doc.createElement("span");
+      name.className = "task-name";
+      name.textContent = row.name || row.fileName || row.photoId;
+      name.title = name.textContent;
+      const badge = doc.createElement("span");
+      badge.className = "task-status";
+      badge.textContent = exportRowStatusLabel(row.status);
+      main.append(name, badge);
+      const detail = doc.createElement("span");
+      detail.className = "task-detail";
+      const parts = [];
+      if (row.fileName) parts.push(`计划 ${row.fileName}`);
+      if (row.reason) parts.push(taskReasonLabel(row.reason));
+      if (row.note) parts.push(row.note);
+      detail.textContent = parts.join(" · ");
+      main.append(detail);
+      line.append(main);
+      const actions = doc.createElement("div");
+      actions.className = "task-row-actions";
+      const addAction = (action, label, handler) => {
+        const button = doc.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        button.dataset.action = action;
+        button.dataset.rowKey = row.rowKey;
+        button.addEventListener("click", () => { void handler(); });
+        actions.append(button);
+      };
+      if (row.status === "published") {
+        addAction("open-dir", "打开目录", () => revealRow(row, false));
+        addAction("reveal", "定位文件", () => revealRow(row, true));
+      } else if (row.status === "failed") {
+        if (row.retryable && viewed?.batchId != null) {
+          const conflict = /target_exists/.test(row.reason ?? "");
+          if (!conflict) addAction("retry", "重试", () => retryExportRow(row, null));
+          addAction("retry-dir", "换目录…", () => retryExportRow(row, "pick"));
+        } else {
+          addAction("new-export", "另发新导出", async () => { onNewExportRow?.(row.photoId); });
+        }
+      } else if (row.status === "skipped") {
+        addAction("new-export", "另发新导出", async () => { onNewExportRow?.(row.photoId); });
+      } else if (row.status === "receiptPending") {
+        addAction("reconcile", "核对", () => reconcileExport());
+      }
+      if ((actions.children ?? []).length) line.append(actions);
+      const error = doc.createElement("span");
+      error.className = "task-row-error";
+      error.dataset.rowKey = row.rowKey;
+      error.hidden = true;
+      line.append(error);
+      exportRowsEl.append(line);
+    }
+    if (focusAction && focusRow) {
+      const stack = [exportRowsEl];
+      let target = null;
+      while (stack.length) {
+        const node = stack.pop();
+        if (!node) continue;
+        if (node.dataset?.action === focusAction && node.dataset?.rowKey === focusRow) {
+          target = node;
+          break;
+        }
+        for (const child of node.children ?? []) stack.push(child);
+      }
+      target?.focus?.({ preventScroll: true });
+    }
+  }
+
+  async function revealRow(row, locate) {
+    const target = viewed;
+    if (!target) return;
+    try {
+      const args = { rowKey: row.rowKey, locate };
+      if (target.batchId != null) args.batchId = target.batchId;
+      if (target.queueId != null) args.queueId = target.queueId;
+      await invoke("prod_export_reveal_row", args);
+    } catch (error) {
+      setRowError(row.rowKey, `无法打开：${taskReasonLabel(error?.message ?? String(error))}`);
+    }
+  }
+
+  async function retryExportRow(row, mode) {
+    const target = viewed;
+    if (!target || target.batchId == null) return;
+    let dir = null;
+    if (mode === "pick") {
+      dir = await invoke("plugin:dialog|open", {
+        options: { title: `为 ${row.name ?? row.photoId} 选择替代文件夹`, directory: true, multiple: false },
+      }).catch(() => null);
+      if (!dir) return;
+      let check = null;
+      try {
+        check = await invoke("prod_export_retry_target_check", {
+          batchId: target.batchId,
+          photoId: row.photoId,
+          targetDir: dir,
+        });
+      } catch (error) {
+        setRowError(row.rowKey, taskReasonLabel(error?.message ?? String(error)));
+        return;
+      }
+      if (!check?.ready) {
+        setRowError(row.rowKey, `目标位置已有同名文件：${check?.fileName ?? row.fileName ?? ""}，请另选文件夹`);
+        return;
+      }
+    }
+    try {
+      await invoke("prod_export_retry", {
+        batchId: target.batchId,
+        photoId: row.photoId,
+        targetDir: dir ?? undefined,
+        expectedAttempt: row.attempt ?? undefined,
+      });
+      setRowError(row.rowKey, "");
+      status("已按原冻结规格重试该行");
+      void refreshExportResult().catch(reportError);
+    } catch (error) {
+      setRowError(row.rowKey, `无法重试：${taskReasonLabel(error?.message ?? String(error))}`);
+    }
+  }
+
+  async function reconcileExport() {
+    let report = null;
+    if (typeof runReconcile === "function") {
+      report = await runReconcile();
+    } else {
+      report = await invoke("prod_publish_reconcile").catch(() => null);
+    }
+    const items = report?.items ?? [];
+    const parts = [`已核对：${items.filter((item) => item.status === "published").length} 行已确认发布`];
+    const still = items.filter((item) => item.status === "needs_review").length;
+    if (still) parts.push(`${still} 行仍待核对`);
+    if (report?.damaged?.length) parts.push(`${report.damaged.length} 条发布记录损坏`);
+    if (report?.readError) parts.push(`发布记录不可读：${report.readError}`);
+    if (report && report.available === false) parts.push("发布记录不可用");
+    status(parts.join("；"));
+    if (viewed) void refreshExportResult().catch(reportError);
+  }
+
+  function leaveExportView() {
+    clearTimeout(viewTimer);
+    viewed = null;
+    if (exportViewEl) exportViewEl.hidden = true;
+    if (batchEl) batchEl.hidden = false;
+    renderEmpty();
+    void loadUnfinished().catch(reportError);
+  }
+
+  exportStopBtn?.addEventListener("click", () => {
+    const batchId = viewed?.view?.batchId ?? viewed?.batchId;
+    if (viewed?.view?.batchId == null && batchId == null) return;
+    invoke("prod_export_stop", { batchId })
+      .then(() => {
+        status("已请求停止剩余项");
+        if (viewed) void refreshExportResult().catch(reportError);
+      })
+      .catch(reportError);
+  });
+  exportContinueBtn?.addEventListener("click", () => {
+    const queueId = viewed?.view?.queueId ?? viewed?.queueId;
+    if (!queueId) return;
+    invoke("prod_export_continue", { batchId: queueId })
+      .then((result) => {
+        status(`已继续导出批次 #${result?.batchId ?? ""}`);
+        if (viewed) {
+          // 续跑会创建新批次；从已停批次进入的视图改按队列身份跟踪新批次。
+          viewed.batchId = null;
+          viewed.queueId = queueId;
+          void refreshExportResult().catch(reportError);
+        }
+        void loadUnfinished().catch(() => {});
+      })
+      .catch(reportError);
+  });
+  exportReconcileBtn?.addEventListener("click", () => { void reconcileExport(); });
+  exportBackBtn?.addEventListener("click", leaveExportView);
 
   /**
    * V3-13/3.6：辅助任务行（辅助选片检查、模型下载）按 kind + taskId 路由，
@@ -476,6 +815,7 @@ export function createTaskController({ document: doc, invoke, status, fail, onSy
       if (panel.hidden) setOpen(true);
       else onPanelOpen?.();
     },
+    openExportResult,
     nameOf(photoId, variantId) {
       return [names.get(photoId) ?? photoId, versionNames.get(variantId)].filter(Boolean).join(" · ");
     },

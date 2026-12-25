@@ -845,12 +845,14 @@ impl EditorService {
                 continue;
             }
             if let Some(reason) = &row.reason {
-                tickets.push(failed_ticket(
+                let mut ticket = failed_ticket(
                     &Self::set_workspace_entry(member),
                     req,
                     row.file_name.clone(),
                     reason.clone(),
-                ));
+                );
+                ticket.preflight_skip = true;
+                tickets.push(ticket);
                 continue;
             }
             let (session, document, revision, binding, token) = self
@@ -907,14 +909,17 @@ impl EditorService {
                 .map(|ticket| BatchItem {
                     photo_id: ticket.photo_id.clone(),
                     row_id: ticket.row_id.clone(),
-                    state: ticket.prepare_failure.as_ref().map_or(
-                        BatchItemState::Pending,
-                        |reason| BatchItemState::Failed {
+                    state: match &ticket.prepare_failure {
+                        Some(reason) if ticket.preflight_skip => BatchItemState::Skipped {
+                            reason: reason.clone(),
+                        },
+                        Some(reason) => BatchItemState::Failed {
                             reason: reason.clone(),
                             retryable: false,
                             attempt: 0,
                         },
-                    ),
+                        None => BatchItemState::Pending,
+                    },
                 })
                 .collect(),
         };

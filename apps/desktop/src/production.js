@@ -971,8 +971,20 @@ const migrationPanel = bindMigrationPanel({
   status,
   openReconnect: () => document.getElementById("menu-reconnect")?.click(),
 });
+let exportController = null;
 const taskController = createTaskController({
   document, invoke, status, fail,
+  readCurrentExportBatch: () => exportController?.batch ?? null,
+  onNewExportRow: (photoId) => {
+    if (state.currentPhotoId === photoId) {
+      void exportController.requestOpenExport();
+    } else if (state.workspaceState?.entries?.some((entry) => entry.photoId === photoId)) {
+      status("请切换到该照片后从修图入口重新导出，或在选片网格重新选择后导出");
+    } else {
+      status("请从原入口重新选择该照片后再导出");
+    }
+  },
+  runReconcile: () => (exportController ? exportController.refreshReconcile().catch(() => null) : null),
   onPanelOpen: () => { void migrationPanel.refresh?.(); },
   onSyncUndo: async (result) => {
     if (!state.currentPhotoId) return;
@@ -1092,7 +1104,7 @@ async function resumeEditingForSync() {
   await refreshVariantIdentity();
 }
 
-const exportController = createExportController({
+exportController = createExportController({
   document,
   invoke,
   listen,
@@ -9289,6 +9301,7 @@ const curation = createCurationWorkspace({
   tasks: () => taskController,
   openModels: modelDialogController.open,
   openNamedSetExport: (named, returnToSet) => exportController.openExportDialog(named, returnToSet),
+  openExportResult: (args) => taskController.openExportResult(args),
   openNamedSetSync,
   layoutBridge: {
     openForSet(context) {

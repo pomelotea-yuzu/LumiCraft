@@ -445,6 +445,75 @@ pub fn prod_export_status(
     Ok(batch.map_or(serde_json::Value::Null, |b| b.wire()))
 }
 
+/// V4-11：按批次或队列身份读取统一任务视图（有序行、汇总、逐行可继续性与发布位置）。
+#[tauri::command]
+pub fn prod_export_task(
+    state: State<'_, ProdState>,
+    batch_id: Option<u64>,
+    queue_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let view = state
+        .service
+        .export_task_view(batch_id, queue_id.as_deref());
+    serde_json::to_value(view).map_err(|_| state.fail(ServiceError::Fault("export.task.wire")))
+}
+
+/// V4-11：由服务核实已发布行的实际位置后打开所在目录或定位文件。
+#[tauri::command]
+pub fn prod_export_reveal_row(
+    state: State<'_, ProdState>,
+    batch_id: Option<u64>,
+    queue_id: Option<String>,
+    row_key: String,
+    locate: bool,
+) -> Result<serde_json::Value, String> {
+    let path = state
+        .service
+        .export_row_location(batch_id, queue_id.as_deref(), &row_key)
+        .map_err(|error| state.fail(error))?;
+    reveal_path(&path, locate).map_err(|error| state.fail(error))?;
+    Ok(json!({ "path": path.to_string_lossy() }))
+}
+
+/// 系统打开文件所在目录（`locate=false`）或定位文件（`locate=true`）。
+pub(super) fn reveal_path(path: &Path, locate: bool) -> Result<(), ServiceError> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = std::process::Command::new("open");
+        if locate {
+            command.arg("-R");
+        }
+        command.arg(path);
+        let status = command
+            .status()
+            .map_err(|_| ServiceError::Fault("export.reveal.failed"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(ServiceError::Fault("export.reveal.failed"))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, locate);
+        Err(ServiceError::Fault("export.reveal.unsupported"))
+    }
+}
+
+/// V4-11：换目录重试前核对目标目录、计划文件名与同名冲突。
+#[tauri::command]
+pub fn prod_export_retry_target_check(
+    state: State<'_, ProdState>,
+    batch_id: u64,
+    photo_id: String,
+    target_dir: PathBuf,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .export_retry_target_check(batch_id, &photo_id, &target_dir)
+        .map_err(|error| state.fail(error))
+}
+
 /// V4-11：按预检确认标识查询接纳状态（正在接纳/确定未接纳/已持久接纳与队列身份）。
 #[tauri::command]
 pub fn prod_export_accept_state(

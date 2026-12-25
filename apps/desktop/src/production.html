@@ -1621,7 +1621,24 @@
       </button>
     </header>
     <div class="task-content">
+      <button id="task-recent-export" type="button" hidden>查看最近导出结果</button>
       <p id="task-empty" class="dlg-note">暂无后台任务</p>
+      <section id="task-export-view" hidden aria-label="照片导出结果">
+        <div class="task-batch-head task-export-head">
+          <div>
+            <strong id="task-export-title">导出结果</strong>
+            <p id="task-export-summary" class="dlg-note" role="status" aria-live="polite"></p>
+          </div>
+          <div class="task-export-actions">
+            <button id="task-export-stop" type="button" hidden>停止剩余</button>
+            <button id="task-export-continue" type="button" hidden>继续余项</button>
+            <button id="task-export-reconcile" type="button" hidden>核对发布</button>
+            <button id="task-export-back" type="button" hidden>打开任务列表</button>
+          </div>
+        </div>
+        <p id="task-export-paused" class="dlg-note task-export-paused" hidden></p>
+        <div id="task-export-rows" role="list" aria-label="逐张结果"></div>
+      </section>
       <section id="task-batch" hidden aria-label="当前或最近的批次">
         <div class="task-batch-head">
           <div>
@@ -1908,6 +1925,7 @@
         <button id="photo-set-save" type="button" class="ps-primary">保存</button>
         <button id="photo-set-sync" type="button">同步组图…</button>
         <button id="photo-set-export" type="button">导出组图…</button>
+        <button id="photo-set-view-result" type="button" hidden>查看导出结果</button>
         <button id="photo-set-layout" type="button">放入排版…</button>
         <button id="photo-set-reload" type="button" hidden>重新载入组图</button>
         <button id="photo-set-edit-close" type="button">返回</button>

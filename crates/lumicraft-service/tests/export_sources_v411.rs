@@ -247,7 +247,10 @@ fn culling_manifest_preflight_preview_and_accept_use_saved_versions() {
         done.items[0].state,
         BatchItemState::Published { .. }
     ));
-    assert!(matches!(done.items[1].state, BatchItemState::Failed { .. }));
+    assert!(matches!(
+        done.items[1].state,
+        BatchItemState::Skipped { .. }
+    ));
     assert!(matches!(
         done.items[2].state,
         BatchItemState::Published { .. }
@@ -803,7 +806,10 @@ fn photo_set_hdr_member_is_blocked_while_sdr_rows_export() {
         done.items[0].state,
         BatchItemState::Published { .. }
     ));
-    assert!(matches!(done.items[1].state, BatchItemState::Failed { .. }));
+    assert!(matches!(
+        done.items[1].state,
+        BatchItemState::Skipped { .. }
+    ));
     assert!(out.join("sdr.png").exists());
     assert!(!out.join("hdr.png").exists());
     close_service(&service);

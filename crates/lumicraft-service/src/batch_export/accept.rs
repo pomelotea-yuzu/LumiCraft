@@ -424,6 +424,7 @@ impl EditorService {
                 plan_id: plan.plan_id,
                 file_name,
                 target: target_path,
+                preflight_skip: false,
                 prepare_failure: None,
                 privacy: req.privacy.clone().unwrap_or_default(),
                 output: output.cloned(),
@@ -443,6 +444,9 @@ impl EditorService {
                     photo_id: ticket.photo_id.clone(),
                     row_id: ticket.row_id.clone(),
                     state: match &ticket.prepare_failure {
+                        Some(reason) if ticket.preflight_skip => BatchItemState::Skipped {
+                            reason: reason.clone(),
+                        },
                         Some(reason) => BatchItemState::Failed {
                             reason: reason.clone(),
                             retryable: false,
@@ -842,6 +846,9 @@ impl EditorService {
                     photo_id: ticket.photo_id.clone(),
                     row_id: ticket.row_id.clone(),
                     state: match &ticket.prepare_failure {
+                        Some(reason) if ticket.preflight_skip => BatchItemState::Skipped {
+                            reason: reason.clone(),
+                        },
                         Some(reason) => BatchItemState::Failed {
                             reason: reason.clone(),
                             retryable: false,
@@ -1178,6 +1185,9 @@ impl EditorService {
                     photo_id: ticket.photo_id.clone(),
                     row_id: ticket.row_id.clone(),
                     state: match &ticket.prepare_failure {
+                        Some(reason) if ticket.preflight_skip => BatchItemState::Skipped {
+                            reason: reason.clone(),
+                        },
                         Some(reason) => BatchItemState::Failed {
                             reason: reason.clone(),
                             retryable: false,
@@ -1448,6 +1458,7 @@ impl EditorService {
             plan_id: plan.plan_id,
             file_name,
             target: target_path,
+            preflight_skip: false,
             prepare_failure: None,
             privacy: req.privacy.clone().unwrap_or_default(),
             output: output.cloned(),
@@ -1487,6 +1498,7 @@ impl EditorService {
             }
             if let Some(reason) = &row.reason {
                 ticket.prepare_failure = Some(reason.clone());
+                ticket.preflight_skip = true;
                 continue;
             }
             if ticket.prepare_failure.is_some()
