@@ -46,6 +46,7 @@ const PROJECT_REASONS: Record<string, string> = {
   "geometry.neutral": "来源未改变构图",
   "style.lut_masked": "来源 LUT 只作用于蒙版，不能跨片同步",
   "style.lut_missing": "来源全图 LUT 已失联，请恢复依赖或排除该项",
+  "target.lut_missing": "目标基线 LUT 已失联，待恢复或排除此行",
   "style.protected": "参考匹配带皮肤保护范围，需在目标重新核对",
   "style.positioned": "带位置的光效不能跨片复用",
   "style.scoped": "只作用于局部范围，不能跨片复用",

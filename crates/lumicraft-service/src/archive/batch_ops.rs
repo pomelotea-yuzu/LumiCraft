@@ -39,6 +39,45 @@ CREATE TABLE IF NOT EXISTS export_queue (
     updated_at INTEGER NOT NULL
 );";
 
+/// V4-10/11：同步事务实际落盘的版本身份与动作（另建副本、替换或无档首存）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncRowSaved {
+    pub variant_id: String,
+    pub variant_name: String,
+    pub revision: u64,
+    pub revision_token: String,
+    /// replaced / newVersion / firstSave
+    pub action: &'static str,
+}
+
+/// V4-10/13：撤回动作类型：恢复既有版本、移除另建副本、撤销无档首存。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SyncUndoActionKind {
+    Replaced,
+    Created,
+    FirstSave,
+}
+
+impl SyncUndoActionKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Replaced => "replaced",
+            Self::Created => "created",
+            Self::FirstSave => "firstSave",
+        }
+    }
+
+    pub(crate) const fn from_action(action: &UndoAction) -> Self {
+        match action {
+            UndoAction::Replaced { .. } => Self::Replaced,
+            UndoAction::Created { .. } => Self::Created,
+            UndoAction::NoRecordFirst { .. } => Self::FirstSave,
+        }
+    }
+}
+
 /// 同步撤销中的一项：够用于按确切身份恢复到写前状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -393,7 +432,7 @@ impl super::Archive {
     pub(crate) fn commit_sync_row(
         &self,
         write: &SyncWrite<'_>,
-    ) -> Result<VariantSave, ArchiveError> {
+    ) -> Result<SyncRowSaved, ArchiveError> {
         if self.is_sealed() {
             return Err(ArchiveError::Sealed);
         }
@@ -417,34 +456,17 @@ impl super::Archive {
         &self,
         entry: &UndoEntry,
     ) -> Result<Option<SourceBinding>, ArchiveError> {
-        use std::os::unix::ffi::OsStrExt;
         let conn = self.connection()?;
-        let (variant, revision, token) = entry.action.written_head();
-        let mut stmt = conn
-            .prepare(
-                "SELECT source_path FROM photo_edit
-             WHERE source_sha256 = ?1 AND variant_id = ?2 AND revision = ?3 AND revision_token = ?4
-             LIMIT 2",
-            )
-            .map_err(|_| ArchiveError::Write("undo_binding"))?;
-        let paths = stmt
-            .query_map(
-                params![
-                    entry.binding_sha256,
-                    variant,
-                    stored_revision(revision)?,
-                    token
-                ],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-            .map_err(|_| ArchiveError::Write("undo_binding"))?;
-        Ok((paths.len() == 1).then(|| {
-            SourceBinding::new(
-                PathBuf::from(std::ffi::OsStr::from_bytes(&paths[0])),
-                entry.binding_sha256.clone(),
-            )
-        }))
+        sync_undo_binding_in(&conn, entry)
+    }
+
+    /// V4-10/13：撤回预查与执行共用的档内动作判据（版头、指针、版本唯一与引用）。
+    pub(crate) fn assess_sync_undo_entry(
+        &self,
+        entry: &UndoEntry,
+    ) -> Result<UndoEntryAssessment, ArchiveError> {
+        let conn = self.connection()?;
+        assess_sync_undo_entry_in(&conn, entry)
     }
 
     pub(crate) fn restore_sync_row(
@@ -452,7 +474,7 @@ impl super::Archive {
         batch_id: &str,
         binding: &SourceBinding,
         entry: &UndoEntry,
-    ) -> Result<(), ArchiveError> {
+    ) -> Result<Option<VariantSave>, ArchiveError> {
         if self.is_sealed() {
             return Err(ArchiveError::Sealed);
         }
@@ -464,7 +486,11 @@ impl super::Archive {
         if record.batch_id != batch_id || !record.entries.contains(entry) {
             return Err(ArchiveError::Rejected);
         }
-        match &entry.action {
+        let assessment = assess_sync_undo_entry_in(&tx, entry)?;
+        if assessment.reason.is_some() {
+            return Err(ArchiveError::Rejected);
+        }
+        let restored = match &entry.action {
             UndoAction::Replaced {
                 variant_id,
                 after_revision,
@@ -492,15 +518,18 @@ impl super::Archive {
                 Self::append_sync_history_in(
                     &tx, binding, variant_id, &saved, &document, &versions, None,
                 )?;
+                Some(saved)
             }
             UndoAction::Created { .. } | UndoAction::NoRecordFirst { .. } => {
                 undo_remove_variant_in(&tx, binding, &entry.action)?;
+                None
             }
-        }
+        };
         record.entries.retain(|pending| pending != entry);
         // 保留空记录作为最后一批的标记，撤销完成后不会露出旧批。
         store_latest_sync_undo(&tx, &record)?;
-        commit_barrier(tx, self)
+        commit_barrier(tx, self)?;
+        Ok(restored)
     }
 }
 
@@ -525,6 +554,11 @@ pub(crate) struct SyncWrite<'a> {
 }
 
 impl UndoAction {
+    #[must_use]
+    pub fn kind(&self) -> SyncUndoActionKind {
+        SyncUndoActionKind::from_action(self)
+    }
+
     pub(crate) fn written_head(&self) -> (&str, u64, &str) {
         match self {
             Self::Replaced {
@@ -546,6 +580,143 @@ impl UndoAction {
             } => (variant_id, *created_revision, created_token),
         }
     }
+}
+
+pub(crate) struct UndoEntryAssessment {
+    pub binding: Option<SourceBinding>,
+    pub variant_name: Option<String>,
+    pub reason: Option<&'static str>,
+}
+
+fn sync_undo_binding_in(
+    conn: &Connection,
+    entry: &UndoEntry,
+) -> Result<Option<SourceBinding>, ArchiveError> {
+    use std::os::unix::ffi::OsStrExt;
+    let (variant, _revision, _token) = entry.action.written_head();
+    let mut stmt = conn
+        .prepare(
+            "SELECT source_path FROM photo_edit
+         WHERE source_sha256 = ?1 AND variant_id = ?2
+         LIMIT 2",
+        )
+        .map_err(|_| ArchiveError::Write("undo_binding"))?;
+    let paths = stmt
+        .query_map(params![entry.binding_sha256, variant], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(|_| ArchiveError::Write("undo_binding"))?;
+    Ok((paths.len() == 1).then(|| {
+        SourceBinding::new(
+            PathBuf::from(std::ffi::OsStr::from_bytes(&paths[0])),
+            entry.binding_sha256.clone(),
+        )
+    }))
+}
+
+fn undo_references_in(
+    conn: &Connection,
+    binding: &SourceBinding,
+    variant_id: &str,
+    first_save: bool,
+) -> Result<bool, ArchiveError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM save_point WHERE variant_id = ?1)
+         OR EXISTS(SELECT 1 FROM photo_set_member WHERE path_bytes = ?2
+                   AND (variant_id = ?1 OR (?3 AND variant_id = '')))",
+        params![variant_id, binding.path_bytes(), first_save],
+        |row| row.get(0),
+    )
+    .map_err(|_| ArchiveError::Write("undo_refs"))
+}
+
+fn assess_sync_undo_entry_in(
+    conn: &Connection,
+    entry: &UndoEntry,
+) -> Result<UndoEntryAssessment, ArchiveError> {
+    let Some(binding) = sync_undo_binding_in(conn, entry)? else {
+        return Ok(UndoEntryAssessment {
+            binding: None,
+            variant_name: None,
+            reason: Some("undo.locate"),
+        });
+    };
+    let (variant_id, revision, token) = entry.action.written_head();
+    let row: Option<(String, i64, String)> = conn
+        .query_row(
+            "SELECT variant_name, revision, revision_token FROM photo_edit
+         WHERE source_path = ?1 AND source_sha256 = ?2 AND variant_id = ?3",
+            params![binding.path_bytes(), binding.sha256, variant_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| ArchiveError::Write("undo_assess"))?;
+    let Some((variant_name, stored_rev, stored_token)) = row else {
+        return Ok(UndoEntryAssessment {
+            binding: Some(binding),
+            variant_name: None,
+            reason: Some("undo.locate"),
+        });
+    };
+    if u64::try_from(stored_rev).ok() != Some(revision) || stored_token != token {
+        return Ok(UndoEntryAssessment {
+            binding: Some(binding),
+            variant_name: Some(variant_name),
+            reason: Some("undo.head_changed"),
+        });
+    }
+    let reason = match &entry.action {
+        UndoAction::Replaced { .. } => None,
+        UndoAction::Created { .. } | UndoAction::NoRecordFirst { .. } => {
+            let first_save = matches!(entry.action, UndoAction::NoRecordFirst { .. });
+            let pointer: Option<String> = conn
+                .query_row(
+                    "SELECT current_variant_id FROM photo_source
+                 WHERE source_path = ?1 AND source_sha256 = ?2",
+                    params![binding.path_bytes(), binding.sha256],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ArchiveError::Write("undo_assess_pointer"))?;
+            match pointer {
+                None => Some("undo.locate"),
+                Some(current)
+                    if (!first_save && current == variant_id)
+                        || (first_save && current != variant_id) =>
+                {
+                    Some("undo.current_version")
+                }
+                Some(_) => {
+                    let other_versions = if first_save {
+                        let count: i64 = conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM photo_edit
+                             WHERE source_path = ?1 AND source_sha256 = ?2",
+                                params![binding.path_bytes(), binding.sha256],
+                                |row| row.get(0),
+                            )
+                            .map_err(|_| ArchiveError::Write("undo_assess_versions"))?;
+                        count > 1
+                    } else {
+                        false
+                    };
+                    if other_versions {
+                        Some("undo.other_versions")
+                    } else if undo_references_in(conn, &binding, variant_id, first_save)? {
+                        Some("undo.referenced")
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    };
+    Ok(UndoEntryAssessment {
+        binding: Some(binding),
+        variant_name: Some(variant_name),
+        reason,
+    })
 }
 
 fn latest_sync_undo_in(conn: &Connection) -> Result<Option<SyncUndoRecord>, ArchiveError> {
@@ -590,7 +761,7 @@ fn store_latest_sync_undo(
 fn persist_sync_variant(
     tx: &Transaction<'_>,
     w: &SyncWrite<'_>,
-) -> Result<VariantSave, ArchiveError> {
+) -> Result<SyncRowSaved, ArchiveError> {
     let latest = latest_sync_undo_in(tx)?;
     // 重发同一已提交目标时不再次分配版本或推进修订。
     if let Some(entry) = latest
@@ -604,10 +775,10 @@ fn persist_sync_variant(
         })
     {
         let (id, revision, token) = entry.action.written_head();
-        let photo_id = tx
+        let (variant_id, variant_name): (String, String) = tx
             .query_row(
-                "SELECT photo_id FROM photo_edit WHERE source_path = ?1 AND source_sha256 = ?2
-             AND variant_id = ?3 AND revision = ?4 AND revision_token = ?5",
+                "SELECT variant_id, variant_name FROM photo_edit WHERE source_path = ?1
+             AND source_sha256 = ?2 AND variant_id = ?3 AND revision = ?4 AND revision_token = ?5",
                 params![
                     w.binding.path_bytes(),
                     w.binding.sha256,
@@ -615,13 +786,20 @@ fn persist_sync_variant(
                     stored_revision(revision)?,
                     token
                 ],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(|_| ArchiveError::Rejected)?;
-        return Ok(VariantSave {
-            photo_id,
+        let action = match entry.action {
+            UndoAction::Replaced { .. } => "replaced",
+            UndoAction::Created { .. } => "newVersion",
+            UndoAction::NoRecordFirst { .. } => "firstSave",
+        };
+        return Ok(SyncRowSaved {
+            variant_id,
+            variant_name,
             revision,
             revision_token: token.to_owned(),
+            action,
         });
     }
     let (saved, action) = match (w.exact, w.no_record, w.new_version) {
@@ -676,7 +854,7 @@ fn persist_sync_variant(
             for object in w.objects {
                 super::Archive::insert_range_object_in(tx, object)?;
             }
-            return save_exact_variant_in(
+            let saved = save_exact_variant_in(
                 tx,
                 w.binding,
                 w.legacy_variant,
@@ -684,7 +862,22 @@ fn persist_sync_variant(
                 w.revision,
                 w.document,
                 w.versions,
-            );
+            )?;
+            let (variant_id, variant_name): (String, String) = tx
+                .query_row(
+                    "SELECT variant_id, variant_name FROM photo_edit WHERE source_path = ?1
+                 AND source_sha256 = ?2 AND photo_id = ?3",
+                    params![w.binding.path_bytes(), w.binding.sha256, saved.photo_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|_| ArchiveError::Write("sync_saved_info"))?;
+            return Ok(SyncRowSaved {
+                variant_id,
+                variant_name,
+                revision: saved.revision,
+                revision_token: saved.revision_token,
+                action: "replaced",
+            });
         }
         _ => return Err(ArchiveError::Rejected),
     };
@@ -699,6 +892,19 @@ fn persist_sync_variant(
     super::Archive::append_sync_history_in(
         tx, w.binding, id, &saved, w.document, w.versions, before,
     )?;
+    let action_kind = match &action {
+        UndoAction::Replaced { .. } => "replaced",
+        UndoAction::Created { .. } => "newVersion",
+        UndoAction::NoRecordFirst { .. } => "firstSave",
+    };
+    let (variant_id, variant_name): (String, String) = tx
+        .query_row(
+            "SELECT variant_id, variant_name FROM photo_edit WHERE source_path = ?1
+         AND source_sha256 = ?2 AND photo_id = ?3",
+            params![w.binding.path_bytes(), w.binding.sha256, saved.photo_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| ArchiveError::Write("sync_saved_info"))?;
     let mut record = match latest {
         Some(record) if record.batch_id == w.batch_id => record,
         previous => SyncUndoRecord {
@@ -716,7 +922,13 @@ fn persist_sync_variant(
         action,
     });
     store_latest_sync_undo(tx, &record)?;
-    Ok(saved)
+    Ok(SyncRowSaved {
+        variant_id,
+        variant_name,
+        revision: saved.revision,
+        revision_token: saved.revision_token,
+        action: action_kind,
+    })
 }
 
 fn insert_sync_copy(

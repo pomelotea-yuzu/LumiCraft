@@ -168,7 +168,7 @@ export class SyncRowLoader {
     return this.getSnapshot();
   }
 
-  dispose(): void {
+  dispose(discard = true): void {
     if (this.disposed) return;
     this.disposed = true;
     this.session += 1;
@@ -179,7 +179,7 @@ export class SyncRowLoader {
     this.frames.clear();
     this.frameStatus.clear();
     this.frameErrors.clear();
-    if (token != null) this.options.discard?.(token);
+    if (token != null && discard) this.options.discard?.(token);
   }
 
   setCurrentIndex(index: number): void {

@@ -1941,3 +1941,41 @@ body[data-panning="1"] #view-canvas { cursor: grabbing !important; }
   background: var(--surface);
   color: inherit;
 }
+
+/* V4-10/11：任务详情中的落盘版本、已应用项目与下一步 */
+.task-detail {
+  flex: 1 1 100%;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+#task-rows .task-row { flex-wrap: wrap; }
+
+/* V4-10/13：撤回前检查与逐行凭据确认 */
+#task-undo-preview {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.task-undo-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+.task-undo-row {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  font-size: 12px;
+  color: var(--muted);
+}
+.task-undo-row[data-recoverable="true"] {
+  color: inherit;
+}
+.task-undo-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}

@@ -973,8 +973,17 @@ const migrationPanel = bindMigrationPanel({
 const taskController = createTaskController({
   document, invoke, status, fail,
   onPanelOpen: () => { void migrationPanel.refresh?.(); },
-  onSyncUndo: async () => {
+  onSyncUndo: async (result) => {
     if (!state.currentPhotoId) return;
+    if (result?.open) {
+      const open = result.open;
+      const path = open.sourceDir && open.fileName
+        ? `${open.sourceDir}/${open.fileName}`
+        : (open.sourceDir ? `${open.sourceDir}/${open.currentPhotoId}` : state.sourcePath);
+      state.sourcePath = path;
+      await adoptOpenInfo(open, path);
+      return;
+    }
     const info = await invoke("prod_workspace_activate", { photoId: state.currentPhotoId });
     await adoptOpenInfo(info, state.sourcePath);
   },
@@ -8756,6 +8765,12 @@ exportController.bindEvents();
 const { c10Candidates, openItemDialog, openNamedSetSync } = createAdjustmentActions({
   document, invoke, openTopLayer, closeTopLayer, taskController, readEditorContext, refreshVariantIdentity,
   refreshPresets: () => styleController.refreshPresets(), fail, status, clearError,
+  refreshSyncResults: (photoIds) => {
+    const affected = new Set(photoIds ?? []);
+    if (state.currentPhotoId && affected.has(state.currentPhotoId)) void refreshVariantIdentity();
+    if (state.gridOpen) void workspaceView.refreshThumbs?.();
+    void curation.refresh?.();
+  },
   prepareSyncEntry: () => guardSyncEntry(),
   readSyncScope: () => curation.syncScopeView(),
   readCullingAnchor: () => ({

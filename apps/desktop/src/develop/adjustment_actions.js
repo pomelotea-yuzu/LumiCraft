@@ -33,6 +33,7 @@ import {
   upsertProjectCombo,
 } from "../shared/sync_project_combos.js";
 import { SyncRowLoader } from "../shared/sync_row_loader.js";
+import { syncResultSummary } from "../shared/sync_results.js";
 import {
   buildSyncCompareRows,
   createSyncCompareState,
@@ -53,13 +54,12 @@ import {
 import {
   createItemSelection,
   orderedTargets,
-  outcomeSummary,
 } from "../shell/c10_ui.js";
 import { selectedPhotoIds } from "../culling/workspace_ui.js";
 
 export function createAdjustmentActions({
   document, invoke, openTopLayer, closeTopLayer, taskController, readEditorContext, refreshVariantIdentity,
-  refreshPresets, fail, status, clearError,
+  refreshPresets, fail, status, clearError, refreshSyncResults,
   prepareSyncEntry, readSyncScope, readCullingAnchor, restoreCullingAnchor,
 }) {
   const syncOpenBtn = document.getElementById("sync-open");
@@ -101,10 +101,23 @@ export function createAdjustmentActions({
     syncPoll: null,
     syncPrecheck: null,
     syncPresented: null,
+    syncResultLabels: new Map(),
     reviewSync: null,
     syncThumbs: new Map(),
     syncThumbEpoch: 0,
   };
+
+  function rememberSyncItemLabels() {
+    const labels = new Map(
+      allProjectItems(state.syncCandidates).map((item) => [item.key, item.label]),
+    );
+    state.syncResultLabels = labels;
+    taskController.setSyncItemLabels?.([...labels]);
+  }
+
+  function syncLabelOf(key) {
+    return state.syncResultLabels?.get(key) ?? key;
+  }
 
   // ---- C10：按项同步与「我的预设」----
   // 两个入口共用同一套 C05 项选择器；组件只发选择结果，语义与校验都在服务里。
@@ -144,6 +157,7 @@ export function createAdjustmentActions({
     if (projects) {
       // V4-10/3：同步确认窗按分组显示候选；默认勾选来自服务对已确认来源的判定。
       state.syncCandidates = projects;
+      rememberSyncItemLabels();
       state.syncCompare = createSyncCompareState();
       const picked = createItemSelection(allProjectItems(projects).map((item) => ({ key: item.key })));
       picked.set(defaultProjectKeys(projects));
@@ -786,7 +800,8 @@ export function createAdjustmentActions({
       const reason = snapshot.frameErrors.get(rowId);
       return `备图失败${reason ? `：${syncReasonLabel(reason)}` : ""}`;
     }
-    return "暂无画面";
+    if (row.reason) return syncReasonLabel(row.reason);
+    return row.changed ? "暂无画面" : "没有可写入的变化";
   }
 
   function syncRowActions(review, row, snapshot) {
@@ -1184,7 +1199,10 @@ export function createAdjustmentActions({
           ? `已就绪 ${plan.changedCount} 项，另有 ${outside} 行未纳入本批；可明确确认已就绪子集，其余稍后另批核对。`
           : `可确认已就绪的 ${plan.changedCount} 项。`;
       } else {
-        previewMessage.textContent = "检查修改前后和蒙版决定，再应用同步。";
+        const retained = snapshot.rows.filter((row) => row.state === "ready" && !row.changed && row.reason).length;
+        previewMessage.textContent = retained > 0
+          ? `检查修改前后和蒙版决定，再应用同步；另有 ${retained} 行保留原状（原因见对应行）。`
+          : "检查修改前后和蒙版决定，再应用同步。";
       }
       return;
     }
@@ -1204,7 +1222,7 @@ export function createAdjustmentActions({
       open: () => invoke("prod_sync_preview_open", { req, choices }),
       prepareRow: (token, rowId) => invoke("prod_sync_preview_row", { token, rowId }),
       loadFrames: (token, rowIds) => invoke("prod_sync_preview_frames", { token, rowIds }),
-      discard: (token) => { void invoke("prod_sync_discard_preview", { token }).catch(() => {}); },
+      discard: (token) => { void invoke("prod_sync_cancel_confirmation", { token }).catch(() => {}); },
       onChange: (snapshot) => {
         if (state.reviewSync !== review || review.loader !== loader) return;
         if (review.generation !== generation) return;
@@ -1217,6 +1235,113 @@ export function createAdjustmentActions({
 
   function discardImages() {
     for (const pair of previewEl.querySelectorAll(".sync-preview-pair, .sync-pick-result")) pair.remove();
+  }
+
+  function showSyncBatch(batch) {
+    for (const item of batch?.items ?? []) {
+      const saved = item?.saved;
+      if (saved?.variantId && saved.variantName) {
+        taskController.rememberVersionName(saved.variantId, saved.variantName);
+      }
+    }
+    taskController.show({ kind: "sync", batch, generation: taskController.generation() });
+  }
+
+  function reportSyncCompleted(batch) {
+    showSyncBatch(batch);
+    const summary = syncResultSummary(batch, {
+      labelOf: syncLabelOf,
+      nameOf: (photoId, variantId) => taskController.nameOf(photoId, variantId),
+      reasonLabel: (reason) => syncReasonLabel(reason),
+    });
+    status(summary.text);
+    const failures = (batch?.items ?? [])
+      .filter((item) => item.outcome?.kind === "failed")
+      .map((item) => `${taskController.nameOf(item.photoId, item.variantId) || item.photoId}: ${syncReasonLabel(item.outcome.reason || "")}`);
+    if (failures.length) fail(failures.join("；"));
+    const affected = [...new Set((batch?.items ?? [])
+      .filter((item) => item.outcome?.kind === "saved")
+      .map((item) => item.photoId))];
+    if (affected.length) refreshSyncResults?.(affected);
+  }
+
+  function pollConfirmIdentity(token, subsetText) {
+    const tick = async () => {
+      try {
+        const receipt = await invoke("prod_sync_confirm_state", { token });
+        if (!receipt) return;
+        if (receipt.jobId != null) {
+          state.syncJobId = receipt.jobId;
+          syncStopBtn.hidden = false;
+          status(subsetText);
+          pollSync(receipt.jobId);
+          return;
+        }
+        if (receipt.state === "accepting") {
+          state.syncPoll = setTimeout(tick, 120);
+          return;
+        }
+        if (receipt.state === "notAccepted") {
+          fail(syncReasonLabel(receipt.reason) || "同步未接纳");
+        }
+      } catch (error) {
+        fail(error?.message || String(error));
+      }
+    };
+    state.syncPoll = setTimeout(tick, 80);
+  }
+
+  async function confirmWithIdentity(review, token, rows, subsetText) {
+    const loader = review.loader;
+    let receipt = null;
+    let failure = null;
+    try {
+      receipt = await invoke("prod_sync_confirm", { token, rows });
+    } catch (error) {
+      failure = error;
+      try {
+        receipt = await invoke("prod_sync_confirm_state", { token });
+      } catch {
+        receipt = null;
+      }
+    }
+    if (!receipt || receipt.state === "preview") {
+      if (state.reviewSync === review) {
+        invalidateSyncReview(false);
+        previewMessage.textContent = failure?.message || "同步确认失败";
+      }
+      return;
+    }
+    if (receipt.state === "notAccepted") {
+      if (state.reviewSync === review) {
+        invalidateSyncReview(false);
+        previewMessage.textContent = syncReasonLabel(receipt.reason) || "同步未接纳";
+      }
+      return;
+    }
+    if (state.reviewSync === review) {
+      review.loader = null;
+      review.preview = null;
+    }
+    loader?.dispose(false);
+    if (state.reviewSync === review) closeItemDialog();
+    clearError();
+    if (receipt.jobId != null) {
+      state.syncJobId = receipt.jobId;
+      syncStopBtn.hidden = false;
+      status(subsetText);
+      if (receipt.state === "completed" && receipt.batch) {
+        syncStopBtn.hidden = true;
+        state.syncJobId = null;
+        reportSyncCompleted(receipt.batch);
+        return;
+      }
+      pollSync(receipt.jobId);
+      return;
+    }
+    if (receipt.state === "accepting") {
+      pollConfirmIdentity(receipt.token, subsetText);
+    }
   }
 
   async function reviewOrStartSync(keys) {
@@ -1263,7 +1388,10 @@ export function createAdjustmentActions({
       refreshSyncConfirm();
       try {
         const out = await invoke("prod_sync_begin", { token: review.preview.token, rows: null });
-        if (state.reviewSync === review) closeItemDialog();
+        if (state.reviewSync === review) {
+          review.preview = null;
+          closeItemDialog();
+        }
         state.syncJobId = out.id;
         syncStopBtn.hidden = false;
         status("正在同步已确认的结果…");
@@ -1283,22 +1411,10 @@ export function createAdjustmentActions({
       if (snapshot.token == null || !plan.confirmable) return;
       review.loading = true;
       refreshSyncConfirm();
-      try {
-        const out = await invoke("prod_sync_begin", { token: snapshot.token, rows: plan.rows });
-        if (state.reviewSync === review) closeItemDialog();
-        state.syncJobId = out.id;
-        syncStopBtn.hidden = false;
-        status(plan.subset
-          ? `正在同步已确认的 ${plan.changedCount} 项目标；其余行稍后另批核对…`
-          : "正在同步已确认的结果…");
-        clearError();
-        pollSync(out.id);
-      } catch (error) {
-        if (state.reviewSync === review) {
-          invalidateSyncReview(false);
-          previewMessage.textContent = error?.message || String(error);
-        }
-      }
+      const subsetText = plan.subset
+        ? `正在同步已确认的 ${plan.changedCount} 项目标；其余行稍后另批核对…`
+        : "正在同步已确认的结果…";
+      await confirmWithIdentity(review, snapshot.token, plan.rows, subsetText);
       return;
     }
     const req = review.request(keys);
@@ -1336,19 +1452,14 @@ export function createAdjustmentActions({
       try {
         const batch = await invoke("prod_sync_status", { id });
         if (!batch) return;
-        taskController.show({ kind: "sync", batch, generation: taskController.generation() });
         if (!batch.done) {
+          showSyncBatch(batch);
           state.syncPoll = setTimeout(tick, 250);
           return;
         }
         syncStopBtn.hidden = true;
         state.syncJobId = null;
-        const tally = outcomeSummary(batch);
-        status(`同步完成：已保存 ${tally.saved}、无变化 ${tally.unchanged}、跳过 ${tally.skipped}、失败 ${tally.failed}、未执行 ${tally.notRun}`);
-        const failures = batch.items
-          .filter((item) => item.outcome.kind === "failed")
-          .map((item) => `${item.photoId}: ${item.outcome.reason}`);
-        if (failures.length) fail(failures.join("；"));
+        reportSyncCompleted(batch);
       } catch (error) {
         syncStopBtn.hidden = true;
         fail(error?.message || String(error));
@@ -1452,6 +1563,7 @@ export function createAdjustmentActions({
     state.comboNote = "";
     if (chosen.syncCandidates) {
       state.syncCandidates = chosen.syncCandidates;
+      rememberSyncItemLabels();
       const picked = createItemSelection(
         allProjectItems(chosen.syncCandidates).map((item) => ({ key: item.key })),
       );

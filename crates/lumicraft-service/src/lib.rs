@@ -306,9 +306,10 @@ pub use preview::{
 };
 pub use style_catalog_service::{ImportOutcome, ReportWire};
 pub use sync::{
-    SyncBatch, SyncItem, SyncJob, SyncOutcome, SyncPrecheck, SyncPrecheckRequest, SyncPrecheckRow,
-    SyncPrepareOutcome, SyncRequest, SyncSourceConfirmation, SyncTarget, SyncTargetChoice,
-    SyncTargetExpectation,
+    SyncBatch, SyncConfirmReceipt, SyncItem, SyncJob, SyncOutcome, SyncPrecheck,
+    SyncPrecheckRequest, SyncPrecheckRow, SyncPrepareOutcome, SyncRequest, SyncSourceConfirmation,
+    SyncTarget, SyncTargetChoice, SyncTargetExpectation, SyncUndoCredential, SyncUndoExecution,
+    SyncUndoPreview, SyncUndoRow, SyncUndoRowResult,
 };
 pub use trial::{TrialAck, TrialEffectWire, TrialState};
 pub use variant_flow::{VariantRequest, VariantSwitch};
@@ -831,6 +832,15 @@ pub struct EditorService {
     sync_seq: AtomicU64,
     sync_preview: Mutex<Option<sync::PendingSyncPreview>>,
     sync_preview_intent: AtomicU64,
+    /// V4-10/10：确认前已知标识的接纳状态机（预览／接纳中／已接纳／已完成／未接纳）。
+    sync_admission: Mutex<sync::SyncAdmissions>,
+    /// V4-10/13：撤回预查展示与待确认行凭据。
+    sync_undo_preview: Mutex<Option<sync::PendingUndoPreview>>,
+    sync_undo_seq: AtomicU64,
+    /// V4-10/10 测试／诊断：接纳阶段暂停点（模拟确认与取消/查询交错；生产为 None）。
+    sync_accept_hook: Mutex<Option<ReconcileHook>>,
+    /// V4-10/12 测试／诊断：逐行结算后的暂停点（模拟部分成功后停止；生产为 None）。
+    sync_row_hook: Mutex<Option<ReconcileHook>>,
     /// 试用令牌只增不复用。
     trial_seq: AtomicU64,
     /// UI02 参考小图的在途 IPC 租约：前端明确归还才释放。
@@ -1035,6 +1045,11 @@ impl EditorService {
             sync_seq: AtomicU64::new(1),
             sync_preview: Mutex::new(None),
             sync_preview_intent: AtomicU64::new(0),
+            sync_admission: Mutex::new(sync::SyncAdmissions::default()),
+            sync_undo_preview: Mutex::new(None),
+            sync_undo_seq: AtomicU64::new(0),
+            sync_accept_hook: Mutex::new(None),
+            sync_row_hook: Mutex::new(None),
             trial_seq: AtomicU64::new(1),
             preset_thumbs: Mutex::new(std::collections::HashMap::new()),
             preset_thumb_seq: AtomicU64::new(1),
@@ -5104,6 +5119,27 @@ impl EditorService {
     /// V4-02 测试／诊断：排版核对的写回前钩子（模拟确认与核对交错；生产为 None）。
     pub fn set_layout_reconcile_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         if let Ok(mut slot) = self.layout_reconcile_hook.lock() {
+            *slot = hook.map(ReconcileHook);
+        }
+    }
+
+    /// V4-10/10 测试／诊断：同步接纳阶段暂停点（模拟确认与取消/查询交错；生产为 None）。
+    pub fn set_sync_accept_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut slot) = self.sync_accept_hook.lock() {
+            *slot = hook.map(ReconcileHook);
+        }
+    }
+
+    /// V4-10/10 测试／诊断：使模型代次失效，核对接纳前模型变化的重核边界。
+    pub fn invalidate_model_generation_for_test(&self) {
+        if let Ok(mut runtime) = self.model_runtime.lock() {
+            runtime.bump_generation_for_test();
+        }
+    }
+
+    /// V4-10/12 测试／诊断：逐行结算后的暂停点（模拟部分成功后停止；生产为 None）。
+    pub fn set_sync_row_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut slot) = self.sync_row_hook.lock() {
             *slot = hook.map(ReconcileHook);
         }
     }

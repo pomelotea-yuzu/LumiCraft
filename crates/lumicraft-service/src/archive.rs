@@ -117,7 +117,8 @@ pub use curation::{
 mod batch_ops;
 pub(crate) use batch_ops::{BATCH_OPS_SCHEMA_SQL, QueueState, SyncWrite};
 pub use batch_ops::{
-    ExportQueueRecord, QueueItem, QueueItemState, SyncUndoRecord, UndoAction, UndoEntry,
+    ExportQueueRecord, QueueItem, QueueItemState, SyncRowSaved, SyncUndoActionKind, SyncUndoRecord,
+    UndoAction, UndoEntry,
 };
 
 mod layout;

@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use super::target_pick::{PickedCoverage, SelectionNeed, TargetPick};
 use super::{
-    EditorService, PreparedSyncTarget, SyncJob, SyncOutcome, SyncPrepareOutcome, SyncRequest,
-    SyncSourceConfirmation, SyncTarget, lock,
+    EditorService, PreparedSyncTarget, SyncAdmissionPhase, SyncConfirmReceipt, SyncJob,
+    SyncOutcome, SyncPrepareOutcome, SyncRequest, SyncSourceConfirmation, SyncTarget, lock,
 };
 use crate::archive::StoredRangeObject;
 use crate::budget::{BudgetKind, BudgetLease};
@@ -136,6 +136,12 @@ pub(crate) struct PendingSyncPreview {
     incremental: Option<IncrementalPreview>,
 }
 
+impl PendingSyncPreview {
+    pub(crate) fn token(&self) -> u64 {
+        self.job.id
+    }
+}
+
 #[derive(Debug)]
 struct IncrementalPreview {
     intent: u64,
@@ -192,6 +198,11 @@ enum PreparedRowData {
     Unavailable {
         outcome: SyncOutcome,
     },
+}
+
+enum ConfirmStart {
+    Pending(Box<PendingSyncPreview>),
+    Repeat(SyncConfirmReceipt),
 }
 
 #[derive(Debug)]
@@ -382,8 +393,10 @@ impl EditorService {
         *slot = None;
         let intent = self.sync_preview_intent.fetch_add(1, Ordering::SeqCst);
         drop(slot);
+        self.supersede_sync_previews();
         let models = self.lock_models()?.generation();
         let generation = (!job.mask_intents.is_empty()).then_some(models);
+        let token = job.id;
         job.frozen_rows = None;
         let mut slot = lock(&self.sync_preview)?;
         if self.sync_preview_intent.load(Ordering::SeqCst) != intent + 1
@@ -406,6 +419,8 @@ impl EditorService {
                 frame_order: Vec::new(),
             }),
         });
+        drop(slot);
+        self.register_sync_preview_admission(token);
         Ok(())
     }
 
@@ -751,6 +766,7 @@ impl EditorService {
         *slot = None;
         let intent = self.sync_preview_intent.fetch_add(1, Ordering::SeqCst);
         drop(slot);
+        self.supersede_sync_previews();
         let models = self.lock_models()?.generation();
         let choices = validate_sync_choices(&job, choices)?;
         let mut rows = Vec::with_capacity(job.targets.len());
@@ -788,6 +804,8 @@ impl EditorService {
             retry_of,
             incremental: None,
         });
+        drop(slot);
+        self.register_sync_preview_admission(token);
         Ok(SyncPreview { token, rows })
     }
 
@@ -808,68 +826,174 @@ impl EditorService {
         token: u64,
         rows: Option<&[usize]>,
     ) -> Result<SyncJob, ServiceError> {
+        let receipt = self.sync_confirm(token, rows.map(<[usize]>::to_vec))?;
+        if !receipt.started {
+            return Err(if receipt.state == "notAccepted" {
+                ServiceError::Stale("sync.preview")
+            } else {
+                ServiceError::Busy("sync.confirm")
+            });
+        }
+        let id = receipt.job_id.ok_or(ServiceError::Stale("sync_job"))?;
+        lock(&self.sync)?
+            .as_ref()
+            .filter(|active| active.job.id == id)
+            .map(|active| active.job.clone())
+            .ok_or(ServiceError::Stale("sync_job"))
+    }
+
+    /// V4-10/10：按确认前已知标识接纳预览计划。重复确认、取消与查询共用同一状态机；
+    /// 取消与安装为互斥转移，接纳前取消释放计划，接纳后停止未执行行。
+    ///
+    /// # Errors
+    /// 来源/模型/组/档库变化、模型或工作位忙碌、子集无效或已被取消。
+    pub fn sync_confirm(
+        &self,
+        token: u64,
+        rows: Option<Vec<usize>>,
+    ) -> Result<SyncConfirmReceipt, ServiceError> {
+        let pending = match self.begin_confirm_phase(token, rows.as_deref())? {
+            ConfirmStart::Repeat(receipt) => return Ok(receipt),
+            ConfirmStart::Pending(pending) => *pending,
+        };
+        let result = self.confirm_accept(token, pending, rows.as_deref());
+        self.switching.store(false, Ordering::SeqCst);
+        match result {
+            Ok(job_id) => Ok(SyncConfirmReceipt {
+                token,
+                state: "accepted",
+                job_id: Some(job_id),
+                batch: None,
+                reason: None,
+                started: true,
+                rows,
+                cancel_requested: false,
+            }),
+            Err(error) => {
+                let reason = if matches!(error, ServiceError::Cancelled(_)) {
+                    "sync.cancelled".to_string()
+                } else {
+                    error.stable_code()
+                };
+                self.mark_sync_accept_error(token, &reason);
+                Err(error)
+            }
+        }
+    }
+
+    fn begin_confirm_phase(
+        &self,
+        token: u64,
+        rows: Option<&[usize]>,
+    ) -> Result<ConfirmStart, ServiceError> {
+        let mut admissions = lock(&self.sync_admission)?;
+        let Some(phase) = admissions
+            .records
+            .get(&token)
+            .map(|record| record.phase.clone())
+        else {
+            return Err(ServiceError::Stale("sync.preview"));
+        };
+        if !matches!(phase, SyncAdmissionPhase::Preview) {
+            drop(admissions);
+            return Ok(ConfirmStart::Repeat(
+                self.sync_receipt_for_phase(token, phase),
+            ));
+        }
         self.begin_switch()?;
-        let result = (|| {
+        let claimed = (|| -> Result<PendingSyncPreview, ServiceError> {
             let mut slot = lock(&self.sync_preview)?;
-            let pending_ref = slot
+            let pending = slot
                 .as_ref()
                 .filter(|preview| preview.job.id == token)
                 .ok_or(ServiceError::Stale("sync.preview"))?;
-            validate_incremental_selection(pending_ref, rows)?;
-            let mut pending = slot.take().ok_or(ServiceError::Stale("sync.preview"))?;
-            drop(slot);
-            self.drain_ordinary_writes()?;
-            if let Some(generation) = pending.generation
-                && self.lock_models()?.generation() != generation
-            {
-                return Err(ServiceError::Stale("sync.model_changed"));
-            }
-            if let Some(incremental) = pending.incremental.take() {
-                if pending.retry_of.is_some() {
-                    return Err(ServiceError::Fault("sync.preview_mode"));
-                }
-                if self.sync_preview_intent.load(Ordering::SeqCst) != incremental.intent + 1 {
-                    return Err(ServiceError::Stale("sync.preview"));
-                }
-                pending.job = materialize_incremental_job(pending.job, incremental, rows)?;
-            } else if rows.is_some() {
-                return Err(ServiceError::Fault("sync.preview_subset"));
-            }
-            if let Some(previous) = pending.retry_of {
-                let (mut job, mut batch, _) = self.retry_baseline(previous)?;
-                let retry_targets = pending.job.targets;
-                for target in &mut job.targets {
-                    if let Some(updated) =
-                        retry_targets.iter().find(|row| row.row_id == target.row_id)
-                    {
-                        *target = updated.clone();
-                        batch.items[target.row_id]
-                            .variant_id
-                            .clone_from(&updated.variant_id);
-                    }
-                }
-                job.id = pending.job.id;
-                job.frozen_rows = pending.job.frozen_rows;
-                job.mask_choices
-                    .retain(|choice| !retry_targets.iter().any(|target| choice.matches(target)));
-                job.mask_choices.extend(pending.job.mask_choices);
-                self.install_reviewed_retry(job.clone(), batch, retry_targets)?;
-                Ok(job)
-            } else {
-                self.install_sync(pending.job, pending.source.as_ref())
-            }
+            validate_incremental_selection(pending, rows)?;
+            slot.take().ok_or(ServiceError::Stale("sync.preview"))
         })();
-        self.switching.store(false, Ordering::SeqCst);
-        result
+        let claimed = match claimed {
+            Ok(pending) => pending,
+            Err(error) => {
+                self.switching.store(false, Ordering::SeqCst);
+                return Err(error);
+            }
+        };
+        if let Some(record) = admissions.records.get_mut(&token) {
+            record.phase = SyncAdmissionPhase::Accepting {
+                cancel: false,
+                rows: rows.map(<[usize]>::to_vec),
+            };
+        }
+        Ok(ConfirmStart::Pending(Box::new(claimed)))
+    }
+
+    fn confirm_accept(
+        &self,
+        token: u64,
+        mut pending: PendingSyncPreview,
+        rows: Option<&[usize]>,
+    ) -> Result<u64, ServiceError> {
+        self.drain_ordinary_writes()?;
+        self.pause_sync_accept();
+        if self.sync_accept_cancelled(token) {
+            return Err(ServiceError::Cancelled("sync.confirm"));
+        }
+        if let Some(generation) = pending.generation
+            && self.lock_models()?.generation() != generation
+        {
+            return Err(ServiceError::Stale("sync.model_changed"));
+        }
+        if let Some(incremental) = pending.incremental.take() {
+            if pending.retry_of.is_some() {
+                return Err(ServiceError::Fault("sync.preview_mode"));
+            }
+            if self.sync_preview_intent.load(Ordering::SeqCst) != incremental.intent + 1 {
+                return Err(ServiceError::Stale("sync.preview"));
+            }
+            pending.job = materialize_incremental_job(pending.job, incremental, rows)?;
+        } else if rows.is_some() {
+            return Err(ServiceError::Fault("sync.preview_subset"));
+        }
+        let mut admissions = lock(&self.sync_admission)?;
+        let installable = admissions.records.get(&token).is_some_and(|record| {
+            matches!(
+                &record.phase,
+                SyncAdmissionPhase::Accepting { cancel: false, .. }
+            )
+        });
+        if !installable {
+            return Err(ServiceError::Cancelled("sync.confirm"));
+        }
+        let pending_job = pending.job;
+        let installed = if let Some(previous) = pending.retry_of {
+            let (mut job, mut batch, _) = self.retry_baseline(previous)?;
+            let retry_targets = pending_job.targets;
+            for target in &mut job.targets {
+                if let Some(updated) = retry_targets.iter().find(|row| row.row_id == target.row_id)
+                {
+                    *target = updated.clone();
+                    batch.items[target.row_id]
+                        .variant_id
+                        .clone_from(&updated.variant_id);
+                }
+            }
+            job.id = pending_job.id;
+            job.frozen_rows = pending_job.frozen_rows;
+            job.mask_choices
+                .retain(|choice| !retry_targets.iter().any(|target| choice.matches(target)));
+            job.mask_choices.extend(pending_job.mask_choices);
+            self.install_reviewed_retry(job, batch, retry_targets)?
+        } else {
+            self.install_sync(pending_job, pending.source.as_ref())?.id
+        };
+        if let Some(record) = admissions.records.get_mut(&token) {
+            record.phase = SyncAdmissionPhase::Accepted { job_id: installed };
+        }
+        Ok(installed)
     }
 
     /// Release a cancelled confirmation's frozen coverage.
     pub fn sync_discard_preview(&self, token: u64) {
-        if let Ok(mut slot) = self.sync_preview.lock()
-            && slot.as_ref().is_some_and(|preview| preview.job.id == token)
-        {
-            *slot = None;
-        }
+        let _ = self.sync_cancel_confirmation(token);
     }
 
     fn preview_sync_row(

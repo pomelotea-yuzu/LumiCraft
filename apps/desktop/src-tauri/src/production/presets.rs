@@ -425,8 +425,95 @@ fn sync_batch_json(batch: &lumicraft_service::SyncBatch) -> serde_json::Value {
             "rowId": item.row_id,
             "variantId": item.variant_id,
             "outcome": outcome(item),
+            "saved": item.saved.as_ref().map(|saved| json!({
+                "variantId": saved.variant_id,
+                "variantName": saved.variant_name,
+                "revision": saved.revision,
+                "revisionToken": saved.revision_token,
+                "action": saved.action,
+            })),
+            "applied": item.applied.iter().map(|entry| json!({
+                "key": entry.key,
+                "status": entry.status,
+                "reason": entry.reason,
+            })).collect::<Vec<_>>(),
+            "nextStep": item.next_step,
         })).collect::<Vec<_>>(),
     })
+}
+
+/// V4-10/10：按确认前已知标识返回的接纳回执（状态、批次与启动标记）。
+fn sync_confirm_json(receipt: &lumicraft_service::SyncConfirmReceipt) -> serde_json::Value {
+    json!({
+        "token": receipt.token,
+        "state": receipt.state,
+        "jobId": receipt.job_id,
+        "started": receipt.started,
+        "reason": receipt.reason,
+        "rows": receipt.rows,
+        "cancelRequested": receipt.cancel_requested,
+        "batch": receipt.batch.as_ref().map(sync_batch_json),
+    })
+}
+
+async fn confirm_sync(
+    service: Arc<lumicraft_service::EditorService>,
+    token: u64,
+    rows: Option<Vec<usize>>,
+) -> Result<lumicraft_service::SyncConfirmReceipt, ServiceError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let receipt = service.sync_confirm(token, rows)?;
+        if receipt.started
+            && let Some(job_id) = receipt.job_id
+            && service.sync_start(job_id).is_err()
+        {
+            let _ = service.sync_start_failed(job_id);
+            if let Some(settled) = service.sync_confirm_state(token) {
+                return Ok(settled);
+            }
+        }
+        Ok(receipt)
+    })
+    .await
+    .map_err(|_| ServiceError::Fault("sync.begin_worker"))?
+}
+
+/// V4-10/10：按确认前已知标识接纳预览计划；重复确认返回原状态，启动失败结算为未执行。
+#[tauri::command]
+pub async fn prod_sync_confirm(
+    state: State<'_, ProdState>,
+    token: u64,
+    rows: Option<Vec<usize>>,
+) -> Result<serde_json::Value, String> {
+    let service = state.service.clone();
+    let receipt = confirm_sync(service, token, rows)
+        .await
+        .map_err(|error| state.fail(error))?;
+    Ok(sync_confirm_json(&receipt))
+}
+
+/// V4-10/10：按确认前已知标识查询接纳状态。
+#[tauri::command]
+pub fn prod_sync_confirm_state(
+    state: State<'_, ProdState>,
+    token: u64,
+) -> Option<serde_json::Value> {
+    state
+        .service
+        .sync_confirm_state(token)
+        .map(|receipt| sync_confirm_json(&receipt))
+}
+
+/// V4-10/10：取消确认前计划，或接纳后请求停止尚未执行的行。
+#[tauri::command]
+pub fn prod_sync_cancel_confirmation(
+    state: State<'_, ProdState>,
+    token: u64,
+) -> Option<serde_json::Value> {
+    state
+        .service
+        .sync_cancel_confirmation(token)
+        .map(|receipt| sync_confirm_json(&receipt))
 }
 
 /// UI03 T04：同步确认窗的只读预查；只列方案头与指针，不改变任何状态。
@@ -574,15 +661,15 @@ pub async fn prod_sync_begin(
     rows: Option<Vec<usize>>,
 ) -> Result<serde_json::Value, String> {
     let service = state.service.clone();
-    let job = tauri::async_runtime::spawn_blocking(move || {
-        let job = service.sync_begin_preview_subset(token, rows.as_deref())?;
-        service.sync_start(job.id)?;
-        Ok::<_, ServiceError>(job)
-    })
-    .await
-    .map_err(|_| state.fail(ServiceError::Fault("sync.begin_worker")))?
-    .map_err(|e| state.fail(e))?;
-    Ok(json!({ "id": job.id }))
+    let receipt = confirm_sync(service, token, rows)
+        .await
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "id": receipt.job_id,
+        "state": receipt.state,
+        "jobId": receipt.job_id,
+        "batch": receipt.batch.as_ref().map(sync_batch_json),
+    }))
 }
 
 /// C10：读批次回执；已结算或编号不符返回 `null`。
@@ -624,6 +711,58 @@ pub async fn prod_sync_undo(
         json!({ "batchId": record.batch_id, "undone": record.entries.len(), "blocked": blocked,
             "reloadedActive": state.service.activation_id() != activation }),
     )
+}
+
+/// V4-10/13：撤回前只读预查：逐行动作、实际落盘版本、可恢复状态与受阻原因。
+#[tauri::command]
+pub async fn prod_sync_undo_preview(
+    state: State<'_, ProdState>,
+    batch_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let service = state.service.clone();
+    let preview = tauri::async_runtime::spawn_blocking(move || {
+        service.sync_undo_preview_checked(batch_id.as_deref())
+    })
+    .await
+    .map_err(|_| state.fail(ServiceError::Fault("sync.undo_worker")))?
+    .map_err(|e| state.fail(e))?;
+    serde_json::to_value(preview).map_err(|_| state.fail(ServiceError::Fault("sync.undo_wire")))
+}
+
+/// V4-10/13：执行已展示可恢复且明确选中的行凭据；窗口刷新与写入结果分开回传。
+#[tauri::command]
+pub async fn prod_sync_undo_execute(
+    state: State<'_, ProdState>,
+    batch_id: Option<String>,
+    token: u64,
+    credentials: Vec<lumicraft_service::SyncUndoCredential>,
+) -> Result<serde_json::Value, String> {
+    let service = state.service.clone();
+    let activation = service.activation_id();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        service.sync_undo_execute_checked(batch_id.as_deref(), token, &credentials)
+    })
+    .await
+    .map_err(|_| state.fail(ServiceError::Fault("sync.undo_worker")))?
+    .map_err(|e| state.fail(e))?;
+    let mut value = serde_json::to_value(&result)
+        .map_err(|_| state.fail(ServiceError::Fault("sync.undo_wire")))?;
+    let reloaded = state.service.activation_id() != activation;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("reloadedActive".into(), json!(reloaded));
+        if reloaded
+            && let Some(group) = state.service.workspace_snapshot()
+            && let Some(photo_id) = group.current.clone()
+            && let Ok(path) = state.service.workspace_path(&group.id, &photo_id)
+        {
+            let mut open = super::workspace::open_json(&state, &path);
+            if let Some(open_obj) = open.as_object_mut() {
+                open_obj.insert("workspace".into(), group.wire());
+            }
+            obj.insert("open".into(), open);
+        }
+    }
+    Ok(value)
 }
 
 #[tauri::command]

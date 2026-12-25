@@ -82,6 +82,7 @@ const REASON_LABELS: Record<string, string> = {
   "light.inactive_by_mono": "黑白开启时分级不生效",
   "style.lut_masked": "来源 LUT 只作用于蒙版，已跳过",
   "style.lut_missing": "来源全图 LUT 已失联",
+  "target.lut_missing": "目标基线 LUT 已失联，待恢复或排除此行",
   "style.protected": "参考匹配带皮肤保护范围，未复用",
   "style.positioned": "带位置的光效不能跨片复用",
   "style.scoped": "只作用于局部范围，不能跨片复用",

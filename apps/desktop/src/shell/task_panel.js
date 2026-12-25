@@ -6,6 +6,7 @@ export function statusLabel(item) {
   switch (item?.status) {
     case "pending": return "排队中";
     case "running": return "进行中";
+    case "processing": return "处理中";
     case "published": return `已发布${item.fileName ? ` · ${item.fileName}` : ""}`;
     case "receiptPending": return `成片已写出，待补发布回执${item.fileName ? ` · ${item.fileName}` : ""}`;
     case "saved": return "已保存";
@@ -13,6 +14,7 @@ export function statusLabel(item) {
     case "skipped": return `跳过${item.reason ? `（${item.reason}）` : ""}`;
     case "failed": return `失败${item.reason ? `（${item.reason}）` : ""}`;
     case "notRun": return "未执行";
+    case "stopped": return "停止未执行";
     case "cancelled": return "停止未交付";
     default: return item?.status ?? "未知";
   }
@@ -35,6 +37,9 @@ export function projectBatch(batch, { kind, nameOf = () => null, generation = 0 
     fileName: item.fileName ?? null,
     attempt: item.attempt ?? null,
     retryable: item.status === "failed" && item.retryable === true,
+    saved: item.saved ?? null,
+    applied: item.applied ?? [],
+    nextStep: item.nextStep ?? null,
   }));
   return {
     kind,
@@ -58,6 +63,15 @@ export function acceptsResult(result, expected) {
   return true;
 }
 
+/** V4-10/12：只有失败、停止未执行或目标变化行可进入同批重试；已保存、无变化与显式跳过不重跑。 */
+export function canRetrySync(batch, projected) {
+  if (!batch?.done) return false;
+  return (projected?.rows ?? []).some((row) => row.status === "failed"
+    || row.status === "notRun"
+    || row.status === "stopped"
+    || (row.status === "skipped" && row.reason === "sync.target_stale"));
+}
+
 /** 同步 outcome 汇总：五类分开，不把跳过/无变化报成已保存。 */
 export function projectSync(batch, opts = {}) {
   return projectBatch(
@@ -65,9 +79,14 @@ export function projectSync(batch, opts = {}) {
       ...batch,
       items: (batch.items ?? []).map((item) => ({
         photoId: item.photoId,
-        variantId: item.variantId,
-        status: !batch.done && item.outcome?.kind === "notRun" ? "pending" : item.outcome?.kind,
+        variantId: item.saved?.variantId ?? item.variantId,
+        status: item.outcome?.kind === "notRun"
+          ? (batch.done ? (batch.stopped ? "stopped" : "notRun") : "processing")
+          : item.outcome?.kind,
         reason: item.outcome?.reason,
+        saved: item.saved ?? null,
+        applied: item.applied ?? [],
+        nextStep: item.nextStep ?? null,
       })),
       batchId: batch.id,
     },

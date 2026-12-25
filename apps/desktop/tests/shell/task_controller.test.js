@@ -116,10 +116,28 @@ test("旧批查询迟到不覆盖当前批，焦点与保存状态不被抢占",
 
 test("V3-10 同步完成显示撤销本批，未完成导出队列可读列出", async () => {
   const doc = fakeDom();
+  const credential = {
+    photoId: "a", rowId: 0, bindingSha256: "sha", variantId: "v1",
+    revision: 2, revisionToken: "tok", action: "replaced",
+  };
+  const invoked = [];
   const invoke = async (cmd, args) => {
-    if (cmd === "prod_sync_undo") {
+    if (cmd === "prod_sync_undo_preview") {
       assert.deepEqual(args, { batchId: "sync-7" });
-      return { batchId: "sync-7", undone: 2 };
+      return {
+        batchId: "sync-7", token: 11, recoverableCount: 1,
+        rows: [{ photoId: "a", variantId: "v1", variantName: "默认方案", revision: 2, action: "replaced", recoverable: true, reason: null, credential }],
+      };
+    }
+    if (cmd === "prod_sync_undo_execute") {
+      invoked.push(args);
+      assert.equal(args.batchId, "sync-7");
+      assert.equal(args.token, 11);
+      assert.deepEqual(args.credentials, [credential]);
+      return {
+        batchId: "sync-7", token: 11, remaining: 0, reloadedActive: false, refreshError: null,
+        rows: [{ credential, restored: true, reason: null, newRevision: 3, newRevisionToken: "tok2" }],
+      };
     }
     if (cmd === "prod_export_unfinished") {
       return {
@@ -146,7 +164,17 @@ test("V3-10 同步完成显示撤销本批，未完成导出队列可读列出",
   doc.node("task-undo").fire("click");
   await Promise.resolve();
   await Promise.resolve();
-  assert.ok(statusText.includes("撤销同步批次"), "撤销本批有明确反馈");
+  const preview = doc.node("task-undo-preview");
+  assert.equal(preview.hidden, false, "先展示撤回预查");
+  const actions = preview.children[2];
+  const confirm = actions.children.find((child) => child.textContent.startsWith("确认撤回"));
+  assert.equal(confirm.disabled, false);
+  confirm.fire("click");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(invoked.length, 1, "只执行已展示可恢复行");
+  assert.ok(statusText.includes("已撤回同步批次（1 项）"), "撤销本批有明确反馈");
+  assert.equal(doc.node("task-undo").hidden, true);
 
   // 未完成队列：列出未完成项数。
   await controller.loadUnfinished();
@@ -173,4 +201,68 @@ test("FIX09/7.2 重试按钮按批次打开待确认预览", () => {
   retryBtn.fire("click");
   assert.equal(reviewed, 9);
   assert.equal(controller.current().batchId, 9);
+});
+
+test("V4-10/13 撤回预查受阻行不可勾选，安全行继续且刷新失败分开提示", async () => {
+  const doc = fakeDom();
+  const ok = {
+    photoId: "a", rowId: 0, bindingSha256: "sha", variantId: "v1",
+    revision: 1, revisionToken: "t1", action: "replaced",
+  };
+  const blocked = {
+    photoId: "b", rowId: 1, bindingSha256: "sha2", variantId: "v2",
+    revision: 1, revisionToken: "t2", action: "created",
+  };
+  const errors = [];
+  const statuses = [];
+  const invoke = async (cmd, args) => {
+    if (cmd === "prod_sync_undo_preview") {
+      return {
+        batchId: "sync-8", token: 22, recoverableCount: 1,
+        rows: [
+          { photoId: "a", variantId: "v1", variantName: "默认方案", revision: 1, action: "replaced", recoverable: true, reason: null, credential: ok },
+          { photoId: "b", variantId: "v2", variantName: "同步副本 1", revision: 1, action: "created", recoverable: false, reason: "undo.referenced", credential: blocked },
+        ],
+      };
+    }
+    if (cmd === "prod_sync_undo_execute") {
+      assert.deepEqual(args.credentials, [ok], "只发送已展示且勾选的可恢复行");
+      return {
+        batchId: "sync-8", token: 22, remaining: 1, reloadedActive: false, refreshError: "service.stale.sync.source",
+        rows: [{ credential: ok, restored: true, reason: null, newRevision: 2, newRevisionToken: "t1b" }],
+      };
+    }
+    return {};
+  };
+  let reloaded = 0;
+  const controller = createTaskController({
+    document: doc, invoke,
+    status(text) { statuses.push(text); },
+    fail(text) { errors.push(text); },
+    onSyncUndo: async () => { reloaded += 1; },
+  });
+  controller.rememberName("a", "A.png");
+  controller.rememberName("b", "B.png");
+  controller.show({ kind: "sync", batch: {
+    id: 8, undoBatchId: "sync-8", done: true, stopped: false,
+    items: [{ photoId: "a", outcome: { kind: "saved" } }],
+  }, generation: controller.generation() });
+  doc.node("task-undo").fire("click");
+  await Promise.resolve();
+  await Promise.resolve();
+  const preview = doc.node("task-undo-preview");
+  const list = preview.children[1];
+  const boxes = list.children.map((line) => line.children[0]);
+  assert.equal(boxes[0].disabled, false);
+  assert.equal(boxes[1].disabled, true, "受阻行不可勾选");
+  assert.match(list.children[1].children[1].textContent, /被组图成员或保存点引用/);
+  const confirm = preview.children[2].children[0];
+  assert.equal(confirm.textContent, "确认撤回 1 行");
+  confirm.fire("click");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(reloaded, 0);
+  assert.ok(statuses.some((text) => text.includes("已撤回同步批次（1 项）")));
+  assert.ok(errors.some((text) => text.includes("刷新失败")), "刷新失败与撤回结果分开提示");
+  assert.equal(doc.node("task-undo").hidden, false, "仍有剩余行可撤回");
 });

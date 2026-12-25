@@ -446,6 +446,21 @@ fn explicit_replace_applies_selected_items_but_keeps_unconfirmed_mask_and_unsele
     assert_eq!(row["masks"][0]["reason"], "sync.mask_conflict");
     let batch = apply(&service, &preview);
     assert!(matches!(batch.items[0].outcome, SyncOutcome::Saved { .. }));
+    let result_saved = batch.items[0].saved.as_ref().expect("成功行带实际落盘版本");
+    assert_eq!(result_saved.variant_id, baseline.variant_id);
+    assert_eq!(result_saved.action, "replaced");
+    assert!(
+        batch.items[0]
+            .applied
+            .iter()
+            .any(|item| item.key == "exposure.ev" && item.status == "replace")
+    );
+    assert!(
+        batch.items[0]
+            .applied
+            .iter()
+            .any(|item| item.key == "light.curve.rgb" && item.status == "add")
+    );
     let saved = doc_for(&service, &b_path, None);
     assert_eq!(saved.variant_id, baseline.variant_id, "替换留在原版本");
     assert_ne!(saved.revision_token, baseline.revision_token);
@@ -555,11 +570,23 @@ fn new_version_applies_ordinary_items_keeps_original_pointer_mask_and_group_refe
     assert_eq!(row["masks"][0]["reason"], "sync.mask_conflict");
     let batch = apply(&service, &preview);
     assert_eq!(batch.items[0].outcome, SyncOutcome::Saved { revision: 1 });
+    let result_saved = batch.items[0].saved.as_ref().expect("另建版本返回实际副本");
+    assert_eq!(result_saved.action, "newVersion");
+    assert_eq!(result_saved.revision, 1);
+    assert!(result_saved.variant_name.starts_with("同步副本"));
 
     let original = doc_for(&service, &b_path, Some(&baseline.variant_id));
     assert_eq!(original.revision_token, baseline.revision_token);
     assert_eq!(original.document, baseline.document, "原版本保持原样");
     let variants = service.archive().unwrap().list_variants(&binding).unwrap();
+    assert_eq!(
+        result_saved.variant_id,
+        variants
+            .iter()
+            .find(|entry| !entry.current)
+            .unwrap()
+            .variant_id
+    );
     assert_eq!(variants.len(), 2);
     let original_entry = variants
         .iter()
@@ -737,6 +764,20 @@ fn no_record_first_save_once_and_unchanged_or_unavailable_rows_leave_no_history(
             reason: "sync.target_changed"
         }
     );
+    let first_saved = batch.items[0].saved.as_ref().expect("无档首存带实际版本");
+    assert_eq!(first_saved.action, "firstSave");
+    assert_eq!(first_saved.revision, 1);
+    assert_eq!(
+        batch.items[0]
+            .applied
+            .iter()
+            .filter(|item| item.key == "exposure.ev")
+            .count(),
+        1
+    );
+    assert!(batch.items[1].saved.is_none());
+    assert_eq!(batch.items[2].next_step, Some("reopen"));
+    assert!(batch.items[2].saved.is_none());
 
     let b_binding = baseline_binding(&service, &root.join("b.png"));
     let b_variants = service

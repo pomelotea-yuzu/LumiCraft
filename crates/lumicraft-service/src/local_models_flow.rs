@@ -97,6 +97,10 @@ impl ModelRuntime {
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
+
+    pub(crate) fn bump_generation_for_test(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
 }
 
 impl EditorService {

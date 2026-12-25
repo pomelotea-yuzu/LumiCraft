@@ -288,3 +288,11 @@ test("准备失败可重试；取消后停止排队并丢弃迟到结果", async
   assert.deepEqual(gated.discarded, [7], "关闭会话释放服务候选与帧租约");
   assert.equal(gated.prepareCalls.length, beforeCalls, "关闭后不再发出排队请求");
 });
+
+test("确认接纳后断开本地跟踪不会取消已接纳批次", async () => {
+  const h = harness(2);
+  await h.loader.start();
+  await settle();
+  h.loader.dispose(false);
+  assert.deepEqual(h.discarded, [], "已接纳批次由服务停止/完成，不再发送取消");
+});

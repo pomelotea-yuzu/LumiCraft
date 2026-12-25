@@ -3,7 +3,7 @@
 //! 三道门不可交换：**先接纳并占用目标，再只读准备与源复核，最后在事务内核对精确旧修订提交**。
 //! 全程不激活目标、不分配活跃代次、不挂到当前 `SaveQueue`；批次只占用目标，其它照片照常编辑。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -95,6 +95,77 @@ impl SyncRowChoice {
     fn matches(&self, target: &SyncTarget) -> bool {
         self.photo_id == target.photo_id && self.variant_id == target.variant_id
     }
+}
+
+/// V4-10/10：确认前已知标识的接纳状态机；同一标识重复确认、查询和取消共用。
+const SYNC_ADMISSION_HISTORY: usize = 32;
+
+#[derive(Debug, Default)]
+pub(crate) struct SyncAdmissions {
+    records: BTreeMap<u64, SyncAdmissionRecord>,
+}
+
+#[derive(Debug, Clone)]
+struct SyncAdmissionRecord {
+    phase: SyncAdmissionPhase,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum SyncAdmissionPhase {
+    Preview,
+    Accepting {
+        cancel: bool,
+        rows: Option<Vec<usize>>,
+    },
+    Accepted {
+        job_id: u64,
+    },
+    Completed(SyncBatch),
+    NotAccepted {
+        reason: String,
+    },
+}
+
+impl SyncAdmissions {
+    fn supersede_previews(&mut self) {
+        for record in self.records.values_mut() {
+            if matches!(record.phase, SyncAdmissionPhase::Preview) {
+                record.phase = SyncAdmissionPhase::NotAccepted {
+                    reason: "sync.preview_superseded".to_string(),
+                };
+            }
+        }
+    }
+
+    fn register_preview(&mut self, token: u64) {
+        self.supersede_previews();
+        self.records.insert(
+            token,
+            SyncAdmissionRecord {
+                phase: SyncAdmissionPhase::Preview,
+            },
+        );
+        while self.records.len() > SYNC_ADMISSION_HISTORY {
+            let Some(oldest) = self.records.keys().next().copied() else {
+                break;
+            };
+            self.records.remove(&oldest);
+        }
+    }
+}
+
+/// 按确认前已知标识返回的接纳回执；`started` 只对首次成功安装为 true。
+#[derive(Debug, Clone)]
+pub struct SyncConfirmReceipt {
+    pub token: u64,
+    /// preview / accepting / accepted / completed / notAccepted
+    pub state: &'static str,
+    pub job_id: Option<u64>,
+    pub batch: Option<SyncBatch>,
+    pub reason: Option<String>,
+    pub started: bool,
+    pub rows: Option<Vec<usize>>,
+    pub cancel_requested: bool,
 }
 
 /// UI03 R01：展示时固定的来源确认，来源身份不含原片路径。
@@ -219,6 +290,95 @@ pub(crate) use mask_plan::PendingSyncPreview;
 pub use mask_plan::{PreviewRow, SyncFrameRow, SyncFrames, SyncMaskChoice, SyncPreview};
 pub use portrait_plan::{PortraitAction, PortraitTargetChoice};
 
+/// V4-10/13：撤回预查展示、确认时绑定的逐行凭据。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncUndoCredential {
+    pub photo_id: String,
+    #[serde(default)]
+    pub row_id: Option<usize>,
+    pub binding_sha256: String,
+    pub variant_id: String,
+    pub revision: u64,
+    pub revision_token: String,
+    pub action: crate::archive::SyncUndoActionKind,
+}
+
+impl SyncUndoCredential {
+    fn from_entry(entry: &crate::archive::UndoEntry) -> Self {
+        let (variant_id, revision, revision_token) = entry.action.written_head();
+        Self {
+            photo_id: entry.photo_id.clone(),
+            row_id: entry.row_id,
+            binding_sha256: entry.binding_sha256.clone(),
+            variant_id: variant_id.to_string(),
+            revision,
+            revision_token: revision_token.to_string(),
+            action: entry.action.kind(),
+        }
+    }
+
+    fn matches_entry(&self, entry: &crate::archive::UndoEntry) -> bool {
+        let expected = Self::from_entry(entry);
+        self == &expected
+    }
+}
+
+/// V4-10/13：撤回预查的一行：动作、可恢复状态与受阻原因。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncUndoRow {
+    pub credential: SyncUndoCredential,
+    pub photo_id: String,
+    pub row_id: Option<usize>,
+    pub variant_id: String,
+    pub variant_name: Option<String>,
+    pub revision: u64,
+    pub action: crate::archive::SyncUndoActionKind,
+    pub recoverable: bool,
+    pub reason: Option<String>,
+}
+
+/// V4-10/13：某批撤回的只读预查与确认标识。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncUndoPreview {
+    pub batch_id: String,
+    pub token: u64,
+    pub rows: Vec<SyncUndoRow>,
+    pub recoverable_count: usize,
+}
+
+/// V4-10/13：逐行撤回执行结果；刷新失败与写入结果分开呈现。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncUndoRowResult {
+    pub credential: SyncUndoCredential,
+    pub restored: bool,
+    pub reason: Option<String>,
+    pub new_revision: Option<u64>,
+    pub new_revision_token: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncUndoExecution {
+    pub batch_id: String,
+    pub token: u64,
+    pub rows: Vec<SyncUndoRowResult>,
+    pub remaining: usize,
+    pub refreshed_variant_id: Option<String>,
+    pub refresh_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingUndoPreview {
+    pub(crate) token: u64,
+    pub(crate) batch_id: String,
+    pub(crate) entries: Vec<SyncUndoCredential>,
+    pub(crate) recoverable: Vec<SyncUndoCredential>,
+}
+
 /// 接纳后冻结的目标：清单顺序去重、排除源。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SyncTarget {
@@ -277,12 +437,36 @@ pub enum SyncOutcome {
     NotRun,
 }
 
+/// V4-10/11：事务实际落盘的版本身份（另建副本 / 替换 / 无档首存）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncSavedVariant {
+    pub variant_id: String,
+    pub variant_name: String,
+    pub revision: u64,
+    pub revision_token: String,
+    /// replaced / newVersion / firstSave
+    pub action: &'static str,
+}
+
+/// V4-10/11：逐项影响在结果行中的落点（已应用、保留或不适用原因）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncAppliedItem {
+    pub key: String,
+    /// add / replace / reset / keep / skip
+    pub status: &'static str,
+    pub reason: Option<&'static str>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncItem {
     pub row_id: usize,
     pub photo_id: String,
     pub variant_id: Option<String>,
     pub outcome: SyncOutcome,
+    /// 成功行使用事务返回的实际落盘版本；失败/跳过/未执行行为 None。
+    pub saved: Option<SyncSavedVariant>,
+    pub applied: Vec<SyncAppliedItem>,
+    pub next_step: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,6 +522,18 @@ pub struct PreparedSyncTarget {
     /// V4-10/9：本行普通项目按「另建版本」处理。
     row_new_version: bool,
     job: SyncJob,
+}
+
+struct UndoEntryCheck {
+    binding: Option<SourceBinding>,
+    variant_name: Option<String>,
+    reason: Option<String>,
+}
+
+struct ActiveUndoRefresh {
+    binding: SourceBinding,
+    variant_id: Option<String>,
+    group: Option<crate::workspace::Workspace>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, ServiceError> {
@@ -483,6 +679,224 @@ impl EditorService {
             crate::workspace::Workspace::temporary(id.into(), entries, None),
             versions,
         ))
+    }
+
+    pub(crate) fn supersede_sync_previews(&self) {
+        if let Ok(mut admissions) = self.sync_admission.lock() {
+            admissions.supersede_previews();
+        }
+    }
+
+    pub(crate) fn register_sync_preview_admission(&self, token: u64) {
+        if let Ok(mut admissions) = self.sync_admission.lock() {
+            admissions.register_preview(token);
+        }
+    }
+
+    fn sync_receipt_for_phase(&self, token: u64, phase: SyncAdmissionPhase) -> SyncConfirmReceipt {
+        match phase {
+            SyncAdmissionPhase::Preview => SyncConfirmReceipt {
+                token,
+                state: "preview",
+                job_id: None,
+                batch: None,
+                reason: None,
+                started: false,
+                rows: None,
+                cancel_requested: false,
+            },
+            SyncAdmissionPhase::Accepting { cancel, rows } => SyncConfirmReceipt {
+                token,
+                state: "accepting",
+                job_id: None,
+                batch: None,
+                reason: None,
+                started: false,
+                rows,
+                cancel_requested: cancel,
+            },
+            SyncAdmissionPhase::Accepted { job_id } => {
+                let batch = self.sync_status(job_id);
+                let done = batch.as_ref().is_some_and(|batch| batch.done);
+                SyncConfirmReceipt {
+                    token,
+                    state: if done { "completed" } else { "accepted" },
+                    job_id: Some(job_id),
+                    batch,
+                    reason: None,
+                    started: false,
+                    rows: None,
+                    cancel_requested: false,
+                }
+            }
+            SyncAdmissionPhase::Completed(batch) => SyncConfirmReceipt {
+                token,
+                state: "completed",
+                job_id: Some(batch.id),
+                batch: Some(batch),
+                reason: None,
+                started: false,
+                rows: None,
+                cancel_requested: false,
+            },
+            SyncAdmissionPhase::NotAccepted { reason } => SyncConfirmReceipt {
+                token,
+                state: "notAccepted",
+                job_id: None,
+                batch: None,
+                reason: Some(reason),
+                started: false,
+                rows: None,
+                cancel_requested: false,
+            },
+        }
+    }
+
+    /// V4-10/10：按确认前已知标识查询接纳状态，区分预览、接纳中、已接纳、已完成与未接纳。
+    #[must_use]
+    pub fn sync_confirm_state(&self, token: u64) -> Option<SyncConfirmReceipt> {
+        let phase = self
+            .sync_admission
+            .lock()
+            .ok()?
+            .records
+            .get(&token)
+            .map(|record| record.phase.clone())?;
+        Some(self.sync_receipt_for_phase(token, phase))
+    }
+
+    /// V4-10/10：取消确认前计划（释放候选），或接纳后请求停止尚未执行的行。
+    pub fn sync_cancel_confirmation(&self, token: u64) -> Option<SyncConfirmReceipt> {
+        enum CancelAction {
+            ReleasePreview,
+            Stop(u64),
+            None,
+        }
+        let action = {
+            let mut admissions = self.sync_admission.lock().ok()?;
+            let record = admissions.records.get_mut(&token)?;
+            match &mut record.phase {
+                SyncAdmissionPhase::Preview => {
+                    record.phase = SyncAdmissionPhase::NotAccepted {
+                        reason: "sync.cancelled".to_string(),
+                    };
+                    CancelAction::ReleasePreview
+                }
+                SyncAdmissionPhase::Accepting { cancel, .. } => {
+                    *cancel = true;
+                    CancelAction::None
+                }
+                SyncAdmissionPhase::Accepted { job_id } => CancelAction::Stop(*job_id),
+                SyncAdmissionPhase::Completed(_) | SyncAdmissionPhase::NotAccepted { .. } => {
+                    CancelAction::None
+                }
+            }
+        };
+        match action {
+            CancelAction::ReleasePreview => {
+                if let Ok(mut slot) = self.sync_preview.lock()
+                    && slot
+                        .as_ref()
+                        .is_some_and(|preview| preview.token() == token)
+                {
+                    let _ = slot.take();
+                }
+            }
+            CancelAction::Stop(job_id) => {
+                if let Ok(slot) = self.sync.lock()
+                    && let Some(active) = slot.as_ref().filter(|active| active.job.id == job_id)
+                {
+                    active.stop.store(true, Ordering::SeqCst);
+                }
+            }
+            CancelAction::None => {}
+        }
+        self.sync_confirm_state(token)
+    }
+
+    fn sync_accept_cancelled(&self, token: u64) -> bool {
+        self.sync_admission
+            .lock()
+            .ok()
+            .and_then(|admissions| {
+                admissions.records.get(&token).map(|record| {
+                    matches!(
+                        &record.phase,
+                        SyncAdmissionPhase::Accepting { cancel: true, .. }
+                    )
+                })
+            })
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn mark_sync_accept_error(&self, token: u64, reason: &str) {
+        if let Ok(mut admissions) = self.sync_admission.lock()
+            && let Some(record) = admissions.records.get_mut(&token)
+            && matches!(record.phase, SyncAdmissionPhase::Accepting { .. })
+        {
+            record.phase = SyncAdmissionPhase::NotAccepted {
+                reason: reason.to_string(),
+            };
+        }
+    }
+
+    fn pause_sync_accept(&self) {
+        let hook = self
+            .sync_accept_hook
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|hook| Arc::clone(&hook.0)));
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn pause_sync_row(&self) {
+        let hook = self
+            .sync_row_hook
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|hook| Arc::clone(&hook.0)));
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn record_sync_completed(&self, id: u64, batch: &SyncBatch) {
+        if let Ok(mut admissions) = self.sync_admission.lock() {
+            for record in admissions.records.values_mut() {
+                if matches!(record.phase, SyncAdmissionPhase::Accepted { job_id } if job_id == id) {
+                    record.phase = SyncAdmissionPhase::Completed(batch.clone());
+                }
+            }
+        }
+    }
+
+    /// 后台工作线程启动失败：批次按未执行结算并释放执行槽，保留可重试上下文。
+    ///
+    /// # Errors
+    /// 批次不存在且不在最近结算中。
+    pub fn sync_start_failed(&self, id: u64) -> Result<SyncBatch, ServiceError> {
+        let active = {
+            let mut slot = lock(&self.sync)?;
+            if slot.as_ref().is_some_and(|active| active.job.id == id) {
+                Some(slot.take().ok_or(ServiceError::Stale("sync_job"))?)
+            } else {
+                None
+            }
+        };
+        if let Some(mut active) = active {
+            for item in &mut active.batch.items {
+                if matches!(item.outcome, SyncOutcome::NotRun) {
+                    item.next_step = Some("retry");
+                }
+            }
+            return Ok(self.settle_sync_active(active));
+        }
+        lock(&self.last_sync)?
+            .clone()
+            .filter(|batch| batch.id == id)
+            .ok_or(ServiceError::Stale("sync_job"))
     }
 
     /// 是否还有未落定的同步批次；与激活门共用判定。
@@ -1073,7 +1487,14 @@ impl EditorService {
                 return Err(ServiceError::Stale("sync_job"));
             };
             if stop.load(Ordering::SeqCst) {
-                self.sync_mark(id, target.row_id, SyncOutcome::NotRun, true)?;
+                self.sync_mark(
+                    id,
+                    target.row_id,
+                    SyncOutcome::NotRun,
+                    true,
+                    None,
+                    Vec::new(),
+                )?;
                 continue;
             }
             let frozen_outcome = {
@@ -1086,22 +1507,34 @@ impl EditorService {
                         FrozenSyncRow::Candidate(_) => None,
                     })
             };
-            let outcome = if let Some(outcome) = frozen_outcome {
-                outcome
+            let (outcome, saved, applied) = if let Some(outcome) = frozen_outcome {
+                (outcome, None, Vec::new())
             } else {
                 match self.sync_prepare_target(id, &target) {
-                    Ok(SyncPrepareOutcome::Ready(prepared)) => self
-                        .sync_commit_target_inner(&prepared)
-                        .unwrap_or_else(|error| sync_failed(&error)),
-                    Ok(SyncPrepareOutcome::Unchanged) => SyncOutcome::Unchanged,
-                    Ok(SyncPrepareOutcome::Skipped { reason }) => SyncOutcome::Skipped { reason },
-                    Ok(SyncPrepareOutcome::Conflict { reason, .. }) => {
-                        SyncOutcome::Skipped { reason }
+                    Ok(SyncPrepareOutcome::Ready(prepared)) => {
+                        let applied = sync_applied_items(&prepared.impact);
+                        match self.sync_commit_target_inner(&prepared) {
+                            Ok((outcome, saved)) => {
+                                let applied = if matches!(outcome, SyncOutcome::Saved { .. }) {
+                                    applied
+                                } else {
+                                    Vec::new()
+                                };
+                                (outcome, saved, applied)
+                            }
+                            Err(error) => (sync_failed(&error), None, Vec::new()),
+                        }
                     }
-                    Err(error) => sync_failed(&error),
+                    Ok(SyncPrepareOutcome::Unchanged) => (SyncOutcome::Unchanged, None, Vec::new()),
+                    Ok(
+                        SyncPrepareOutcome::Skipped { reason }
+                        | SyncPrepareOutcome::Conflict { reason, .. },
+                    ) => (SyncOutcome::Skipped { reason }, None, Vec::new()),
+                    Err(error) => (sync_failed(&error), None, Vec::new()),
                 }
             };
-            self.sync_mark(id, target.row_id, outcome, false)?;
+            self.sync_mark(id, target.row_id, outcome, false, saved, applied)?;
+            self.pause_sync_row();
         }
         self.sync_finish(id)
     }
@@ -1436,6 +1869,17 @@ impl EditorService {
                 (result.0, result.1, None, None)
             }
         };
+        // V4-10/6/15：目标基线引用的 LUT 已失联时无法生成真实前后图，按待恢复/排除处理。
+        if document.local_lut.as_ref().is_some_and(|reference| {
+            reference.is_effective()
+                && self
+                    .lut_library()
+                    .is_some_and(|library| library.verify(reference).is_err())
+        }) {
+            return Ok(SyncPrepareOutcome::Skipped {
+                reason: "target.lut_missing",
+            });
+        }
         // C13 D3：先结构校验，再按每个目标核对显式选中的非零 LUT；失联只跳过本目标，
         // 不部分覆盖同一目标的其它字段，也不影响其它目标。
         // V3-14/4.1：只选蒙版时 patch 为空，无资源可验，跳过空 patch 校验。
@@ -1581,18 +2025,21 @@ impl EditorService {
         prepared: &PreparedSyncTarget,
     ) -> Result<SyncOutcome, ServiceError> {
         self.sync_commit_target_inner(prepared)
+            .map(|(outcome, _)| outcome)
     }
 
     fn sync_commit_target_inner(
         &self,
         prepared: &PreparedSyncTarget,
-    ) -> Result<SyncOutcome, ServiceError> {
+    ) -> Result<(SyncOutcome, Option<SyncSavedVariant>), ServiceError> {
         let job = &prepared.job;
         let computed;
         let candidate = if let Some(rows) = &job.frozen_rows {
             match rows.get(&prepared.target.row_id) {
                 Some(FrozenSyncRow::Candidate(candidate)) => candidate,
-                Some(FrozenSyncRow::Unavailable(outcome)) => return Ok(outcome.clone()),
+                Some(FrozenSyncRow::Unavailable(outcome)) => {
+                    return Ok((outcome.clone(), None));
+                }
                 None => return Err(ServiceError::Stale("sync.preview")),
             }
         } else {
@@ -1601,7 +2048,7 @@ impl EditorService {
         };
         let document = &candidate.document;
         if let Some(outcome) = candidate.no_changes(prepared) {
-            return Ok(outcome);
+            return Ok((outcome, None));
         }
         let archive = self
             .archive_handle()
@@ -1647,9 +2094,18 @@ impl EditorService {
             before_versions: &prepared.before_versions,
             objects: &candidate.objects,
         })?;
-        Ok(SyncOutcome::Saved {
-            revision: saved.revision,
-        })
+        Ok((
+            SyncOutcome::Saved {
+                revision: saved.revision,
+            },
+            Some(SyncSavedVariant {
+                variant_id: saved.variant_id,
+                variant_name: saved.variant_name,
+                revision: saved.revision,
+                revision_token: saved.revision_token,
+                action: saved.action,
+            }),
+        ))
     }
 
     fn sync_mark(
@@ -1658,6 +2114,8 @@ impl EditorService {
         row_id: usize,
         outcome: SyncOutcome,
         stopped: bool,
+        saved: Option<SyncSavedVariant>,
+        applied: Vec<SyncAppliedItem>,
     ) -> Result<(), ServiceError> {
         let mut slot = lock(&self.sync)?;
         let Some(active) = slot.as_mut().filter(|a| a.job.id == id) else {
@@ -1665,6 +2123,9 @@ impl EditorService {
         };
         if let Some(item) = active.batch.items.get_mut(row_id) {
             item.outcome = outcome;
+            item.saved = saved;
+            item.applied = applied;
+            item.next_step = sync_next_step(&item.outcome);
         }
         if stopped {
             active.batch.stopped = true;
@@ -1673,12 +2134,19 @@ impl EditorService {
     }
 
     fn sync_finish(&self, id: u64) -> Result<SyncBatch, ServiceError> {
-        let mut slot = lock(&self.sync)?;
-        if slot.as_ref().is_none_or(|a| a.job.id != id) {
-            return Err(ServiceError::Stale("sync_job"));
-        }
-        let mut active = slot.take().ok_or(ServiceError::Stale("sync_job"))?;
+        let active = {
+            let mut slot = lock(&self.sync)?;
+            if slot.as_ref().is_none_or(|a| a.job.id != id) {
+                return Err(ServiceError::Stale("sync_job"));
+            }
+            slot.take().ok_or(ServiceError::Stale("sync_job"))?
+        };
+        Ok(self.settle_sync_active(active))
+    }
+
+    fn settle_sync_active(&self, mut active: ActiveSync) -> SyncBatch {
         active.batch.done = true;
+        let id = active.job.id;
         if let Ok(mut last) = self.last_sync.lock() {
             *last = Some(active.batch.clone());
         }
@@ -1687,8 +2155,8 @@ impl EditorService {
             let mut job = active.job;
             if let Some(rows) = job.frozen_rows.take() {
                 let mut rows = Arc::try_unwrap(rows).unwrap_or_default();
-                rows.retain(|id, _| {
-                    active.batch.items.get(*id).is_some_and(|item| {
+                rows.retain(|row_id, _| {
+                    active.batch.items.get(*row_id).is_some_and(|item| {
                         matches!(
                             item.outcome,
                             SyncOutcome::Failed { .. }
@@ -1703,7 +2171,8 @@ impl EditorService {
             }
             *last_job = Some(job);
         }
-        Ok(active.batch)
+        self.record_sync_completed(id, &active.batch);
+        active.batch
     }
 
     /// V3-10：撤销最近一批有成功写入的同步。逐项按写后 token／修订核对当前状态，
@@ -1720,6 +2189,350 @@ impl EditorService {
         } else {
             Err(ServiceError::Fault("undo.partial"))
         }
+    }
+
+    fn assess_undo_entry(
+        &self,
+        archive: &crate::archive::Archive,
+        entry: &crate::archive::UndoEntry,
+    ) -> Result<UndoEntryCheck, ServiceError> {
+        let assessment = archive.assess_sync_undo_entry(entry)?;
+        if let Some(reason) = assessment.reason {
+            return Ok(UndoEntryCheck {
+                binding: assessment.binding,
+                variant_name: assessment.variant_name,
+                reason: Some(reason.to_string()),
+            });
+        }
+        let Some(binding) = assessment.binding else {
+            return Ok(UndoEntryCheck {
+                binding: None,
+                variant_name: assessment.variant_name,
+                reason: Some("undo.locate".to_string()),
+            });
+        };
+        if !binding.canonical_path.exists() {
+            return Ok(UndoEntryCheck {
+                binding: Some(binding),
+                variant_name: assessment.variant_name,
+                reason: Some("undo.source_missing".to_string()),
+            });
+        }
+        match crate::export_manifest::digest_bounded(
+            &binding.canonical_path,
+            self.budget.config().max_source_bytes,
+            &|| true,
+        ) {
+            Ok((path, digest)) if path == binding.canonical_path && digest == binding.sha256 => {}
+            Ok(_) => {
+                return Ok(UndoEntryCheck {
+                    binding: Some(binding),
+                    variant_name: assessment.variant_name,
+                    reason: Some("undo.source_changed".to_string()),
+                });
+            }
+            Err(_) => {
+                return Ok(UndoEntryCheck {
+                    binding: Some(binding),
+                    variant_name: assessment.variant_name,
+                    reason: Some("undo.archive".to_string()),
+                });
+            }
+        }
+        let (variant_id, _, _) = entry.action.written_head();
+        let kind = entry.action.kind();
+        let mut reason = None;
+        {
+            let state = lock(&self.state)?;
+            if state.binding.as_ref() == Some(&binding) {
+                let active_variant = state.variant.as_ref().map(|v| v.variant_id.as_str());
+                let draft = state
+                    .ledger
+                    .as_ref()
+                    .is_some_and(|ledger| ledger.has_draft() || ledger.is_frozen());
+                match kind {
+                    crate::archive::SyncUndoActionKind::Created => {
+                        if active_variant == Some(variant_id) {
+                            reason = Some("undo.active_version".to_string());
+                        }
+                    }
+                    crate::archive::SyncUndoActionKind::Replaced
+                    | crate::archive::SyncUndoActionKind::FirstSave => {
+                        if active_variant == Some(variant_id) && draft {
+                            reason = Some("undo.active_draft".to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(UndoEntryCheck {
+            binding: Some(binding),
+            variant_name: assessment.variant_name,
+            reason,
+        })
+    }
+
+    /// V4-10/13：撤回前只读预查：按文件和实际落盘版本列动作、可恢复状态与受阻原因。
+    ///
+    /// # Errors
+    /// 没有可撤回凭据、批次不匹配、档库不可用或同步批次进行中。
+    pub fn sync_undo_preview_checked(
+        &self,
+        batch_id: Option<&str>,
+    ) -> Result<SyncUndoPreview, ServiceError> {
+        if self.sync_busy() {
+            return Err(ServiceError::Busy("sync.batch"));
+        }
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let record = archive
+            .latest_sync_undo()?
+            .filter(|record| !record.entries.is_empty())
+            .ok_or(ServiceError::Fault("undo.none"))?;
+        if batch_id.is_some_and(|id| id != record.batch_id) {
+            return Err(ServiceError::Stale("undo.batch"));
+        }
+        let mut rows = Vec::with_capacity(record.entries.len());
+        let mut entries = Vec::with_capacity(record.entries.len());
+        let mut recoverable = Vec::new();
+        for entry in &record.entries {
+            let credential = SyncUndoCredential::from_entry(entry);
+            let check = self.assess_undo_entry(&archive, entry)?;
+            let is_recoverable = check.reason.is_none();
+            if is_recoverable {
+                recoverable.push(credential.clone());
+            }
+            entries.push(credential.clone());
+            rows.push(SyncUndoRow {
+                photo_id: entry.photo_id.clone(),
+                row_id: entry.row_id,
+                variant_id: credential.variant_id.clone(),
+                variant_name: check.variant_name,
+                revision: credential.revision,
+                action: credential.action,
+                recoverable: is_recoverable,
+                reason: check.reason,
+                credential,
+            });
+        }
+        let token = self.sync_undo_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        *lock(&self.sync_undo_preview)? = Some(PendingUndoPreview {
+            token,
+            batch_id: record.batch_id.clone(),
+            entries,
+            recoverable,
+        });
+        let recoverable_count = rows.iter().filter(|row| row.recoverable).count();
+        Ok(SyncUndoPreview {
+            batch_id: record.batch_id,
+            token,
+            rows,
+            recoverable_count,
+        })
+    }
+
+    /// V4-10/13：只执行已展示为可恢复且明确选中的行；执行前重核版头、引用与活动状态。
+    ///
+    /// # Errors
+    /// 预查过期、批次变化、凭据不在已展示可恢复集合内、档库不可用或已有同步运行。
+    pub fn sync_undo_execute_checked(
+        &self,
+        batch_id: Option<&str>,
+        preview_token: u64,
+        credentials: &[SyncUndoCredential],
+    ) -> Result<SyncUndoExecution, ServiceError> {
+        self.begin_switch()?;
+        let result = self.sync_undo_execute_inner(batch_id, preview_token, credentials);
+        self.switching.store(false, Ordering::SeqCst);
+        result
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn sync_undo_execute_inner(
+        &self,
+        batch_id: Option<&str>,
+        preview_token: u64,
+        credentials: &[SyncUndoCredential],
+    ) -> Result<SyncUndoExecution, ServiceError> {
+        self.drain_ordinary_writes()?;
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let record = archive
+            .latest_sync_undo()?
+            .filter(|record| !record.entries.is_empty())
+            .ok_or(ServiceError::Fault("undo.none"))?;
+        if batch_id.is_some_and(|id| id != record.batch_id) {
+            return Err(ServiceError::Stale("undo.batch"));
+        }
+        let pending = {
+            let mut slot = lock(&self.sync_undo_preview)?;
+            let Some(pending) = slot.clone() else {
+                return Err(ServiceError::Stale("undo.preview"));
+            };
+            if pending.token != preview_token || pending.batch_id != record.batch_id {
+                return Err(ServiceError::Stale("undo.preview"));
+            }
+            if record.entries.len() != pending.entries.len()
+                || record
+                    .entries
+                    .iter()
+                    .zip(&pending.entries)
+                    .any(|(entry, credential)| !credential.matches_entry(entry))
+            {
+                return Err(ServiceError::Stale("undo.preview"));
+            }
+            if credentials.is_empty() {
+                return Err(ServiceError::Fault("undo.selection"));
+            }
+            let mut seen = BTreeSet::new();
+            for credential in credentials {
+                if !seen.insert((
+                    credential.photo_id.as_str(),
+                    credential.row_id,
+                    credential.variant_id.as_str(),
+                    credential.revision,
+                )) {
+                    return Err(ServiceError::Fault("undo.selection"));
+                }
+                if !pending.entries.iter().any(|item| item == credential) {
+                    return Err(ServiceError::Stale("undo.credential"));
+                }
+                if !pending.recoverable.iter().any(|item| item == credential) {
+                    return Err(ServiceError::Stale("undo.reconfirm"));
+                }
+            }
+            *slot = None;
+            pending
+        };
+        let _ = pending;
+        let mut record = record;
+        let mut results = Vec::with_capacity(credentials.len());
+        let mut any_restored = false;
+        let mut active_refresh = None;
+        for credential in credentials {
+            let Some(entry) = record
+                .entries
+                .iter()
+                .find(|entry| credential.matches_entry(entry))
+                .cloned()
+            else {
+                results.push(SyncUndoRowResult {
+                    credential: credential.clone(),
+                    restored: false,
+                    reason: Some("undo.credential".to_string()),
+                    new_revision: None,
+                    new_revision_token: None,
+                });
+                continue;
+            };
+            let check = self.assess_undo_entry(&archive, &entry)?;
+            if let Some(reason) = check.reason {
+                results.push(SyncUndoRowResult {
+                    credential: credential.clone(),
+                    restored: false,
+                    reason: Some(reason),
+                    new_revision: None,
+                    new_revision_token: None,
+                });
+                continue;
+            }
+            let binding = check.binding.ok_or(ServiceError::Stale("undo.binding"))?;
+            let (written_variant, _, _) = entry.action.written_head();
+            let refresh_candidate = {
+                let state = lock(&self.state)?;
+                if state.binding.as_ref() == Some(&binding)
+                    && state
+                        .variant
+                        .as_ref()
+                        .is_some_and(|variant| variant.variant_id == written_variant)
+                {
+                    Some((
+                        state.workspace.clone(),
+                        match entry.action.kind() {
+                            crate::archive::SyncUndoActionKind::Replaced => {
+                                Some(written_variant.to_string())
+                            }
+                            crate::archive::SyncUndoActionKind::Created
+                            | crate::archive::SyncUndoActionKind::FirstSave => None,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            };
+            match archive.restore_sync_row(&record.batch_id, &binding, &entry) {
+                Ok(saved) => {
+                    any_restored = true;
+                    record.entries.retain(|item| item != &entry);
+                    let new_revision = saved.as_ref().map(|saved| saved.revision);
+                    let new_revision_token =
+                        saved.as_ref().map(|saved| saved.revision_token.clone());
+                    if let Some((group, variant_id)) = refresh_candidate {
+                        active_refresh = Some(ActiveUndoRefresh {
+                            binding: binding.clone(),
+                            variant_id,
+                            group,
+                        });
+                    }
+                    results.push(SyncUndoRowResult {
+                        credential: credential.clone(),
+                        restored: true,
+                        reason: None,
+                        new_revision,
+                        new_revision_token,
+                    });
+                }
+                Err(error) => {
+                    let reason = match error {
+                        crate::archive::ArchiveError::Rejected => "undo.changed".to_string(),
+                        other => ServiceError::from(other).stable_code(),
+                    };
+                    results.push(SyncUndoRowResult {
+                        credential: credential.clone(),
+                        restored: false,
+                        reason: Some(reason),
+                        new_revision: None,
+                        new_revision_token: None,
+                    });
+                }
+            }
+        }
+        if any_restored
+            && lock(&self.last_sync_job)?
+                .as_ref()
+                .is_some_and(|job| job.batch_id == record.batch_id)
+        {
+            *lock(&self.last_sync_job)? = None;
+        }
+        let mut refreshed_variant_id = None;
+        let mut refresh_error = None;
+        if let Some(refresh) = active_refresh {
+            match self.prepare_variant_with_expected(
+                &refresh.binding.canonical_path,
+                false,
+                refresh.variant_id.as_deref(),
+                Some(&refresh.binding),
+            ) {
+                Ok(prepared) => match self.accept(prepared, refresh.group) {
+                    Ok(_) => refreshed_variant_id = refresh.variant_id,
+                    Err(error) => refresh_error = Some(error.stable_code()),
+                },
+                Err(error) => refresh_error = Some(error.stable_code()),
+            }
+        }
+        let remaining = archive
+            .latest_sync_undo()?
+            .map_or(0, |record| record.entries.len());
+        Ok(SyncUndoExecution {
+            batch_id: record.batch_id,
+            token: preview_token,
+            rows: results,
+            remaining,
+            refreshed_variant_id,
+            refresh_error,
+        })
     }
 
     /// 撤销面板正在显示的批次，返回本次恢复的行和仍受阻的行。
@@ -1949,10 +2762,39 @@ fn new_sync_batch(job: &SyncJob) -> SyncBatch {
                 photo_id: target.photo_id.clone(),
                 variant_id: target.variant_id.clone(),
                 outcome: SyncOutcome::NotRun,
+                saved: None,
+                applied: Vec::new(),
+                next_step: None,
             })
             .collect(),
         done: false,
         stopped: false,
+    }
+}
+
+fn sync_applied_items(impact: &[impact::SyncImpactItem]) -> Vec<SyncAppliedItem> {
+    impact
+        .iter()
+        .map(|item| SyncAppliedItem {
+            key: item.key.clone(),
+            status: item.status,
+            reason: item.reason,
+        })
+        .collect()
+}
+
+fn sync_next_step(outcome: &SyncOutcome) -> Option<&'static str> {
+    match outcome {
+        SyncOutcome::Saved { .. } | SyncOutcome::Unchanged => None,
+        SyncOutcome::NotRun | SyncOutcome::Failed { .. } => Some("retry"),
+        SyncOutcome::Skipped { reason } => Some(match *reason {
+            "sync.target_stale"
+            | "sync.target_changed"
+            | "sync.source_changed"
+            | "sync.target_active_version" => "reopen",
+            "sync.lut_unavailable" => "resolve_dependency",
+            _ => "review",
+        }),
     }
 }
 

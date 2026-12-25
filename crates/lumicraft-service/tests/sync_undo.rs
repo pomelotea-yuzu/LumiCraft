@@ -124,6 +124,18 @@ fn formal_sync(
     }
 }
 
+fn replace_all_targets(req: &mut SyncRequest) {
+    req.row_actions = req
+        .target_variants
+        .iter()
+        .map(|variant| lumicraft_service::sync::SyncRowChoice {
+            photo_id: variant.photo_id.clone(),
+            variant_id: variant.variant_id.clone(),
+            action: lumicraft_service::sync::SyncRowConflictAction::Replace,
+        })
+        .collect();
+}
+
 #[test]
 fn undo_restores_replaced_target_to_pre_state() {
     let dir = temp_dir("replaced");
@@ -157,7 +169,7 @@ fn undo_restores_replaced_target_to_pre_state() {
     service.activate_photo(&a).unwrap();
     commit_value(&service, "tone.contrast", 0.5);
 
-    let req = formal_sync(
+    let mut req = formal_sync(
         &service,
         &a,
         &b,
@@ -165,6 +177,7 @@ fn undo_restores_replaced_target_to_pre_state() {
         Some(target_sha),
         Some(header.variant_id.clone()),
     );
+    replace_all_targets(&mut req);
     let job = service.sync_begin(req).unwrap();
     let batch = service.sync_drive(job.id).unwrap();
     assert!(matches!(batch.items[0].outcome, SyncOutcome::Saved { .. }));
@@ -229,6 +242,7 @@ fn undo_blocked_row_does_not_stop_other_rows() {
             }
         })
         .collect();
+    replace_all_targets(&mut req);
     let job = service.sync_begin(req).unwrap();
     let batch = service.sync_drive(job.id).unwrap();
     assert!(
@@ -478,7 +492,7 @@ fn browse_saved_reference_keeps_multiple_target_versions_and_undo_rows_separate(
                 })
         })
         .collect();
-    let request = SyncRequest {
+    let mut request = SyncRequest {
         workspace_id: group.id.clone(),
         source_photo_id: a.clone(),
         activation_id: activation,
@@ -499,6 +513,7 @@ fn browse_saved_reference_keeps_multiple_target_versions_and_undo_rows_separate(
         portrait_targets: Vec::new(),
         row_actions: Vec::new(),
     };
+    replace_all_targets(&mut request);
     let mut duplicated = request.clone();
     duplicated
         .target_variants
@@ -586,6 +601,7 @@ fn check_named_set(
         }),
         binding_sha256: headers.rows[0].binding_sha256.clone(),
     }];
+    replace_all_targets(&mut request);
     let before_workspace = service.workspace_snapshot().unwrap();
     let preview = service.sync_preview(&request, &[]).unwrap();
     let job = service.sync_begin_preview(preview.token).unwrap();
@@ -602,6 +618,12 @@ fn check_named_set(
         .rewrite_photo_set(set_id, 1, "更名后的组图", &layout, None, &members)
         .unwrap();
     assert!(service.sync_begin_preview(preview.token).is_err());
+    let state = service.sync_confirm_state(preview.token).unwrap();
+    assert_eq!(state.state, "notAccepted");
+    assert_eq!(
+        state.reason.as_deref(),
+        Some("service.stale.sync.photo_set")
+    );
 }
 
 #[test]
@@ -622,7 +644,8 @@ fn stale_row_requires_review_then_retries_in_same_batch_for_identical_files() {
         commit_value(&service, "tone.contrast", value);
         let _ = service.flush_saves(std::time::Duration::from_secs(2));
     }
-    let request = checked_group_request(&service, &a, &[b.clone(), c.clone()]);
+    let mut request = checked_group_request(&service, &a, &[b.clone(), c.clone()]);
+    replace_all_targets(&mut request);
     let preview = service.sync_preview(&request, &[]).unwrap();
     let job = service.sync_begin_preview(preview.token).unwrap();
     let archive = service.archive().unwrap();

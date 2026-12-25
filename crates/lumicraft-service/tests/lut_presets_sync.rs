@@ -334,7 +334,7 @@ fn target_baseline_missing_lut_marks_row_while_valid_target_continues() {
     assert_eq!(rows.len(), 2);
     let row_b = rows.iter().find(|row| row["photoId"] == b).unwrap();
     assert_eq!(row_b["changed"], false);
-    assert!(row_b["reason"].as_str().is_some(), "基线缺件行给出原因");
+    assert_eq!(row_b["reason"], "target.lut_missing", "基线缺件行给出原因");
     let row_c = rows.iter().find(|row| row["photoId"] == c).unwrap();
     assert_eq!(row_c["changed"], true, "其余有效目标仍可预览");
 }
