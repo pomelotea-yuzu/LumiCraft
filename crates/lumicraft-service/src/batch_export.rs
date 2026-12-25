@@ -193,6 +193,17 @@ pub enum ExportScope {
     All,
     /// C22 D3：显式「导出星标」。只按服务侧本组星标有序集合展开，不收客户端 ID。
     Stars,
+    /// V4-11：选片纯浏览范围。客户端按网格当前排序给出有序实际文件 ID 与工作区绑定代次；
+    /// 不要求活动修图会话，服务按实际绑定读已保存版本。
+    Culling {
+        ordered_ids: Vec<String>,
+        binding_generation: u64,
+    },
+    /// V4-11：命名组图范围。按组 ID 与组修订从档库读取全组与成员顺序。
+    PhotoSet {
+        set_id: String,
+        revision: u64,
+    },
 }
 
 /// V3-10 命名规则：原文件名（可加前后缀）或按清单顺序连续编号。序号在预检按清单位置
@@ -877,6 +888,10 @@ pub(super) fn resolve_scope(
         }
         ExportScope::All => group.entries.iter().map(|e| e.photo_id.clone()).collect(),
         ExportScope::Stars => group.stars.clone(),
+        // V4-11 的新来源不按当前工作区展开；由对应清单与纯浏览解析处理。
+        ExportScope::Culling { .. } | ExportScope::PhotoSet { .. } => {
+            return Err(ServiceError::Fault("export.scope"));
+        }
     };
     if ids.is_empty() || ids.len() > MAX_GROUP_ITEMS {
         return Err(ServiceError::Fault("export.empty"));

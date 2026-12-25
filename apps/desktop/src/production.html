@@ -341,6 +341,7 @@
             </div>
             <button id="culling-open" aria-pressed="false" title="按当前组图给出可忽略的选片建议">辅助选片</button>
             <button id="grid-sync-open" type="button">同步所选…</button>
+            <button id="grid-export-open" type="button" title="按当前选片顺序与范围导出成片">导出所选…</button>
             <button id="grid-view-large" type="button" title="以只读大图复核当前焦点照片">查看大图</button>
             <button id="grid-enter-edit" type="button" title="打开当前焦点照片的编辑">进入修图</button>
             <button id="grid-back">返回大图</button>
@@ -1431,142 +1432,174 @@
     </div>
     <div id="diag" data-dev hidden></div>
   </footer>
-  <!-- C11 导出对话框：同一面板确认范围、格式、尺寸与目的地 -->
+  <!-- V4-11 导出对话框：照片优先的首屏、逐张核对与按需高级设置 -->
   <div id="export-dialog" class="dialog-shell" hidden>
     <div class="dlg-card export-card" role="dialog" aria-label="导出照片">
-      <header class="export-heading"><h2 class="dlg-title">导出照片</h2><button id="export-dismiss" type="button" class="icon-button" aria-label="关闭导出" title="关闭导出"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M4 12l8-8"/></svg></button></header>
-      <div class="export-grid">
-      <div class="export-settings">
-      <!-- V3-18/2.6：本机命名导出预设（只存规格，不存目录/来源）。 -->
-      <fieldset class="export-section dlg-formats" aria-label="导出预设">
-        <legend>预设</legend>
-        <div class="dlg-row">
-          <select id="export-preset-list" aria-label="导出预设"><option value="">未选择</option></select>
-          <input type="text" id="export-preset-name" placeholder="预设名" aria-label="预设名" />
-          <button id="export-preset-apply" type="button">应用</button>
-          <button id="export-preset-save" type="button">保存</button>
-          <button id="export-preset-rename" type="button">改名</button>
-          <button id="export-preset-delete" type="button">删除</button>
-        </div>
-      </fieldset>
-      <fieldset class="export-section dlg-formats" aria-label="导出范围">
-        <legend>范围</legend>
-        <p id="export-named-set" hidden></p>
+      <header class="export-heading">
+        <h2 class="dlg-title">导出照片</h2>
+        <span id="export-named-set" class="export-set-name" hidden></span>
+        <button id="export-dismiss" type="button" class="icon-button" aria-label="关闭导出" title="关闭导出"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M4 12l8-8"/></svg></button>
+      </header>
+      <div id="export-scope-bar" class="export-scope-bar" role="radiogroup" aria-label="导出范围">
+        <span class="export-label">范围</span>
         <label class="fmt"><span><input type="radio" name="export-scope" id="export-scope-current" value="current" checked /> 当前</span><em>1 张</em></label>
         <label class="fmt"><span><input type="radio" name="export-scope" id="export-scope-selected" value="selected" /> 所选</span><em id="export-scope-selected-count">0 张</em></label>
         <label class="fmt"><span><input type="radio" name="export-scope" id="export-scope-all" value="all" /> 整组</span><em id="export-scope-all-count">0 张</em></label>
-        <label class="fmt"><span><input type="radio" name="export-scope" id="export-scope-stars" value="stars" /> 导出星标</span><em id="export-scope-stars-count">0 张</em></label>
-      </fieldset>
-      <fieldset class="export-section dlg-formats" aria-label="导出格式">
-        <legend>格式</legend>
-        <label class="fmt"><span><input type="radio" name="export-format" value="png" checked /> PNG</span><em>无损</em></label>
-        <label class="fmt"><span><input type="radio" name="export-format" value="jpeg" /> JPEG</span><em>有损</em></label>
-        <label class="fmt"><span><input type="radio" name="export-format" value="tiff" /> TIFF</span><em>无损 8/16 位</em></label>
-        <label class="fmt"><span><input type="radio" name="export-format" value="heic" /> HEIC</span><em>有损</em></label>
-        <label class="fmt"><span><input type="radio" name="export-format" value="webp" /> WebP</span><em>有损</em></label>
-        <label class="fmt"><span><input type="radio" name="export-format" value="avif" /> AVIF</span><em>有损</em></label>
-        <label class="fmt" id="export-format-hdr" hidden><span><input type="radio" name="export-format" value="heif10" /> HDR HEIC</span><em>BT.2020 PQ · 10 位</em></label>
-      </fieldset>
-      <fieldset class="export-section dlg-formats" aria-label="导出尺寸">
-        <legend>尺寸</legend>
-        <label class="fmt"><span><input type="radio" name="export-size" value="original" checked /> 原尺寸</span><em>不缩</em></label>
-        <label class="fmt"><span><input type="radio" name="export-size" value="fit2048" /> 长边 2048</span><em>等比</em></label>
-      </fieldset>
-      <details class="fold export-advanced">
-      <summary>高级设置</summary>
-      <div class="dlg-row">
-        <label for="export-custom-size">自定义尺寸</label>
-        <select id="export-custom-size">
-          <option value="">使用上方档位</option>
-          <option value="longEdge">长边（像素）</option>
-          <option value="shortEdge">短边（像素）</option>
-          <option value="fitBox">宽高框（像素）</option>
-          <option value="scalePermille">缩放比例（%）</option>
-        </select>
+        <label class="fmt"><span><input type="radio" name="export-scope" id="export-scope-stars" value="stars" /> 星标</span><em id="export-scope-stars-count">0 张</em></label>
+        <label class="fmt" id="export-culling-hidden-row" hidden><span><input type="checkbox" id="export-culling-include-hidden" /> 包含被筛选隐藏的勾选</span><em id="export-culling-hidden-count"></em></label>
       </div>
-      <div class="dlg-row" id="export-custom-values" hidden>
-        <input type="number" id="export-max-edge" min="1" step="any" value="2048" aria-label="尺寸数值或宽度" />
-        <input type="number" id="export-size-height" min="1" step="1" value="1080" aria-label="高度" hidden />
-        <label><input type="checkbox" id="export-upscale" /> 允许放大</label>
+      <div class="export-stage">
+        <section id="export-preview-pane" class="export-preview-pane" tabindex="0" aria-label="成片预览，方向键换片">
+          <div id="export-preview-nav" class="export-preview-nav" hidden>
+            <button id="export-prev" type="button" class="icon-button" aria-label="上一张" title="上一张（← 或 ↑）">‹</button>
+            <span id="export-position" role="status" aria-live="polite">第 1 / 1 张</span>
+            <button id="export-next" type="button" class="icon-button" aria-label="下一张" title="下一张（→ 或 ↓）">›</button>
+          </div>
+          <div class="export-row-identity">
+            <strong id="export-row-name"></strong>
+            <span id="export-row-version"></span>
+            <span id="export-row-output"></span>
+          </div>
+          <div id="export-preview" class="export-preview" hidden aria-label="成片预览">
+            <div class="export-preview-head"><strong>成片预览</strong><span id="export-preview-meta">sRGB · SDR</span></div>
+            <div class="export-canvas"><canvas id="export-preview-canvas" hidden aria-label="成片预览画面"></canvas></div>
+            <p id="export-preview-note" class="dlg-note"></p>
+          </div>
+          <p id="export-preview-blocked" class="export-blocked" hidden></p>
+          <details id="export-check-options" class="fold export-check-options">
+            <summary>检查</summary>
+            <div class="dlg-row">
+              <label><input id="export-preview-actual" type="checkbox" /> 100% 局部</label>
+              <label><input id="export-preview-clip" type="checkbox" /> 通道限幅</label>
+            </div>
+            <div class="dlg-row" id="export-preview-region" hidden>
+              <label for="export-preview-x">左边像素</label>
+              <input id="export-preview-x" type="number" min="0" value="0" />
+              <label for="export-preview-y">上边像素</label>
+              <input id="export-preview-y" type="number" min="0" value="0" />
+            </div>
+          </details>
+        </section>
+        <aside class="export-side">
+          <fieldset class="export-section dlg-formats" aria-label="导出格式">
+            <legend>格式</legend>
+            <div class="export-format-grid">
+              <label class="fmt"><span><input type="radio" name="export-format" value="png" checked /> PNG</span><em>无损</em></label>
+              <label class="fmt"><span><input type="radio" name="export-format" value="jpeg" /> JPEG</span><em>有损</em></label>
+              <label class="fmt"><span><input type="radio" name="export-format" value="tiff" /> TIFF</span><em>无损 8/16 位</em></label>
+              <label class="fmt"><span><input type="radio" name="export-format" value="heic" /> HEIC</span><em>有损</em></label>
+              <label class="fmt"><span><input type="radio" name="export-format" value="webp" /> WebP</span><em>有损</em></label>
+              <label class="fmt"><span><input type="radio" name="export-format" value="avif" /> AVIF</span><em>有损</em></label>
+              <label class="fmt" id="export-format-hdr" hidden><span><input type="radio" name="export-format" value="heif10" /> HDR HEIC</span><em>BT.2020 PQ · 10 位</em></label>
+            </div>
+            <p id="export-format-note" class="dlg-note" aria-live="polite"></p>
+          </fieldset>
+          <div class="export-destination">
+            <div class="dlg-row">
+              <span class="export-label">位置</span>
+              <span id="export-location-text" class="export-location-text">尚未选择文件夹</span>
+              <button id="export-pick-dir" type="button">选择文件夹…</button>
+            </div>
+            <p class="dlg-note" id="export-location" hidden aria-label="所选位置"></p>
+          </div>
+          <p class="dlg-note export-count-note" id="export-note" role="status" aria-live="polite"></p>
+        </aside>
       </div>
-      <div class="dlg-row">
-        <label for="export-color">色彩</label>
-        <select id="export-color"><option value="srgb">sRGB</option><option value="displayP3">Display P3</option></select>
-        <label for="export-depth">位深</label>
-        <select id="export-depth"><option value="eight">8 位</option><option value="sixteen">16 位</option></select>
-      </div>
-      <div class="dlg-row">
-        <label for="export-background">背景</label>
-        <select id="export-background"><option value="keepAlpha">保留透明</option><option value="linearWhite">白底</option></select>
-        <label for="export-quality">质量</label>
-        <input type="number" id="export-quality" min="1" max="100" value="92" />
-        <label for="export-compression">压缩</label>
-        <input type="number" id="export-compression" min="1" max="9" value="6" />
-      </div>
-      <p id="export-format-note" class="dlg-note" aria-live="polite"></p>
-      <div class="dlg-row">
-        <label><input type="checkbox" id="export-sharpen" /> 输出锐化</label>
-      </div>
-      <div class="dlg-row">
-        <label for="export-watermark">文字水印</label>
-        <input type="text" id="export-watermark" maxlength="96" placeholder="留空关闭（英文字母、数字）" />
-      </div>
-      <div class="dlg-row" id="export-watermark-settings" hidden>
-        <label for="export-watermark-corner">位置</label>
-        <select id="export-watermark-corner">
-          <option value="bottomRight">右下</option><option value="bottomLeft">左下</option>
-          <option value="topRight">右上</option><option value="topLeft">左上</option>
-        </select>
-        <label for="export-watermark-size">字号 %</label>
-        <input type="number" id="export-watermark-size" min="1" max="50" value="7" />
-        <label for="export-watermark-opacity">不透明度 %</label>
-        <input type="number" id="export-watermark-opacity" min="0" max="100" value="70" />
-      </div>
-      <fieldset class="export-section dlg-formats" aria-label="命名方式">
-        <legend>命名</legend>
-        <label class="fmt"><span><input type="radio" name="export-naming" value="original" checked /> 原文件名</span><em>加前后缀</em></label>
-        <label class="fmt"><span><input type="radio" name="export-naming" value="sequence" /> 连续编号</span><em>按清单顺序</em></label>
-      </fieldset>
-      <div class="dlg-row">
-        <label for="export-naming-prefix">前缀</label>
-        <input type="text" id="export-naming-prefix" placeholder="可留空" />
-      </div>
-      <fieldset class="dlg-formats" aria-label="保留拍摄参数">
-        <legend>元数据（默认移除全部）</legend>
-        <label><input type="checkbox" id="export-privacy-shutter" /> 快门</label>
-        <label><input type="checkbox" id="export-privacy-aperture" /> 光圈</label>
-        <label><input type="checkbox" id="export-privacy-iso" /> ISO</label>
-        <label><input type="checkbox" id="export-privacy-focal" /> 焦距</label>
-      </fieldset>
+      <details id="export-advanced" class="fold export-advanced">
+        <summary>高级设置</summary>
+        <div class="export-settings export-advanced-body">
+          <!-- V3-18/2.6：本机命名导出预设（只存规格，不存目录/来源）。 -->
+          <fieldset class="export-section dlg-formats" aria-label="输出预设">
+            <legend>输出预设</legend>
+            <div class="dlg-row">
+              <select id="export-preset-list" aria-label="导出预设"><option value="">未选择</option></select>
+              <button id="export-preset-apply" type="button">应用</button>
+            </div>
+            <div class="dlg-row">
+              <input type="text" id="export-preset-name" placeholder="预设名" aria-label="预设名" />
+              <button id="export-preset-save" type="button">保存</button>
+              <button id="export-preset-rename" type="button">改名</button>
+              <button id="export-preset-delete" type="button">删除</button>
+            </div>
+            <p id="export-preset-note" class="dlg-note" aria-live="polite"></p>
+          </fieldset>
+          <fieldset class="export-section dlg-formats" aria-label="导出尺寸">
+            <legend>尺寸（按裁后画幅）</legend>
+            <label class="fmt"><span><input type="radio" name="export-size" value="original" checked /> 原尺寸</span><em>不缩</em></label>
+            <label class="fmt"><span><input type="radio" name="export-size" value="fit2048" /> 长边 2048</span><em>等比</em></label>
+          </fieldset>
+          <div class="dlg-row">
+            <label for="export-custom-size">自定义尺寸</label>
+            <select id="export-custom-size">
+              <option value="">使用上方档位</option>
+              <option value="longEdge">长边（像素）</option>
+              <option value="shortEdge">短边（像素）</option>
+              <option value="fitBox">宽高框（像素）</option>
+              <option value="scalePermille">缩放比例（%）</option>
+            </select>
+          </div>
+          <div class="dlg-row" id="export-custom-values" hidden>
+            <input type="number" id="export-max-edge" min="1" step="any" value="2048" aria-label="尺寸数值或宽度" />
+            <input type="number" id="export-size-height" min="1" step="1" value="1080" aria-label="高度" hidden />
+            <label><input type="checkbox" id="export-upscale" /> 允许放大</label>
+          </div>
+          <div class="dlg-row">
+            <label for="export-color">色彩</label>
+            <select id="export-color"><option value="srgb">sRGB</option><option value="displayP3">Display P3</option></select>
+            <label for="export-depth">位深</label>
+            <select id="export-depth"><option value="eight">8 位</option><option value="sixteen">16 位</option></select>
+          </div>
+          <div class="dlg-row">
+            <label for="export-background">背景</label>
+            <select id="export-background"><option value="keepAlpha">保留透明</option><option value="linearWhite">白底</option></select>
+            <label for="export-quality">质量</label>
+            <input type="number" id="export-quality" min="1" max="100" value="92" />
+            <label for="export-compression">压缩</label>
+            <input type="number" id="export-compression" min="1" max="9" value="6" />
+          </div>
+          <div class="dlg-row">
+            <label><input type="checkbox" id="export-sharpen" /> 输出锐化</label>
+          </div>
+          <div class="dlg-row">
+            <label for="export-watermark">文字水印</label>
+            <input type="text" id="export-watermark" maxlength="96" placeholder="留空关闭（英文字母、数字）" />
+          </div>
+          <div class="dlg-row" id="export-watermark-settings" hidden>
+            <label for="export-watermark-corner">位置</label>
+            <select id="export-watermark-corner">
+              <option value="bottomRight">右下</option><option value="bottomLeft">左下</option>
+              <option value="topRight">右上</option><option value="topLeft">左上</option>
+            </select>
+            <label for="export-watermark-size">字号 %</label>
+            <input type="number" id="export-watermark-size" min="1" max="50" value="7" />
+            <label for="export-watermark-opacity">不透明度 %</label>
+            <input type="number" id="export-watermark-opacity" min="0" max="100" value="70" />
+          </div>
+          <fieldset class="export-section dlg-formats" aria-label="命名方式">
+            <legend>命名</legend>
+            <label class="fmt"><span><input type="radio" name="export-naming" value="original" checked /> 原文件名</span><em>加前后缀</em></label>
+            <label class="fmt"><span><input type="radio" name="export-naming" value="sequence" /> 连续编号</span><em>按清单顺序</em></label>
+          </fieldset>
+          <div class="dlg-row">
+            <label for="export-naming-prefix">前缀</label>
+            <input type="text" id="export-naming-prefix" placeholder="可留空" />
+          </div>
+          <fieldset class="export-section dlg-formats" aria-label="保留拍摄参数">
+            <legend>元数据（默认移除全部）</legend>
+            <label><input type="checkbox" id="export-privacy-shutter" /> 快门</label>
+            <label><input type="checkbox" id="export-privacy-aperture" /> 光圈</label>
+            <label><input type="checkbox" id="export-privacy-iso" /> ISO</label>
+            <label><input type="checkbox" id="export-privacy-focal" /> 焦距</label>
+          </fieldset>
+        </div>
       </details>
-      </div><!-- /.export-settings -->
-      <div class="export-review">
-      <div class="dlg-row">
-        <select id="export-preview-row" aria-label="预览照片" hidden></select>
-        <label><input id="export-preview-actual" type="checkbox" /> 100% 局部</label>
-        <label><input id="export-preview-clip" type="checkbox" /> 通道限幅</label>
-      </div>
-      <div class="dlg-row" id="export-preview-region" hidden>
-        <label for="export-preview-x">左边像素</label>
-        <input id="export-preview-x" type="number" min="0" value="0" />
-        <label for="export-preview-y">上边像素</label>
-        <input id="export-preview-y" type="number" min="0" value="0" />
-      </div>
-      <pre id="export-reviewed-plan" class="dlg-note" hidden aria-live="polite"></pre>
-      <div id="export-preview" hidden aria-label="成片预览">
-        <div class="export-preview-head"><strong>成片预览</strong><span id="export-preview-meta">sRGB · SDR</span></div>
-        <div class="export-canvas"><canvas id="export-preview-canvas" hidden aria-label="成片预览画面"></canvas></div>
-        <p id="export-preview-note" class="dlg-note"></p>
-      </div>
-      <p class="dlg-note" id="export-note"></p>
-      <div id="export-manifest" hidden aria-label="逐图确认清单"></div>
-      </div><!-- /.export-review -->
-      </div><!-- /.export-grid -->
+      <details id="export-filename-compare" class="fold export-filename-compare">
+        <summary>文件名对照 <span id="export-file-count" class="export-file-count"></span></summary>
+        <div id="export-file-rows" class="export-file-rows" role="list" aria-label="原名与输出名对照"></div>
+      </details>
       <div class="dlg-actions">
-        <p class="dlg-note" id="export-location" hidden aria-label="所选位置"></p>
-        <button id="export-cancel">取消</button>
-        <button id="export-pick-dir">选择文件夹…</button>
-        <button id="export-start" disabled>导出</button>
+        <button id="export-cancel" type="button">取消</button>
+        <button id="export-start" type="button" disabled>导出</button>
       </div>
     </div>
   </div>

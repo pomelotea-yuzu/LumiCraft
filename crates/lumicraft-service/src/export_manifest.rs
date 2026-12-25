@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::archive::{SourceBinding, StrictHeader};
+use crate::archive::{Lookup, SourceBinding, StrictHeader};
 use crate::batch_export::ExportScope;
 use crate::error::ServiceError;
-use crate::workspace::{MAX_GROUP_ITEMS, Workspace};
+use crate::workspace::{MAX_GROUP_ITEMS, Workspace, WorkspaceEntry};
 use crate::{EditorService, lock};
 
 /// 面板发起的一次准备意图。序号由前端在同一会话内单调递增。
@@ -64,6 +64,82 @@ pub struct ExportManifest {
     pub star_generation: Option<u64>,
     pub rows: Vec<ManifestRow>,
     pub intent: u64,
+    /// V4-11：来源标记 `editor` / `culling` / `photoSet`。
+    pub source: &'static str,
+    /// V4-11：选片清单钉住的工作区绑定代次。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding_generation: Option<u64>,
+    /// V4-11：组图清单的组身份与读取时的修订、显示名。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub photo_set_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub photo_set_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub photo_set_name: Option<String>,
+}
+
+impl ManifestRow {
+    pub(crate) fn confirmed(
+        photo_id: &str,
+        name: &str,
+        kind: &'static str,
+        variant_id: String,
+        variant_name: String,
+        revision: u64,
+        revision_token: String,
+    ) -> Self {
+        Self {
+            photo_id: photo_id.to_string(),
+            name: name.to_string(),
+            kind,
+            variant_id: Some(variant_id),
+            variant_name: Some(variant_name),
+            revision,
+            revision_token: Some(revision_token),
+            reason: None,
+        }
+    }
+
+    pub(crate) fn no_record(photo_id: &str, name: &str) -> Self {
+        Self {
+            photo_id: photo_id.to_string(),
+            name: name.to_string(),
+            kind: "noRecord",
+            variant_id: None,
+            variant_name: None,
+            revision: 0,
+            revision_token: None,
+            reason: None,
+        }
+    }
+
+    pub(crate) fn unavailable(photo_id: &str, name: &str, reason: &'static str) -> Self {
+        Self {
+            photo_id: photo_id.to_string(),
+            name: name.to_string(),
+            kind: "unavailable",
+            variant_id: None,
+            variant_name: None,
+            revision: 0,
+            revision_token: None,
+            reason: Some(reason),
+        }
+    }
+}
+
+/// V4-11：把组图成员记录转成与工作区同形的条目，供列表与预检共用。
+#[must_use]
+pub(crate) fn photo_set_entry(member: &crate::archive::PhotoSetMemberRecord) -> WorkspaceEntry {
+    WorkspaceEntry {
+        photo_id: member.member_id.clone(),
+        name: member.display_name.clone(),
+        path: member.path.clone(),
+        failure: None,
+        expected_binding: member.expected_binding(),
+        verified_binding: None,
+        member_id: None,
+        rel_path: member.rel_path.clone(),
+    }
 }
 
 impl ExportManifest {
@@ -101,6 +177,19 @@ fn scope_wire(scope: &ExportScope, ids: &[String]) -> serde_json::Value {
         }
         ExportScope::All => serde_json::json!({ "scope": "all" }),
         ExportScope::Stars => serde_json::json!({ "scope": "stars" }),
+        ExportScope::Culling {
+            ordered_ids,
+            binding_generation,
+        } => serde_json::json!({
+            "scope": "culling",
+            "ordered_ids": ordered_ids,
+            "binding_generation": binding_generation,
+        }),
+        ExportScope::PhotoSet { set_id, revision } => serde_json::json!({
+            "scope": "photoSet",
+            "set_id": set_id,
+            "revision": revision,
+        }),
     }
 }
 
@@ -118,6 +207,9 @@ pub(crate) fn strict_scope_ids(
         ExportScope::Selected { selected_ids } => selected_ids.clone(),
         ExportScope::All => group.entries.iter().map(|e| e.photo_id.clone()).collect(),
         ExportScope::Stars => group.stars.clone(),
+        ExportScope::Culling { .. } | ExportScope::PhotoSet { .. } => {
+            return Err(ServiceError::Fault("export.scope"));
+        }
     };
     if raw.is_empty() || raw.len() > MAX_GROUP_ITEMS {
         return Err(ServiceError::Fault("export.empty"));
@@ -237,8 +329,18 @@ impl EditorService {
         req: &ExportManifestRequest,
         keep_bad_rows: bool,
     ) -> Result<(ExportManifest, Vec<Option<SourceBinding>>), ServiceError> {
-        if matches!(req.scope, ExportScope::Current) {
-            return Err(ServiceError::Fault("manifest.scope"));
+        match &req.scope {
+            ExportScope::Current => return Err(ServiceError::Fault("manifest.scope")),
+            ExportScope::Culling {
+                ordered_ids,
+                binding_generation,
+            } => {
+                return self.prepare_culling_manifest_inner(req, ordered_ids, *binding_generation);
+            }
+            ExportScope::PhotoSet { set_id, revision } => {
+                return self.prepare_photo_set_manifest_inner(req, set_id, *revision);
+            }
+            ExportScope::Selected { .. } | ExportScope::All | ExportScope::Stars => {}
         }
         let still_current =
             || lock(&self.manifest).is_ok_and(|state| state.preparing_intent == Some(req.intent));
@@ -425,8 +527,296 @@ impl EditorService {
                 star_generation,
                 rows,
                 intent: req.intent,
+                source: "editor",
+                binding_generation: None,
+                photo_set_id: None,
+                photo_set_revision: None,
+                photo_set_name: None,
             },
             digests,
+        ))
+    }
+
+    /// V4-11：选片纯浏览清单。按客户端给的有序实际文件 ID 与工作区绑定代次核对，
+    /// 不要求活动修图会话；明确无档为原片起点，坏档、版本不明与原片失配逐行受阻。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "选片清单按固定顺序核对工作区、绑定与实际文件头"
+    )]
+    fn prepare_culling_manifest_inner(
+        &self,
+        req: &ExportManifestRequest,
+        ordered_ids: &[String],
+        binding_generation: u64,
+    ) -> Result<(ExportManifest, Vec<Option<SourceBinding>>), ServiceError> {
+        let still_current =
+            || lock(&self.manifest).is_ok_and(|state| state.preparing_intent == Some(req.intent));
+        let group = {
+            let state = lock(&self.state)?;
+            let group = state
+                .workspace
+                .clone()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            if group.id != req.workspace_id {
+                return Err(ServiceError::Stale("manifest.workspace"));
+            }
+            if group.binding_generation != binding_generation {
+                return Err(ServiceError::Stale("manifest.binding"));
+            }
+            group
+        };
+        if ordered_ids.is_empty() || ordered_ids.len() > MAX_GROUP_ITEMS {
+            return Err(ServiceError::Fault("export.empty"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut entries = Vec::with_capacity(ordered_ids.len());
+        for id in ordered_ids {
+            if !seen.insert(id.as_str()) {
+                return Err(ServiceError::Fault("export.scope"));
+            }
+            let entry = group
+                .find(id)
+                .cloned()
+                .ok_or(ServiceError::Fault("export.scope"))?;
+            entries.push(entry);
+        }
+        let max_bytes = self.budget.config().max_source_bytes;
+        let mut bindings: Vec<Option<SourceBinding>> = Vec::with_capacity(entries.len());
+        let mut failures: Vec<Option<&'static str>> = vec![None; entries.len()];
+        for (index, entry) in entries.iter().enumerate() {
+            if entry.failure.is_some() {
+                failures[index] = Some("source.unavailable");
+                bindings.push(None);
+                continue;
+            }
+            match digest_bounded(&entry.path, max_bytes, &still_current) {
+                Ok((canonical, sha)) => {
+                    let binding = SourceBinding::new(canonical, sha);
+                    let matches_expected = entry.expected_binding.as_ref().is_none_or(|expected| {
+                        expected.canonical_path == binding.canonical_path
+                            && expected.sha256.eq_ignore_ascii_case(&binding.sha256)
+                    });
+                    if matches_expected {
+                        bindings.push(Some(binding));
+                    } else {
+                        failures[index] = Some("source.changed");
+                        bindings.push(None);
+                    }
+                }
+                Err(error) if error.stable_code() == "service.budget.source.limit" => {
+                    failures[index] = Some("source.limit");
+                    bindings.push(None);
+                }
+                Err(_) => {
+                    failures[index] = Some("source.unavailable");
+                    bindings.push(None);
+                }
+            }
+        }
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let valid: Vec<SourceBinding> = bindings.iter().flatten().cloned().collect();
+        let headers = if valid.is_empty() {
+            Vec::new()
+        } else {
+            archive.strict_headers(&valid)?
+        };
+        if !still_current() {
+            return Err(ServiceError::Stale("manifest.intent"));
+        }
+        let mut header_iter = headers.into_iter();
+        let mut rows = Vec::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            let row = if let Some(reason) = failures[index] {
+                ManifestRow::unavailable(&entry.photo_id, &entry.name, reason)
+            } else {
+                match header_iter
+                    .next()
+                    .unwrap_or(StrictHeader::Unavailable("archive.unreadable"))
+                {
+                    StrictHeader::Confirmed {
+                        variant_id,
+                        variant_name,
+                        revision,
+                        revision_token,
+                    } => ManifestRow::confirmed(
+                        &entry.photo_id,
+                        &entry.name,
+                        "archiveConfirmed",
+                        variant_id,
+                        variant_name,
+                        revision,
+                        revision_token,
+                    ),
+                    StrictHeader::NoRecord => ManifestRow::no_record(&entry.photo_id, &entry.name),
+                    StrictHeader::Unavailable(reason) => {
+                        ManifestRow::unavailable(&entry.photo_id, &entry.name, reason)
+                    }
+                }
+            };
+            rows.push(row);
+        }
+        let manifest_id = {
+            let mut state = lock(&self.manifest)?;
+            state.seq += 1;
+            state.seq
+        };
+        Ok((
+            ExportManifest {
+                manifest_id,
+                workspace_id: group.id,
+                current_photo_id: String::new(),
+                activation_id: 0,
+                base_revision: 0,
+                variant_id: None,
+                revision_token: None,
+                scope: scope_wire(&req.scope, ordered_ids),
+                star_generation: None,
+                rows,
+                intent: req.intent,
+                source: "culling",
+                binding_generation: Some(binding_generation),
+                photo_set_id: None,
+                photo_set_revision: None,
+                photo_set_name: None,
+            },
+            bindings,
+        ))
+    }
+
+    /// V4-11：命名组图清单。按组 ID 与组修订从档库读取全组与手动顺序，
+    /// 原片成员沿用原片起点，成员版本推进取当前保存修订，缺件或版本不明逐行受阻。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "组图清单逐行核对原件、成员版本与手动顺序"
+    )]
+    fn prepare_photo_set_manifest_inner(
+        &self,
+        req: &ExportManifestRequest,
+        set_id: &str,
+        revision: u64,
+    ) -> Result<(ExportManifest, Vec<Option<SourceBinding>>), ServiceError> {
+        let still_current =
+            || lock(&self.manifest).is_ok_and(|state| state.preparing_intent == Some(req.intent));
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let set = archive
+            .load_photo_set(set_id)
+            .map_err(|_| ServiceError::Fault("export.photo_set"))?
+            .filter(|set| set.revision == revision)
+            .ok_or(ServiceError::Stale("export.photo_set"))?;
+        if set.members.is_empty() || set.members.len() > MAX_GROUP_ITEMS {
+            return Err(ServiceError::Fault("export.empty"));
+        }
+        let max_bytes = self.budget.config().max_source_bytes;
+        let mut bindings: Vec<Option<SourceBinding>> = Vec::with_capacity(set.members.len());
+        let mut failures: Vec<Option<&'static str>> = vec![None; set.members.len()];
+        for (index, member) in set.members.iter().enumerate() {
+            let Some(expected) = member.expected_binding() else {
+                failures[index] = Some("source.unavailable");
+                bindings.push(None);
+                continue;
+            };
+            if let Ok((canonical, sha)) = digest_bounded(&member.path, max_bytes, &still_current) {
+                let binding = SourceBinding::new(canonical, sha);
+                if binding.canonical_path == expected.canonical_path
+                    && binding.sha256.eq_ignore_ascii_case(&expected.sha256)
+                {
+                    bindings.push(Some(binding));
+                } else {
+                    failures[index] = Some("source.changed");
+                    bindings.push(None);
+                }
+            } else {
+                failures[index] = Some("source.unavailable");
+                bindings.push(None);
+            }
+        }
+        let mut rows = Vec::with_capacity(set.members.len());
+        for (index, member) in set.members.iter().enumerate() {
+            let row = if let Some(reason) = failures[index] {
+                ManifestRow::unavailable(&member.member_id, &member.display_name, reason)
+            } else if member.variant_id.is_empty() {
+                ManifestRow::no_record(&member.member_id, &member.display_name)
+            } else {
+                let binding = bindings[index]
+                    .clone()
+                    .ok_or(ServiceError::Fault("source.unavailable"))?;
+                let resolved = self
+                    .prepare_source_expected(&binding.canonical_path, Some(&binding))
+                    .and_then(|prepared| {
+                        archive
+                            .lookup_variant(
+                                &binding,
+                                Some(&member.variant_id),
+                                prepared.info.source_kind,
+                                prepared.info.effective_size,
+                                true,
+                            )
+                            .map_err(|_| ServiceError::Fault("archive.unavailable"))
+                    });
+                match resolved {
+                    Ok(Lookup::Matched(record)) if record.variant_id == member.variant_id => {
+                        ManifestRow::confirmed(
+                            &member.member_id,
+                            &member.display_name,
+                            "archiveConfirmed",
+                            record.variant_id,
+                            record.variant_name,
+                            record.revision,
+                            record.revision_token,
+                        )
+                    }
+                    Ok(Lookup::SourceChanged { .. }) => ManifestRow::unavailable(
+                        &member.member_id,
+                        &member.display_name,
+                        "source.changed",
+                    ),
+                    Ok(_) => ManifestRow::unavailable(
+                        &member.member_id,
+                        &member.display_name,
+                        "export.photo_set_variant",
+                    ),
+                    Err(_) => ManifestRow::unavailable(
+                        &member.member_id,
+                        &member.display_name,
+                        "archive.unavailable",
+                    ),
+                }
+            };
+            rows.push(row);
+        }
+        if !still_current() {
+            return Err(ServiceError::Stale("manifest.intent"));
+        }
+        let manifest_id = {
+            let mut state = lock(&self.manifest)?;
+            state.seq += 1;
+            state.seq
+        };
+        let ids: Vec<String> = set.members.iter().map(|m| m.member_id.clone()).collect();
+        Ok((
+            ExportManifest {
+                manifest_id,
+                workspace_id: String::new(),
+                current_photo_id: String::new(),
+                activation_id: 0,
+                base_revision: 0,
+                variant_id: None,
+                revision_token: None,
+                scope: scope_wire(&req.scope, &ids),
+                star_generation: None,
+                rows,
+                intent: req.intent,
+                source: "photoSet",
+                binding_generation: None,
+                photo_set_id: Some(set.set_id),
+                photo_set_revision: Some(set.revision),
+                photo_set_name: Some(set.display_name),
+            },
+            bindings,
         ))
     }
 

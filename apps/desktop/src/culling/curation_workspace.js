@@ -2025,6 +2025,12 @@ export function createCurationWorkspace({
   async function resumePhotoSetFromExternal(anchor) {
     try {
       await openNamedSetById(anchor.setId, { restore: anchor });
+      const memberGone = anchor?.memberId && !state.photoSet.members.some((m) => m.memberId === anchor.memberId);
+      const revisionChanged = anchor?.revision && anchor.revision !== state.photoSet.revision;
+      if (memberGone || revisionChanged) {
+        state.photoSetNote = "组图已变化，已回到可用位置";
+        renderPhotoSetEdit({ sync: false });
+      }
     } catch (error) {
       state.photoSetNote = `返回组图时刷新失败：${photoSetErrorCode(error)}`;
       photoSetView.resumeEdit();
@@ -2054,15 +2060,11 @@ export function createCurationWorkspace({
     const anchor = photoSetSnapshotUi();
     const revision = state.photoSet.revision;
     const displayName = state.photoSet.displayName;
-    const members = state.photoSet.members.map((m) => ({
-      memberId: m.memberId,
-      displayName: m.displayName,
-      variantId: m.variantId,
-    }));
     photoSetView.suspendEdit();
     photoSetPreviewLoader.releaseAll();
     state.photoSetPreviewStates = {};
-    openNamedSetExport({ setId, revision, displayName, members }, () => {
+    // V4-11/3：按组 ID 与组修订交由导出控制器读取全组清单；成员顺序与版本以档库为准。
+    openNamedSetExport({ setId, revision, displayName }, () => {
       void resumePhotoSetFromExternal(anchor);
     });
   }
@@ -2860,6 +2862,31 @@ export function createCurationWorkspace({
         query: { ...state.curationQuery },
         selectedFiles: [...(ws?.selected ?? [])],
         selectedPairCards: [...state.selectedPairCards],
+      };
+    },
+    /** V4-11/2：选片导出范围投影；按网格排序与当前筛选给出实际文件与隐藏项，复用组图取用规则。 */
+    exportScopeView: () => {
+      const ws = readWorkspace();
+      const snap = markCoordinator.snapshot();
+      return {
+        workspace: ws
+          ? {
+            workspaceId: ws.workspaceId ?? null,
+            currentPhotoId: ws.currentId ?? null,
+            bindingGeneration: ws.bindingGeneration ?? 0,
+            entries: ws.entries ?? [],
+            selected: [...(ws.selected ?? [])],
+            starIds: [...(ws.stars ?? ws.starIds ?? [])],
+            stars: [...(ws.stars ?? ws.starIds ?? [])],
+          }
+          : null,
+        entries: curationEntriesProjection(),
+        query: { ...state.curationQuery },
+        selectedFiles: [...(ws?.selected ?? [])],
+        selectedPairCards: [...state.selectedPairCards],
+        flags: { ...(snap.marks.flags ?? {}) },
+        confirmedPairs: [...(snap.marks.confirmedPairs ?? [])],
+        meta: { times: state.curationMeta.times, edited: state.curationMeta.edited },
       };
     },
     restoreQuery: (saved) => {

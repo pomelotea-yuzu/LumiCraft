@@ -147,6 +147,7 @@ import {
   clearSelection,
 } from "./culling/workspace_ui.js";
 import { createExportController } from "./export/export_controller.js";
+import { createEditorExportGuard } from "./export/export_entry.js";
 import { createLutPanel } from "./develop/lut_panel.js";
 import { createStyleController } from "./develop/style_controller.js";
 import { createSharedIntent } from "./shared/style_intent.js";
@@ -989,33 +990,16 @@ const taskController = createTaskController({
   },
 });
 
-let exportEntrySeq = 0;
-/** V4-05/2.4：单张导出的异步结算闸口。等待中换片/换版/新导出请求作废原意图；末值被拒或未明停在预检前。 */
-async function guardExportEntry() {
-  const entry = ++exportEntrySeq;
-  const identity = {
+/** V4-05/2.4 · V4-11/1：单张导出的异步结算闸口。等待中换片/换版/新导出请求作废原意图；末值被拒或未明停在预检前。 */
+const guardExportEntry = createEditorExportGuard({
+  readIdentity: () => ({
     activation: state.activationId,
     sourceId: state.sourceId,
     currentPhotoId: state.currentPhotoId,
     variantId: state.variant?.variantId ?? null,
-  };
-  const decision = await gestureController.awaitSettleDecision();
-  const sameIdentity = identity.activation === state.activationId
-    && identity.sourceId === state.sourceId
-    && identity.currentPhotoId === state.currentPhotoId
-    && identity.variantId === (state.variant?.variantId ?? null);
-  if (!sameIdentity || entry !== exportEntrySeq) return { proceed: false };
-  if (decision && decision.activation === state.activationId
-      && (decision.status === "rejected" || decision.status === "unknown" || decision.status === "unsettled")) {
-    return {
-      proceed: false,
-      message: decision.status === "rejected"
-        ? "末值确认被拒绝，请先核对当前确认值后再导出"
-        : "末值确认状态未明，请回到原片核对当前确认值后再导出",
-    };
-  }
-  return { proceed: true };
-}
+  }),
+  awaitSettleDecision: () => gestureController.awaitSettleDecision(),
+});
 
 let syncEntrySeq = 0;
 /** V4-10/1：修图发起同步前按现有规则结算草稿与在途写入；留在编辑则不开窗。 */
@@ -1119,7 +1103,10 @@ const exportController = createExportController({
   clearError: () => clearError(),
   fail: (message) => fail(message),
   onDialogOpen: (dialog) => {
-    const initial = dialog.querySelector('#export-scope-current') ?? dialog.querySelector('button, input');
+    // V4-11：首屏以可聚焦的预览区为主；方向键换片，Tab 可达其它控件。
+    const initial = dialog.querySelector("#export-preview-pane")
+      ?? dialog.querySelector("#export-scope-current")
+      ?? dialog.querySelector("button, input");
     openTopLayer(dialog, initial, () => exportController.closeDialog());
   },
   onDialogClose: () => {
@@ -9345,6 +9332,11 @@ const curation = createCurationWorkspace({
       }
     }
   },
+});
+
+// V4-11/2：选片网格批量导出入口；按网格排序与筛选交给同一导出控制器。
+document.getElementById("grid-export-open")?.addEventListener("click", () => {
+  exportController.openCullingExport(curation.exportScopeView());
 });
 
 // V3-27：启动门槛。启动裁决或档库升级受阻时，启动页显示稳定原因与重试入口；

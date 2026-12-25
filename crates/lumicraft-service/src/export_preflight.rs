@@ -40,12 +40,28 @@ pub struct ExportReviewRow {
     pub(crate) file_name: String,
     pub(crate) dimensions: Option<(u32, u32)>,
     pub(crate) reason: Option<String>,
-    revision: Option<u64>,
+    pub revision: Option<u64>,
     #[serde(skip)]
-    revision_token: Option<String>,
+    pub(crate) revision_token: Option<String>,
+    /// V4-11：写入路径（目标目录 + 计划文件名，或单张指定文件）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// V4-11：该行实际取用的版本与来源种类，供逐张核对显示。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// V4-11：相对上次已展示计划是否发生变化。
+    pub changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+    /// V4-11：本次核对中该行是否被明确排除。
+    pub excluded: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportReview {
     id: u64,
@@ -109,8 +125,15 @@ impl EditorService {
             }
         }
         let set = named_set.map(|named| self.export_set(named)).transpose()?;
+        let manifest_entries = if set.is_some() {
+            None
+        } else {
+            self.manifest_scope_entries(req)?
+        };
         let entries = if let Some(set) = &set {
             set.members.iter().map(Self::set_workspace_entry).collect()
+        } else if let Some(entries) = &manifest_entries {
+            entries.clone()
         } else {
             let state = lock(&self.state)?;
             let group = state
@@ -179,7 +202,6 @@ impl EditorService {
                 )
             } else {
                 self.export_row(req.manifest_id, &entry.photo_id, req.base_revision)
-                    .map(|(session, document, revision)| (session, document, revision, None))
             }
             .and_then(|(session, document, revision, token)| {
                 let snapshot =
@@ -213,10 +235,13 @@ impl EditorService {
                 self.check_export_dependencies(session.source(), &document, &snapshot)?;
                 Ok((dimensions, revision, token))
             });
+            let (variant_id, variant_name, kind) =
+                self.review_row_meta(req, &entry.photo_id, set.as_ref());
             rows.push(ExportReviewRow {
                 photo_id: entry.photo_id.clone(),
                 name: entry.name.clone(),
                 file_name,
+                target: Some(target.to_string_lossy().to_string()),
                 reason: match &resolved {
                     Err(error) => Some(error.stable_code()),
                     Ok(_) if target.symlink_metadata().is_ok() => {
@@ -227,6 +252,12 @@ impl EditorService {
                 dimensions: resolved.as_ref().ok().map(|(extent, _, _)| *extent),
                 revision: resolved.as_ref().ok().map(|(_, revision, _)| *revision),
                 revision_token: resolved.ok().and_then(|(_, _, token)| token),
+                variant_id,
+                variant_name,
+                kind,
+                changed: false,
+                change: None,
+                excluded: false,
             });
         }
         let mut review = lock(&self.output_review)?;
@@ -520,7 +551,7 @@ impl EditorService {
         manifest_id: Option<u64>,
         photo_id: &str,
         base_revision: u64,
-    ) -> Result<(Arc<Session>, EditDocument, u64), ServiceError> {
+    ) -> Result<(Arc<Session>, EditDocument, u64, Option<String>), ServiceError> {
         let manifest_row: Option<(ManifestRow, SourceBinding)> = if let Some(id) = manifest_id {
             let guard = lock(&self.manifest)?;
             let manifest = guard
@@ -564,7 +595,12 @@ impl EditorService {
                     return Err(ServiceError::Stale("export.current"));
                 }
                 let session = state.session.clone().ok_or(ServiceError::NoSession)?;
-                return Ok((session, ledger.confirmed().clone(), ledger.revision()));
+                return Ok((
+                    session,
+                    ledger.confirmed().clone(),
+                    ledger.revision(),
+                    state.variant.as_ref().map(|v| v.revision_token.clone()),
+                ));
             }
         }
         let (row, binding) = manifest_row.ok_or(ServiceError::Stale("manifest.row"))?;
@@ -593,7 +629,146 @@ impl EditorService {
         Arc::get_mut(&mut prepared.session)
             .ok_or(ServiceError::Fault("export.source_shared"))?
             .set_input_profile(document.input_profile);
-        Ok((prepared.session, document, row.revision))
+        Ok((
+            prepared.session,
+            document,
+            row.revision,
+            row.revision_token.clone(),
+        ))
+    }
+
+    /// V4-11：清单来源为选片纯浏览或命名组图时，按清单核对当前状态并给出有序条目；
+    /// 编辑器来源返回 `None`，继续走原有的会话／账本校验。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "按来源核对工作区绑定代次或组修订后还原有序条目"
+    )]
+    fn manifest_scope_entries(
+        &self,
+        req: &BatchExportRequest,
+    ) -> Result<Option<Vec<crate::workspace::WorkspaceEntry>>, ServiceError> {
+        let Some(manifest_id) = req.manifest_id else {
+            return Ok(None);
+        };
+        let manifest = {
+            let guard = lock(&self.manifest)?;
+            guard
+                .current
+                .as_ref()
+                .filter(|m| m.manifest_id == manifest_id)
+                .cloned()
+                .ok_or(ServiceError::Stale("manifest.id"))?
+        };
+        match manifest.source {
+            "culling" => {
+                let ExportScope::Culling {
+                    ordered_ids,
+                    binding_generation,
+                } = &req.scope
+                else {
+                    return Err(ServiceError::Stale("manifest.scope"));
+                };
+                if Some(*binding_generation) != manifest.binding_generation
+                    || *ordered_ids != manifest.photo_ids()
+                {
+                    return Err(ServiceError::Stale("manifest.scope"));
+                }
+                let state = lock(&self.state)?;
+                let group = state
+                    .workspace
+                    .clone()
+                    .ok_or(ServiceError::Fault("workspace.none"))?;
+                if group.id != manifest.workspace_id
+                    || group.binding_generation != *binding_generation
+                {
+                    return Err(ServiceError::Stale("manifest.binding"));
+                }
+                let entries = manifest
+                    .photo_ids()
+                    .iter()
+                    .map(|id| {
+                        group
+                            .find(id)
+                            .cloned()
+                            .ok_or(ServiceError::Stale("workspace.photo"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Some(entries))
+            }
+            "photoSet" => {
+                let ExportScope::PhotoSet { set_id, revision } = &req.scope else {
+                    return Err(ServiceError::Stale("manifest.scope"));
+                };
+                if Some(set_id.as_str()) != manifest.photo_set_id.as_deref()
+                    || Some(*revision) != manifest.photo_set_revision
+                {
+                    return Err(ServiceError::Stale("manifest.scope"));
+                }
+                let archive = self
+                    .archive_handle()
+                    .ok_or(ServiceError::Fault("archive.detached"))?;
+                let set = archive
+                    .load_photo_set(set_id)
+                    .map_err(|_| ServiceError::Fault("export.photo_set"))?
+                    .filter(|set| set.revision == *revision)
+                    .ok_or(ServiceError::Stale("export.photo_set"))?;
+                let entries: Vec<crate::workspace::WorkspaceEntry> = set
+                    .members
+                    .iter()
+                    .map(crate::export_manifest::photo_set_entry)
+                    .collect();
+                if entries
+                    .iter()
+                    .map(|e| e.photo_id.clone())
+                    .collect::<Vec<_>>()
+                    != manifest.photo_ids()
+                {
+                    return Err(ServiceError::Stale("export.photo_set"));
+                }
+                Ok(Some(entries))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// V4-11：返回每行取用的版本与来源种类，供预检回执与逐张核对显示。
+    fn review_row_meta(
+        &self,
+        req: &BatchExportRequest,
+        photo_id: &str,
+        set: Option<&crate::archive::PhotoSetRecord>,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        if matches!(req.scope, ExportScope::Current) && set.is_none() {
+            return (
+                req.variant_id.clone(),
+                None,
+                Some("currentConfirmed".to_string()),
+            );
+        }
+        if let Some(set) = set
+            && let Some(member) = set.members.iter().find(|m| m.member_id == photo_id)
+        {
+            if member.variant_id.is_empty() {
+                return (None, None, Some("noRecord".to_string()));
+            }
+            return (
+                Some(member.variant_id.clone()),
+                None,
+                Some("archiveConfirmed".to_string()),
+            );
+        }
+        if let Some(id) = req.manifest_id
+            && let Ok(guard) = lock(&self.manifest)
+            && let Some(manifest) = guard.current.as_ref().filter(|m| m.manifest_id == id)
+            && let Some(row) = manifest.row(photo_id)
+        {
+            return (
+                row.variant_id.clone(),
+                row.variant_name.clone(),
+                Some(row.kind.to_string()),
+            );
+        }
+        (None, None, None)
     }
 
     /// Render a selected confirmation row without changing the editor session.
@@ -617,7 +792,9 @@ impl EditorService {
                 self.export_set_row(&self.export_set(named)?, photo_id)?;
             (session, document, revision)
         } else {
-            self.export_row(manifest_id, photo_id, revision)?
+            let (session, document, revision, _) =
+                self.export_row(manifest_id, photo_id, revision)?;
+            (session, document, revision)
         };
         let format = OutputFormat::from_encode_format(options.encode.format);
         if format.is_hdr()

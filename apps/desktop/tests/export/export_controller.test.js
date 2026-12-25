@@ -235,8 +235,8 @@ test("所选范围展示清单并提交同一份逐图身份", async () => {
   ];
   h.manifests[0].resolve(h.manifestValue(1, rows));
   await dispatched();
-  assert.match(h.elements.get("export-manifest").textContent, /方案 A/);
-  assert.equal(h.elements.get("export-manifest").hidden, false);
+  assert.match(h.elements.get("export-row-version").textContent, /方案 A/);
+  assert.equal(h.elements.get("export-file-count").textContent, "共 1 张");
   await pickAndSubmit(h);
   const req = beginCall(h);
   assert.equal(req.manifestId, 101);
@@ -310,6 +310,29 @@ test("有效取消作废服务清单，迟到错误不改变新面板", async ()
   assert.equal(h.calls.some((call) => call.command === "prod_export_begin"), false);
   assert.equal(h.elements.get("export-dialog").hidden, false);
   assert.ok(h.controller.manifest, "取消选址不清理面板清单");
+});
+
+test("取消非当前范围后跳过服务作废预留的意图号", async () => {
+  const h = harness();
+  h.controller.bindButtons();
+  h.controller.openExportDialog();
+  h.choose("export-scope", "selected");
+  await dispatched();
+  const first = h.calls.find((call) => call.command === "prod_export_manifest");
+  const firstIntent = first.args.req.intent;
+  h.manifests[0].resolve(h.manifestValue(firstIntent, h.rows(), "selected"));
+  await dispatched();
+  h.controller.closeDialog();
+  await dispatched();
+  assert.ok(
+    h.calls.some((call) => call.command === "prod_export_manifest_cancel" && call.args.intent === firstIntent),
+    "关闭非当前范围面板会作废服务清单",
+  );
+  h.controller.openExportDialog();
+  h.choose("export-scope", "all");
+  await dispatched();
+  const next = h.calls.filter((call) => call.command === "prod_export_manifest").at(-1);
+  assert.ok(next.args.req.intent >= firstIntent + 2, "再次打开跳过作废时预留的下一号");
 });
 
 test("C32 发布核对区按状态显示，在途只落定、待核对才开放按钮", () => {

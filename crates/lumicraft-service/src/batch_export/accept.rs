@@ -518,6 +518,16 @@ impl EditorService {
         {
             return Err(ServiceError::Stale("binding.generation"));
         }
+        // V4-11：选片纯浏览与命名组图来源没有活动修图会话，按清单来源核对后冻结。
+        if manifest.source != "editor" {
+            return self.export_begin_plan_manifest(
+                req,
+                &manifest,
+                &stored_bindings,
+                output,
+                reviewed,
+            );
+        }
         let (
             group,
             current_source,
@@ -590,6 +600,8 @@ impl EditorService {
             ExportScope::Selected { .. } => "selected",
             ExportScope::All => "all",
             ExportScope::Stars => "stars",
+            ExportScope::Culling { .. } => "culling",
+            ExportScope::PhotoSet { .. } => "photoSet",
         };
         if manifest_scope_kind != Some(req_scope_kind) {
             return Err(ServiceError::Stale("manifest.scope_kind"));
@@ -797,217 +809,15 @@ impl EditorService {
                     }
                 }
             };
-            let snapshot = match Self::snapshot_for(&prepared) {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
-                    continue;
-                }
-            };
-            if snapshot.hdr.is_some() {
-                tickets.push(failed_ticket(
-                    entry,
-                    req,
-                    file_name,
-                    "export.hdr.single_only".into(),
-                ));
-                continue;
-            }
-            let snapshot = self.capture_external(&snapshot);
-            let inputs = match self.prepare_external(&snapshot.external_refs) {
-                Ok(inputs) => inputs,
-                Err(error) => {
-                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
-                    continue;
-                }
-            };
-            metadata = metadata
-                .saturating_add(snapshot_json_len(&snapshot))
-                .saturating_add(warp_metadata_len(prepared.document.warp.as_ref()));
-            if metadata > MAX_TICKET_METADATA_BYTES {
-                return Err(ServiceError::Budget("batch_metadata"));
-            }
-            let local_lut = match self.prepare_local_lut(&snapshot) {
-                Ok(lut) => lut,
-                Err(error) => {
-                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
-                    continue;
-                }
-            };
-            let (target, dimensions) = match req
-                .size
-                .resolve(&snapshot, &prepared.source, req.format)
-                .and_then(|(target, dimensions)| {
-                    if let Some(output) = output {
-                        output.validate_extent(dimensions)?;
-                    }
-                    Ok((target, dimensions))
-                }) {
-                Ok(resolved) => resolved,
-                Err(error) => {
-                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
-                    continue;
-                }
-            };
-            let person = match crate::person::resolve_person_attachment(self, &snapshot) {
-                Ok(person) => person,
-                Err(error) => {
-                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
-                    continue;
-                }
-            };
-            let skin = match crate::skin::resolve_skin_attachment(
-                self,
-                &snapshot,
-                prepared.document.skin.as_ref(),
-                person.as_ref(),
-            ) {
-                Ok(skin) => skin,
-                Err(error) => {
-                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
-                    continue;
-                }
-            };
-            let warp = match crate::warp::resolve_warp_attachment(
-                self,
-                &snapshot,
-                prepared.document.warp.as_ref(),
-                person.as_ref(),
-            ) {
-                Ok(warp) => warp,
-                Err(error) => {
-                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
-                    continue;
-                }
-            };
-            let makeup = match crate::makeup::resolve_makeup_attachment(
-                self,
-                &snapshot,
-                prepared.document.makeup.as_ref(),
-                person.as_ref(),
-            ) {
-                Ok(makeup) => makeup,
-                Err(error) => {
-                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
-                    continue;
-                }
-            };
-            let auto = match crate::auto_mask::resolve_auto_attachments(self, &snapshot) {
-                Ok(auto) => auto,
-                Err(error) => {
-                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
-                    continue;
-                }
-            };
-            // C19：接纳点核对并冻结合成附件；缺必需依赖的项按具体原因失败，不派工。
-            let auto_bindings = auto
-                .as_ref()
-                .map_or(&[][..], |attachment| attachment.bindings.as_slice());
-            let composition = match self.resolve_composition_binding(
-                &snapshot,
-                auto_bindings,
-                prepared.source.effective_size,
-            ) {
-                Ok(composition) => composition,
-                Err(error) => {
-                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
-                    continue;
-                }
-            };
-            // C21：接纳点核对并冻结确认深度附件；坏档按具体原因失败，不派工。
-            let lens = match self.resolve_lens_attachment(&snapshot) {
-                Ok(lens) => lens,
-                Err(error) => {
-                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
-                    continue;
-                }
-            };
-            // V3-21：自动景深 v2 深度随票冻结；坏档 fail closed，不派工。
-            let layer_tree = self.resolve_export_layer_tree(&snapshot)?;
-            let photo_blur_depth = match self.resolve_photo_blur_depth(&snapshot) {
-                Ok(depth) => depth,
-                Err(error) => {
-                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
-                    continue;
-                }
-            };
-            // V3-11：固定范围对象随确切方案解析；坏对象 fail closed，与执行端同身份。
-            let ranges = match crate::manual_mask_range::resolve_range_bindings(
-                self,
-                &snapshot,
-                prepared.source.effective_size,
-            ) {
-                Ok(ranges) => ranges,
-                Err(error) => {
-                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
-                    continue;
-                }
-            };
-            if let Err(error) = self.resolve_generative_binding(&snapshot) {
-                tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
-                continue;
-            }
-            let plan = match crate::person::compile_plan_with_deps(
-                &snapshot,
-                target,
-                &inputs,
-                local_lut.as_ref(),
-                person.as_ref(),
-                skin.as_ref().map(|attachment| &attachment.binding),
-                warp.as_ref().map(|attachment| &attachment.binding),
-                makeup.as_ref().map(|attachment| &attachment.binding),
-                auto.as_ref(),
-                composition.as_ref().map(|attachment| &attachment.binding),
-                lens.as_ref().map(|attachment| &attachment.ops),
-                &ranges,
-                Some(&prepared.document),
-            ) {
-                Ok(plan) => plan,
-                Err(error) => {
-                    tickets.push(failed_ticket(entry, req, file_name, error.to_string()));
-                    continue;
-                }
-            };
-            let target_path = req.target_dir.join(&file_name);
-            tickets.push(ExportTicket {
-                photo_id: entry.photo_id.clone(),
-                row_id: None,
-                path: entry.path.clone(),
-                source: crate::SourceRef {
-                    input_profile: prepared.document.input_profile,
-                    // V3-19：保留 prepared.source 的 HDR 探测结论，供组图逐行受阻判定。
-                    ..prepared.source
-                },
-                binding: prepared.binding,
-                variant_id: prepared.variant_id,
-                revision_token: prepared.revision_token,
-                snapshot,
-                frozen_document: Some(prepared.document.clone()),
-                inputs,
-                local_lut,
-                person,
-                skin,
-                warp_slot: warp.as_ref().and(prepared.document.warp.clone()),
-                warp,
-                makeup,
-                composition,
-                auto,
-                lens,
-                photo_blur_depth,
-                layer_tree,
-                makeup_slot: prepared.document.makeup,
-                format: req.format,
-                size: req.size,
-                plan_id: plan.plan_id,
+            self.push_manifest_ticket(
+                req,
+                output,
+                entry,
                 file_name,
-                target: target_path,
-                prepare_failure: None,
-                privacy: req.privacy.clone().unwrap_or_default(),
-                output: output.cloned(),
-                dimensions: Some(dimensions),
-                journal_key: None,
-                migration_guard: None,
-            });
+                prepared,
+                &mut metadata,
+                &mut tickets,
+            )?;
         }
         Self::verify_reviewed_tickets(reviewed, &mut tickets)?;
         let id = self.batch_seq.fetch_add(1, Ordering::SeqCst);
@@ -1082,6 +892,526 @@ impl EditorService {
             *last = None;
         }
         Ok(BatchStart::Accepted(batch))
+    }
+
+    /// V4-11：选片纯浏览与命名组图来源的清单接纳：核对工作区绑定代次或组修订后
+    /// 按同一冻结与出票路径装批；不读取活动修图会话。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "新来源核对、行冻结与装批在同一处展开，便于审计与旧路径对照"
+    )]
+    fn export_begin_plan_manifest(
+        &self,
+        req: &BatchExportRequest,
+        manifest: &crate::export_manifest::ExportManifest,
+        stored_bindings: &[Option<SourceBinding>],
+        output: Option<&Arc<crate::export_finish::FrozenOutput>>,
+        reviewed: Option<&[crate::export_preflight::ExportReviewRow]>,
+    ) -> Result<BatchStart, ServiceError> {
+        if manifest.workspace_id != req.workspace_id
+            || manifest.current_photo_id != req.current_photo_id
+            || manifest.activation_id != req.activation_id
+            || manifest.base_revision != req.base_revision
+            || manifest.variant_id.as_deref() != req.variant_id.as_deref()
+            || manifest.revision_token.as_deref() != req.base_revision_token.as_deref()
+        {
+            return Err(ServiceError::Stale("manifest.header"));
+        }
+        let entries: Vec<WorkspaceEntry> = match (&req.scope, manifest.source) {
+            (
+                ExportScope::Culling {
+                    ordered_ids,
+                    binding_generation,
+                },
+                "culling",
+            ) => {
+                if manifest.binding_generation != Some(*binding_generation)
+                    || *ordered_ids != manifest.photo_ids()
+                {
+                    return Err(ServiceError::Stale("manifest.scope"));
+                }
+                let state = lock(&self.state)?;
+                let group = state
+                    .workspace
+                    .clone()
+                    .ok_or(ServiceError::Fault("workspace.none"))?;
+                if group.id != manifest.workspace_id
+                    || group.binding_generation != *binding_generation
+                {
+                    return Err(ServiceError::Stale("manifest.binding"));
+                }
+                manifest
+                    .photo_ids()
+                    .iter()
+                    .map(|id| {
+                        group
+                            .find(id)
+                            .cloned()
+                            .ok_or(ServiceError::Stale("workspace.photo"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            (ExportScope::PhotoSet { set_id, revision }, "photoSet") => {
+                if manifest.photo_set_id.as_deref() != Some(set_id.as_str())
+                    || manifest.photo_set_revision != Some(*revision)
+                {
+                    return Err(ServiceError::Stale("manifest.scope"));
+                }
+                let archive = self
+                    .archive_handle()
+                    .ok_or(ServiceError::Fault("archive.detached"))?;
+                let set = archive
+                    .load_photo_set(set_id)
+                    .map_err(|_| ServiceError::Fault("export.photo_set"))?
+                    .filter(|set| set.revision == *revision)
+                    .ok_or(ServiceError::Stale("export.photo_set"))?;
+                let entries: Vec<WorkspaceEntry> = set
+                    .members
+                    .iter()
+                    .map(crate::export_manifest::photo_set_entry)
+                    .collect();
+                if entries
+                    .iter()
+                    .map(|e| e.photo_id.clone())
+                    .collect::<Vec<_>>()
+                    != manifest.photo_ids()
+                {
+                    return Err(ServiceError::Stale("export.photo_set"));
+                }
+                entries
+            }
+            _ => return Err(ServiceError::Stale("manifest.scope")),
+        };
+        let wanted_id = manifest.manifest_id;
+        let still_live = || {
+            lock(&self.manifest).is_ok_and(|state| {
+                state
+                    .current
+                    .as_ref()
+                    .is_some_and(|m| m.manifest_id == wanted_id)
+            })
+        };
+        let max_bytes = self.budget.config().max_source_bytes;
+        let mut verified: Vec<Option<PreparedSource>> = Vec::with_capacity(entries.len());
+        let mut source_failures: Vec<Option<String>> = vec![None; entries.len()];
+        for (index, entry) in entries.iter().enumerate() {
+            if manifest
+                .row(&entry.photo_id)
+                .is_some_and(|row| row.kind == "unavailable")
+            {
+                let reason = manifest
+                    .row(&entry.photo_id)
+                    .and_then(|row| row.reason)
+                    .unwrap_or("archive.unavailable");
+                source_failures[index] = Some(reason.to_string());
+                verified.push(None);
+                continue;
+            }
+            let (canonical, sha) = match digest_bounded(&entry.path, max_bytes, &still_live) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    source_failures[index] = Some(error.stable_code());
+                    verified.push(None);
+                    continue;
+                }
+            };
+            let stored = stored_bindings
+                .get(index)
+                .and_then(Option::as_ref)
+                .ok_or(ServiceError::Stale("manifest.bindings"))?;
+            if stored.canonical_path != canonical || stored.sha256 != sha {
+                source_failures[index] = Some("source.changed".to_string());
+                verified.push(None);
+                continue;
+            }
+            if let Ok(prepared) = self.prepare_source(&entry.path) {
+                verified.push(Some(prepared));
+            } else {
+                source_failures[index] = Some("source.unavailable".to_string());
+                verified.push(None);
+            }
+        }
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let mut requests = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if source_failures[index].is_some()
+                || manifest
+                    .row(&entry.photo_id)
+                    .is_some_and(|row| row.kind == "unavailable")
+            {
+                continue;
+            }
+            let row = manifest
+                .row(&entry.photo_id)
+                .ok_or(ServiceError::Stale("manifest.row"))?;
+            let prepared = verified[index]
+                .as_ref()
+                .ok_or(ServiceError::Fault("source.unavailable"))?;
+            requests.push(StrictRequest {
+                binding: prepared.binding.clone(),
+                variant_id: row.variant_id.clone().unwrap_or_default(),
+                revision_token: row.revision_token.clone().unwrap_or_default(),
+                kind: prepared.info.source_kind,
+                extent: prepared.info.effective_size,
+            });
+        }
+        let frozen = if requests.is_empty() {
+            Vec::new()
+        } else {
+            archive.strict_frozen_rows(&requests, MAX_TICKET_METADATA_BYTES)?
+        };
+        #[cfg(test)]
+        self.probe_wait(ExportProbePoint::ManifestFrozenBeforeInstall);
+        let mut frozen_iter = frozen.into_iter();
+        let names = allocate_named(&entries, req.format.extension(), req.naming.as_ref());
+        let mut metadata = 0usize;
+        let mut tickets = Vec::with_capacity(entries.len());
+        for (index, (entry, file_name)) in entries.iter().zip(names).enumerate() {
+            if let Some(reason) = &source_failures[index] {
+                tickets.push(failed_ticket(entry, req, file_name, reason.clone()));
+                continue;
+            }
+            let row = manifest
+                .row(&entry.photo_id)
+                .ok_or(ServiceError::Stale("manifest.row"))?;
+            if row.kind == "unavailable" {
+                tickets.push(failed_ticket(
+                    entry,
+                    req,
+                    file_name,
+                    row.reason.unwrap_or("archive.unavailable").to_string(),
+                ));
+                continue;
+            }
+            let source = verified[index]
+                .as_ref()
+                .ok_or(ServiceError::Fault("source.unavailable"))?;
+            let prepared = match frozen_iter.next() {
+                Some(StrictFrozenRow::Matched(record)) => PreparedItem {
+                    source: source.session.source.clone(),
+                    binding: source.binding.clone(),
+                    variant_id: row.variant_id.clone(),
+                    revision_token: Some(record.revision_token.clone()),
+                    document: record.document,
+                    revision: record.revision,
+                },
+                Some(StrictFrozenRow::NoRecord) if row.kind == "noRecord" => PreparedItem {
+                    source: source.session.source.clone(),
+                    binding: source.binding.clone(),
+                    variant_id: None,
+                    revision_token: None,
+                    document: EditDocument::baseline(),
+                    revision: 0,
+                },
+                other => {
+                    let reason = match other {
+                        Some(StrictFrozenRow::Unavailable(code)) => code,
+                        _ => "variant.stale",
+                    };
+                    tickets.push(failed_ticket(entry, req, file_name, reason.to_string()));
+                    continue;
+                }
+            };
+            self.push_manifest_ticket(
+                req,
+                output,
+                entry,
+                file_name,
+                prepared,
+                &mut metadata,
+                &mut tickets,
+            )?;
+        }
+        Self::verify_reviewed_tickets(reviewed, &mut tickets)?;
+        let id = self.batch_seq.fetch_add(1, Ordering::SeqCst);
+        let batch = ExportBatch {
+            id,
+            items: tickets
+                .iter()
+                .map(|ticket| BatchItem {
+                    photo_id: ticket.photo_id.clone(),
+                    row_id: ticket.row_id.clone(),
+                    state: match &ticket.prepare_failure {
+                        Some(reason) => BatchItemState::Failed {
+                            reason: reason.clone(),
+                            retryable: false,
+                            attempt: 0,
+                        },
+                        None => BatchItemState::Pending,
+                    },
+                })
+                .collect(),
+            done: false,
+            stopped: false,
+            format: req.format,
+            size: req.size,
+        };
+        let mut slot = lock(&self.batch)?;
+        if slot.is_some() {
+            return Ok(BatchStart::Busy);
+        }
+        let mut manifest_state = lock(&self.manifest)?;
+        if manifest_state
+            .current
+            .as_ref()
+            .is_none_or(|m| m.manifest_id != wanted_id)
+        {
+            return Err(ServiceError::Stale("manifest.consumed"));
+        }
+        let mut active = ActiveBatch {
+            id,
+            queue_id: None,
+            batch: batch.clone(),
+            tickets,
+            stop: Arc::new(AtomicBool::new(false)),
+            current_cancel: Arc::new(AtomicBool::new(false)),
+            attempts: std::collections::HashMap::new(),
+            retry: None,
+            retained_tickets: Vec::new(),
+            migration_generation: None,
+        };
+        self.persist_new_export(&mut active)?;
+        manifest_state.current = None;
+        manifest_state.bindings.clear();
+        drop(manifest_state);
+        *slot = Some(active);
+        drop(slot);
+        if let Ok(mut last) = self.last_batch.lock() {
+            *last = None;
+        }
+        Ok(BatchStart::Accepted(batch))
+    }
+
+    /// V4-11：把一行已解析的清单项冻结为可派工票；缺依赖或规格不满足时只记该行失败。
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "行级冻结沿用原票构造的全部上下文与依赖解析顺序"
+    )]
+    fn push_manifest_ticket(
+        &self,
+        req: &BatchExportRequest,
+        output: Option<&Arc<crate::export_finish::FrozenOutput>>,
+        entry: &WorkspaceEntry,
+        file_name: String,
+        prepared: PreparedItem,
+        metadata: &mut usize,
+        tickets: &mut Vec<ExportTicket>,
+    ) -> Result<(), ServiceError> {
+        let snapshot = match Self::snapshot_for(&prepared) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                return Ok(());
+            }
+        };
+        if snapshot.hdr.is_some() {
+            tickets.push(failed_ticket(
+                entry,
+                req,
+                file_name,
+                "export.hdr.single_only".into(),
+            ));
+            return Ok(());
+        }
+        let snapshot = self.capture_external(&snapshot);
+        let inputs = match self.prepare_external(&snapshot.external_refs) {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                return Ok(());
+            }
+        };
+        *metadata = metadata
+            .saturating_add(snapshot_json_len(&snapshot))
+            .saturating_add(warp_metadata_len(prepared.document.warp.as_ref()));
+        if *metadata > MAX_TICKET_METADATA_BYTES {
+            return Err(ServiceError::Budget("batch_metadata"));
+        }
+        let local_lut = match self.prepare_local_lut(&snapshot) {
+            Ok(lut) => lut,
+            Err(error) => {
+                tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                return Ok(());
+            }
+        };
+        let (target, dimensions) = match req
+            .size
+            .resolve(&snapshot, &prepared.source, req.format)
+            .and_then(|(target, dimensions)| {
+                if let Some(output) = output {
+                    output.validate_extent(dimensions)?;
+                }
+                Ok((target, dimensions))
+            }) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                return Ok(());
+            }
+        };
+        let person = match crate::person::resolve_person_attachment(self, &snapshot) {
+            Ok(person) => person,
+            Err(error) => {
+                tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                return Ok(());
+            }
+        };
+        let skin = match crate::skin::resolve_skin_attachment(
+            self,
+            &snapshot,
+            prepared.document.skin.as_ref(),
+            person.as_ref(),
+        ) {
+            Ok(skin) => skin,
+            Err(error) => {
+                tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                return Ok(());
+            }
+        };
+        let warp = match crate::warp::resolve_warp_attachment(
+            self,
+            &snapshot,
+            prepared.document.warp.as_ref(),
+            person.as_ref(),
+        ) {
+            Ok(warp) => warp,
+            Err(error) => {
+                tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                return Ok(());
+            }
+        };
+        let makeup = match crate::makeup::resolve_makeup_attachment(
+            self,
+            &snapshot,
+            prepared.document.makeup.as_ref(),
+            person.as_ref(),
+        ) {
+            Ok(makeup) => makeup,
+            Err(error) => {
+                tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                return Ok(());
+            }
+        };
+        let auto = match crate::auto_mask::resolve_auto_attachments(self, &snapshot) {
+            Ok(auto) => auto,
+            Err(error) => {
+                tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                return Ok(());
+            }
+        };
+        // C19：接纳点核对并冻结合成附件；缺必需依赖的项按具体原因失败，不派工。
+        let auto_bindings = auto
+            .as_ref()
+            .map_or(&[][..], |attachment| attachment.bindings.as_slice());
+        let composition = match self.resolve_composition_binding(
+            &snapshot,
+            auto_bindings,
+            prepared.source.effective_size,
+        ) {
+            Ok(composition) => composition,
+            Err(error) => {
+                tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                return Ok(());
+            }
+        };
+        // C21：接纳点核对并冻结确认深度附件；坏档按具体原因失败，不派工。
+        let lens = match self.resolve_lens_attachment(&snapshot) {
+            Ok(lens) => lens,
+            Err(error) => {
+                tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                return Ok(());
+            }
+        };
+        // V3-21：自动景深 v2 深度随票冻结；坏档 fail closed，不派工。
+        let layer_tree = self.resolve_export_layer_tree(&snapshot)?;
+        let photo_blur_depth = match self.resolve_photo_blur_depth(&snapshot) {
+            Ok(depth) => depth,
+            Err(error) => {
+                tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                return Ok(());
+            }
+        };
+        // V3-11：固定范围对象随确切方案解析；坏对象 fail closed，与执行端同身份。
+        let ranges = match crate::manual_mask_range::resolve_range_bindings(
+            self,
+            &snapshot,
+            prepared.source.effective_size,
+        ) {
+            Ok(ranges) => ranges,
+            Err(error) => {
+                tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                return Ok(());
+            }
+        };
+        if let Err(error) = self.resolve_generative_binding(&snapshot) {
+            tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+            return Ok(());
+        }
+        let plan = match crate::person::compile_plan_with_deps(
+            &snapshot,
+            target,
+            &inputs,
+            local_lut.as_ref(),
+            person.as_ref(),
+            skin.as_ref().map(|attachment| &attachment.binding),
+            warp.as_ref().map(|attachment| &attachment.binding),
+            makeup.as_ref().map(|attachment| &attachment.binding),
+            auto.as_ref(),
+            composition.as_ref().map(|attachment| &attachment.binding),
+            lens.as_ref().map(|attachment| &attachment.ops),
+            &ranges,
+            Some(&prepared.document),
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                tickets.push(failed_ticket(entry, req, file_name, error.to_string()));
+                return Ok(());
+            }
+        };
+        let target_path = req.target_dir.join(&file_name);
+        tickets.push(ExportTicket {
+            photo_id: entry.photo_id.clone(),
+            row_id: None,
+            path: entry.path.clone(),
+            source: crate::SourceRef {
+                input_profile: prepared.document.input_profile,
+                // V3-19：保留 prepared.source 的 HDR 探测结论，供组图逐行受阻判定。
+                ..prepared.source
+            },
+            binding: prepared.binding,
+            variant_id: prepared.variant_id,
+            revision_token: prepared.revision_token,
+            snapshot,
+            frozen_document: Some(prepared.document.clone()),
+            inputs,
+            local_lut,
+            person,
+            skin,
+            warp_slot: warp.as_ref().and(prepared.document.warp.clone()),
+            warp,
+            makeup,
+            composition,
+            auto,
+            lens,
+            photo_blur_depth,
+            layer_tree,
+            makeup_slot: prepared.document.makeup,
+            format: req.format,
+            size: req.size,
+            plan_id: plan.plan_id,
+            file_name,
+            target: target_path,
+            prepare_failure: None,
+            privacy: req.privacy.clone().unwrap_or_default(),
+            output: output.cloned(),
+            dimensions: Some(dimensions),
+            journal_key: None,
+            migration_guard: None,
+        });
+        Ok(())
     }
 
     fn verify_reviewed_tickets(

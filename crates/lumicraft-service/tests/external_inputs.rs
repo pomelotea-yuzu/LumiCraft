@@ -283,6 +283,9 @@ fn export_request(service: &EditorService, dir: &Path, scope: ExportScope) -> Ba
             ExportScope::Selected { selected_ids } => selected_ids.clone(),
             ExportScope::Current => Vec::new(),
             ExportScope::Stars => ws.stars.clone(),
+            ExportScope::Culling { .. } | ExportScope::PhotoSet { .. } => {
+                unreachable!("选片与组图来源不在该编辑器夹具中使用")
+            }
         };
         let manifest = service
             .prepare_export_manifest(&ExportManifestRequest {
