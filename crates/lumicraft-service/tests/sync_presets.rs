@@ -428,3 +428,44 @@ fn c10_03_invalid_envelopes_are_rejected_before_activation_or_write() {
     let error: ServiceError = lumicraft_service::PatchError::UnsupportedVersion(9).into();
     assert_eq!(error.stable_code(), "service.patch.unsupported_version");
 }
+
+#[test]
+fn sync_project_combo_keys_take_values_from_each_confirmed_source() {
+    let dir = temp_dir("sync-combo");
+    for (name, shade) in [("a.png", 20), ("b.png", 60), ("c.png", 100)] {
+        std::fs::write(dir.join(name), png(shade, 30, 40)).unwrap();
+    }
+    let service = group(&dir);
+    let b = photo_id(&service, 1);
+    let c = photo_id(&service, 2);
+
+    // 同一组项目键先由来源 A 的值同步，再由参数不同的来源 C 同步。
+    set_and_commit(&service, "exposure.ev", 0.5);
+    let job = service
+        .sync_begin(sync_request(&service, vec![b.clone()], &["exposure.ev"]))
+        .unwrap();
+    let batch = service.sync_drive(job.id).unwrap();
+    assert!(matches!(
+        batch.items[0].outcome,
+        lumicraft_service::SyncOutcome::Saved { .. }
+    ));
+    service.activate_photo(&b).unwrap();
+    assert!((value_of(&service, "exposure.ev") - 0.5).abs() < f32::EPSILON);
+
+    service.activate_photo(&c).unwrap();
+    set_and_commit(&service, "exposure.ev", -0.75);
+    let job = service
+        .sync_begin(sync_request(&service, vec![b.clone()], &["exposure.ev"]))
+        .unwrap();
+    let batch = service.sync_drive(job.id).unwrap();
+    assert!(matches!(
+        batch.items[0].outcome,
+        lumicraft_service::SyncOutcome::Saved { .. }
+    ));
+    service.activate_photo(&b).unwrap();
+    assert!(
+        (value_of(&service, "exposure.ev") + 0.75).abs() < f32::EPSILON,
+        "同一组合键取本次确认来源的值"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

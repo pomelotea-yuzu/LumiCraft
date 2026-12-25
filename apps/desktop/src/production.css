@@ -947,10 +947,79 @@
     }
     #c10-dialog[hidden] { display: none; }
     #c10-dialog .dlg-card { width: min(580px, calc(100vw - 24px)); max-height: 85vh; overflow: auto; }
+    #c10-dialog.sync-mode .dlg-card { width: min(1180px, calc(100vw - 24px)); max-height: 92vh; }
     #c10-dialog .dlg-actions { position: sticky; bottom: 0; background: var(--surface); }
+    #c10-dialog:not(.sync-mode) .sync-body,
+    #c10-dialog:not(.sync-mode) .sync-pane-tabs { display: none !important; }
+    #c10-dialog.sync-mode #c10-items { display: none !important; }
+    .sync-pane-tabs { display: none; gap: 6px; margin: 6px 0; }
+    .sync-pane-tabs button { height: 24px; padding: 0 10px; font-size: 12px; }
+    .sync-pane-tabs button[aria-pressed="true"],
+    .sync-compare-sides button[aria-pressed="true"] {
+      border-color: var(--gold-text); color: var(--gold-text); background: var(--accent-soft);
+    }
+    .sync-body { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(320px, 0.9fr); gap: 12px; margin-top: 8px; align-items: start; }
+    .sync-compare-pane { min-width: 0; position: sticky; top: 0; outline: none; }
+    .sync-compare-pane:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+    .sync-compare-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 12px; }
+    .sync-compare-position { font-weight: 600; overflow-wrap: anywhere; }
+    .sync-compare-sides { display: none; gap: 4px; }
+    .sync-compare-sides button { height: 24px; padding: 0 8px; font-size: 11px; }
+    .sync-compare-frames { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .sync-compare-figure { margin: 0; min-width: 0; }
+    .sync-compare-figure figcaption { font-size: 11px; color: var(--muted); margin-top: 4px; overflow-wrap: anywhere; }
+    .sync-compare-figure img { display: block; width: auto; max-width: 100%; max-height: 56vh; height: auto; margin: 0 auto; border-radius: 4px; }
+    .sync-compare-missing {
+      display: flex; align-items: center; justify-content: center; min-height: 140px;
+      border: 1px dashed var(--line); border-radius: 4px; color: var(--muted); font-size: 12px;
+    }
+    #sync-compare-empty[hidden] { display: none !important; }
+    .sync-side-pane { min-width: 0; display: flex; flex-direction: column; gap: 8px; max-height: 68vh; overflow: auto; }
+    .sync-actions { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
+    .sync-target-row { cursor: pointer; border-radius: 4px; }
+    .sync-target-row.sync-target-current { background: var(--accent-soft); }
+    @media (max-width: 980px) {
+      #c10-dialog.sync-mode .sync-pane-tabs { display: flex; }
+      #c10-dialog.sync-mode .sync-body { display: block; }
+      #c10-dialog.sync-mode .sync-side-pane { max-height: none; }
+      #c10-dialog.sync-mode .sync-compare-pane { position: static; }
+      #c10-dialog.sync-mode .sync-body[data-pane="image"] .sync-side-pane { display: none; }
+      #c10-dialog.sync-mode .sync-body[data-pane="settings"] .sync-compare-pane { display: none; }
+      #c10-dialog.sync-mode .sync-compare-sides { display: inline-flex; }
+      #c10-dialog.sync-mode .sync-compare-frames { grid-template-columns: minmax(0, 1fr); }
+      #c10-dialog.sync-mode #sync-compare[data-side="before"] .sync-compare-after,
+      #c10-dialog.sync-mode #sync-compare[data-side="after"] .sync-compare-before { display: none; }
+      #c10-dialog.sync-mode .sync-compare-figure img { max-height: 60vh; }
+    }
     #c10-items { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; }
+    #c10-items[hidden], #sync-projects[hidden] { display: none !important; }
     #c10-items label { display: flex; align-items: center; gap: 6px; font-size: 12px; }
     #c10-items input { accent-color: var(--accent); margin: 0; }
+    #sync-projects { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+    .sync-projects-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+    .sync-projects-filter { display: inline-flex; align-items: center; gap: 5px; }
+    .sync-projects-filter input { accent-color: var(--accent); margin: 0; }
+    .sync-projects-summary { color: var(--muted); }
+    .sync-project-group { border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+    .sync-project-head { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+    .sync-project-head input { accent-color: var(--accent); margin: 0; }
+    .sync-project-toggle { height: 22px; padding: 0 6px; font-size: 11px; }
+    .sync-project-label { font-size: 12px; }
+    .sync-project-count { margin-left: auto; color: var(--muted); font-size: 11px; }
+    .sync-project-items { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; padding: 4px 0 2px 2px; }
+    .sync-project-item { display: flex; align-items: center; gap: 5px; font-size: 12px; flex-wrap: wrap; }
+    .sync-project-item input { accent-color: var(--accent); margin: 0; }
+    .sync-project-item[data-available="false"] { color: var(--muted); }
+    .sync-project-item-note { color: var(--muted); font-size: 10px; }
+    .sync-project-reason { color: var(--danger); font-size: 10px; }
+    .sync-project-hidden-note { margin: 2px 0; color: var(--muted); font-size: 11px; }
+    #sync-combos[hidden] { display: none !important; }
+    #sync-combos { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; }
+    .sync-combos-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+    .sync-combos-row select, .sync-combos-row input { height: 24px; font-size: 12px; }
+    .sync-combos-row input { flex: 1; min-width: 140px; box-sizing: border-box; }
+    .sync-combos-row button { height: 24px; padding: 0 8px; font-size: 11px; }
+    #sync-combo-note[hidden] { display: none !important; }
     #c10-name { width: 100%; box-sizing: border-box; height: 26px; }
     #preset-slot { display: flex; flex-direction: column; gap: 8px; padding: 4px 0; }
     #preset-list { display: flex; flex-direction: column; gap: 4px; }

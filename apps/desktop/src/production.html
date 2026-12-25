@@ -1679,12 +1679,46 @@
         <p id="sync-scope-note" class="dlg-note" role="status"></p>
       </div>
       <p id="sync-summary" class="dlg-note" role="status" hidden></p>
-      <div id="sync-targets" hidden aria-label="同步目标确认"></div>
-      <div id="sync-masks" hidden aria-label="同步自动蒙版"></div>
+      <div class="sync-pane-tabs" id="sync-pane-tabs" role="group" aria-label="对照与设置">
+        <button id="sync-pane-image" type="button" aria-pressed="true">画面</button>
+        <button id="sync-pane-settings" type="button" aria-pressed="false">目标与设置</button>
+      </div>
+      <div class="sync-body" id="sync-body" data-pane="image">
+        <section class="sync-compare-pane" id="sync-compare" aria-label="同步前后对照" tabindex="0" data-side="before">
+          <div class="sync-compare-head">
+            <span id="sync-compare-position" class="sync-compare-position">暂无对照</span>
+            <div class="sync-compare-sides" role="group" aria-label="查看同步前后">
+              <button id="sync-compare-before" type="button" aria-pressed="true">同步前</button>
+              <button id="sync-compare-after" type="button" aria-pressed="false">同步后</button>
+            </div>
+          </div>
+          <div id="sync-compare-frames" class="sync-compare-frames"></div>
+          <p id="sync-compare-empty" class="dlg-note" role="status">预览后在这里核对同一照片的同步前后完整画幅。</p>
+        </section>
+        <aside class="sync-side-pane" id="sync-side" aria-label="目标与设置">
+          <div id="sync-targets" hidden aria-label="同步目标确认" tabindex="0"></div>
+          <div id="sync-masks" hidden aria-label="同步自动蒙版"></div>
+          <div id="sync-projects" hidden aria-label="同步项目选择"></div>
+          <div id="sync-combos" hidden aria-label="同步项目组合">
+            <div class="sync-combos-row">
+              <label>项目组合 <select id="sync-combo-select"></select></label>
+              <button id="sync-combo-apply" type="button">套用组合</button>
+              <button id="sync-combo-delete" type="button">删除组合</button>
+            </div>
+            <div class="sync-combos-row">
+              <input id="sync-combo-name" maxlength="64" placeholder="组合名称（1–64 字）" aria-label="项目组合名称" />
+              <button id="sync-combo-save" type="button">保存组合</button>
+              <button id="sync-combo-overwrite" type="button">覆盖所选组合</button>
+            </div>
+            <p id="sync-combo-scope" class="dlg-note" role="status"></p>
+            <p id="sync-combo-note" class="dlg-note" role="status" hidden></p>
+          </div>
+          <p id="sync-preview-message" class="dlg-note" role="status" hidden></p>
+          <div id="sync-preview" aria-label="逐张同步预览" hidden></div>
+        </aside>
+      </div>
       <div id="c10-items"></div>
-      <p id="sync-preview-message" class="dlg-note" role="status" hidden></p>
-      <div id="sync-preview" aria-label="逐张同步预览" hidden></div>
-      <div class="dlg-actions">
+      <div class="dlg-actions sync-actions">
         <button id="c10-cancel">取消</button>
         <button id="c10-confirm">确认</button>
       </div>

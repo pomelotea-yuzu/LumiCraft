@@ -108,3 +108,43 @@ export interface SyncMaskCandidate {
   refined: boolean;
   params: number;
 }
+
+// V4-10/3 · 同步分组候选的线格式：服务从已确认来源返回稳定键、分组、基线改动与可用状态。
+export type SyncCandidateKind =
+  | "scalar"
+  | "light"
+  | "lut"
+  | "film"
+  | "creative"
+  | "segment"
+  | "mask"
+  | "portrait";
+
+export interface SyncCandidateItemWire {
+  key: string;
+  label: string;
+  group: string;
+  kind: SyncCandidateKind;
+  value: number | null;
+  default: number | null;
+  enabled: boolean | null;
+  sourceId: string | null;
+  strength: string | null;
+  modified: boolean;
+  available: boolean;
+  reason: string | null;
+  defaultSelected: boolean;
+  combo: boolean;
+  photoScoped: boolean;
+}
+
+export interface SyncCandidateGroupWire {
+  id: string;
+  label: string;
+  items: SyncCandidateItemWire[];
+}
+
+export interface SyncCandidatesWire {
+  formatVersion: number;
+  groups: SyncCandidateGroupWire[];
+}

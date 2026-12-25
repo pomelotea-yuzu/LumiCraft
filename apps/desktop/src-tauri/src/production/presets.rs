@@ -494,10 +494,10 @@ pub async fn prod_sync_saved_source(
     .await
     .map_err(|_| state.fail(ServiceError::Fault("sync.source_worker")))?
     .map_err(|error| state.fail(error))?;
+    let lut_ok = source_lut_available(&state.service, &document);
     Ok(json!({
         "activationId": activation,
-        "document": document_json(&document),
-        "candidates": preset_candidates_for(&document),
+        "syncCandidates": sync_candidates_for(&document, lut_ok),
     }))
 }
 
@@ -754,7 +754,31 @@ fn light_sync_items(
         let group = light_sync_group(key);
         let mut item = raw_sync_item(key, light_label(key), group, "light");
         item["modified"] = json!(modified);
-        item["defaultSelected"] = json!(modified);
+        // 组暂停时保留值不会被捕获（与单张合并的 SkippedPaused 对称），标为不可用并给出原因。
+        let gated = match key {
+            LCK::LUMA_CURVE
+            | LCK::CURVE_RGB
+            | LCK::CURVE_RED
+            | LCK::CURVE_GREEN
+            | LCK::CURVE_BLUE => Some(G::Curves),
+            LCK::BAND_RED
+            | LCK::BAND_ORANGE
+            | LCK::BAND_YELLOW
+            | LCK::BAND_GREEN
+            | LCK::BAND_CYAN
+            | LCK::BAND_BLUE
+            | LCK::BAND_PURPLE
+            | LCK::BAND_MAGENTA
+            | LCK::SPLIT => Some(G::Split),
+            LCK::GRADING => Some(G::Grading),
+            _ => None,
+        };
+        let paused = gated.is_some_and(|group| !segment.groups.enabled(group));
+        if paused {
+            item["available"] = json!(false);
+            item["reason"] = json!("light.group_paused");
+        }
+        item["defaultSelected"] = json!(modified && !paused);
         if let Some(on) = enabled {
             item["enabled"] = json!(on);
         }
@@ -786,8 +810,46 @@ fn creative_sync_label(key: &str) -> &'static str {
         "style.fx.spot" => "光斑",
         "style.fx.leak" => "漏光",
         "style.fx.softFocus" => "柔焦",
-        "style.fx.glow" => "辉光",
+        "style.fx.glow" => "光效辉光",
         _ => "风格效果",
+    }
+}
+
+fn creative_item_component(
+    segment: &lumicraft_core::CreativeStyleSegment,
+    key: &str,
+) -> Option<lumicraft_core::StyleComponent> {
+    use lumicraft_core::{
+        COLOR_DUOTONE_KEY, COLOR_FILM_TONE_KEY, COLOR_GRADIENT_KEY, COLOR_SELECTIVE_KEY,
+        COLOR_SPLIT_TONE_KEY,
+    };
+    let color = segment.color.as_ref();
+    let effects = segment.effects.as_ref();
+    match key {
+        COLOR_GRADIENT_KEY => color.and_then(|c| c.gradient.as_ref()).map(|v| v.component),
+        COLOR_DUOTONE_KEY => color.and_then(|c| c.duotone.as_ref()).map(|v| v.component),
+        COLOR_SELECTIVE_KEY => color
+            .and_then(|c| c.selective.as_ref())
+            .map(|v| v.component),
+        COLOR_SPLIT_TONE_KEY => color
+            .and_then(|c| c.split_tone.as_ref())
+            .map(|v| v.component),
+        COLOR_FILM_TONE_KEY => color
+            .and_then(|c| c.film_tone.as_ref())
+            .map(|v| v.component),
+        "style.fx.fade" => effects.and_then(|e| e.fade.as_ref()).map(|v| v.component),
+        "style.fx.vignette" => effects
+            .and_then(|e| e.vignette.as_ref())
+            .map(|v| v.component),
+        "style.fx.spot" => effects.and_then(|e| e.spot.as_ref()).map(|v| v.component),
+        "style.fx.leak" => effects.and_then(|e| e.leak.as_ref()).map(|v| v.component),
+        "style.fx.softFocus" => effects
+            .and_then(|e| e.soft_focus.as_ref())
+            .map(|v| v.component),
+        "style.fx.glow" => effects
+            .and_then(|e| e.glow_ext.as_ref())
+            .map(|v| v.component),
+        _ => None,
     }
 }
 
@@ -889,6 +951,10 @@ fn style_sync_items(
                 (false, Some("style.scoped"))
             };
             let mut item = raw_sync_item(key, creative_sync_label(key), "style", "creative");
+            if let Some(component) = creative_item_component(segment, key) {
+                item["enabled"] = json!(component.enabled);
+                item["value"] = json!(component.strength_percent);
+            }
             item["modified"] = json!(true);
             item["available"] = json!(available);
             item["reason"] = json!(reason);
@@ -1050,4 +1116,318 @@ fn sync_candidates_for(document: &lumicraft_core::EditDocument, lut_ok: bool) ->
         })
         .collect();
     json!({ "formatVersion": 1, "groups": groups })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumicraft_core::{
+        AutoSelectKind, BandAdjust, BlendOp, ColorGrade, ComponentGeometry, CreativeStyleSegment,
+        Domain, EdgeAdjust, EditDocument, FilmComponent, FilmStyle, Framing, GradientMap, HueBand,
+        LensCorrectionState, LightColorGroups, LightColorSegment, ManualMask, ManualMaskSegment,
+        MaskComponent, ParamKey, ParamSet, ParamValue, PortraitEntry, PortraitSegment,
+        RawDevelopSegment, SourceKind, StyleComponent, StyleRange, StyleStop, ToneParams,
+        WhiteBalanceBasis,
+    };
+
+    fn candidate<'a>(candidates: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
+        candidates["groups"]
+            .as_array()
+            .expect("groups")
+            .iter()
+            .flat_map(|group| group["items"].as_array().expect("items"))
+            .find(|item| item["key"] == key)
+            .unwrap_or_else(|| panic!("missing candidate {key}"))
+    }
+
+    fn default_selected(candidates: &serde_json::Value) -> Vec<String> {
+        candidates["groups"]
+            .as_array()
+            .expect("groups")
+            .iter()
+            .flat_map(|group| group["items"].as_array().expect("items"))
+            .filter(|item| item["available"] == true && item["defaultSelected"] == true)
+            .map(|item| item["key"].as_str().expect("key").to_string())
+            .collect()
+    }
+
+    fn base_with_style() -> EditDocument {
+        let mut doc = EditDocument::baseline();
+        doc.global
+            .insert(
+                &ParamKey::new(Domain::Exposure, "ev"),
+                ParamValue::F32(0.6),
+                SourceKind::Ordinary,
+            )
+            .expect("曝光值合法");
+        doc.color_mix.set(
+            HueBand::Red,
+            BandAdjust {
+                hue_shift: 9,
+                saturation: 0,
+                lightness: 0,
+            },
+        );
+        let light = LightColorSegment {
+            grading: Some(lumicraft_core::ColorGrading {
+                total: lumicraft_core::GradeBand {
+                    saturation: 12,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..LightColorSegment::default()
+        };
+        doc.light_color = Some(light);
+        let mut film = FilmStyle::initial();
+        film.texture = FilmComponent {
+            enabled: true,
+            strength_percent: 55,
+        };
+        doc.film_style = Some(film);
+        let creative = CreativeStyleSegment {
+            color: Some(ColorGrade {
+                gradient: Some(GradientMap {
+                    component: StyleComponent {
+                        enabled: true,
+                        strength_percent: 40,
+                    },
+                    range: StyleRange::whole_image(),
+                    stops: vec![
+                        StyleStop {
+                            position: 0,
+                            color: [0, 0, 0],
+                        },
+                        StyleStop {
+                            position: 1000,
+                            color: [255, 255, 255],
+                        },
+                    ],
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        doc.creative_style = Some(creative);
+        doc
+    }
+
+    #[test]
+    fn sync_candidates_default_select_modified_global_and_reusable_style_only() {
+        let mut doc = base_with_style();
+        doc.framing = Framing {
+            quarter_turns: 1,
+            angle_tenths: 0,
+        };
+        let candidates = sync_candidates_for(&doc, true);
+        assert_eq!(
+            default_selected(&candidates),
+            vec![
+                "exposure.ev",
+                "light.band.red",
+                "light.grading",
+                "style.film_texture",
+                "style.color.gradient",
+            ],
+            "默认仅选相对基线已调且可用的全局光色与全图风格"
+        );
+        assert_eq!(
+            candidate(&candidates, "tone.brightness")["modified"],
+            json!(false)
+        );
+        assert_eq!(
+            candidate(&candidates, "tone.brightness")["available"],
+            json!(true),
+            "未调标量可手动选中做复位"
+        );
+        assert_eq!(
+            candidate(&candidates, "segment.geometry")["modified"],
+            json!(true)
+        );
+        assert_eq!(
+            candidate(&candidates, "segment.geometry")["defaultSelected"],
+            json!(false),
+            "构图段须主动选择"
+        );
+        assert_eq!(
+            candidate(&candidates, "segment.raw_develop")["reason"],
+            json!("raw.no_manual")
+        );
+        let groups: Vec<&str> = candidates["groups"]
+            .as_array()
+            .expect("groups")
+            .iter()
+            .map(|group| group["id"].as_str().expect("group id"))
+            .collect();
+        assert_eq!(
+            groups,
+            vec![
+                "tone",
+                "color",
+                "curves",
+                "detail",
+                "style",
+                "rawDevelop",
+                "geometry"
+            ],
+            "按用途分组，无局部/人像候选时不显示这两组"
+        );
+    }
+
+    #[test]
+    fn sync_candidates_mark_paused_group_values_unavailable_and_switch_default() {
+        let mut doc = base_with_style();
+        let mut light = doc.light_color.clone().expect("有光色段");
+        light.groups = LightColorGroups {
+            split: false,
+            curves: false,
+            ..LightColorGroups::default()
+        };
+        light.luma_curve = Some(lumicraft_core::ToneCurve {
+            points: vec![
+                lumicraft_core::CurvePoint { x: 0, y: 0 },
+                lumicraft_core::CurvePoint { x: 2048, y: 2400 },
+                lumicraft_core::CurvePoint { x: 4096, y: 4096 },
+            ],
+            interpolation: lumicraft_core::CurveInterpolation::Linear,
+        });
+        doc.light_color = Some(light);
+        let candidates = sync_candidates_for(&doc, true);
+
+        let band = candidate(&candidates, "light.band.red");
+        assert_eq!(band["modified"], json!(true), "保留值仍记为已调");
+        assert_eq!(band["available"], json!(false));
+        assert_eq!(band["reason"], json!("light.group_paused"));
+        assert_eq!(band["defaultSelected"], json!(false));
+
+        let curve = candidate(&candidates, "light.luma_curve");
+        assert_eq!(curve["available"], json!(false));
+        assert_eq!(curve["reason"], json!("light.group_paused"));
+
+        let split_switch = candidate(&candidates, "light.group.split");
+        assert_eq!(split_switch["enabled"], json!(false));
+        assert_eq!(split_switch["modified"], json!(true));
+        assert_eq!(split_switch["available"], json!(true));
+        assert_eq!(split_switch["defaultSelected"], json!(true));
+
+        let curves_switch = candidate(&candidates, "light.group.curves");
+        assert_eq!(curves_switch["enabled"], json!(false));
+        assert_eq!(curves_switch["defaultSelected"], json!(true));
+        let enabled_switch = candidate(&candidates, "light.group.texture");
+        assert_eq!(enabled_switch["enabled"], json!(true));
+        assert_eq!(enabled_switch["modified"], json!(false));
+        assert_eq!(enabled_switch["defaultSelected"], json!(false));
+    }
+
+    #[test]
+    fn sync_candidates_include_auto_mask_and_portrait_items_single_selectable() {
+        let mut doc = base_with_style();
+        doc.manual_masks = Some(ManualMaskSegment::new(vec![ManualMask {
+            id: 7,
+            name: "主体".to_string(),
+            enabled: true,
+            components: vec![MaskComponent {
+                id: 1,
+                enabled: true,
+                blend: BlendOp::Add,
+                inverted: false,
+                geometry: ComponentGeometry::Automatic {
+                    object_id: "object-1".to_string(),
+                    develop_prefix: String::new(),
+                    selection: AutoSelectKind::Subject,
+                    person_id: String::new(),
+                    rule: String::new(),
+                    rule_version: 1,
+                },
+            }],
+            edge: EdgeAdjust::NEUTRAL,
+            refine: Vec::new(),
+            inverted: false,
+            params: ParamSet::new(),
+            boundary: None,
+            protection: None,
+        }]));
+        let mut entry = PortraitEntry::new("e1".to_string(), "person-1".to_string());
+        entry.tone = ToneParams {
+            even: 0.3,
+            ..ToneParams::identity()
+        };
+        doc.portrait = Some(PortraitSegment {
+            version: lumicraft_core::PORTRAIT_SEGMENT_VERSION,
+            entries: vec![entry],
+        });
+
+        let candidates = sync_candidates_for(&doc, true);
+        let local = candidate(&candidates, "local.mask.7");
+        assert_eq!(local["kind"], json!("mask"));
+        assert_eq!(local["label"], json!("主体"));
+        assert_eq!(local["sourceId"], json!("7"));
+        assert_eq!(local["available"], json!(true));
+        assert_eq!(local["modified"], json!(true));
+        assert_eq!(local["defaultSelected"], json!(false), "局部须主动选择");
+        assert_eq!(local["combo"], json!(false));
+        assert_eq!(local["photoScoped"], json!(true));
+
+        let tone = candidate(&candidates, "portrait.e1.tone");
+        assert_eq!(tone["kind"], json!("portrait"));
+        assert_eq!(tone["sourceId"], json!("e1"));
+        assert_eq!(tone["strength"], json!("tone"));
+        assert_eq!(tone["enabled"], json!(true));
+        assert_eq!(tone["modified"], json!(true));
+        assert_eq!(tone["available"], json!(true));
+        assert_eq!(tone["defaultSelected"], json!(false), "人像须主动选择");
+        let texture = candidate(&candidates, "portrait.e1.texture");
+        assert_eq!(texture["modified"], json!(false), "近中性的强度不默认");
+        assert_eq!(texture["available"], json!(true));
+
+        assert!(
+            !default_selected(&candidates)
+                .iter()
+                .any(|key| key.starts_with("local.") || key.starts_with("portrait.")),
+            "局部与人像不进入默认选择"
+        );
+    }
+
+    #[test]
+    fn sync_candidates_style_availability_separates_reusable_positioned_and_protected() {
+        let mut doc = base_with_style();
+        let creative = doc.creative_style.as_mut().expect("有风格段");
+        let effects = creative.effects.get_or_insert_with(Default::default);
+        effects.spot = Some(lumicraft_core::LightSpot {
+            component: StyleComponent {
+                enabled: true,
+                strength_percent: 30,
+            },
+            color: [255, 255, 255],
+            shape: lumicraft_core::LightShape::default(),
+        });
+        let candidates = sync_candidates_for(&doc, true);
+        let spot = candidate(&candidates, "style.fx.spot");
+        assert_eq!(spot["available"], json!(false));
+        assert_eq!(spot["reason"], json!("style.positioned"));
+        assert_eq!(spot["defaultSelected"], json!(false));
+        let gradient = candidate(&candidates, "style.color.gradient");
+        assert_eq!(gradient["available"], json!(true));
+        assert_eq!(gradient["enabled"], json!(true));
+        assert_eq!(gradient["value"], json!(40));
+
+        let mut raw = RawDevelopSegment::baseline_for(
+            "raw-decoder",
+            WhiteBalanceBasis::Estimated,
+            5500.0,
+            0.0,
+            false,
+            10,
+            10,
+            20,
+            LensCorrectionState::NoData,
+        );
+        raw.overrides.sharpen = Some(40);
+        doc.raw_develop = Some(raw);
+        let with_raw = sync_candidates_for(&doc, true);
+        let raw_item = candidate(&with_raw, "segment.raw_develop");
+        assert_eq!(raw_item["available"], json!(true));
+        assert_eq!(raw_item["modified"], json!(true));
+        assert_eq!(raw_item["defaultSelected"], json!(false));
+    }
 }
