@@ -245,7 +245,7 @@
 
 **范围边界**　05 负责连续预览性能。这里评估显影质量和颜色解释，沿用单张 HDR 范围，多帧合成仍是候选。
 
-**相关规范与代码**　[RAW 显影规范](../../openspec/specs/raw-development/spec.md) · [广色域 SDR](../../openspec/specs/sdr-color-display/spec.md) · [单张 HDR](../../openspec/specs/single-photo-hdr/spec.md) · [原生 EDR 显示](../../apps/desktop/src-tauri/src/production/edr.rs#L63)
+**相关提案、规范与代码**　[活动提案](../../openspec/changes/2026-12-25-inspect-raw-detail-and-output-color/proposal.md) · [RAW 显影规范](../../openspec/specs/raw-development/spec.md) · [广色域 SDR](../../openspec/specs/sdr-color-display/spec.md) · [单张 HDR](../../openspec/specs/single-photo-hdr/spec.md) · [原生 EDR 显示](../../apps/desktop/src-tauri/src/production/edr.rs#L63)
 
 ### V4-13 个人预设和 LUT
 

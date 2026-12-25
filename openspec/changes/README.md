@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-当前没有活动提案。
+- [V4-12 · RAW 细节与色彩检查](2026-12-25-inspect-raw-detail-and-output-color/proposal.md) · [设计](2026-12-25-inspect-raw-detail-and-output-color/design.md) · [实施任务](2026-12-25-inspect-raw-detail-and-output-color/tasks.md)
 
 ## 已归档
 
