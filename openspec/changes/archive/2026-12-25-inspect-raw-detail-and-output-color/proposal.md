@@ -9,4 +9,4 @@
 
 依赖 V4-05 的手势结算与共用成像链、V4-08 的视口和取样、V4-11 的逐行预览与冻结出片，并沿用 V4-5.5 的默认 GPU／原生呈现。本项处理已支持的单张 RAW 和 HDR 能力，多帧合成、打印软打样与新增解码格式沿后续规划处理。连续修图复用既有性能目标，本项重点核对诊断开关引入的变化、失效恢复与画质正确性。
 
-范围见 [V4-12 计划](../../../docs/engineering/v4-change-plan.md#v4-12-raw-细节与色彩检查) · [需求 42–44](../../../docs/product/v4-positioning.md#色彩与输出预览) · [随记 41、43](../../../docs/engineering/v4-issues-and-requirements.md#v3-27-追加使用反馈) · [图 80–86，以及图 24、31](../../../docs/product/v4-ui-walkthrough.md#八文件色彩和输出预览)
+范围见 [V4-12 计划](../../../../docs/engineering/v4-change-plan.md#v4-12-raw-细节与色彩检查) · [需求 42–44](../../../../docs/product/v4-positioning.md#色彩与输出预览) · [随记 41、43](../../../../docs/engineering/v4-issues-and-requirements.md#v3-27-追加使用反馈) · [图 80–86，以及图 24、31](../../../../docs/product/v4-ui-walkthrough.md#八文件色彩和输出预览)

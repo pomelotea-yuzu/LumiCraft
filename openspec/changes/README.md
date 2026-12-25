@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V4-12 · RAW 细节与色彩检查](2026-12-25-inspect-raw-detail-and-output-color/proposal.md) · [设计](2026-12-25-inspect-raw-detail-and-output-color/design.md) · [实施任务](2026-12-25-inspect-raw-detail-and-output-color/tasks.md)
+暂无活动提案。
 
 ## 已归档
+
+- [V4-12 · RAW 细节与色彩检查](archive/2026-12-25-inspect-raw-detail-and-output-color/proposal.md) · 已交付：逐片显影摘要与「文件与色彩」能力/限制详情，同拍直出由服务按已确认配对读取 JPEG 原文件基线且不泄露其编辑、返回后仍按 RAW 当前修订出片；新增会话观察点记忆、100% 局部与导出定位图/取景框/坐标及物理像素交接，整幅预算受限时明确回适窗保留重试；紧凑色彩状态、显示环境签名/代次与原生 EDR／照片层所有权围栏，同 DPR/headroom 换屏或能力变化推进代次；工作图与导出目标双警示（曝光/色域）及图例、统计、只读取色，原生受限时切标注 SDR 检查并恢复；sRGB/Display P3 文件回读（修复 ICC `mluc`/P3 profile、HEIC/AVIF 通道序），10 位 BT.2020 PQ HEIC 与真实 HDR 回读，原生 EDR 实屏核对参考白与高光阶梯；真实 RAW/JPEG 白平衡、高光、阴影、对比、曲线生效与 4.5s 曝光/曲线/100% 平移/自定倍率/后台导出性能及低预算/延迟容错。**实测修复**：RAW 初始显影值未显式写入导致 100% 旋钮不变、档库 schema 白名单缺 RAW 显影段、自撰 ICC 描述非法、Apple HEIC/AVIF 通道序错误、HDR headroom 探测层不可见、EDR 视口坐标偏移、曲线/光色补丁不进全局手势候选导致拖影帧被拒、自定倍率 1px 溢出被帧闸拒绝。验证：隔离候选 `artifacts/v4-12-verification/builds/20261225-222621-c1e9931b/app` 正式入口 GUI 36/36（`artifacts/v4-12-verification/task15/walk/result.json`）；全量 `./scripts/check.sh` 通过（1039 项 node 测试 / 165 份文件，`artifacts/v4-12-verification/task16/check.log`）。规范增量已合入[RAW 显影与细节](../specs/raw-development/spec.md)、[广色域 SDR 显示](../specs/sdr-color-display/spec.md)、[单张 HDR](../specs/single-photo-hdr/spec.md) 与[单张修图工作区](../specs/photo-editing-workspace/spec.md)；RAW 起点、具名区域与结果见[任务](archive/2026-12-25-inspect-raw-detail-and-output-color/tasks.md)，供精修版联测与 V4-25 复用。限制：单一 Apple RAW/HEIC/EDR 设备、未换第二台显示器，横向色差与 HDR 编码不可用分支为契约夹具，诊断开启时 100%/自定倍率约 20–32 fps，组图编排对话框 AX 收缩改用坐标/DB/截图核对；详见任务 4–16。
 
 - [V4-11 · 按组核对与导出](archive/2026-12-25-review-and-export-photo-sets/proposal.md) · 已交付：修图、选片与命名组图共用严格 TS 导出首屏与核对控制器，照片优先首屏、高级设置折叠与文件名对照；稳定行键方向键换片与输入法/输入框归属；按行身份成片预览、慢回包隔离与能力驱动格式；预检逐行来源/版本/变化行排除与同名保护；本机目录身份记忆、换绑复核与换目录重试核对；接纳状态机与幂等、启动失败续跑；统一导出结果视图、停止/继续/原票重试/发布核对与持久队列恢复；安装版候选包完成 01–11 联测与停止走查（修复组图原片成员基线、意图号预留、停止批继续刷新三处实测缺陷；全量门禁期间修正迁移目标确认/另存的队列目录身份同步并拆出导出行辅助函数通过 clippy）。能力增量合入[可继续的导出队列](../specs/resumable-export-queue/spec.md)；走查范围、测量与限制见[任务](archive/2026-12-25-review-and-export-photo-sets/tasks.md#实际结果与限制)。
 
