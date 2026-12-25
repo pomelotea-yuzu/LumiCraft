@@ -73,6 +73,20 @@ import type {
   Rect4,
 } from "./export_observation.js";
 import { exportColorStatus } from "../develop/color_status.js";
+import {
+  acceptExportDiagnostics,
+  decodeDiagnosticsPacket,
+  formatTargetSample,
+  formatTargetStats,
+  legendItems,
+  overlayPixels,
+  selectionAny,
+  selectionKey,
+} from "../develop/diagnostics_view.js";
+import type {
+  DiagnosticSelectionView,
+  DiagnosticsMetaView,
+} from "../develop/diagnostics_view.js";
 
 type InvokeFn = (command: string, args?: Record<string, unknown>) => Promise<any>;
 type ListenFn = (event: string, handler: (event: { payload: any }) => void) => unknown;
@@ -257,6 +271,12 @@ export function createExportController({
     colorViewing: control("export-color-viewing"),
     colorPresentation: control("export-color-presentation"),
     colorTarget: control("export-color-target"),
+    diagExposure: control("export-diag-exposure"),
+    diagGamut: control("export-diag-gamut"),
+    diagPick: control("export-diag-pick"),
+    diagLegend: control("export-diag-legend"),
+    diagStats: control("export-diag-stats"),
+    diagSample: control("export-diag-sample"),
     fileRows: control("export-file-rows"),
     fileCount: control("export-file-count"),
     presetNote: control("export-preset-note"),
@@ -297,6 +317,11 @@ export function createExportController({
     region?: Rect4 | null;
     specKey: string;
     displayGeneration: number;
+    diagSelection: DiagnosticSelectionView;
+    diagSample: [number, number] | null;
+    diagRequested: boolean;
+    diagScope: string;
+    checkView: boolean;
     args: Record<string, any>;
   } | null = null;
   let hdrPreviewTimer: ReturnType<typeof setTimeout> | null = null;
@@ -329,6 +354,22 @@ export function createExportController({
   let exportDisplayUpdating = false;
   let lastNativeHeadroom: number | null = null;
   let lastExportPresentation: "hdr" | "simulated" | "sdr" | null = null;
+  // V4-12/10–11：导出目标诊断开关、图例、目标统计与只读取样（默认关闭，不进规格/历史）。
+  let exportDiagPick = false;
+  let exportDiagPending = false;
+  let exportDiagFailed = false;
+  let exportDiagData: {
+    meta: DiagnosticsMetaView;
+    mask: Uint8Array;
+    tag: string;
+    selection: DiagnosticSelectionView;
+    scopeLabel: string;
+  } | null = null;
+  let exportDiagSampleText = "";
+  let exportDiagOverlayCanvas: HTMLCanvasElement | null = null;
+  let exportDiagOverlayKey = "";
+  let exportDiagNextSample: [number, number] | null = null;
+  let previewSurfaceTag = "";
   let timing = {
     openedAt: 0,
     rowsReadyAt: 0,
@@ -561,6 +602,7 @@ export function createExportController({
       "export.watermark.invalid": "请检查水印大小与不透明度",
       "export.output.combination": "当前格式不支持所选位深、色彩、背景或质量",
       "export.codec.unavailable": "此主机无法编码该格式",
+      "export.hdr.unavailable": "此主机无法编码 HDR HEIC，请选择其它格式",
       "export.hdr.single_only": "请从修图工作区单独导出此 HDR 版本",
       "export.hdr.blocked": "此 HDR 版本的输入不可用",
       "export.privacy.unsupported": "当前格式无法保留拍摄参数，请更改元数据设置或选其他格式",
@@ -850,6 +892,7 @@ export function createExportController({
     previewMetaSpecKey = "";
     currentActualRegion = null;
     nextRegionRequest = null;
+    clearExportDiagData({ exitPick: true });
     minimapToken += 1;
     minimapPendingKey = null;
     minimapDrag = null;
@@ -960,6 +1003,7 @@ export function createExportController({
   }
 
   function retireIntent(): void {
+    resetExportDiagnostics(true);
     if (hdrPreviewTimer) clearTimeout(hdrPreviewTimer);
     if (pendingExport?.format === "heif10" || nativePresented || pendingExport?.hdrSource) {
       hideExportEdr(false);
@@ -1155,6 +1199,7 @@ export function createExportController({
   /** V4-11：选片网格批量区进入导出；关闭或已接纳后恢复滚动、筛选与焦点。 */
   function openCullingExport(input: CullingExportInput): void {
     if (!guardPendingConfirmation()) return;
+    resetExportDiagnostics(true);
     try {
       if (pendingExport) retireIntent();
       previewMemory.clear();
@@ -1263,6 +1308,7 @@ export function createExportController({
   }
 
   function clearPreviewSurface(): void {
+    previewSurfaceTag = "";
     const canvas = el.previewCanvas;
     if (!canvas) return;
     canvas.hidden = true;
@@ -1354,6 +1400,219 @@ export function createExportController({
     }).catch(() => {});
   }
 
+  // ---- V4-12/10–11：导出目标警示开关、统计/取样与 SDR 检查视图 ----
+  function currentExportDiagSelection(): DiagnosticSelectionView {
+    return {
+      exposure: checked("export-diag-exposure"),
+      gamut: checked("export-diag-gamut"),
+    };
+  }
+
+  function exportDiagnosticCheckActive(format?: string | null): boolean {
+    const fmt = format ?? pendingExport?.format ?? radioValue("export-format", "png") ?? "png";
+    return fmt === "heif10" && selectionAny(currentExportDiagSelection());
+  }
+
+  function renderExportDiagLegend(selection: DiagnosticSelectionView): void {
+    if (!el.diagLegend) return;
+    if (!selectionAny(selection)) {
+      el.diagLegend.hidden = true;
+      el.diagLegend.replaceChildren?.();
+      return;
+    }
+    el.diagLegend.hidden = false;
+    const items = legendItems(selection).map((item) => {
+      const span = doc.createElement("span");
+      const swatch = doc.createElement("i");
+      swatch.className = "diag-swatch";
+      if (swatch.style) swatch.style.background = item.color;
+      const label = doc.createElement("span");
+      label.textContent = item.label;
+      span.appendChild(swatch);
+      span.appendChild(label);
+      return span;
+    });
+    el.diagLegend.replaceChildren?.(...items);
+  }
+
+  function syncExportDiagUi(): void {
+    const selection = currentExportDiagSelection();
+    if (el.diagExposure) el.diagExposure.checked = selection.exposure;
+    if (el.diagGamut) el.diagGamut.checked = selection.gamut;
+    if (el.diagPick) {
+      el.diagPick.disabled = !pendingExport;
+      el.diagPick.setAttribute?.("aria-pressed", String(exportDiagPick));
+      el.diagPick.textContent = exportDiagPick ? "取色中…点画面" : "目标取色";
+    }
+    renderExportDiagLegend(selection);
+    if (el.diagStats) {
+      let text = "";
+      if (!pendingExport) text = "";
+      else if (exportDiagPending) text = selectionAny(selection) ? "检查更新中…" : "目标取样读取中…";
+      else if (exportDiagFailed) text = "检查失败，可调整视图后重试";
+      else if (exportDiagData) {
+        const meta = exportDiagData.meta;
+        text = meta.targetStats
+          ? formatTargetStats(meta.targetStats, meta.stats ?? null, exportDiagData.selection, exportDiagData.scopeLabel)
+          : (selectionAny(exportDiagData.selection) ? "目标统计暂不可用" : "");
+      } else if (selectionAny(selection)) {
+        text = "等待当前预览的目标统计";
+      }
+      el.diagStats.textContent = text;
+    }
+    if (el.diagSample) {
+      el.diagSample.textContent = exportDiagSampleText
+        || (exportDiagPick && pendingExport
+          ? "取色中：点击成片预览查看目标取样（只读，不改规格）"
+          : "");
+    }
+  }
+
+  function clearExportDiagData(options: { exitPick?: boolean; clearToggles?: boolean } = {}): void {
+    exportDiagPending = false;
+    exportDiagFailed = false;
+    exportDiagData = null;
+    exportDiagSampleText = "";
+    exportDiagOverlayCanvas = null;
+    exportDiagOverlayKey = "";
+    exportDiagNextSample = null;
+    if (options.exitPick) exportDiagPick = false;
+    if (options.clearToggles) {
+      setChecked("export-diag-exposure", false);
+      setChecked("export-diag-gamut", false);
+    }
+    syncExportDiagUi();
+  }
+
+  function resetExportDiagnostics(clearToggles = true): void {
+    clearExportDiagData({ exitPick: true, clearToggles });
+  }
+
+  function drawExportDiagnosticOverlay(): void {
+    const canvas = el.previewCanvas;
+    const data = exportDiagData;
+    if (!canvas || !data || !selectionAny(data.selection) || !data.mask.length || !data.meta.stats) return;
+    if (!previewSurfaceTag || previewSurfaceTag !== data.tag) return;
+    const stats = data.meta.stats;
+    const width = Math.round(Number(stats.width) || 0);
+    const height = Math.round(Number(stats.height) || 0);
+    if (!(width > 0 && height > 0) || !(canvas.width > 0 && canvas.height > 0)) return;
+    const key = `${data.tag}|${selectionKey(data.selection)}|${canvas.width}x${canvas.height}`;
+    if (!exportDiagOverlayCanvas || exportDiagOverlayKey !== key) {
+      const surface = doc.createElement("canvas") as HTMLCanvasElement;
+      surface.width = width;
+      surface.height = height;
+      const off = surface.getContext("2d");
+      if (!off || typeof off.createImageData !== "function" || typeof off.putImageData !== "function") return;
+      const imageData = off.createImageData(width, height);
+      imageData.data.set(overlayPixels(data.mask, width, height, data.selection));
+      off.putImageData(imageData, 0, 0);
+      exportDiagOverlayCanvas = surface;
+      exportDiagOverlayKey = key;
+    }
+    const colorSpace = canvas.dataset?.gamut === "display-p3" ? "display-p3" : "srgb";
+    const ctx = canvas.getContext("2d", { colorSpace }) ?? canvas.getContext("2d");
+    if (!ctx || typeof ctx.drawImage !== "function") return;
+    ctx.drawImage(exportDiagOverlayCanvas, 0, 0, width, height, 0, 0, canvas.width, canvas.height);
+  }
+
+  function exportPreviewSamplePoint(event: any): [number, number] | null {
+    const canvas = el.previewCanvas;
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect?.();
+    if (!rect || !(rect.width > 0) || !(rect.height > 0)) return null;
+    const width = Number(canvas.width) || 0;
+    const height = Number(canvas.height) || 0;
+    if (!(width > 0) || !(height > 0)) return null;
+    // CSS 画布以 object-fit: contain 等比放入容器：先扣掉留边再换算成预览图像素。
+    const aspect = width / height;
+    const rectAspect = rect.width / rect.height;
+    let contentWidth = rect.width;
+    let contentHeight = rect.height;
+    let left = rect.left;
+    let top = rect.top;
+    if (rectAspect > aspect) {
+      contentWidth = rect.height * aspect;
+      left = rect.left + (rect.width - contentWidth) / 2;
+    } else if (rectAspect < aspect) {
+      contentHeight = rect.width / aspect;
+      top = rect.top + (rect.height - contentHeight) / 2;
+    }
+    const nx = (Number(event.clientX) - left) / contentWidth;
+    const ny = (Number(event.clientY) - top) / contentHeight;
+    if (!(nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1)) return null;
+    return [
+      Math.min(width - 1, Math.max(0, Math.floor(nx * width))),
+      Math.min(height - 1, Math.max(0, Math.floor(ny * height))),
+    ];
+  }
+
+  async function fetchExportDiagnostics(
+    request: NonNullable<typeof nextPreview>,
+    identity: Record<string, any> | null,
+    actualRegion: Rect4 | null,
+  ): Promise<void> {
+    const expected = {
+      tag: request.tag,
+      photoId: request.rowKey,
+      revision: typeof identity?.revision === "number" ? identity.revision : previewRevisionFor(),
+      view: (request.actual ? "region" : "fit") as "fit" | "region",
+      region: Array.isArray(identity?.region) && identity.region.length === 4
+        ? identity.region.map((value: unknown) => Number(value))
+        : (request.actual ? (actualRegion ?? request.region ?? null) : null),
+      clip: Boolean(request.args.view.clip),
+      displayGeneration: request.displayGeneration,
+    };
+    try {
+      const buffer = await invoke("prod_export_diagnostics", { tag: request.tag });
+      const decoded = decodeDiagnosticsPacket(new Uint8Array(buffer));
+      if (!decoded) throw new Error("diagnostics.decode");
+      const currentSelection = currentExportDiagSelection();
+      if (
+        request.token !== previewToken
+        || el.dialog.hidden
+        || displayState().generation !== request.displayGeneration
+        || previewSurfaceTag !== request.tag
+        || !pendingExport
+        || selectionKey(currentSelection) !== selectionKey(request.diagSelection)
+      ) {
+        return;
+      }
+      if (!acceptExportDiagnostics(decoded.meta, expected)) {
+        throw new Error("diagnostics.stale");
+      }
+      exportDiagPending = false;
+      exportDiagFailed = false;
+      exportDiagData = {
+        meta: decoded.meta,
+        mask: decoded.mask,
+        tag: request.tag,
+        selection: { ...request.diagSelection },
+        scopeLabel: request.diagScope,
+      };
+      exportDiagSampleText = decoded.meta.sample
+        ? formatTargetSample(decoded.meta.sample, request.diagScope)
+        : "";
+      exportDiagOverlayCanvas = null;
+      exportDiagOverlayKey = "";
+      syncExportDiagUi();
+      drawExportDiagnosticOverlay();
+    } catch {
+      if (
+        request.token !== previewToken
+        || el.dialog.hidden
+        || previewSurfaceTag !== request.tag
+      ) return;
+      exportDiagPending = false;
+      exportDiagFailed = true;
+      exportDiagData = null;
+      exportDiagSampleText = "";
+      exportDiagOverlayCanvas = null;
+      exportDiagOverlayKey = "";
+      syncExportDiagUi();
+    }
+  }
+
   function syncExportColorStatus(): void {
     if (!pendingExport) {
       if (el.colorViewing) el.colorViewing.textContent = "";
@@ -1377,7 +1636,7 @@ export function createExportController({
       ? cap?.available !== false && Boolean(pendingExport.hdrSource)
       : false;
     const capabilityReason = hdrOutput && cap?.available === false
-      ? "此主机无法编码该格式"
+      ? "此主机无法编码 HDR HEIC，请选择其它格式"
       : (hdrOutput && !hdrAvailable ? "当前版本不可直接导出 HDR" : null);
     const ready = previewState === "ready";
     const model = exportColorStatus({
@@ -1394,6 +1653,7 @@ export function createExportController({
       hdrHeadroom: lastNativeHeadroom,
       hdrAvailable,
       capabilityReason,
+      checkView: hdrOutput && selectionAny(currentExportDiagSelection()),
       displayTarget: display.target,
       displayGeneration: display.generation,
       displayFallbackReason: display.fallbackReason,
@@ -1619,6 +1879,7 @@ export function createExportController({
       setValue("export-preview-y", region[1]);
       renderMinimapFrame();
     }
+    clearExportDiagData();
     nextRegionRequest = { region, source };
     syncOutputForm();
     void refreshPreview();
@@ -1637,6 +1898,7 @@ export function createExportController({
     activeSpecKey = "";
     currentActualRegion = null;
     nextRegionRequest = null;
+    resetExportDiagnostics(true);
     if (el.minimap) el.minimap.hidden = true;
     if (el.minimapFrame) el.minimapFrame.hidden = true;
     if (el.minimapCanvas) {
@@ -1655,6 +1917,7 @@ export function createExportController({
     previewMetaSpecKey = "";
     currentActualRegion = null;
     nextRegionRequest = null;
+    clearExportDiagData({ exitPick: true });
     minimapToken += 1;
     minimapPendingKey = null;
     for (const key of [...minimapCache.keys()]) {
@@ -1699,6 +1962,7 @@ export function createExportController({
     const photoId = row?.key ?? null;
     if (!photoId) {
       clearPreviewSurface();
+      clearExportDiagData({ exitPick: true });
       previewState = "idle";
       setPreviewActions("none", false);
       el.preview.hidden = true;
@@ -1708,6 +1972,7 @@ export function createExportController({
     }
     if (row?.unavailable) {
       clearPreviewSurface();
+      clearExportDiagData({ exitPick: true });
       previewState = "idle";
       setPreviewActions("none", false);
       hideNativePreview();
@@ -1739,6 +2004,14 @@ export function createExportController({
     const display = displayState();
     const previousState = previewState;
     const clip = checked("export-preview-clip");
+    const diagSelection = currentExportDiagSelection();
+    const diagAny = selectionAny(diagSelection);
+    const diagSample = exportDiagNextSample;
+    exportDiagNextSample = null;
+    const format = String(output.encode.format ?? pendingExport.format ?? "png");
+    const checkView = format === "heif10" && diagAny;
+    const diagRequested = diagAny || Boolean(diagSample);
+    const diagScope = actual ? "100% 局部" : "适窗预览";
     let view: Record<string, unknown> = { clip, region: null };
     let source: "fit" | "focus" | "explicit" = "fit";
     let plannedTarget: [number, number] | undefined;
@@ -1801,20 +2074,32 @@ export function createExportController({
       nextRegionRequest = null;
     }
     view.displayGeneration = display.generation;
+    if (diagSelection.exposure) view.diagnoseExposure = true;
+    if (diagSelection.gamut) view.diagnoseGamut = true;
+    if (diagSample) view.sample = diagSample;
     // 新请求开始即清除旧画面；晚回包按面板、行、规格与显示代次身份丢弃。
     clearPreviewSurface();
     currentActualRegion = actual ? plannedRegion : null;
+    exportDiagPending = diagRequested;
+    exportDiagFailed = false;
+    exportDiagData = null;
+    exportDiagSampleText = "";
+    exportDiagOverlayCanvas = null;
+    exportDiagOverlayKey = "";
+    syncExportDiagUi();
     previewState = "loading";
     setPreviewActions("loading", actual);
     el.preview.hidden = false;
-    el.previewNote.textContent = previewNotice || "正在生成成片预览…";
+    el.previewNote.textContent = previewNotice
+      || (checkView ? "正在生成 SDR 检查视图…" : "正在生成成片预览…");
     previewNotice = "";
     syncMinimapVisual(actual);
     syncExportColorStatus();
     const tag = `${token}:${photoId}:${actual ? "region" : "fit"}:${clip ? 1 : 0}`;
     nextPreview = {
       token, actual, density, tag, rowKey: photoId, source, target: plannedTarget,
-      region: plannedRegion, specKey, displayGeneration: display.generation, args: {
+      region: plannedRegion, specKey, displayGeneration: display.generation,
+      diagSelection, diagSample, diagRequested, diagScope, checkView, args: {
         photoId, revision: previewRevisionFor(), manifestId: manifest?.manifestId,
         size, output, view, tag,
       },
@@ -1833,7 +2118,7 @@ export function createExportController({
       const hdr = request.args.output.encode.format === "heif10";
       const nativeKey = `export:${request.token}`;
       let headroom: number | null = null;
-      if (hdr && !request.args.view.clip) {
+      if (hdr && !request.args.view.clip && !request.checkView) {
         const caps = await invoke("prod_edr_capabilities", { probe: true }).catch(() => null);
         if (!current()) return;
         if (caps?.currentHeadroom > 1) headroom = caps.currentHeadroom;
@@ -1952,6 +2237,7 @@ export function createExportController({
         }
         ctx.drawImage(img, 0, 0);
         surface.hidden = false;
+        previewSurfaceTag = request.tag;
         if (observationMeta) {
           previewMeta = observationMeta;
           previewMetaSpecKey = request.specKey;
@@ -1974,20 +2260,31 @@ export function createExportController({
           syncMinimapVisual(false);
         }
         let native = false;
+        const presentOwner = panelOwner;
         if (headroom) {
           const rect = surface.getBoundingClientRect();
           if (rect.width > 0 && rect.height > 0 && current()) {
             native = await invoke("prod_edr_present", {
-              key: nativeKey, headroom, owner: panelOwner,
+              key: nativeKey, headroom, owner: presentOwner,
               displayGeneration: request.displayGeneration,
               rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
             }).catch(() => false);
           }
-          if (!current()) return;
+          if (!current()) {
+            if (native) {
+              // 迟到接纳的原生层按发起所有权撤下；过期所有权的隐藏会被服务端拒绝。
+              void invoke("prod_edr_hide", {
+                keepProbe: false, owner: presentOwner, displayGeneration: request.displayGeneration,
+              }).catch(() => {});
+            }
+            return;
+          }
         }
         nativePresented = Boolean(native);
         lastNativeHeadroom = native ? headroom : null;
-        lastExportPresentation = hdr ? (native ? "hdr" : "simulated") : "sdr";
+        lastExportPresentation = hdr
+          ? (request.checkView ? "simulated" : native ? "hdr" : "simulated")
+          : "sdr";
         if (hdr && !native) hideExportEdr(true);
         exportDisplayUpdating = false;
         el.previewMeta.textContent = `${hdr ? "HDR HEIC · BT.2020 PQ · 10 位" : `${p3 ? "Display P3" : "sRGB"} · SDR`} · ${width} × ${height}`;
@@ -1996,17 +2293,27 @@ export function createExportController({
             ? `100% 局部 · 实际区域 左 ${actualRegion[0]} 上 ${actualRegion[1]} · ${actualRegion[2]}×${actualRegion[3]} · 1 像素 = 1 设备像素`
             : "适窗预览",
           p3 && !p3Screen ? "当前屏幕按 sRGB 显示" : "",
-          hdr ? (native ? "原生 EDR" : "HDR 成片 · SDR 模拟") : "",
+          hdr
+            ? (request.checkView
+              ? "HDR 成片 · SDR 检查（原生 EDR 不可叠加警示）"
+              : native ? "原生 EDR" : "HDR 成片 · SDR 模拟")
+            : "",
           lossyPreviewNote(request.args.output.encode.format),
         ].filter(Boolean).join(" · ");
         previewState = "ready";
         setPreviewActions("none", request.actual);
         markPreviewReady();
         syncExportColorStatus();
+        if (request.diagRequested) {
+          void fetchExportDiagnostics(request, identity, actualRegion);
+        } else {
+          exportDiagPending = false;
+          syncExportDiagUi();
+        }
         if (request.actual && !minimapCache.has(`${request.rowKey}|${request.specKey}`)) {
           ensureMinimap(request.rowKey, request.specKey, request.args);
         }
-        if (hdr && !request.args.view.clip) {
+        if (hdr && !request.args.view.clip && !request.checkView) {
           const onScreen = async (): Promise<void> => {
             if (!current()) return;
             const caps = await invoke("prod_edr_capabilities", { probe: true }).catch(() => null);
@@ -2024,6 +2331,7 @@ export function createExportController({
         previewState = "failed";
         exportDisplayUpdating = false;
         clearPreviewSurface();
+        clearExportDiagData();
         if (request.actual) {
           currentActualRegion = null;
           renderMinimapFrame();
@@ -2131,6 +2439,7 @@ export function createExportController({
       openPhotoSetExport(named, returnToSet);
       return;
     }
+    resetExportDiagnostics(true);
     try {
       const fresh = el.dialog.hidden || !pendingExport;
       if (pendingExport) retireIntent();
@@ -2240,6 +2549,7 @@ export function createExportController({
   /** V4-11/3：命名组图导出。按组 ID 与组修订读取全组清单；开窗失败或组已变化时交还组图。 */
   function openPhotoSetExport(named: NamedSetArg, returnToSet: ((batch?: unknown) => void) | null): void {
     if (!guardPendingConfirmation()) return;
+    resetExportDiagnostics(true);
     let opened = false;
     try {
       if (pendingExport) retireIntent();
@@ -2884,6 +3194,7 @@ export function createExportController({
     previewMetaSpecKey = "";
     currentActualRegion = null;
     nextRegionRequest = null;
+    clearExportDiagData({ exitPick: true });
     minimapToken += 1;
     minimapPendingKey = null;
     minimapDrag = null;
@@ -2974,6 +3285,37 @@ export function createExportController({
     });
     control("export-preview-clip")?.addEventListener("change", () => {
       syncOutputForm();
+      void refreshPreview();
+    });
+    control("export-diag-exposure")?.addEventListener("change", () => {
+      if (!pendingExport) return;
+      clearExportDiagData();
+      syncExportColorStatus();
+      void refreshPreview();
+    });
+    control("export-diag-gamut")?.addEventListener("change", () => {
+      if (!pendingExport) return;
+      clearExportDiagData();
+      syncExportColorStatus();
+      void refreshPreview();
+    });
+    control("export-diag-pick")?.addEventListener("click", () => {
+      if (!pendingExport) return;
+      exportDiagPick = !exportDiagPick;
+      if (!exportDiagPick) exportDiagNextSample = null;
+      syncExportDiagUi();
+    });
+    el.preview?.addEventListener?.("click", (event: any) => {
+      const canvas = el.previewCanvas;
+      if (event?.target && canvas && event.target !== canvas) return;
+      if (!pendingExport || !exportDiagPick || previewState !== "ready") return;
+      const sample = exportPreviewSamplePoint(event);
+      if (!sample) return;
+      exportDiagNextSample = sample;
+      exportDiagFailed = false;
+      syncExportDiagUi();
+      previewNotice = "正在读取目标取样…";
+      event.preventDefault?.();
       void refreshPreview();
     });
     control("export-preview-row")?.addEventListener("change", () => {
@@ -3114,6 +3456,7 @@ export function createExportController({
     el.reconcileRun?.addEventListener("click", () => {
       refreshReconcile().catch((error: any) => fail(error?.message || String(error)));
     });
+    syncExportDiagUi();
   }
 
   function bindEvents(): void {

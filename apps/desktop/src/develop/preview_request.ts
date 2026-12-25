@@ -35,6 +35,8 @@ export interface PreviewRequestInput {
   /** 仅全局曝光等活跃手势候选；确认帧与普通请求为 null。 */
   gestureIntent: number | null;
   edrHeadroom: number | null | undefined;
+  /** V4-12/10：按需工作图曝光/色域诊断（默认关闭）。 */
+  diagnostics?: { exposure: boolean; gamut: boolean } | null;
 }
 
 export interface PreviewRequestWire {
@@ -56,6 +58,9 @@ export interface PreviewRequestWire {
   displayGeneration: number;
   gestureIntent?: number;
   edrHeadroom: number | null | undefined;
+  /** 仅诊断开关启用时携带；关闭时不改变请求形状。 */
+  diagnoseExposure?: boolean;
+  diagnoseGamut?: boolean;
 }
 
 export function buildPreviewRequest(input: PreviewRequestInput): PreviewRequestWire {
@@ -88,6 +93,12 @@ export function buildPreviewRequest(input: PreviewRequestInput): PreviewRequestW
     displayGeneration: input.displayGeneration,
     ...(input.gestureIntent != null ? { gestureIntent: input.gestureIntent } : {}),
     edrHeadroom: input.edrHeadroom,
+    ...(input.diagnostics?.exposure || input.diagnostics?.gamut
+      ? {
+          diagnoseExposure: Boolean(input.diagnostics?.exposure),
+          diagnoseGamut: Boolean(input.diagnostics?.gamut),
+        }
+      : {}),
   };
   return request;
 }

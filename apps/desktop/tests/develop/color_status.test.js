@@ -156,3 +156,39 @@ test("导出状态分开显示正在看的画面、实际呈现与计划文件�
   assert.match(updating.presentation, /更新中/);
   assert.ok(updating.rows.some((r) => /回退 sRGB SDR/.test(r.value)));
 });
+
+test("原生叠加受限时标注 SDR 检查，关闭后恢复所选呈现", () => {
+  const editor = editorColorStatus({
+    sourceKind: "ordinary", container: "HEIC", hdrDoc: true, hdrSelected: "hdr",
+    hdrView: "hdr.simulated", nativeEdrActive: false, checkView: true,
+    hdrHeadroom: 1, displayTarget: "display-p3", displayGeneration: 7,
+    displaySnapshot: snapshot(), hasFrame: true,
+    hdrCapabilityReason: "原生 EDR 不可叠加警示，已切到 SDR 检查视图",
+  });
+  assert.equal(editor.text, "HDR 输入 · SDR 检查");
+  assert.equal(editor.presentation, "SDR 检查");
+  assert.ok(editor.rows.some((r) => r.label === "HDR 呈现说明" && /SDR 检查视图/.test(r.value)));
+  const restored = editorColorStatus({
+    sourceKind: "ordinary", container: "HEIC", hdrDoc: true, hdrSelected: "hdr",
+    hdrView: "hdr", nativeEdrActive: true, hdrHeadroom: 3.2,
+    displayTarget: "display-p3", displayGeneration: 8,
+    displaySnapshot: snapshot(), hasFrame: true,
+  });
+  assert.equal(restored.text, "HDR 输入 · 原生 EDR");
+
+  const check = exportColorStatus({
+    format: "heif10", dimensions: [4000, 3000], previewReady: true, hdrDoc: true,
+    nativeEdrAccepted: false, hdrHeadroom: null, hdrAvailable: true,
+    checkView: true, displayTarget: "display-p3", displayGeneration: 8,
+  });
+  assert.match(check.viewing, /HDR 成片 · SDR 检查/);
+  assert.match(check.presentation, /实际呈现：SDR 检查（原生 EDR 不可叠加警示）/);
+  assert.ok(check.rows.some((r) => r.label === "实际呈现" && /SDR 检查/.test(r.value)));
+  const exportRestored = exportColorStatus({
+    format: "heif10", dimensions: [4000, 3000], previewReady: true, hdrDoc: true,
+    nativeEdrAccepted: true, hdrHeadroom: 4, hdrAvailable: true,
+    checkView: false, displayTarget: "display-p3", displayGeneration: 9,
+  });
+  assert.match(exportRestored.viewing, /HDR 成片 · 原生 EDR/);
+  assert.match(exportRestored.presentation, /原生 EDR（headroom 4\.00×）/);
+});

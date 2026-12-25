@@ -104,8 +104,8 @@ pub(crate) fn encode_with_quality(
     let provider = CGDataProvider::with_cf_data(Some(&CFData::from_bytes(src)))
         .ok_or_else(|| encode_failed("像素数据建不出 provider"))?;
 
-    // SAFETY: src 恰为 width*height*4 字节；premultipliedLast + 8bpc + 32bpp 与行跨距一致；
-    // provider 持有 CFData 引用，RGBA 缓冲在其生命周期内不变，CGImage 同步构造完成后不再写。
+    // SAFETY: src 恰为 width*height*4 字节；内存按 R,G,B,A 排列，
+    // PremultipliedLast 配合 32Big 才把首字节当红通道、末字节当 alpha。
     let image = unsafe {
         CGImage::new(
             usize::try_from(pixels.width).map_err(|_| encode_failed("宽度溢出"))?,
@@ -116,7 +116,7 @@ pub(crate) fn encode_with_quality(
             Some(&space),
             objc2_core_graphics::CGBitmapInfo(
                 objc2_core_graphics::CGImageAlphaInfo::PremultipliedLast.0
-                    | objc2_core_graphics::CGImageByteOrderInfo::Order32Little.0,
+                    | objc2_core_graphics::CGImageByteOrderInfo::Order32Big.0,
             ),
             Some(&provider),
             ptr::null(),
@@ -192,5 +192,41 @@ mod tests {
         px.opaque = false;
         let bytes = encode_heic_avif(&px, crate::OutputColor::Srgb, true).unwrap();
         assert!(bytes.len() > 32);
+    }
+
+    #[test]
+    fn heic_and_avif_readback_keeps_rgba_channel_order() {
+        let limits = crate::Limits::default();
+        let rgba = [80u8, 160, 220, 255].repeat(16);
+        let constant = Srgb8 {
+            width: 4,
+            height: 4,
+            rgba,
+            opaque: true,
+        };
+        for heic in [true, false] {
+            let bytes =
+                encode_with_quality(&constant, crate::OutputColor::Srgb, heic, Some(92)).unwrap();
+            let (width, height, samples) = if heic {
+                let d = crate::AppleHeicReader.decode(&bytes, &limits).unwrap();
+                (d.width, d.height, d.samples)
+            } else {
+                let d = crate::AppleBitmapReader.decode(&bytes, &limits).unwrap();
+                (d.width, d.height, d.samples)
+            };
+            assert_eq!((width, height), (4, 4));
+            for px in samples.as_chunks::<4>().0 {
+                let codes: Vec<u8> = px
+                    .iter()
+                    .map(|v| u8::try_from((u32::from(*v) + 128) / 257).unwrap())
+                    .collect();
+                for (got, want) in codes.iter().zip([80u8, 160, 220, 255]) {
+                    assert!(
+                        got.abs_diff(want) <= 18,
+                        "heic={heic}: got {codes:?}, want [80,160,220,255]"
+                    );
+                }
+            }
+        }
     }
 }

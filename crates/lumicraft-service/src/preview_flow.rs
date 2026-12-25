@@ -940,9 +940,16 @@ impl EditorService {
             )
         });
         let hdr_headroom = headroom.filter(|value| value.is_finite() && *value > 1.0);
-        let hdr_fast = task.snapshot.hdr.is_some()
+        let diagnose = task.diagnostics.any();
+        let hdr_fast = !diagnose
+            && task.snapshot.hdr.is_some()
             && hdr_headroom.is_some()
             && task.native_color_space.is_some();
+        let render_native_space = if diagnose {
+            None
+        } else {
+            task.native_color_space
+        };
         let (delivered, core) = LensTrace::capture(trace.as_ref(), || {
             self.render(
                 &session.source,
@@ -962,12 +969,13 @@ impl EditorService {
                 task.auto.as_ref(),
                 task.lens.as_ref(),
                 &task.ranges,
-                task.identity.gesture.is_some(),
-                task.snapshot.hdr.is_none()
-                    && (task.display_target == crate::frame::DisplayTarget::Srgb
-                        || task.native_color_space.is_some())
-                    || hdr_fast,
-                task.native_color_space,
+                task.identity.gesture.is_some() && !diagnose,
+                !diagnose
+                    && (task.snapshot.hdr.is_none()
+                        && (task.display_target == crate::frame::DisplayTarget::Srgb
+                            || task.native_color_space.is_some())
+                        || hdr_fast),
+                render_native_space,
                 hdr_headroom,
             )
         });
@@ -1009,6 +1017,16 @@ impl EditorService {
         let encode_span = self.trace().timed("to_display", encode_ctx);
         // V4-5.5/2.3：交互候选走 GPU 快路时，sRGB RGBA8 与直方图已由设备侧交付，
         // 不再回读整幅 f32 或重做 CPU 显示编码/采样统计。
+        // V4-12/10：诊断开启时强制走完整 CPU 工作图，在同一有效像素上取警示位图与统计。
+        let diagnostics = if task.diagnostics.any() && fast.is_none() {
+            Some(crate::diagnostics::diagnose_work_image(
+                &delivered.image,
+                task.diagnostics,
+                lumicraft_io::Background::KeepAlpha,
+            ))
+        } else {
+            None
+        };
         let (pixels, histogram, edr_pixels) = if let Some(fast) = fast {
             (
                 lumicraft_io::Srgb8 {
@@ -1065,6 +1083,7 @@ impl EditorService {
             display_target: task.display_target,
             display_generation: task.display_generation,
             histogram,
+            diagnostics,
             edr_pixels,
             native,
             edr_native,

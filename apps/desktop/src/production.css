@@ -1736,6 +1736,18 @@
     }
     .export-color-status p { margin: 0; font-size: 11px; color: var(--text-2, var(--text)); overflow-wrap: anywhere; }
     #export-color-target { color: var(--muted); }
+    /* V4-12/10–11：工作图与导出目标检查开关/图例/统计标签 */
+    .diagnostics-box { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; border-top: 1px solid var(--line); }
+    .diag-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; font-size: 12px; }
+    .diag-head label, #export-dialog .dlg-row label { display: inline-flex; align-items: center; gap: 4px; }
+    .diag-head button, #export-diag-pick { padding: 2px 7px; border: 1px solid var(--line); border-radius: 4px; background: var(--raised); color: var(--text); font-size: 11px; }
+    .diag-head button[aria-pressed="true"], #export-diag-pick[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--gold-text); }
+    .diag-legend { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11px; color: var(--muted); }
+    .diag-legend[hidden] { display: none; }
+    .diag-legend span { display: inline-flex; align-items: center; gap: 4px; }
+    .diag-swatch { width: 10px; height: 10px; border-radius: 2px; border: 1px solid rgba(0, 0, 0, 0.25); display: inline-block; }
+    #diag-stats, #diag-sample, #export-diag-stats, #export-diag-sample { margin: 0; }
+    #export-diag-legend { margin: 4px 0; }
     #export-reviewed-plan { white-space: pre-wrap; overflow-wrap: anywhere; }
     #export-dialog .dlg-row { flex-wrap: wrap; }
     #export-dialog .dlg-row[hidden], #export-dialog .fmt[hidden] { display: none; }

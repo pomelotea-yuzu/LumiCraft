@@ -159,6 +159,14 @@ import { createRawDevelopController } from "./develop/raw_develop_controller.js"
 import { developDetailRows } from "./develop/develop_summary.js";
 import { editorColorStatus } from "./develop/color_status.js";
 import {
+  formatWorkSample,
+  formatWorkStats,
+  legendItems,
+  overlayPixels,
+  selectionAny,
+  selectionKey,
+} from "./develop/diagnostics_view.js";
+import {
   createObservationMemory,
   observationBinding,
   observationCenter,
@@ -461,6 +469,12 @@ const hdrViewSdr = document.getElementById("hdr-view-sdr");
 const hdrViewHdr = document.getElementById("hdr-view-hdr");
 const hdrViewNote = document.getElementById("hdr-view-note");
 const editorColorStatusEl = document.getElementById("editor-color-status");
+const diagExposureEl = document.getElementById("diag-exposure");
+const diagGamutEl = document.getElementById("diag-gamut");
+const diagPickEl = document.getElementById("diag-pick");
+const diagLegendEl = document.getElementById("diag-legend");
+const diagStatsEl = document.getElementById("diag-stats");
+const diagSampleEl = document.getElementById("diag-sample");
 const histogramCanvas = document.getElementById("histogram-canvas");
 const histogramPlot = document.getElementById("histogram-plot");
 const histogramNote = document.getElementById("histogram-note");
@@ -670,6 +684,16 @@ const state = {
   displayEnvironment: null,
   presentationReceipt: null,
   presentationUpdating: true,
+  // V4-12/10–11：工作图诊断开关、按需统计/叠层与只读取色（不进编辑/历史）。
+  diagnostics: { exposure: false, gamut: false },
+  workDiagnostics: null,
+  workDiagnosticsPending: false,
+  workDiagnosticsFailed: false,
+  workDiagnosticSample: "",
+  workDiagnosticMark: null,
+  workDiagnosticPick: false,
+  workDiagnosticOverlayCanvas: null,
+  workDiagnosticOverlayKey: "",
   // V3-03/1.2：布局状态（专注查看/右栏/照片带收起），只在本窗口内保存。
   layout: initialLayout(),
   // V4-08/1.3：本机工作区偏好（栏宽、显隐、直方图高度、固定项目）。
@@ -951,6 +975,7 @@ const {
 } = createCanvasPreview({
   document, canvas, overlay, state, invoke, frameProbe, showHistogram, drawOverlay,
   onBeforePlan: (report, vp) => reconcileViewForReport(report, vp),
+  onDiagnosticsUpdated: (update) => handleWorkDiagnosticsUpdated(update),
   onFrameAccepted: (accepted) => {
     // V4-12/9：实际呈现回执只取自分发的有效帧与呈现结果。
     state.presentationReceipt = {
@@ -986,7 +1011,8 @@ const {
     syncViewTabs();
   },
   scheduleViewportRefresh, fix02, fail, clearError,
-  nativeHeadroom: () => canvasHdrAllowed() && hdrViewState.view === VIEW_HDR ? hdrViewState.headroom : null,
+  nativeHeadroom: () => canvasHdrAllowed() && !diagnosticCheckActive()
+    && hdrViewState.view === VIEW_HDR ? hdrViewState.headroom : null,
   presentNative: async (key, rect, headroom) => {
     await ensureEditorEdrClaim();
     const owner = editorLayerOwner();
@@ -994,7 +1020,22 @@ const {
     const result = await invoke("prod_edr_present", {
       key, rect, headroom, owner, displayGeneration: generation,
     }).catch(() => false);
-    if (!result && canvasHdrAllowed() && hdrViewState.selected === VIEW_HDR) {
+    const stillWanted = () => canvasHdrAllowed() && hdrViewState.selected === VIEW_HDR
+      && !diagnosticCheckActive()
+      && editorLayerOwner() === owner && currentDisplayGeneration() === generation;
+    if (!stillWanted()) {
+      // 迟到的原生呈现不得盖住检查视图、换屏/换片后的新层；按原所有权尝试撤下。
+      if (result) {
+        void invoke("prod_edr_hide", {
+          keepProbe: false, owner, displayGeneration: generation,
+        }).catch(() => {});
+      }
+      nativeEdrActive = false;
+      if (canvasHdrAllowed()) updateHdrLabel(hdrViewState.selected === VIEW_HDR ? VIEW_SIMULATED : VIEW_SDR);
+      syncColorStatus();
+      return false;
+    }
+    if (!result) {
       // 原生 EDR 未被接纳：先退到已标注的 SDR 模拟，稍后按所选模式重新申请恢复。
       hdrCapabilityReason = "原生 EDR 暂未接纳，按 SDR 模拟查看";
       hdrNativeFallbackUntil = performance.now() + 650;
@@ -1006,9 +1047,9 @@ const {
       syncColorStatus();
       return false;
     }
-    nativeEdrActive = result && canvasHdrAllowed() && hdrViewState.selected === VIEW_HDR;
-    if (nativeEdrActive) hdrCapabilityReason = null;
-    if (canvasHdrAllowed()) updateHdrLabel(nativeEdrActive ? VIEW_HDR : VIEW_SIMULATED);
+    nativeEdrActive = true;
+    hdrCapabilityReason = null;
+    updateHdrLabel(VIEW_HDR);
     syncColorStatus();
   },
 });
@@ -5976,8 +6017,281 @@ function drawOverlay() {
     makeupOverlay: makeupController.overlay(),
     skinSpots: skinController.spots(),
     skinActive: skinController.activeSpot(),
+    diagnosticOverlay: (ctx) => drawWorkDiagnosticOverlay(ctx),
   });
 }
+
+// ---- V4-12/10–11：工作图曝光/色域警示、统计与只读取样 ----
+function diagnosticScopeLabel(scope) {
+  if (scope === "fit") return "适窗抽样";
+  if (scope === "full100") return "100% 实际区域";
+  if (scope === "scaled") return "自定倍率区域";
+  if (scope === "cropview") return "裁剪工具视图";
+  return "当前视图";
+}
+
+function workDiagnosticSelection() {
+  return {
+    exposure: Boolean(state.diagnostics.exposure),
+    gamut: Boolean(state.diagnostics.gamut),
+  };
+}
+
+function diagnosticCheckActive() {
+  return Boolean(state.doc?.hdr && !state.doc.hdr.blocked)
+    && hdrViewState.selected === VIEW_HDR
+    && selectionAny(state.diagnostics);
+}
+
+function syncWorkDiagnosticsLegend(selection) {
+  if (!diagLegendEl) return;
+  if (!selectionAny(selection)) {
+    diagLegendEl.hidden = true;
+    diagLegendEl.replaceChildren?.();
+    return;
+  }
+  diagLegendEl.hidden = false;
+  const items = legendItems(selection).map((item) => {
+    const span = document.createElement("span");
+    const swatch = document.createElement("i");
+    swatch.className = "diag-swatch";
+    if (swatch.style) swatch.style.background = item.color;
+    const label = document.createElement("span");
+    label.textContent = item.label;
+    span.append(swatch, label);
+    return span;
+  });
+  diagLegendEl.replaceChildren?.(...items);
+}
+
+function syncWorkDiagnosticsUi() {
+  const selection = workDiagnosticSelection();
+  if (diagExposureEl) diagExposureEl.checked = selection.exposure;
+  if (diagGamutEl) diagGamutEl.checked = selection.gamut;
+  if (diagPickEl) {
+    diagPickEl.disabled = !state.sourceId;
+    diagPickEl.setAttribute("aria-pressed", String(state.workDiagnosticPick));
+    diagPickEl.textContent = state.workDiagnosticPick ? "取色中…点画面" : "取色";
+  }
+  syncWorkDiagnosticsLegend(selection);
+  if (diagStatsEl) {
+    if (!selectionAny(selection)) {
+      diagStatsEl.textContent = "";
+    } else if (state.workDiagnosticsPending) {
+      diagStatsEl.textContent = "检查更新中…";
+    } else if (state.workDiagnosticsFailed) {
+      diagStatsEl.textContent = "检查失败，可调整视图后重试";
+    } else if (
+      state.workDiagnostics
+      && selectionKey(state.workDiagnostics.selection) === selectionKey(selection)
+    ) {
+      diagStatsEl.textContent = formatWorkStats(
+        state.workDiagnostics.stats,
+        selection,
+        diagnosticScopeLabel(state.workDiagnostics.scope),
+      );
+    } else {
+      diagStatsEl.textContent = "等待当前视图检查结果";
+    }
+  }
+  if (diagSampleEl) {
+    diagSampleEl.textContent = state.workDiagnosticSample
+      || (state.workDiagnosticPick ? "取色中：点击画面查看工作图取样（只读，不改编辑）" : "");
+  }
+}
+
+function clearWorkDiagnostics({ exitPick = false } = {}) {
+  state.workDiagnostics = null;
+  state.workDiagnosticsPending = false;
+  state.workDiagnosticsFailed = false;
+  state.workDiagnosticSample = "";
+  state.workDiagnosticMark = null;
+  state.workDiagnosticOverlayCanvas = null;
+  state.workDiagnosticOverlayKey = "";
+  if (exitPick) state.workDiagnosticPick = false;
+  syncWorkDiagnosticsUi();
+}
+
+function handleWorkDiagnosticsUpdated(update) {
+  const current = workDiagnosticSelection();
+  if (update.pending) {
+    if (selectionKey(update.selection) !== selectionKey(current)) return;
+    // 新请求入队即作废旧叠层：避免新画面到达时还按旧帧掩码绘制。
+    state.workDiagnostics = null;
+    state.workDiagnosticsPending = true;
+    state.workDiagnosticsFailed = false;
+    state.workDiagnosticSample = "";
+    state.workDiagnosticMark = null;
+    state.workDiagnosticOverlayCanvas = null;
+    state.workDiagnosticOverlayKey = "";
+    syncWorkDiagnosticsUi();
+    drawOverlay();
+    return;
+  }
+  if (update.failed) {
+    if (update.selection && selectionKey(update.selection) !== selectionKey(current)) return;
+    state.workDiagnostics = null;
+    state.workDiagnosticsPending = false;
+    state.workDiagnosticsFailed = true;
+    state.workDiagnosticSample = "";
+    state.workDiagnosticMark = null;
+    state.workDiagnosticOverlayCanvas = null;
+    state.workDiagnosticOverlayKey = "";
+    syncWorkDiagnosticsUi();
+    drawOverlay();
+    return;
+  }
+  const diagnostics = update.diagnostics;
+  if (!diagnostics || selectionKey(diagnostics.selection) !== selectionKey(current)) return;
+  state.workDiagnostics = diagnostics;
+  state.workDiagnosticsPending = false;
+  state.workDiagnosticsFailed = false;
+  state.workDiagnosticOverlayCanvas = null;
+  state.workDiagnosticOverlayKey = "";
+  syncWorkDiagnosticsUi();
+  drawOverlay();
+}
+
+function workDiagnosticOverlaySurface(diagnostics, selection) {
+  const width = Number(diagnostics.width) || Number(diagnostics.stats?.width) || 0;
+  const height = Number(diagnostics.height) || Number(diagnostics.stats?.height) || 0;
+  if (!(width > 0 && height > 0) || !diagnostics.mask?.length) return null;
+  const key = `${diagnostics.seq}|${selectionKey(selection)}|${width}x${height}`;
+  if (state.workDiagnosticOverlayCanvas && state.workDiagnosticOverlayKey === key) {
+    return state.workDiagnosticOverlayCanvas;
+  }
+  const pixels = overlayPixels(diagnostics.mask, width, height, selection);
+  const surface = document.createElement("canvas");
+  surface.width = width;
+  surface.height = height;
+  const ctx = surface.getContext("2d");
+  if (!ctx) return null;
+  const imageData = typeof ImageData === "function"
+    ? new ImageData(pixels, width, height)
+    : { data: pixels, width, height };
+  ctx.putImageData?.(imageData, 0, 0);
+  state.workDiagnosticOverlayCanvas = surface;
+  state.workDiagnosticOverlayKey = key;
+  return surface;
+}
+
+function drawWorkDiagnosticOverlay(ctx) {
+  if (!ctx || !state.mapping || state.compare || state.compareOverlay) return;
+  const selection = workDiagnosticSelection();
+  const diagnostics = state.workDiagnostics;
+  if (selectionAny(selection) && diagnostics
+    && selectionKey(diagnostics.selection) === selectionKey(selection)) {
+    const surface = workDiagnosticOverlaySurface(diagnostics, selection);
+    if (surface) {
+      const destW = Number(diagnostics.frameWidth) || surface.width;
+      const destH = Number(diagnostics.frameHeight) || surface.height;
+      ctx.drawImage(surface, 0, 0, surface.width, surface.height,
+        state.mapping.dx, state.mapping.dy, destW, destH);
+    }
+  }
+  const mark = state.workDiagnosticMark;
+  if (mark?.source && state.mapping && typeof overlayPoint === "function") {
+    const point = composedToDevice(state.mapping, overlayPoint(mark.source));
+    ctx.strokeStyle = "#f2c14e";
+    ctx.lineWidth = 1.5;
+    const r = 8;
+    ctx.beginPath();
+    ctx.moveTo(point.x - r, point.y);
+    ctx.lineTo(point.x + r, point.y);
+    ctx.moveTo(point.x, point.y - r);
+    ctx.lineTo(point.x, point.y + r);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(point.x, point.y, 4, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+}
+
+function setWorkDiagnosticSelection(next) {
+  state.diagnostics = {
+    exposure: Boolean(next.exposure),
+    gamut: Boolean(next.gamut),
+  };
+  clearWorkDiagnostics();
+  syncWorkDiagnosticsUi();
+  drawOverlay();
+  if (state.sourceId) {
+    if (state.doc?.hdr && hdrViewState.selected === VIEW_HDR) {
+      void syncHdrViewPresentation().catch((error) => fail(error?.message || String(error)));
+    }
+    void requestPreview().catch((error) => fail(error?.message || String(error)));
+  }
+}
+
+async function sampleWorkDiagnosticAt(event) {
+  if (!state.workDiagnosticPick || !state.sourceId || state.compare || !state.mapping) return;
+  const rect = canvas.getBoundingClientRect();
+  const px = Math.round((event.clientX - rect.left) * (canvas.width / (rect.width || 1)));
+  const py = Math.round((event.clientY - rect.top) * (canvas.height / (rect.height || 1)));
+  if (px < 0 || py < 0 || px >= canvas.width || py >= canvas.height) return;
+  let rgba = null;
+  let colorSpace = state.presentationReceipt?.frameColorSpace || state.displayMode.target || "sRGB";
+  if (state.nativePhoto) {
+    const presented = state.presentedFrame;
+    if (!presented) {
+      status("当前画面尚未就绪，请稍后再取色");
+      return;
+    }
+    const ox = Math.round((canvas.width - presented.width) / 2);
+    const oy = Math.round((canvas.height - presented.height) / 2);
+    const fx = px - ox;
+    const fy = py - oy;
+    if (fx < 0 || fy < 0 || fx >= presented.width || fy >= presented.height) {
+      status("该处没有照片像素，无法取色");
+      return;
+    }
+    const sample = await invoke("prod_photo_sample", {
+      req: { key: presented.key, x: fx, y: fy, width: 1, height: 1 },
+    }).catch(() => null);
+    if (!sample || sample.stale || sample.presentedKey !== presented.key
+      || state.presentedFrame?.key !== presented.key
+      || !Array.isArray(sample.rgba) || sample.rgba.length < 4) {
+      status("当前画面正在更新，请稍后再取色");
+      return;
+    }
+    rgba = sample.rgba;
+    colorSpace = sample.colorSpace || colorSpace;
+  } else {
+    const ctx = canvas.getContext("2d");
+    const data = ctx?.getImageData?.(px, py, 1, 1)?.data;
+    if (!data || data.length < 4) {
+      status("当前画面尚未就绪，请稍后再取色");
+      return;
+    }
+    rgba = Array.from(data);
+  }
+  const source = composedToSource(pointerPoint(event), current()?.crop);
+  state.workDiagnosticMark = { source };
+  state.workDiagnosticSample = formatWorkSample(
+    rgba.map((value) => Number(value)),
+    source,
+    colorSpace,
+  );
+  syncWorkDiagnosticsUi();
+  drawOverlay();
+  status("已读取工作图取样（只读，不改编辑）");
+}
+
+diagExposureEl?.addEventListener("change", () => {
+  setWorkDiagnosticSelection({ ...state.diagnostics, exposure: Boolean(diagExposureEl.checked) });
+});
+diagGamutEl?.addEventListener("change", () => {
+  setWorkDiagnosticSelection({ ...state.diagnostics, gamut: Boolean(diagGamutEl.checked) });
+});
+diagPickEl?.addEventListener("click", () => {
+  state.workDiagnosticPick = !state.workDiagnosticPick;
+  if (!state.workDiagnosticPick) state.workDiagnosticMark = null;
+  syncWorkDiagnosticsUi();
+  drawOverlay();
+  status(state.workDiagnosticPick
+    ? "取色模式：点击画面查看工作图取样（只读，不改编辑）"
+    : "已退出工作图取色");
+});
 
 function objectCoverageOnCanvas() {
   if (state.tool === "gradient" && state.localTool === "object") return autoController.object.overlay;
@@ -6676,6 +6990,12 @@ function showSplitOverlay(candidate) {
 
 canvas.addEventListener("pointerdown", async (event) => {
   if (!state.sourceId || state.compare) return;
+  // V4-12/11：工作图只读取色优先于曲线取样；只读像素，不写编辑/历史。
+  if (state.workDiagnosticPick && state.tool === "view" && state.mapping && !state.compareOverlay) {
+    event.preventDefault();
+    await sampleWorkDiagnosticAt(event);
+    return;
+  }
   // V3-08：取样模式优先——点击画面取色，反投源坐标，生成曲线标记/分色候选（不写历史）。
   if (state.sampleMode) {
     event.preventDefault();
@@ -7614,6 +7934,7 @@ const EDR_VIEW_LABEL = {
 let hdrPresentationIntent = 0;
 let hdrScreenPoll = null;
 let hdrProbing = false;
+let hdrCheckViewMode = false;
 let nativeEdrActive = false;
 let hdrCapabilityReason = null;
 let hdrNativeFallbackUntil = 0;
@@ -7638,13 +7959,17 @@ function updateHdrLabel(view) {
     button.setAttribute("aria-pressed", String(active));
     if (active) button.dataset.active = "1"; else delete button.dataset.active;
   }
-  if (hdrViewNote) hdrViewNote.textContent = EDR_VIEW_LABEL[view] ?? "";
+  const label = diagnosticCheckActive()
+    ? "HDR · SDR 检查（原生 EDR 不可叠加警示）"
+    : (EDR_VIEW_LABEL[view] ?? "");
+  if (hdrViewNote) hdrViewNote.textContent = label;
   syncColorStatus();
 }
 
 async function syncHdrViewPresentation() {
   const intent = ++hdrPresentationIntent;
   if (!canvasHdrAllowed() || hdrViewState.selected !== VIEW_HDR) {
+    hdrCheckViewMode = false;
     clearTimeout(hdrScreenPoll);
     hdrScreenPoll = null;
     if (!dialogs.active && (hdrProbing || nativeEdrActive)) await hideNativeHdr();
@@ -7653,6 +7978,32 @@ async function syncHdrViewPresentation() {
     hdrNativeFallbackUntil = 0;
     updateHdrLabel(hdrViewState.selected === VIEW_HDR ? VIEW_SIMULATED : VIEW_SDR);
     return;
+  }
+  if (diagnosticCheckActive()) {
+    clearTimeout(hdrScreenPoll);
+    hdrScreenPoll = null;
+    const entering = !hdrCheckViewMode;
+    hdrCheckViewMode = true;
+    const previous = hdrViewState.snapshot();
+    if (hdrProbing || nativeEdrActive || previous.edrAvailable) {
+      hdrProbing = false;
+      await hideNativeHdr(false);
+      if (intent !== hdrPresentationIntent || !canvasHdrAllowed()
+        || hdrViewState.selected !== VIEW_HDR || !diagnosticCheckActive()) return;
+    }
+    hdrCapabilityReason = "原生 EDR 不可叠加警示，已切到 SDR 检查视图";
+    hdrNativeFallbackUntil = 0;
+    if (previous.edrAvailable || previous.headroom !== 1) {
+      hdrViewState.onDisplayChange(false, 1);
+    }
+    updateHdrLabel(VIEW_SIMULATED);
+    if (entering) void requestPreview();
+    return;
+  }
+  const leavingCheck = hdrCheckViewMode;
+  if (leavingCheck) {
+    hdrCheckViewMode = false;
+    hdrCapabilityReason = null;
   }
   const caps = await invoke("prod_edr_capabilities", { probe: true }).catch(() => null);
   if (intent !== hdrPresentationIntent || !canvasHdrAllowed() || hdrViewState.selected !== VIEW_HDR) return;
@@ -7668,6 +8019,7 @@ async function syncHdrViewPresentation() {
   else if (!rawAvailable) hdrCapabilityReason = "当前显示未提供 EDR，按 SDR 模拟查看";
   else if (!(rawHeadroom > 1)) hdrCapabilityReason = "当前屏幕 headroom 不足，按 SDR 模拟查看";
   else hdrCapabilityReason = null;
+  let requested = false;
   if (available !== previous.edrAvailable || Math.abs(headroom - previous.headroom) > 0.01) {
     hdrViewState.onDisplayChange(available, headroom);
     await ensureEditorEdrClaim();
@@ -7675,8 +8027,10 @@ async function syncHdrViewPresentation() {
     await hideNativeHdr(available);
     if (intent !== hdrPresentationIntent) return;
     void requestPreview();
+    requested = true;
   }
   updateHdrLabel(nativeEdrActive ? VIEW_HDR : VIEW_SIMULATED);
+  if (leavingCheck && !requested) void requestPreview();
   clearTimeout(hdrScreenPoll);
   hdrScreenPoll = setTimeout(() => void syncHdrViewPresentation(), 650);
 }
@@ -7699,6 +8053,7 @@ function currentEditorColorStatus() {
     displayGeneration: state.displayMode.generation,
     fallbackReason: state.displayEnvironment?.fallbackReason ?? null,
     hdrCapabilityReason,
+    checkView: diagnosticCheckActive(),
     displaySnapshot: state.displayEnvironment?.snapshot ?? state.displaySnapshot ?? null,
     hasFrame: Boolean(receipt),
     frameColorSpace: receipt?.frameColorSpace ?? null,
@@ -8072,6 +8427,8 @@ document.getElementById("compare").addEventListener("click", async () => {
       // 对比切换会推进服务侧渲染代次；不回填的话首帧必被帧闸判成 stale_edit。
       const out = await invoke("prod_compare_enter");
       state.compare = true;
+      clearWorkDiagnostics({ exitPick: true });
+      drawOverlay();
       // 进「前」时 Rust 已取消草稿：草稿与待办都不留在页面里，控件按权威文档回填。
       state.draft = null;
       state.doc = out.document ?? state.doc;
@@ -8442,6 +8799,7 @@ async function adoptOpenInfo(info, path) {
     state.activationId = info.activationId ?? 0;
     state.presentationReceipt = null;
     state.presentationUpdating = true;
+    clearWorkDiagnostics({ exitPick: true });
     hdrCapabilityReason = null;
     hdrNativeFallbackUntil = 0;
     invalidateEditorEdrClaim();
@@ -9986,3 +10344,4 @@ void refreshRecentList();
 setInterval(() => void pollDisplayEnvironment(), 900);
 setTimeout(() => void pollDisplayEnvironment(), 0);
 syncColorStatus();
+syncWorkDiagnosticsUi();

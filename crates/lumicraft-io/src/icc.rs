@@ -485,17 +485,6 @@ pub fn encode_u16(linear: f32) -> u16 {
     }
 }
 
-/// f32 → ICC s15Fixed16 的整数表示（不是 f32 的 IEEE 位模式）。
-fn s15fixed16(v: f32) -> i32 {
-    let scaled = (v * 65_536.0)
-        .round()
-        .clamp(-2_147_483_648.0, 2_147_483_647.0);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    {
-        scaled as i32
-    }
-}
-
 /// s15Fixed16 编码。数值先落到 `i32` 再拆字节——直接写浮点字节会得到完全不同的数。
 fn put_fixed15(out: &mut Vec<u8>, v: f64) {
     let scaled = (v * 65_536.0).round();
@@ -531,14 +520,17 @@ fn put_srgb_curve(out: &mut Vec<u8>) {
     reason = "mluc 记录长度远小于 u32 上限"
 )]
 fn put_mluc(out: &mut Vec<u8>, text: &str) {
+    // ICC multiLocalizedUnicodeType: 16 字节头（类型、保留、记录数、记录长度），
+    // 每条记录 12 字节（语言/国家、UTF-16BE 长度、相对 tag 起点偏移）。
+    let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
     out.extend_from_slice(b"mluc");
     out.extend_from_slice(&0u32.to_be_bytes());
-    out.extend_from_slice(&1u32.to_be_bytes()); // 一条记录
-    out.extend_from_slice(&12u32.to_be_bytes()); // 单条记录长度（不含本字段之前的头部）
-    out.extend_from_slice(b"en\0\0"); // 语言 + 国家
-    let bytes = text.as_bytes();
-    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-    out.extend_from_slice(bytes);
+    out.extend_from_slice(&1u32.to_be_bytes());
+    out.extend_from_slice(&12u32.to_be_bytes());
+    out.extend_from_slice(b"enUS");
+    out.extend_from_slice(&(utf16.len() as u32).to_be_bytes());
+    out.extend_from_slice(&28u32.to_be_bytes());
+    out.extend_from_slice(&utf16);
 }
 
 /// 自撰的最小合法 sRGB ICC（v4.3，RGB 显示设备）。
@@ -634,7 +626,6 @@ pub fn srgb_profile() -> Vec<u8> {
         b
     };
     out[68..80].copy_from_slice(&d50[8..]);
-    out[84..88].copy_from_slice(b"desc");
     out.extend_from_slice(&(tags.len() as u32).to_be_bytes());
     for (sig, off, size) in entries {
         out.extend_from_slice(&sig);
@@ -658,55 +649,69 @@ pub fn srgb_profile() -> Vec<u8> {
     reason = "profile 偏移与尺寸都在 usize 可表达范围内，写进 u32 字段时必然装得下"
 )]
 pub fn display_p3_profile() -> Vec<u8> {
-    let cols: [([u8; 4], [f32; 3]); 4] = [
+    let mut tags = Vec::<([u8; 4], Vec<u8>)>::new();
+    let mut desc = Vec::new();
+    put_mluc(&mut desc, "Display P3 (LumiCraft)");
+    tags.push((*b"desc", desc));
+    let mut cprt = Vec::new();
+    put_mluc(
+        &mut cprt,
+        "Public standard constants; no third-party profile bytes.",
+    );
+    tags.push((*b"cprt", cprt));
+    for (sig, xyz) in [
+        (*b"wtpt", [0.964_188, 1.0, 0.824_890]),
         (*b"rXYZ", [0.515_121, 0.241_196, -0.001_053]),
         (*b"gXYZ", [0.291_977, 0.692_245, 0.041_885]),
         (*b"bXYZ", [0.157_104, 0.066_574, 0.784_073]),
-        (*b"wtpt", [0.964_188, 1.0, 0.824_890]),
-    ];
-    let trcs: [[u8; 4]; 3] = [*b"rTRC", *b"gTRC", *b"bTRC"];
-    let mut sigs: Vec<[u8; 4]> = cols.iter().map(|c| c.0).collect();
-    sigs.extend(trcs);
-    let n = sigs.len();
-    let data_start = 128 + 4 + 12 * n;
-    let xyz_size = 20usize;
-    let para_size = 32usize;
-    let total = data_start + xyz_size * 4 + para_size * 3;
-    let mut d = vec![0u8; total];
-    d[0..4].copy_from_slice(&(total as u32).to_be_bytes());
-    d[8] = 4;
-    d[12..16].copy_from_slice(b"mntr");
-    d[16..20].copy_from_slice(b"RGB ");
-    d[20..24].copy_from_slice(b"XYZ ");
-    d[36..40].copy_from_slice(b"acsp");
-    d[128..132].copy_from_slice(&(n as u32).to_be_bytes());
-    let mut off = data_start;
-    for (i, sig) in sigs.iter().copied().enumerate() {
-        let is_xyz = sig.ends_with(b"XYZ") || sig == *b"wtpt";
-        let size = if is_xyz { xyz_size } else { para_size };
-        let base = 132 + i * 12;
-        d[base..base + 4].copy_from_slice(&sig);
-        d[base + 4..base + 8].copy_from_slice(&(off as u32).to_be_bytes());
-        d[base + 8..base + 12].copy_from_slice(&(size as u32).to_be_bytes());
-        if is_xyz {
-            d[off..off + 4].copy_from_slice(b"XYZ ");
-            let vals = cols.iter().find(|c| c.0 == sig).map_or([0.0; 3], |c| c.1);
-            for (j, v) in vals.iter().enumerate() {
-                d[off + 8 + j * 4..off + 12 + j * 4].copy_from_slice(&s15fixed16(*v).to_be_bytes());
-            }
-        } else {
-            d[off..off + 4].copy_from_slice(b"para");
-            d[off + 8..off + 10].copy_from_slice(&5u16.to_be_bytes());
-            // g, a, b, c, d：与 sRGB 分段曲线同一组参数
-            let params = [2.4_f32, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045];
-            for (j, v) in params.iter().enumerate() {
-                d[off + 12 + j * 4..off + 16 + j * 4]
-                    .copy_from_slice(&s15fixed16(*v).to_be_bytes());
-            }
-        }
-        off += size;
+    ] {
+        let mut buf = Vec::new();
+        put_xyz(&mut buf, xyz);
+        tags.push((sig, buf));
     }
-    d
+    for sig in [*b"rTRC", *b"gTRC", *b"bTRC"] {
+        let mut buf = Vec::new();
+        put_srgb_curve(&mut buf);
+        tags.push((sig, buf));
+    }
+    tags.sort_by_key(|(sig, _)| *sig);
+
+    let header_and_table = 132usize;
+    let mut offset = header_and_table + tags.len() * 12;
+    let mut entries = Vec::new();
+    let mut body = Vec::new();
+    for (sig, data) in &tags {
+        entries.push((*sig, offset as u32, data.len() as u32));
+        body.extend_from_slice(data);
+        while body.len() % 4 != 0 {
+            body.push(0);
+        }
+        offset += data.len().div_ceil(4) * 4;
+    }
+    let total = header_and_table + tags.len() * 12 + body.len();
+    let mut out = vec![0u8; 128];
+    out[0..4].copy_from_slice(&(total as u32).to_be_bytes());
+    out[8..12].copy_from_slice(&0x0430_0000u32.to_be_bytes());
+    out[12..16].copy_from_slice(b"mntr");
+    out[16..20].copy_from_slice(b"RGB ");
+    out[20..24].copy_from_slice(b"XYZ ");
+    out[36..40].copy_from_slice(b"acsp");
+    out[40..44].copy_from_slice(b"Lumi");
+    let d50 = {
+        let mut b = Vec::new();
+        put_xyz(&mut b, [0.964_188, 1.0, 0.824_890]);
+        b
+    };
+    out[68..80].copy_from_slice(&d50[8..]);
+    out.extend_from_slice(&(tags.len() as u32).to_be_bytes());
+    for (sig, off, size) in entries {
+        out.extend_from_slice(&sig);
+        out.extend_from_slice(&off.to_be_bytes());
+        out.extend_from_slice(&size.to_be_bytes());
+    }
+    out.extend_from_slice(&body);
+    debug_assert_eq!(out.len(), total, "profile 头部声明尺寸与实际不一致");
+    out
 }
 
 #[cfg(test)]
@@ -787,6 +792,20 @@ mod tests {
             off += size;
         }
         d
+    }
+
+    #[test]
+    fn profiles_carry_valid_mluc_descriptions() {
+        for (bytes, expected) in [
+            (srgb_profile(), "sRGB IEC61966-2.1 (LumiCraft)"),
+            (display_p3_profile(), "Display P3 (LumiCraft)"),
+        ] {
+            let text: Vec<u8> = expected.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            assert!(
+                bytes.windows(text.len()).any(|w| w == text.as_slice()),
+                "mluc 描述应为 UTF-16BE：{expected}"
+            );
+        }
     }
 
     #[test]

@@ -258,8 +258,34 @@ test("组内 HDR 行提示去修图单独出片，SDR 余项仍可提交", async
   assert.equal(begin.args.preflightId, 93);
 });
 
-test("单张 HDR 保留既有入口与格式，组图与选片隐藏 HDR HEIC", async () => {
-  const h = harness({ hdrDoc: { hdr: { blocked: false } } });
+test("HDR HEIC 编码不可用时给出原因与下一步并阻止提交", async () => {
+  const caps = CAPABILITIES.map((item) => item.format === "heif10"
+    ? { ...item, available: false }
+    : item);
+  const h = harness({
+    capabilities: caps,
+    hdrDoc: { hdr: { blocked: false } },
+    preflight: () => { throw new Error("service.fault.export.hdr.unavailable"); },
+  });
+  h.controller.bindButtons();
+  h.controller.openExportDialog();
+  await dispatched();
+  assert.equal(h.elements.get("export-format-hdr").hidden, false);
+  h.choose("export-format", "heif10");
+  await dispatched();
+  assert.match(h.elements.get("export-format-note").textContent, /此主机无法编码该格式/);
+  assert.match(h.elements.get("export-format-note").textContent, /请选择其它格式/);
+  assert.match(
+    h.elements.get("export-color-presentation").textContent,
+    /此主机无法编码 HDR HEIC，请选择其它格式/,
+  );
+  await h.controller.pickDirectory();
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  assert.match(h.elements.get("export-note").textContent, /此主机无法编码 HDR HEIC，请选择其它格式/);
+  assert.equal(h.elements.get("export-start").disabled, true);
+});
+
+test("单张 HDR 保留既有入口与格式，组图与选片隐藏 HDR HEIC", async () => {  const h = harness({ hdrDoc: { hdr: { blocked: false } } });
   h.controller.bindButtons();
   h.controller.openExportDialog();
   await dispatched();

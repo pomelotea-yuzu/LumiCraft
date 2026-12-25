@@ -86,3 +86,23 @@ test("手势候选作用域仅限光色视图的全局补丁手势（after、非
   const req = build({ mode: "fit", observe: "after", grid: { width: 10, height: 10 } }, { gestureIntent: 3 });
   assert.equal(req.gestureIntent, 3);
 });
+
+test("工作图诊断开关按需进入请求形状，关闭时不改变主路径请求", () => {
+  const plain = build({ mode: "fit", observe: "after", grid: { width: 10, height: 10 } });
+  assert.equal("diagnoseExposure" in plain, false);
+  assert.equal("diagnoseGamut" in plain, false);
+  const off = build({ mode: "fit", observe: "after", grid: { width: 10, height: 10 } }, {
+    diagnostics: { exposure: false, gamut: false },
+  });
+  assert.equal("diagnoseExposure" in off, false);
+  const exposure = build({ mode: "fit", observe: "after", grid: { width: 10, height: 10 } }, {
+    diagnostics: { exposure: true, gamut: false },
+  });
+  assert.equal(exposure.diagnoseExposure, true);
+  assert.equal(exposure.diagnoseGamut, false);
+  const both = build({ mode: "fit", observe: "after", grid: { width: 10, height: 10 } }, {
+    diagnostics: { exposure: true, gamut: true },
+  });
+  assert.equal(both.diagnoseExposure, true);
+  assert.equal(both.diagnoseGamut, true);
+});

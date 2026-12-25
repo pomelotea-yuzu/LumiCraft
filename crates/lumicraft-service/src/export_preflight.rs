@@ -170,6 +170,10 @@ pub struct ExportPreview {
     pub color: OutputColor,
     pub edr_pixels: Option<crate::edr_view::EdrPixels>,
     pub identity: ExportPreviewIdentity,
+    /// V4-12/10–11：按需导出目标曝光/色域诊断与只读取样。
+    pub diagnostics: Option<crate::diagnostics::DiagnosticMask>,
+    pub target_stats: Option<crate::diagnostics::TargetStats>,
+    pub sample: Option<crate::diagnostics::TargetSample>,
 }
 
 /// 已解析的一行：会话、文档、修订与来源绑定/版本身份。
@@ -201,6 +205,13 @@ pub struct PreviewView {
     pub viewport: Option<[u32; 2]>,
     /// V4-12/9：显示环境代次（回执原样回传，供导出预览接纳键核对）。
     pub display_generation: Option<u64>,
+    /// V4-12/10：导出目标曝光/色域警示开关（默认关闭，不改变成片输出）。
+    #[serde(default)]
+    pub diagnose_exposure: bool,
+    #[serde(default)]
+    pub diagnose_gamut: bool,
+    /// V4-12/11：按需只读取样坐标（当前预览图像像素，0 基）。
+    pub sample: Option<[u32; 2]>,
     pub edr_headroom: Option<f32>,
 }
 
@@ -264,6 +275,9 @@ pub(crate) struct PreviewFinish<'a> {
     pub output: &'a FrozenOutput,
     pub view: PreviewView,
     pub edr_pixels: &'a mut Option<crate::edr_view::EdrPixels>,
+    pub diagnostics: &'a mut Option<crate::diagnostics::DiagnosticMask>,
+    pub target_stats: &'a mut Option<crate::diagnostics::TargetStats>,
+    pub sample: &'a mut Option<crate::diagnostics::TargetSample>,
 }
 
 fn scope_signature(scope: &ExportScope) -> String {
@@ -1478,6 +1492,9 @@ impl EditorService {
             clip: view.clip,
         };
         let mut edr_pixels = None;
+        let mut diagnostics = None;
+        let mut target_stats = None;
+        let mut sample = None;
         let pixels = self.render_document_preview(
             &session,
             &document,
@@ -1489,6 +1506,9 @@ impl EditorService {
                 output: &output,
                 view,
                 edr_pixels: &mut edr_pixels,
+                diagnostics: &mut diagnostics,
+                target_stats: &mut target_stats,
+                sample: &mut sample,
             }),
         )?;
         Ok(ExportPreview {
@@ -1497,6 +1517,9 @@ impl EditorService {
             color: output.encode.color,
             edr_pixels,
             identity,
+            diagnostics,
+            target_stats,
+            sample,
         })
     }
 }
@@ -1511,7 +1534,20 @@ pub(crate) fn apply_preview_finish(
     let actual = (image.width(), image.height());
     let format = OutputFormat::from_encode_format(spec.format);
     let target = hdr.then(|| crate::export_finish::hdr_target(format, spec.color));
-    finish.output.finish(&mut image, actual, 0, target)?;
+    let selection = crate::diagnostics::DiagnosticSelection {
+        exposure: finish.view.diagnose_exposure,
+        gamut: finish.view.diagnose_gamut,
+    };
+    let diagnostics = finish.output.finish_diagnosed(
+        &mut image,
+        actual,
+        0,
+        target,
+        Some(&spec),
+        selection,
+        finish.view.region,
+    )?;
+    *finish.diagnostics = diagnostics;
     if let Some([x, y, width, height]) = finish.view.region {
         image = lumicraft_core::execute(
             &image,
@@ -1523,6 +1559,26 @@ pub(crate) fn apply_preview_finish(
             }),
             1200 * 1200,
         )?;
+    }
+    // V4-12/10–11：目标统计/取样在目标映射、铺底与水印之后、显示变换与编码之前、
+    // HDR 的 EDR / SDR 模拟分流之前取得，两种观看方式读同一目标。
+    if selection.any() || finish.view.sample.is_some() {
+        *finish.target_stats = Some(crate::diagnostics::target_stats(
+            &image,
+            format,
+            spec.color,
+            spec.background,
+        ));
+        if let Some([sx, sy]) = finish.view.sample {
+            *finish.sample = crate::diagnostics::target_sample(
+                &image,
+                format,
+                spec.color,
+                spec.background,
+                sx,
+                sy,
+            );
+        }
     }
     if format.is_hdr() {
         if !finish.view.clip {

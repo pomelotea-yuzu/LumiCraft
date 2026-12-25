@@ -162,7 +162,7 @@ pub fn window_display_environment(window: *mut core::ffi::c_void) -> DisplayEnvi
     #[cfg(target_os = "macos")]
     {
         let mut raw = LcDisplayInfo::default();
-        unsafe { lc_window_display_info(window, &mut raw) };
+        unsafe { lc_window_display_info(window, &raw mut raw) };
         if raw.valid == 0 {
             return DisplayEnvironment::unknown();
         }

@@ -158,6 +158,8 @@ pub struct PreviewTask {
     pub display_generation: u64,
     /// 原生直出显示色域（0=sRGB,1=Display P3）；None 时交付 RGBA8 字节。
     pub native_color_space: Option<i32>,
+    /// V4-12/10：按需工作图曝光/色域诊断选项（默认关闭，不进成像身份）。
+    pub diagnostics: crate::diagnostics::DiagnosticSelection,
 }
 
 impl PreviewTask {
@@ -196,6 +198,7 @@ impl PartialEq for PreviewTask {
             && self.snapshot == other.snapshot
             && self.inputs == other.inputs
             && self.analysis.as_ref().map(|(g, _)| *g) == other.analysis.as_ref().map(|(g, _)| *g)
+            && self.diagnostics == other.diagnostics
     }
 }
 
@@ -214,6 +217,8 @@ pub struct PreviewFrame {
     pub display_generation: u64,
     /// V3-08：本帧工作图的直方图统计（有界采样）。辅助数据，缺失时前端显示待更新。
     pub histogram: Option<lumicraft_core::HistogramStats>,
+    /// V4-12/10：按需工作图曝光/色域诊断（警示位图与统计）；关闭时为 `None`。
+    pub diagnostics: Option<crate::diagnostics::DiagnosticMask>,
     pub edr_pixels: Option<crate::edr_view::EdrPixels>,
     /// 原生直出显示纹理（GPU，RGBA8Unorm）；存在时 `pixels.rgba` 为空。
     pub native: Option<crate::preview_metal::NativeTexture>,
@@ -518,6 +523,7 @@ impl PreviewGate {
             display_target: crate::frame::DisplayTarget::Srgb,
             display_generation: 0,
             native_color_space: None,
+            diagnostics: crate::diagnostics::DiagnosticSelection::default(),
         };
         if self.in_flight.is_none() {
             self.in_flight = Some(task.clone());
@@ -816,6 +822,7 @@ mod tests {
             display_target: task.display_target,
             display_generation: task.display_generation,
             histogram: None,
+            diagnostics: None,
             edr_pixels: None,
             native: None,
             edr_native: None,

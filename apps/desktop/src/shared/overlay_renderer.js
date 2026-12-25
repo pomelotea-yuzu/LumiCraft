@@ -11,6 +11,7 @@ export function createOverlayRenderer({
   fix02,
   drawMaskOverlay,
   drawRangeCandidateOverlay,
+  drawDiagnosticOverlay,
 }) {
   let view = {};
 
@@ -28,6 +29,9 @@ function drawOverlay() {
   // V3-11：范围候选覆盖预览（对照用），画在蒙版覆盖之上、手柄之下。
   if (view.rangeCandidateOverlay && drawRangeCandidateOverlay) {
     drawRangeCandidateOverlay(ctx, view.rangeCandidateOverlay);
+  }
+  if (view.diagnosticOverlay && drawDiagnosticOverlay) {
+    drawDiagnosticOverlay(ctx, view.diagnosticOverlay);
   }
   if (view.gesture && view.fix02Pending > 0) {
     fix02("overlay", {

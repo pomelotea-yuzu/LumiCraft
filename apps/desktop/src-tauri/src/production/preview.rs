@@ -50,6 +50,11 @@ pub struct PreviewReq {
     /// V4-05：全局曝光等活跃手势候选的意图；普通/确认请求缺省。
     #[serde(default)]
     pub gesture_intent: Option<u64>,
+    /// V4-12/10：按需工作图曝光/色域诊断（默认关闭）。
+    #[serde(default)]
+    pub diagnose_exposure: bool,
+    #[serde(default)]
+    pub diagnose_gamut: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -472,6 +477,7 @@ impl PreviewScheduler {
         log_dir: PathBuf,
         origin: Arc<Instant>,
         photo_stage: Arc<super::photo::PhotoStage>,
+        diagnostics: Arc<super::diagnostics::DiagnosticsStore>,
     ) -> Self {
         Self::with_runner(Box::new(move |req, request_us| {
             prod_preview_blocking(
@@ -480,6 +486,7 @@ impl PreviewScheduler {
                 origin.as_ref(),
                 request_us,
                 &photo_stage,
+                &diagnostics,
                 req,
             )
         }))
@@ -596,6 +603,20 @@ pub async fn prod_preview(
     }
 }
 
+/// V4-12/10–11：按帧身份取回按需工作图诊断（统计 + nibble 警示位图）。
+#[tauri::command]
+pub fn prod_preview_diagnostics(
+    state: State<'_, ProdState>,
+    key: String,
+) -> Result<Response, String> {
+    let entry = state
+        .diagnostics
+        .get(&key)
+        .ok_or_else(|| "diagnostics.unavailable".to_string())?;
+    let packet = super::diagnostics::encode_packet(&entry)?;
+    Ok(Response::new(packet))
+}
+
 /// 预览的取票→执行→编码→封包（阻塞部分）。不含任何 `State<'_>` 借用；错误以
 /// `ServiceError` 返回，由 async 壳统一 `state.fail` 记录稳定码。
 fn prod_preview_blocking(
@@ -604,6 +625,7 @@ fn prod_preview_blocking(
     origin: &Instant,
     request_us: Option<u64>,
     photo_stage: &super::photo::PhotoStage,
+    diagnostics_store: &super::diagnostics::DiagnosticsStore,
     req: PreviewReq,
 ) -> Result<PreviewResponse, ServiceError> {
     // 预览不写视图：只认已经发布的那一份代次与几何。
@@ -701,6 +723,10 @@ fn prod_preview_blocking(
     let display = lumicraft_service::DisplayTarget::from_wire(&req.display_target);
     task.display_target = display;
     task.display_generation = req.display_generation;
+    task.diagnostics = lumicraft_service::diagnostics::DiagnosticSelection {
+        exposure: req.diagnose_exposure,
+        gamut: req.diagnose_gamut,
+    };
     // V4-5.5/3.1：原生照片层已就绪且 SDR 时走 GPU 显示纹理直出（元数据帧，不经 RGBA8 IPC）。
     // HDR 查看带 headroom 时也告知目标色域，供 GPU 快路产出 SDR 回退像素与原生 EDR 纹理。
     let hdr_edr_requested = task.snapshot.hdr.is_some()
@@ -758,6 +784,7 @@ fn prod_preview_blocking(
     let display_generation = result.display_generation;
     // V3-08：直方图是帧自带的辅助统计，与帧同票取走。
     let histogram = result.histogram;
+    let diagnostics = result.diagnostics;
     let pixels = result.pixels;
     let native = result.native;
     let edr_native = result.edr_native;
@@ -849,6 +876,24 @@ fn prod_preview_blocking(
             meta.color_space.clone(),
             pixels.rgba.clone(),
         );
+    }
+    if let Some(diag) = diagnostics {
+        let key = format!("preview:{}", req.seq);
+        let stats = diag.stats;
+        let entry = super::diagnostics::DiagnosticEntry {
+            meta: json!({
+                "key": key,
+                "seq": meta.seq,
+                "sourceId": meta.source_id,
+                "viewGeneration": meta.view_generation,
+                "editGeneration": meta.edit_generation,
+                "activation": meta.activation,
+                "displayGeneration": meta.display_generation,
+                "stats": stats,
+            }),
+            mask: diag.mask,
+        };
+        diagnostics_store.store(key, entry);
     }
     let encode_started = Instant::now();
     let packet = if direct_native {

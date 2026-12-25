@@ -176,9 +176,19 @@ pub(crate) fn classify_profile(profile: &[u8]) -> ColorDeclaration {
 
 /// 用描述串识别"声明本身就是 sRGB"，用于跳过一次不必要的转换。
 fn is_srgb_profile(profile: &[u8]) -> bool {
-    profile
-        .windows(b"sRGB IEC61966-2.1".len())
-        .any(|w| w.eq_ignore_ascii_case(b"sRGB IEC61966-2.1"))
+    const ASCII: &[u8] = b"sRGB IEC61966-2.1";
+    if profile
+        .windows(ASCII.len())
+        .any(|w| w.eq_ignore_ascii_case(ASCII))
+    {
+        return true;
+    }
+    // V4-12：自撰 ICC 的 mluc 描述按规范写 UTF-16BE（ASCII 字符后跟 0）。
+    let utf16: Vec<u8> = "sRGB IEC61966-2.1"
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    profile.windows(utf16.len()).any(|w| w == utf16.as_slice())
 }
 
 /// 扫描 PNG 块，收集色彩声明证据并给出分流结论。

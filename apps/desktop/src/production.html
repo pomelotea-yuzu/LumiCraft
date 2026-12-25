@@ -576,6 +576,16 @@
             <div id="histogram-resize" role="separator" aria-orientation="horizontal" aria-label="调整直方图高度（拖动或方向键）" tabindex="0"></div>
             <p id="histogram-note" class="tool-hint">工作图 sRGB SDR 参考</p>
           </section>
+          <section id="work-diagnostics" class="diagnostics-box" aria-label="工作图曝光与色域检查">
+            <div class="diag-head">
+              <label><input id="diag-exposure" type="checkbox" /> 曝光警示</label>
+              <label><input id="diag-gamut" type="checkbox" /> 色域警示</label>
+              <button id="diag-pick" type="button" aria-pressed="false" title="只读查看工作图取色">取色</button>
+            </div>
+            <div id="diag-legend" class="diag-legend" hidden></div>
+            <p id="diag-stats" class="tool-hint" role="status" aria-live="polite"></p>
+            <p id="diag-sample" class="tool-hint"></p>
+          </section>
           <div id="adjust-slot"></div>
           <details class="fold" id="curve-fold">
             <summary>曲线</summary>
@@ -1503,6 +1513,14 @@
               <label for="export-preview-y">上边像素</label>
               <input id="export-preview-y" type="number" min="0" value="0" />
             </div>
+            <div class="dlg-row">
+              <label><input id="export-diag-exposure" type="checkbox" /> 曝光警示</label>
+              <label><input id="export-diag-gamut" type="checkbox" /> 色域警示</label>
+              <button id="export-diag-pick" type="button" aria-pressed="false">目标取色</button>
+            </div>
+            <div id="export-diag-legend" class="diag-legend" hidden></div>
+            <p id="export-diag-stats" class="dlg-note" role="status" aria-live="polite"></p>
+            <p id="export-diag-sample" class="dlg-note"></p>
           </details>
         </section>
         <aside class="export-side">

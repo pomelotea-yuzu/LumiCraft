@@ -36,6 +36,8 @@ export interface EditorColorStatusInput {
   displayGeneration?: number | null;
   fallbackReason?: string | null;
   hdrCapabilityReason?: string | null;
+  /** V4-12/11：原生 EDR 无法叠加警示时的标注 SDR 检查视图。 */
+  checkView?: boolean;
   displaySnapshot?: DisplayEnvironmentSnapshot | null;
   hasFrame?: boolean;
   frameColorSpace?: string | null;
@@ -64,6 +66,8 @@ export interface ExportColorStatusInput {
   hdrHeadroom?: number | null;
   hdrAvailable?: boolean;
   capabilityReason?: string | null;
+  /** V4-12/11：导出原生 EDR 无法叠加警示时切到标注的 SDR 检查视图。 */
+  checkView?: boolean;
   displayTarget?: string | null;
   displayGeneration?: number | null;
   displayFallbackReason?: string | null;
@@ -151,7 +155,10 @@ export function editorColorStatus(input: EditorColorStatusInput): EditorColorSta
   let compact: string;
   if (hdrMode) {
     if (input.hdrSelected === "hdr") {
-      if (input.hdrView === "hdr" && input.nativeEdrActive === true) {
+      if (input.checkView) {
+        presentation = "SDR 检查";
+        compact = "HDR 输入 · SDR 检查";
+      } else if (input.hdrView === "hdr" && input.nativeEdrActive === true) {
         presentation = `原生 EDR${headroom > 1 ? ` · headroom ${headroom.toFixed(2)}×` : ""}`;
         compact = "HDR 输入 · 原生 EDR";
       } else {
@@ -248,7 +255,9 @@ export function exportColorStatus(input: ExportColorStatusInput): ExportColorSta
       : "";
     let shown: string;
     if (hdrOutput) {
-      shown = input.nativeEdrAccepted === true ? "HDR 成片 · 原生 EDR" : "HDR 成片 · SDR 模拟";
+      shown = input.checkView
+        ? "HDR 成片 · SDR 检查"
+        : input.nativeEdrAccepted === true ? "HDR 成片 · 原生 EDR" : "HDR 成片 · SDR 模拟";
     } else {
       const targetColor = colorName(input.color);
       shown = input.color === "displayP3" || input.color === "display-p3"
@@ -259,8 +268,10 @@ export function exportColorStatus(input: ExportColorStatusInput): ExportColorSta
   }
   let presentation: string;
   if (hdrOutput || input.hdrDoc) {
-    if (input.hdrAvailable === false || input.capabilityReason) {
-      presentation = `实际呈现：SDR 模拟（${input.capabilityReason ?? "原生 EDR 不可用"}）`;
+    if (input.checkView || (input.hdrAvailable === false || input.capabilityReason)) {
+      presentation = input.checkView
+        ? "实际呈现：SDR 检查（原生 EDR 不可叠加警示）"
+        : `实际呈现：SDR 模拟（${input.capabilityReason ?? "原生 EDR 不可用"}）`;
     } else if (input.nativeEdrAccepted === true) {
       const hr = finite(input.hdrHeadroom, 1);
       presentation = `实际呈现：原生 EDR${hr > 1 ? `（headroom ${hr.toFixed(2)}×）` : ""}${input.updating ? " · 更新中" : ""}`;

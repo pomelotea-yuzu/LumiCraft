@@ -4,6 +4,7 @@ use lumicraft_core::WorkingImage;
 use lumicraft_io::{EncodeSpec, OutputColor, WatermarkCorner, WatermarkSpec};
 use serde::{Deserialize, Serialize};
 
+use crate::diagnostics::{DiagnosticMask, DiagnosticSelection};
 use crate::{OutputFormat, ServiceError};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -108,16 +109,58 @@ impl FrozenOutput {
         origin_y: u32,
         hdr: Option<lumicraft_io::HdrOutput>,
     ) -> Result<(), ServiceError> {
+        self.finish_diagnosed(
+            image,
+            full,
+            origin_y,
+            hdr,
+            None,
+            DiagnosticSelection::default(),
+            None,
+        )
+        .map(|_| ())
+    }
+
+    /// V4-12/10：与 `finish` 同一处理顺序；在锐化之后、目标亮度映射/色域收敛/水印之前
+    /// 按需取得导出目标曝光/色域诊断。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "与 finish 共用参数并追加按需诊断输入"
+    )]
+    pub(crate) fn finish_diagnosed(
+        &self,
+        image: &mut WorkingImage,
+        full: (u32, u32),
+        origin_y: u32,
+        hdr: Option<lumicraft_io::HdrOutput>,
+        spec: Option<&EncodeSpec>,
+        selection: DiagnosticSelection,
+        region: Option<[u32; 4]>,
+    ) -> Result<Option<DiagnosticMask>, ServiceError> {
         if self.sharpen {
             sharpen(image);
         }
+        let diagnostics = if selection.any() {
+            spec.map(|spec| {
+                crate::diagnostics::diagnose_export_target(
+                    image,
+                    hdr,
+                    spec.color,
+                    spec.background,
+                    selection,
+                    region,
+                )
+            })
+        } else {
+            None
+        };
         if let Some(target) = hdr {
             lumicraft_io::map_hdr_output(image, target);
         }
         if let Some(mark) = &self.watermark {
             mark.apply(image, full, origin_y)?;
         }
-        Ok(())
+        Ok(diagnostics)
     }
 }
 

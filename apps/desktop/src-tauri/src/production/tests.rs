@@ -989,6 +989,8 @@ fn preview_scheduler_owns_slot_replaces_pending_and_hands_off_latest() {
         display_generation: 0,
         edr_headroom: None,
         gesture_intent: None,
+        diagnose_exposure: false,
+        diagnose_gamut: false,
     };
     let wait_calls = |target: usize| {
         let deadline = Instant::now() + std::time::Duration::from_secs(5);

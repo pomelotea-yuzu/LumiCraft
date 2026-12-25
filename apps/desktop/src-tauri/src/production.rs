@@ -34,6 +34,8 @@ pub(crate) mod creative_style;
 pub(crate) mod culling;
 /// V3-06 · 选片标记与命名组图命令。
 pub(crate) mod curation;
+/// V4-12/10–11 · 预览诊断侧存与封包。
+pub(crate) mod diagnostics;
 pub(crate) mod edit;
 /// V3-19 · 原生 EDR 呈现命令。
 pub(crate) mod edr;
@@ -146,6 +148,8 @@ pub struct ProdState {
     pub photo_lease: Mutex<native_lease::NativeLease>,
     /// V4-05：主画布预览调度（一个执行槽 + 一个可替换待办）。
     pub preview_scheduler: Arc<preview::PreviewScheduler>,
+    /// V4-12/10–11：按需预览/导出诊断侧存（有界）。
+    pub diagnostics: Arc<diagnostics::DiagnosticsStore>,
     /// V4-06/1.2：本机最近工作记录仓库（串行读写与隐藏状态）。
     pub recent_store: Arc<recent::RecentStore>,
 }
@@ -161,15 +165,18 @@ impl ProdState {
             .set_generative_transport(Arc::new(lumicraft_service::CurlGenerativeTransport::new()));
         let clock_origin = Arc::new(service.observe_log().origin());
         let photo_stage = Arc::new(photo::PhotoStage::new());
+        let diagnostics = Arc::new(diagnostics::DiagnosticsStore::default());
         let preview_scheduler = Arc::new(preview::PreviewScheduler::new(
             Arc::clone(&service),
             log_dir.clone(),
             Arc::clone(&clock_origin),
             Arc::clone(&photo_stage),
+            Arc::clone(&diagnostics),
         ));
         Self {
             service,
             preview_scheduler,
+            diagnostics,
             log_dir,
             export_dir,
             data_dir: Mutex::new(None),

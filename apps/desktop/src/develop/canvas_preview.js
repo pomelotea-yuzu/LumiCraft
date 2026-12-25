@@ -4,6 +4,10 @@ import {
   chooseDisplayTargetSafe,
   displayEnvironmentSignature,
 } from "./color_status.js";
+import {
+  acceptWorkDiagnostics,
+  decodeDiagnosticsPacket,
+} from "./diagnostics_view.js";
 import { contentKind } from "./layers_controller.js";
 import { isAutoKind } from "./auto_mask_controller.js";
 import { withFrameAck, withPreviewDeadline } from "../shared/frame_ack.js";
@@ -20,6 +24,7 @@ export function createCanvasPreview({
   document: doc, canvas, overlay, state, invoke, frameProbe, showHistogram, syncFitZoom,
   drawOverlay, scheduleViewportRefresh, fix02, fail, clearError, nativeHeadroom, presentNative,
   onBeforePlan = null, onFrameAccepted = null, onDisplayEnvironmentChanged = null,
+  onDiagnosticsUpdated = null,
 }) {
   // V4-5.5/1.4：原生照片层模式下画布需可透明（露出下方原生层），其余保持不透明最快路径。
   let ctx = canvas.getContext("2d", { alpha: Boolean(state.nativePhoto), colorSpace: DISPLAY_SRGB });
@@ -385,6 +390,17 @@ export function createCanvasPreview({
       const published = await ensurePublishedView();
       if (deadline.expired || !published || activation !== state.activationId || !canvas.clientWidth || !canvas.clientHeight) return;
       const seq = ++state.seq;
+      const diagActive = Boolean(state.diagnostics?.exposure || state.diagnostics?.gamut);
+      if (diagActive) {
+        onDiagnosticsUpdated?.({
+          pending: true,
+          selection: {
+            exposure: Boolean(state.diagnostics?.exposure),
+            gamut: Boolean(state.diagnostics?.gamut),
+          },
+          scope: state.view,
+        });
+      }
       const requestedSource = state.sourceId;
       const requestedActivation = state.activationId;
       const requestedContext = state.editContext;
@@ -427,6 +443,7 @@ export function createCanvasPreview({
         ...displayReqFields(),
         gestureIntent,
         edrHeadroom,
+        diagnostics: state.diagnostics ?? null,
       });
       const requestedDisplay = { ...displayReqFields() };
       const tSent = performance.now();
@@ -614,6 +631,66 @@ export function createCanvasPreview({
         // V3-08：直方图随帧到达，按双开关与对照状态绘制。
         state.lastHistogram = meta.histogram ?? null;
         showHistogram(meta);
+        if (diagActive && state.diagnostics) {
+          const selection = {
+            exposure: Boolean(state.diagnostics.exposure),
+            gamut: Boolean(state.diagnostics.gamut),
+          };
+          const diagKey = `${selection.exposure ? 1 : 0}${selection.gamut ? 1 : 0}`;
+          const diagSeq = meta.seq;
+          void invoke("prod_preview_diagnostics", { key: `preview:${diagSeq}` })
+            .then((buffer) => {
+              const decoded = decodeDiagnosticsPacket(new Uint8Array(buffer));
+              const current = {
+                exposure: Boolean(state.diagnostics?.exposure),
+                gamut: Boolean(state.diagnostics?.gamut),
+              };
+              const currentKey = `${current.exposure ? 1 : 0}${current.gamut ? 1 : 0}`;
+              const editGen = meta.editGeneration ?? report.editGeneration;
+              if (
+                !decoded
+                || requestedActivation !== state.activationId
+                || requestedView !== state.viewGeneration
+                || requestedDisplay.displayGeneration !== state.displayMode.snapshot().generation
+                || state.lastFrameSeq !== diagSeq
+                || currentKey !== diagKey
+                || !acceptWorkDiagnostics(decoded.meta, {
+                  seq: diagSeq,
+                  sourceId: state.sourceId,
+                  viewGeneration: requestedView,
+                  editGeneration: editGen,
+                  displayGeneration: requestedDisplay.displayGeneration,
+                })
+              ) {
+                return;
+              }
+              const stats = decoded.meta.stats;
+              if (!stats || decoded.mask.length === 0) return;
+              const workDiagnostics = {
+                meta: decoded.meta,
+                stats,
+                mask: decoded.mask,
+                selection: current,
+                seq: diagSeq,
+                viewGeneration: requestedView,
+                editGeneration: editGen,
+                displayGeneration: requestedDisplay.displayGeneration,
+                width: stats.width,
+                height: stats.height,
+                frameWidth: meta.width,
+                frameHeight: meta.height,
+                scope: plan.mode,
+              };
+              state.workDiagnostics = workDiagnostics;
+              onDiagnosticsUpdated?.({ pending: false, selection: current, diagnostics: workDiagnostics });
+            })
+            .catch(() => {
+              if (state.lastFrameSeq === diagSeq) {
+                state.workDiagnostics = null;
+                onDiagnosticsUpdated?.({ pending: false, selection, diagnostics: null, failed: true });
+              }
+            });
+        }
         await frameProbe.capture(key, meta, imageData);
         fix02("draw", {
           intent: state.gesture?.intent ?? 0, seq: meta.seq,

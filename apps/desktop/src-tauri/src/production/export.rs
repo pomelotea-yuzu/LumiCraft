@@ -241,6 +241,8 @@ pub async fn prod_export_row_preview(
     tag: Option<String>,
 ) -> Result<tauri::ipc::Response, String> {
     let service = state.service.clone();
+    let diagnostics_store = Arc::clone(&state.diagnostics);
+    let tag_key = tag.clone().unwrap_or_default();
     let (packet, native) = tauri::async_runtime::spawn_blocking(move || {
         let preview = service.preview_output_row(
             manifest_id,
@@ -254,6 +256,38 @@ pub async fn prod_export_row_preview(
         let png = lumicraft_io::encode_png_with(&preview.pixels, preview.color, 3)?;
         let mut meta = serde_json::to_value(&preview.identity)
             .map_err(|_| ServiceError::Fault("export.preview.identity"))?;
+        if !tag_key.is_empty()
+            && (preview.diagnostics.is_some()
+                || preview.target_stats.is_some()
+                || preview.sample.is_some())
+        {
+            let stats = preview.diagnostics.as_ref().map(|mask| mask.stats.clone());
+            let mask = preview
+                .diagnostics
+                .as_ref()
+                .map(|mask| mask.mask.clone())
+                .unwrap_or_default();
+            let entry = super::diagnostics::DiagnosticEntry {
+                meta: json!({
+                    "key": tag_key.clone(),
+                    "tag": tag_key.clone(),
+                    "photoId": preview.identity.photo_id,
+                    "rowKey": preview.identity.row_key,
+                    "revision": preview.identity.revision,
+                    "format": preview.identity.format,
+                    "size": preview.identity.size,
+                    "view": preview.identity.view,
+                    "region": preview.identity.region,
+                    "clip": preview.identity.clip,
+                    "displayGeneration": preview.identity.display_generation,
+                    "stats": stats,
+                    "targetStats": preview.target_stats,
+                    "sample": preview.sample,
+                }),
+                mask,
+            };
+            diagnostics_store.store(tag_key.clone(), entry);
+        }
         if let Some(tag) = tag {
             meta["tag"] = serde_json::Value::String(tag);
         }
@@ -277,6 +311,20 @@ pub async fn prod_export_row_preview(
             .edr_frame
             .store(key, super::edr::EdrFrame::Pixels(pixels));
     }
+    Ok(tauri::ipc::Response::new(packet))
+}
+
+/// V4-12/10–11：按预览标签取回导出目标诊断（统计、目标统计/取样与 nibble 警示位图）。
+#[tauri::command]
+pub fn prod_export_diagnostics(
+    state: State<'_, ProdState>,
+    tag: String,
+) -> Result<tauri::ipc::Response, String> {
+    let entry = state
+        .diagnostics
+        .get(&tag)
+        .ok_or_else(|| "diagnostics.unavailable".to_string())?;
+    let packet = super::diagnostics::encode_packet(&entry)?;
     Ok(tauri::ipc::Response::new(packet))
 }
 

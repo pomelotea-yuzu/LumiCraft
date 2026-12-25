@@ -115,6 +115,7 @@ const TASK_REASON_LABELS = [
   ["export.hdr.single_only", "请从修图工作区单独导出此 HDR 版本"],
   ["export.hdr.blocked", "HDR 版本输入不可用"],
   ["export.codec.unavailable", "此主机无法编码该格式"],
+  ["export.hdr.unavailable", "此主机无法编码 HDR HEIC，请选择其它格式"],
   ["export.output.combination", "当前格式不支持所选输出组合"],
   ["queue.publish_receipt_pending", "成片已写出，待补发布回执"],
   ["queue.publish_needs_check", "发布结果待只读核对"],

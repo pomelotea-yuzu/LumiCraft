@@ -39,6 +39,8 @@ pub mod culling_flow;
 /// V3-06 · 选片标记与命名组图的服务编排。
 pub mod curation_flow;
 pub mod depth;
+/// V4-12/10–11 · 工作图与导出目标曝光/色域诊断。
+pub mod diagnostics;
 pub mod error;
 /// C22 D4 · 统一退出意图与出片/保存两道门。
 pub mod exit_flow;
