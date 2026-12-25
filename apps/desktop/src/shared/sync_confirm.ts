@@ -206,6 +206,7 @@ export function buildFormalSyncRequest(
   const portraitKeys = [...(options?.portraitKeys ?? [])];
   const portraitTargets = [...(options?.portraitTargets ?? [])];
   const hasPortrait = portraitKeys.length > 0;
+  const rowActions = [...(options?.rowActions ?? [])];
   if (!source?.bindingSha256
     || (!keys?.length && !hasSegments && !hasMasks && !lutFromSource && !hasCreative && !hasPortrait)
     || !targetRows?.length) return null;
@@ -270,6 +271,7 @@ export function buildFormalSyncRequest(
     creativeKeys,
     portraitKeys,
     portraitTargets,
+    rowActions,
   };
 }
 

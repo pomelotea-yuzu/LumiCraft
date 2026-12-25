@@ -110,6 +110,7 @@ fn sync_req(
         creative_keys: Vec::new(),
         portrait_keys: Vec::new(),
         portrait_targets: Vec::new(),
+        row_actions: Vec::new(),
     }
 }
 

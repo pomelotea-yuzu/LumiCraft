@@ -202,6 +202,7 @@ fn request(service: &EditorService, a: &str, b: &str) -> SyncRequest {
         creative_keys: Vec::new(),
         portrait_keys: Vec::new(),
         portrait_targets: Vec::new(),
+        row_actions: Vec::new(),
     }
 }
 

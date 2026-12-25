@@ -120,6 +120,7 @@ fn formal_sync(
         creative_keys: Vec::new(),
         portrait_keys: Vec::new(),
         portrait_targets: Vec::new(),
+        row_actions: Vec::new(),
     }
 }
 
@@ -496,6 +497,7 @@ fn browse_saved_reference_keeps_multiple_target_versions_and_undo_rows_separate(
         creative_keys: Vec::new(),
         portrait_keys: Vec::new(),
         portrait_targets: Vec::new(),
+        row_actions: Vec::new(),
     };
     let mut duplicated = request.clone();
     duplicated

@@ -89,6 +89,7 @@ fn sync_request(service: &EditorService, targets: Vec<String>, keys: &[&str]) ->
         creative_keys: Vec::new(),
         portrait_keys: Vec::new(),
         portrait_targets: Vec::new(),
+        row_actions: Vec::new(),
     }
 }
 
@@ -151,13 +152,17 @@ fn c10_02_sync_to_selected_then_independent_continuation() {
     service.activate_photo(&a).unwrap();
 
     // 也勾选源 A，未勾选 D；服务按组内顺序排除源并去重。
-    let job = service
-        .sync_begin(sync_request(
-            &service,
-            vec![a.clone(), c.clone(), b.clone(), b.clone()],
-            &["tone.contrast", "color.vibrance"],
-        ))
-        .unwrap();
+    let mut req = sync_request(
+        &service,
+        vec![a.clone(), c.clone(), b.clone(), b.clone()],
+        &["tone.contrast", "color.vibrance"],
+    );
+    req.row_actions = vec![lumicraft_service::sync::SyncRowChoice {
+        photo_id: b.clone(),
+        variant_id: None,
+        action: lumicraft_service::sync::SyncRowConflictAction::Replace,
+    }];
+    let job = service.sync_begin(req).unwrap();
     assert_eq!(job.targets.len(), 2);
     assert_eq!(job.targets[0].photo_id, b);
     assert_eq!(job.targets[1].photo_id, c);
@@ -457,9 +462,13 @@ fn sync_project_combo_keys_take_values_from_each_confirmed_source() {
 
     service.activate_photo(&c).unwrap();
     set_and_commit(&service, "exposure.ev", -0.75);
-    let job = service
-        .sync_begin(sync_request(&service, vec![b.clone()], &["exposure.ev"]))
-        .unwrap();
+    let mut req = sync_request(&service, vec![b.clone()], &["exposure.ev"]);
+    req.row_actions = vec![lumicraft_service::sync::SyncRowChoice {
+        photo_id: b.clone(),
+        variant_id: None,
+        action: lumicraft_service::sync::SyncRowConflictAction::Replace,
+    }];
+    let job = service.sync_begin(req).unwrap();
     let batch = service.sync_drive(job.id).unwrap();
     assert!(matches!(
         batch.items[0].outcome,

@@ -294,6 +294,7 @@ fn c26_03_sync_and_export_use_displayed_variant_identities() {
         creative_keys: Vec::new(),
         portrait_keys: Vec::new(),
         portrait_targets: Vec::new(),
+        row_actions: Vec::new(),
     };
     // 展示后目标修订推进：仍按原预期条件写入，冲突不覆盖。
     request.target_variants.push(SyncTargetChoice {

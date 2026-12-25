@@ -133,6 +133,7 @@ fn sync_req(service: &EditorService, targets: Vec<String>, film_keys: Vec<String
         creative_keys: Vec::new(),
         portrait_keys: Vec::new(),
         portrait_targets: Vec::new(),
+        row_actions: Vec::new(),
     }
 }
 

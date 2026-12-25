@@ -18,6 +18,7 @@ use lumicraft_core::{
     CurvePoint, FilmComponent, FilmStyle, GradientMap, HueBand, LightColorGroups,
     LightColorSegment, StyleComponent, StyleRange, StyleStop, ToneCurve, spec_for_str,
 };
+use lumicraft_service::sync::{SyncRowChoice, SyncRowConflictAction};
 use lumicraft_service::sync_segments::SegmentSyncOptions;
 use lumicraft_service::{EditPatch, EditorService, ParamValue, SyncOutcome, SyncRequest};
 
@@ -109,6 +110,7 @@ fn request(service: &EditorService, targets: Vec<String>, sel: &Selection<'_>) -
         creative_keys: sel.creative.iter().map(|key| (*key).to_string()).collect(),
         portrait_keys: Vec::new(),
         portrait_targets: Vec::new(),
+        row_actions: Vec::new(),
     }
 }
 
@@ -191,7 +193,7 @@ fn preview_impact_reports_actual_merge_differences_and_writes_them() {
     set_value(&service, "color.vibrance", 0.3);
     service.activate_photo(&a).unwrap();
 
-    let req = request(
+    let mut req = request(
         &service,
         vec![b.clone(), c.clone()],
         &Selection {
@@ -202,6 +204,11 @@ fn preview_impact_reports_actual_merge_differences_and_writes_them() {
             geometry: false,
         },
     );
+    req.row_actions = vec![SyncRowChoice {
+        photo_id: b.clone(),
+        variant_id: None,
+        action: SyncRowConflictAction::Replace,
+    }];
     let preview = service.sync_preview(&req, &[]).unwrap();
     let value = serde_json::to_value(&preview).unwrap();
     let rows = value["rows"].as_array().unwrap();

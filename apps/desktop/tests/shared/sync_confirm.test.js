@@ -440,3 +440,21 @@ test("正式请求携带显式 LUT 选择与可复用全图创意键，缺省保
     "没有任何项目时不构成请求",
   );
 });
+
+test("V4-10/9 正式请求携带逐行普通项目冲突策略，缺省为空", () => {
+  const presented = presentTargets({
+    rows: [{
+      photoId: "p2", name: "B.jpg", status: "ready", bindingSha256: "s".repeat(64),
+      variants: [{ variantId: "v2", name: "默认", revision: 1, revisionToken: "t2", current: true }],
+    }],
+  }, null);
+  const base = { workspaceId: "w" };
+  const source = captureSyncSource(context);
+  const rowActions = [{ photoId: "p2", variantId: "v2", action: "newVersion" }];
+  const withConflict = buildFormalSyncRequest(
+    base, source, presented.rows, {}, ["exposure.ev"], {}, [], { rowActions },
+  );
+  assert.deepEqual(withConflict.rowActions, rowActions);
+  const plain = buildFormalSyncRequest(base, source, presented.rows, {}, ["exposure.ev"]);
+  assert.deepEqual(plain.rowActions, []);
+});

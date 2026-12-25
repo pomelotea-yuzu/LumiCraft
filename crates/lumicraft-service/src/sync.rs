@@ -65,6 +65,36 @@ pub struct SyncRequest {
     /// V4-10/7：逐目标确认的人物条目去向或首次应用点选。
     #[serde(default)]
     pub portrait_targets: Vec<portrait_plan::PortraitTargetChoice>,
+    /// V4-10/9：普通项目冲突时的整行策略（默认跳过、明确替换选定项或另建版本）。
+    #[serde(default)]
+    pub row_actions: Vec<SyncRowChoice>,
+}
+
+/// V4-10/9：普通项目冲突的逐行处理方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SyncRowConflictAction {
+    #[default]
+    Default,
+    Replace,
+    NewVersion,
+}
+
+/// V4-10/9：按目标文件和版本绑定的一行冲突策略。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRowChoice {
+    pub photo_id: String,
+    #[serde(default)]
+    pub variant_id: Option<String>,
+    #[serde(default)]
+    pub action: SyncRowConflictAction,
+}
+
+impl SyncRowChoice {
+    fn matches(&self, target: &SyncTarget) -> bool {
+        self.photo_id == target.photo_id && self.variant_id == target.variant_id
+    }
 }
 
 /// UI03 R01：展示时固定的来源确认，来源身份不含原片路径。
@@ -182,9 +212,11 @@ mod mask_plan;
 mod portrait_plan;
 mod target_pick;
 
+pub use impact::SyncImpactItem;
+
 use mask_plan::FrozenSyncRow;
 pub(crate) use mask_plan::PendingSyncPreview;
-pub use mask_plan::{SyncMaskChoice, SyncPreview};
+pub use mask_plan::{PreviewRow, SyncFrameRow, SyncFrames, SyncMaskChoice, SyncPreview};
 pub use portrait_plan::{PortraitAction, PortraitTargetChoice};
 
 /// 接纳后冻结的目标：清单顺序去重、排除源。
@@ -230,6 +262,8 @@ pub struct SyncJob {
     /// V4-10/7：来源人物强度计划与逐目标确认去向。
     portrait_plans: Vec<portrait_plan::PortraitSourcePlan>,
     portrait_choices: Vec<portrait_plan::PortraitTargetChoice>,
+    /// V4-10/9：普通项目冲突的逐行处理方式。
+    row_actions: Vec<SyncRowChoice>,
     undo_predecessor: Option<String>,
 }
 
@@ -273,7 +307,14 @@ pub struct ActiveSync {
 pub enum SyncPrepareOutcome {
     Ready(Box<PreparedSyncTarget>),
     Unchanged,
-    Skipped { reason: &'static str },
+    Skipped {
+        reason: &'static str,
+    },
+    /// V4-10/9：普通项目与目标已有编辑冲突，缺省整行跳过；附影响清单供界面选择替换或另建版本。
+    Conflict {
+        reason: &'static str,
+        impact: Vec<SyncImpactItem>,
+    },
 }
 
 /// 单目标只读准备结果：未碰会话、账本或保存队列。
@@ -294,6 +335,8 @@ pub struct PreparedSyncTarget {
     pub before_versions: lumicraft_core::ImageVersions,
     /// V4-10：由实际合并前后内容差异生成的逐项影响。
     impact: Vec<impact::SyncImpactItem>,
+    /// V4-10/9：本行普通项目按「另建版本」处理。
+    row_new_version: bool,
     job: SyncJob,
 }
 
@@ -701,6 +744,16 @@ impl EditorService {
         if targets.is_empty() {
             return Err(ServiceError::Fault("sync.empty"));
         }
+        let mut seen_row_actions = std::collections::BTreeSet::new();
+        for choice in &req.row_actions {
+            let target = targets
+                .iter()
+                .find(|target| choice.matches(target))
+                .ok_or(ServiceError::Fault("sync.row_action"))?;
+            if !seen_row_actions.insert(target.row_id) {
+                return Err(ServiceError::Fault("sync.row_action"));
+            }
+        }
         let mut impact_keys: Vec<String> = selected.iter().map(|key| (*key).to_string()).collect();
         impact_keys.extend(req.light_color_keys.iter().cloned());
         impact_keys.extend(req.film.keys.iter().cloned());
@@ -735,6 +788,7 @@ impl EditorService {
             impact_keys,
             portrait_plans,
             portrait_choices: req.portrait_targets.clone(),
+            row_actions: req.row_actions.clone(),
             undo_predecessor: None,
         })
     }
@@ -1041,6 +1095,9 @@ impl EditorService {
                         .unwrap_or_else(|error| sync_failed(&error)),
                     Ok(SyncPrepareOutcome::Unchanged) => SyncOutcome::Unchanged,
                     Ok(SyncPrepareOutcome::Skipped { reason }) => SyncOutcome::Skipped { reason },
+                    Ok(SyncPrepareOutcome::Conflict { reason, .. }) => {
+                        SyncOutcome::Skipped { reason }
+                    }
                     Err(error) => sync_failed(&error),
                 }
             };
@@ -1246,7 +1303,12 @@ impl EditorService {
                 }
             };
         }
-        self.prepare_sync_target(&job, target)
+        match self.prepare_sync_target(&job, target)? {
+            SyncPrepareOutcome::Conflict { reason, .. } => {
+                Ok(SyncPrepareOutcome::Skipped { reason })
+            }
+            outcome => Ok(outcome),
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1448,9 +1510,27 @@ impl EditorService {
             }
         }
         // 用归一化后的内容身份判定是否真的变化，避免旧档等价值被误写成新修订。
+        // V4-10/9：先按真实差异判断普通项目是否改动目标已有编辑/停用状态/作用范围；
+        // 缺省整行跳过（含同行可新增项），明确替换或另建版本后才应用选中且适用的普通项。
+        let before = document.clone().normalized(extent);
+        let impact = impact::sync_impact(job, &document, &merged, &effect_rows, &segment_skips);
+        let conflict = impact
+            .iter()
+            .any(|item| matches!(item.status, "replace" | "reset"));
+        let row_action = job
+            .row_actions
+            .iter()
+            .find(|choice| choice.matches(target))
+            .map_or(SyncRowConflictAction::Default, |choice| choice.action);
+        if conflict && row_action == SyncRowConflictAction::Default {
+            return Ok(SyncPrepareOutcome::Conflict {
+                reason: "sync.ordinary_conflict",
+                impact,
+            });
+        }
+        let row_new_version = row_action == SyncRowConflictAction::NewVersion;
         // V3-14/4.1：有蒙版同步意图时在提交阶段才识别/套参数，不能在此判 Unchanged
         // 而跳过整个目标（否则蒙版同步永远不执行）。
-        let before = document.clone().normalized(extent);
         if before.content_key() == merged.content_key()
             && job.mask_intents.is_empty()
             && job.portrait_plans.is_empty()
@@ -1473,7 +1553,6 @@ impl EditorService {
             Some(SyncTargetExpectation::Exact { variant_id, .. }) => Some(variant_id.clone()),
             _ => target.variant_id.clone(),
         };
-        let impact = impact::sync_impact(job, &document, &merged, &effect_rows, &segment_skips);
         Ok(SyncPrepareOutcome::Ready(Box::new(PreparedSyncTarget {
             target: target.clone(),
             session,
@@ -1487,6 +1566,7 @@ impl EditorService {
             before_document: document,
             before_versions,
             impact,
+            row_new_version,
             job: job.clone(),
         })))
     }

@@ -77,6 +77,7 @@ const REASON_LABELS: Record<string, string> = {
   "sync.mask_pick_ambiguous": "该点落在多个人重叠处，请选一处独立可见的位置",
   "depth_range.bad_rule": "两点深度太接近，请换一组远近点",
   "sync.copy_mask_unavailable": "新版本所需范围未能生成，此目标暂不写入",
+  "sync.ordinary_conflict": "目标已有修改，默认整行跳过；可替换选定项或另建版本",
   "light.group_paused": "分组已关闭，组内取值未应用",
   "light.inactive_by_mono": "黑白开启时分级不生效",
   "style.lut_masked": "来源 LUT 只作用于蒙版，已跳过",

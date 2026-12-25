@@ -81,6 +81,15 @@ export interface SyncRequestWire extends SyncRequestBase {
   creativeKeys: string[];
   portraitKeys: string[];
   portraitTargets: PortraitTargetChoiceWire[];
+  rowActions: SyncRowChoiceWire[];
+}
+
+export type SyncRowConflictActionWire = "default" | "replace" | "newVersion";
+
+export interface SyncRowChoiceWire {
+  photoId: string;
+  variantId?: string | null;
+  action: SyncRowConflictActionWire;
 }
 
 export interface SyncProjectRequestOptions {
@@ -88,6 +97,7 @@ export interface SyncProjectRequestOptions {
   creativeKeys?: readonly string[];
   portraitKeys?: readonly string[];
   portraitTargets?: readonly PortraitTargetChoiceWire[];
+  rowActions?: readonly SyncRowChoiceWire[];
 }
 
 export type PortraitActionKind = "default" | "skip" | "existing" | "replace" | "newVersion" | "new";

@@ -205,6 +205,7 @@ fn request(
         creative_keys: Vec::new(),
         portrait_keys: portrait_keys.iter().map(|key| (*key).to_string()).collect(),
         portrait_targets,
+        row_actions: Vec::new(),
     }
 }
 

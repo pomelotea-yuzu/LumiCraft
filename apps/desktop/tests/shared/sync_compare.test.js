@@ -133,6 +133,10 @@ test("同步原因与蒙版动作中文说明，未知码保留原码", () => {
   assert.equal(syncReasonLabel(null), "");
   assert.equal(syncReasonLabel("light.group_paused"), "分组已关闭，组内取值未应用");
   assert.equal(syncReasonLabel("geometry.grid_mismatch"), "画幅网格不相容，保留目标构图");
+  assert.equal(
+    syncReasonLabel("sync.ordinary_conflict"),
+    "目标已有修改，默认整行跳过；可替换选定项或另建版本",
+  );
   assert.equal(syncReasonLabel("portrait.conflict"), "目标该人物已有精修，默认跳过");
   assert.equal(syncReasonLabel("portrait.needs_target_entry"), "需在目标照片上确认人物条目");
   assert.equal(syncPortraitActionLabel("newVersion"), "另建版本");

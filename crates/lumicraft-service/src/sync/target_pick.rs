@@ -29,7 +29,7 @@ impl TargetPick {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SelectionNeed {
     component: usize,

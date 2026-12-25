@@ -559,6 +559,7 @@ fn presets_and_sync_never_carry_person_region() {
             creative_keys: Vec::new(),
             portrait_keys: Vec::new(),
             portrait_targets: Vec::new(),
+            row_actions: Vec::new(),
         })
         .unwrap();
     service.sync_drive(job.id).unwrap();

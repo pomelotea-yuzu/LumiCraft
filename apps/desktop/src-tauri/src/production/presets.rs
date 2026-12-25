@@ -481,6 +481,55 @@ pub async fn prod_sync_preview(
         .map_err(|error| state.fail(error))
 }
 
+/// V4-10/8：打开增量预览会话，只列出目标元数据行，候选与前后帧按需请求。
+#[tauri::command]
+pub async fn prod_sync_preview_open(
+    state: State<'_, ProdState>,
+    req: SyncRequest,
+    choices: Vec<lumicraft_service::sync::SyncMaskChoice>,
+) -> Result<lumicraft_service::sync::SyncPreview, String> {
+    if req.source_confirmation.is_none()
+        || req.target_variants.iter().any(|row| {
+            row.expectation.is_none() || row.binding_sha256.as_deref().is_none_or(str::is_empty)
+        })
+    {
+        return Err(state.fail(ServiceError::Fault("sync.target_shape")));
+    }
+    let service = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || service.sync_preview_open(&req, &choices))
+        .await
+        .map_err(|_| state.fail(ServiceError::Fault("sync.preview_worker")))?
+        .map_err(|error| state.fail(error))
+}
+
+/// V4-10/8：准备单行候选，不生成前后帧；失败后可再次调用重试。
+#[tauri::command]
+pub async fn prod_sync_preview_row(
+    state: State<'_, ProdState>,
+    token: u64,
+    row_id: usize,
+) -> Result<lumicraft_service::sync::PreviewRow, String> {
+    let service = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || service.sync_preview_row(token, row_id))
+        .await
+        .map_err(|_| state.fail(ServiceError::Fault("sync.preview_worker")))?
+        .map_err(|error| state.fail(error))
+}
+
+/// V4-10/8：为当前及邻近行按需生成前后帧；旧帧由服务按窗口回收。
+#[tauri::command]
+pub async fn prod_sync_preview_frames(
+    state: State<'_, ProdState>,
+    token: u64,
+    row_ids: Vec<usize>,
+) -> Result<lumicraft_service::sync::SyncFrames, String> {
+    let service = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || service.sync_preview_frames(token, &row_ids))
+        .await
+        .map_err(|_| state.fail(ServiceError::Fault("sync.preview_worker")))?
+        .map_err(|error| state.fail(error))
+}
+
 #[tauri::command]
 pub async fn prod_sync_saved_source(
     state: State<'_, ProdState>,
@@ -519,18 +568,20 @@ pub fn prod_sync_discard_preview(state: State<'_, ProdState>, token: u64) {
 }
 
 #[tauri::command]
-pub fn prod_sync_begin(
+pub async fn prod_sync_begin(
     state: State<'_, ProdState>,
     token: u64,
+    rows: Option<Vec<usize>>,
 ) -> Result<serde_json::Value, String> {
-    let job = state
-        .service
-        .sync_begin_preview(token)
-        .map_err(|e| state.fail(e))?;
-    state
-        .service
-        .sync_start(job.id)
-        .map_err(|e| state.fail(e))?;
+    let service = state.service.clone();
+    let job = tauri::async_runtime::spawn_blocking(move || {
+        let job = service.sync_begin_preview_subset(token, rows.as_deref())?;
+        service.sync_start(job.id)?;
+        Ok::<_, ServiceError>(job)
+    })
+    .await
+    .map_err(|_| state.fail(ServiceError::Fault("sync.begin_worker")))?
+    .map_err(|e| state.fail(e))?;
     Ok(json!({ "id": job.id }))
 }
 

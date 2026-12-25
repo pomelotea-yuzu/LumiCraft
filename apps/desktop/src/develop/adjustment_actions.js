@@ -32,6 +32,7 @@ import {
   saveProjectCombos,
   upsertProjectCombo,
 } from "../shared/sync_project_combos.js";
+import { SyncRowLoader } from "../shared/sync_row_loader.js";
 import {
   buildSyncCompareRows,
   createSyncCompareState,
@@ -92,6 +93,7 @@ export function createAdjustmentActions({
     projectCombos: [],
     comboNote: "",
     portraitChoices: new Map(),
+    rowConflictChoices: new Map(),
     syncCompare: null,
     syncCompareRows: [],
     syncPreviewRows: [],
@@ -428,6 +430,19 @@ export function createAdjustmentActions({
     if (preview) void invoke("prod_sync_discard_preview", { token: preview.token }).catch(() => {});
   }
 
+  function clearReviewPreview(review) {
+    if (!review) return;
+    if (review.loader) {
+      const loader = review.loader;
+      review.loader = null;
+      loader.dispose();
+      review.preview = null;
+      return;
+    }
+    discardSyncPreview(review.preview);
+    review.preview = null;
+  }
+
   function releaseSyncThumbs() {
     state.syncThumbEpoch += 1;
     for (const entry of state.syncThumbs.values()) {
@@ -570,7 +585,7 @@ export function createAdjustmentActions({
   }
 
   function resetSyncReview() {
-    discardSyncPreview(state.reviewSync?.preview);
+    clearReviewPreview(state.reviewSync);
     releaseSyncThumbs();
     state.reviewSync = null;
     state.syncCandidates = null;
@@ -579,6 +594,7 @@ export function createAdjustmentActions({
     state.projectCombos = [];
     state.comboNote = "";
     state.portraitChoices = new Map();
+    state.rowConflictChoices = new Map();
     state.syncCompare = null;
     state.syncCompareRows = [];
     state.syncPreviewRows = [];
@@ -633,13 +649,13 @@ export function createAdjustmentActions({
     if (resetChoices) {
       review.choices.clear();
       state.portraitChoices = new Map();
+      state.rowConflictChoices = new Map();
       previewEl.replaceChildren();
       previewEl.hidden = true;
     }
     review.generation += 1;
     review.loading = false;
-    discardSyncPreview(review.preview);
-    review.preview = null;
+    clearReviewPreview(review);
     clearSyncCompare("请重新预览当前选择。");
     previewMessage.textContent = "请预览当前选择。";
     refreshSyncConfirm();
@@ -757,8 +773,75 @@ export function createAdjustmentActions({
     }
   }
 
+  function syncRowStatusText(row, snapshot) {
+    const rowId = row.rowId;
+    if (rowId == null) return "暂无画面";
+    if (snapshot.excludedIds.includes(rowId)) return "已排除，不纳入本批";
+    const prepare = snapshot.prepareStatus.get(rowId);
+    if (prepare === "pending" || prepare === "preparing") return "正在准备当前行候选…";
+    if (prepare === "failed") return "准备失败，可重试或排除";
+    const frame = snapshot.frameStatus.get(rowId);
+    if (frame === "loading") return "正在加载同步前后画面…";
+    if (frame === "failed") {
+      const reason = snapshot.frameErrors.get(rowId);
+      return `备图失败${reason ? `：${syncReasonLabel(reason)}` : ""}`;
+    }
+    return "暂无画面";
+  }
+
+  function syncRowActions(review, row, snapshot) {
+    const section = document.createElement("div");
+    section.className = "sync-row-actions";
+    const rowId = row.rowId;
+    if (!review?.loader || rowId == null) return section;
+    const loader = review.loader;
+    const note = document.createElement("span");
+    note.className = "sync-row-action-note";
+    if (snapshot.excludedIds.includes(rowId)) {
+      note.textContent = "已排除，本批不写入此行";
+      const restore = document.createElement("button");
+      restore.type = "button";
+      restore.textContent = "恢复此行";
+      restore.addEventListener("click", () => { loader.restoreRow(rowId); });
+      section.append(note, restore);
+      return section;
+    }
+    const prepare = snapshot.prepareStatus.get(rowId);
+    const frame = snapshot.frameStatus.get(rowId);
+    if (prepare === "pending" || prepare === "preparing") {
+      note.textContent = "候选准备中，仍可切行或取消";
+    } else if (prepare === "failed") {
+      note.textContent = row.reason ? `准备失败：${syncReasonLabel(row.reason)}` : "准备失败";
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = "重试准备";
+      retry.addEventListener("click", () => { loader.retryRow(rowId); });
+      section.append(note, retry);
+    } else if (frame === "loading") {
+      note.textContent = "正在加载当前行前后画面";
+    } else if (frame === "failed") {
+      note.textContent = `备图失败：${syncReasonLabel(snapshot.frameErrors.get(rowId) || "")}`;
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = "重试备图";
+      retry.addEventListener("click", () => { loader.retryFrames(rowId); });
+      section.append(note, retry);
+    } else if (row.changed) {
+      note.textContent = "已核对候选";
+    } else {
+      note.textContent = row.reason ? syncReasonLabel(row.reason) : "没有可写入的变化";
+    }
+    const exclude = document.createElement("button");
+    exclude.type = "button";
+    exclude.textContent = "排除此行";
+    exclude.title = "本批不写入该目标；其余已就绪目标仍可确认或稍后另批核对";
+    exclude.addEventListener("click", () => { loader.excludeRow(rowId); });
+    section.append(exclude);
+    return section;
+  }
+
   /** V4-10/5：对照区当前行的同步前后完整画幅、位置与版本标识。 */
-  function renderSyncCompare(review) {
+  function renderSyncCompare(review, snapshot = null) {
     syncCompareChrome();
     const rows = state.syncCompareRows;
     const frames = document.getElementById("sync-compare-frames");
@@ -772,6 +855,8 @@ export function createAdjustmentActions({
     const current = state.syncCompare ?? createSyncCompareState();
     const clamped = selectSyncCompareRow(current, current.index, rows.length);
     state.syncCompare = clamped;
+    review?.loader?.setCurrentIndex(clamped.index);
+    const snap = snapshot ?? (review?.loader ? review.loader.getSnapshot() : null);
     const row = rows[clamped.index];
     if (position) {
       position.textContent = `${syncComparePosition(clamped.index, rows.length)} · ${row.title} · ${row.versionLabel}`;
@@ -790,7 +875,7 @@ export function createAdjustmentActions({
       } else {
         const missing = document.createElement("div");
         missing.className = "sync-compare-missing";
-        missing.textContent = "暂无画面";
+        missing.textContent = snap ? syncRowStatusText(row, snap) : "暂无画面";
         figure.append(missing);
       }
       const text = document.createElement("figcaption");
@@ -798,6 +883,7 @@ export function createAdjustmentActions({
       figure.append(text);
       frames.append(figure);
     }
+    if (snap) frames.append(syncRowActions(review, row, snap));
     renderSyncImpact(review, row, state.syncPreviewRows[clamped.index] ?? null);
     syncCompareHighlightTargets(row);
   }
@@ -835,6 +921,33 @@ export function createAdjustmentActions({
       if (choice.action === "new") wire.point = choice.point ?? null;
       return wire;
     });
+  }
+
+  function rowConflictChoiceKey(row) {
+    return `${row.photoId}|${row.variantId ?? ""}`;
+  }
+
+  function setRowConflictChoice(row, action) {
+    const key = rowConflictChoiceKey(row);
+    if (!action || action === "default") {
+      state.rowConflictChoices.delete(key);
+    } else {
+      state.rowConflictChoices.set(key, {
+        photoId: row.photoId,
+        variantId: row.variantId ?? null,
+        action,
+      });
+    }
+    invalidateSyncReview(false);
+    discardImages();
+  }
+
+  function collectRowActions() {
+    return [...state.rowConflictChoices.values()].map((choice) => ({
+      photoId: choice.photoId,
+      variantId: choice.variantId ?? null,
+      action: choice.action,
+    }));
   }
 
   function portraitPickUi(row, portrait, stored) {
@@ -896,6 +1009,30 @@ export function createAdjustmentActions({
         list.append(item);
       }
       card.append(list);
+    }
+    const conflicts = impactRows.filter((entry) => entry.status === "replace" || entry.status === "reset");
+    if (conflicts.length) {
+      const line = document.createElement("div");
+      line.className = "sync-row-conflict";
+      const label = document.createElement("span");
+      label.textContent = `普通项目冲突：${conflicts.map((entry) => entry.label).join("、")}`;
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", `${heading.textContent} · 普通项目冲突处理方式`);
+      const stored = state.rowConflictChoices.get(rowConflictChoiceKey(rawRow))?.action ?? "default";
+      for (const [value, caption] of [
+        ["default", "默认整行跳过"],
+        ["replace", "替换选定项"],
+        ["newVersion", "另建版本"],
+      ]) {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = caption;
+        select.append(option);
+      }
+      select.value = stored;
+      select.addEventListener("change", () => setRowConflictChoice(rawRow, select.value));
+      line.append(label, select);
+      card.append(line);
     }
     for (const mask of rawRow?.masks ?? []) {
       const choice = maskChoice(review, rawRow, mask);
@@ -1009,6 +1146,75 @@ export function createAdjustmentActions({
     renderSyncCompare(review);
   }
 
+  function applyLoaderSnapshot(review, snapshot) {
+    if (state.reviewSync !== review || !review.loader) return;
+    review.preview = { token: snapshot.token, rows: snapshot.rows };
+    state.syncPreviewRows = snapshot.rows;
+    state.syncCompareRows = buildSyncCompareRows(
+      state.syncPreviewRows,
+      state.syncPresented?.rows ?? [],
+      (photoId, variantId) => taskController.nameOf(photoId, variantId),
+    );
+    const current = state.syncCompare ?? createSyncCompareState();
+    state.syncCompare = selectSyncCompareRow(current, snapshot.currentIndex, state.syncCompareRows.length);
+    renderSyncCompare(review, snapshot);
+    renderLoaderMessage(review, snapshot);
+    refreshSyncConfirm();
+  }
+
+  function renderLoaderMessage(review, snapshot) {
+    if (state.reviewSync !== review) return;
+    const plan = snapshot.confirm;
+    const rowId = snapshot.currentRowId;
+    const prepare = rowId != null ? snapshot.prepareStatus.get(rowId) : null;
+    const frame = rowId != null ? snapshot.frameStatus.get(rowId) : null;
+    if (prepare === "failed") {
+      previewMessage.textContent = "当前行准备失败，可重试或排除后先确认其它已就绪目标。";
+      return;
+    }
+    if (frame === "failed") {
+      const reason = syncReasonLabel(rowId != null ? snapshot.frameErrors.get(rowId) || "" : "");
+      previewMessage.textContent = `当前行备图失败${reason ? `（${reason}）` : ""}，可重试、排除或先确认其它已就绪目标。`;
+      return;
+    }
+    if (plan.confirmable) {
+      if (plan.subset) {
+        const outside = plan.outsideIds.length;
+        previewMessage.textContent = outside > 0
+          ? `已就绪 ${plan.changedCount} 项，另有 ${outside} 行未纳入本批；可明确确认已就绪子集，其余稍后另批核对。`
+          : `可确认已就绪的 ${plan.changedCount} 项。`;
+      } else {
+        previewMessage.textContent = "检查修改前后和蒙版决定，再应用同步。";
+      }
+      return;
+    }
+    if (plan.reviewBlockedIds.length > 0) {
+      previewMessage.textContent = "含目标匹配的行需先加载并核对当前画面；可切到对应行确认后再应用。";
+    } else if (plan.preparedCount === plan.totalCount) {
+      previewMessage.textContent = "当前选择没有可写入的变化。";
+    } else if (prepare === "preparing" || frame === "loading") {
+      previewMessage.textContent = "正在准备当前行候选与画面…窗口保持可操作，可切行或取消。";
+    } else {
+      previewMessage.textContent = "正在按当前行优先准备候选；窗口保持可操作，可切行或取消。";
+    }
+  }
+
+  function startSyncLoader(review, req, choices, generation) {
+    const loader = new SyncRowLoader({
+      open: () => invoke("prod_sync_preview_open", { req, choices }),
+      prepareRow: (token, rowId) => invoke("prod_sync_preview_row", { token, rowId }),
+      loadFrames: (token, rowIds) => invoke("prod_sync_preview_frames", { token, rowIds }),
+      discard: (token) => { void invoke("prod_sync_discard_preview", { token }).catch(() => {}); },
+      onChange: (snapshot) => {
+        if (state.reviewSync !== review || review.loader !== loader) return;
+        if (review.generation !== generation) return;
+        applyLoaderSnapshot(review, snapshot);
+      },
+    });
+    review.loader = loader;
+    return loader;
+  }
+
   function discardImages() {
     for (const pair of previewEl.querySelectorAll(".sync-preview-pair, .sync-pick-result")) pair.remove();
   }
@@ -1016,56 +1222,110 @@ export function createAdjustmentActions({
   async function reviewOrStartSync(keys) {
     const review = state.reviewSync;
     if (!review || review.loading) return;
-    if (!review.preview?.rows.some((row) => row.changed)) {
-      const req = review.retryId == null ? review.request(keys) : null;
-      if (!req && review.retryId == null) return;
-      const generation = ++review.generation;
+    if (review.retryId != null || (review.preview && !review.loader)) {
+      if (!review.preview?.rows.some((row) => row.changed)) {
+        const req = review.retryId == null ? review.request(keys) : null;
+        if (!req && review.retryId == null) return;
+        const generation = ++review.generation;
+        review.loading = true;
+        previewMessage.textContent = "正在准备目标预览…";
+        refreshSyncConfirm();
+        try {
+          const choices = [...review.choices.values()];
+          const preview = review.retryId == null
+            ? await invoke("prod_sync_preview", { req, choices })
+            : await invoke("prod_sync_retry_preview", { id: review.retryId, choices });
+          if (!shouldAcceptSyncPreview(state.reviewSync, review, generation, review.generation)) {
+            discardSyncPreview(preview);
+            return;
+          }
+          review.preview = preview;
+          renderSyncPreview(preview, review);
+          document.getElementById("sync-compare")?.scrollIntoView?.({ block: "nearest" });
+          const waiting = preview.rows.some((row) => row.masks.some((mask) => mask.needs?.length && !mask.coveragePng));
+          previewMessage.textContent = waiting ? "需要重选的范围可在对应目标照片上取点，再预览当前选择。"
+            : preview.rows.some((row) => row.changed)
+            ? "检查修改前后和蒙版决定，再应用同步。"
+            : "当前选择没有可写入的变化。";
+        } catch (error) {
+          if (state.reviewSync === review && generation === review.generation) {
+            previewMessage.textContent = error?.message || String(error);
+          }
+        } finally {
+          if (state.reviewSync === review && generation === review.generation) {
+            review.loading = false;
+            refreshSyncConfirm();
+          }
+        }
+        return;
+      }
       review.loading = true;
-      previewMessage.textContent = "正在准备目标预览…";
       refreshSyncConfirm();
       try {
-        const choices = [...review.choices.values()];
-        const preview = review.retryId == null
-          ? await invoke("prod_sync_preview", { req, choices })
-          : await invoke("prod_sync_retry_preview", { id: review.retryId, choices });
-        if (!shouldAcceptSyncPreview(state.reviewSync, review, generation, review.generation)) {
-          discardSyncPreview(preview);
-          return;
-        }
-        review.preview = preview;
-        renderSyncPreview(preview, review);
-        document.getElementById("sync-compare")?.scrollIntoView?.({ block: "nearest" });
-        const waiting = preview.rows.some((row) => row.masks.some((mask) => mask.needs?.length && !mask.coveragePng));
-        previewMessage.textContent = waiting ? "需要重选的范围可在对应目标照片上取点，再预览当前选择。"
-          : preview.rows.some((row) => row.changed)
-          ? "检查修改前后和蒙版决定，再应用同步。"
-          : "当前选择没有可写入的变化。";
+        const out = await invoke("prod_sync_begin", { token: review.preview.token, rows: null });
+        if (state.reviewSync === review) closeItemDialog();
+        state.syncJobId = out.id;
+        syncStopBtn.hidden = false;
+        status("正在同步已确认的结果…");
+        clearError();
+        pollSync(out.id);
       } catch (error) {
-        if (state.reviewSync === review && generation === review.generation) {
+        if (state.reviewSync === review) {
+          invalidateSyncReview(false);
           previewMessage.textContent = error?.message || String(error);
-        }
-      } finally {
-        if (state.reviewSync === review && generation === review.generation) {
-          review.loading = false;
-          refreshSyncConfirm();
         }
       }
       return;
     }
+    if (review.loader) {
+      const snapshot = review.loader.getSnapshot();
+      const plan = snapshot.confirm;
+      if (snapshot.token == null || !plan.confirmable) return;
+      review.loading = true;
+      refreshSyncConfirm();
+      try {
+        const out = await invoke("prod_sync_begin", { token: snapshot.token, rows: plan.rows });
+        if (state.reviewSync === review) closeItemDialog();
+        state.syncJobId = out.id;
+        syncStopBtn.hidden = false;
+        status(plan.subset
+          ? `正在同步已确认的 ${plan.changedCount} 项目标；其余行稍后另批核对…`
+          : "正在同步已确认的结果…");
+        clearError();
+        pollSync(out.id);
+      } catch (error) {
+        if (state.reviewSync === review) {
+          invalidateSyncReview(false);
+          previewMessage.textContent = error?.message || String(error);
+        }
+      }
+      return;
+    }
+    const req = review.request(keys);
+    if (!req) return;
+    const choices = [...review.choices.values()];
+    const generation = ++review.generation;
     review.loading = true;
+    previewMessage.textContent = "正在核对目标并排队准备…";
     refreshSyncConfirm();
+    const loader = startSyncLoader(review, req, choices, generation);
     try {
-      const out = await invoke("prod_sync_begin", { token: review.preview.token });
-      if (state.reviewSync === review) closeItemDialog();
-      state.syncJobId = out.id;
-      syncStopBtn.hidden = false;
-      status("正在同步已确认的结果…");
-      clearError();
-      pollSync(out.id);
+      const snapshot = await loader.start();
+      if (!shouldAcceptSyncPreview(state.reviewSync, review, generation, review.generation) || review.loader !== loader) {
+        if (review.loader === loader) review.loader = null;
+        loader.dispose();
+        return;
+      }
+      review.loading = false;
+      if (snapshot.token != null) applyLoaderSnapshot(review, snapshot);
+      refreshSyncConfirm();
     } catch (error) {
-      if (state.reviewSync === review) {
-        invalidateSyncReview(false);
+      if (state.reviewSync === review && review.loader === loader) {
+        review.loader = null;
+        loader.dispose();
+        review.loading = false;
         previewMessage.textContent = error?.message || String(error);
+        refreshSyncConfirm();
       }
     }
   }
@@ -1415,6 +1675,14 @@ export function createAdjustmentActions({
   function refreshSyncConfirm() {
     const review = state.reviewSync;
     if (!review) return;
+    if (review.loader) {
+      const plan = review.loader.getSnapshot().confirm;
+      confirmBtn.disabled = review.loading || !plan.confirmable;
+      confirmBtn.textContent = plan.confirmable && plan.subset
+        ? `仅确认已就绪 ${plan.changedCount} 项`
+        : "应用同步";
+      return;
+    }
     const selected = review.retryId != null
       || hasRequestableProject(projectRequestParts(state.syncCandidates, state.c10Selection?.keys() ?? []));
     const canReview = review.retryId != null || (state.syncPresented?.confirmable && selected);
@@ -1674,6 +1942,7 @@ export function createAdjustmentActions({
               creativeKeys: parts.creativeKeys,
               portraitKeys: parts.portraitKeys,
               portraitTargets: collectPortraitTargets(),
+              rowActions: collectRowActions(),
             },
           );
         },
