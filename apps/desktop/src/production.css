@@ -794,6 +794,8 @@
     #sync-masks[hidden] { display: none !important; }
     .sync-masks-head, .sync-masks-hint { margin: 6px 0 2px; font-size: 11px; color: var(--muted); }
     .sync-mask-row { display: flex; gap: 6px; align-items: center; padding: 2px 0; font-size: 12px; }
+    .sync-portrait-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 2px 0; font-size: 12px; }
+    .sync-portrait-row select { max-width: 100%; }
     /* V3-14/3.3：双覆盖对照浮层 */
     .mask-compare-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 8px 0; }
     .mask-compare-grid > div { display: flex; flex-direction: column; gap: 4px; }
@@ -1020,6 +1022,9 @@
     .sync-combos-row input { flex: 1; min-width: 140px; box-sizing: border-box; }
     .sync-combos-row button { height: 24px; padding: 0 8px; font-size: 11px; }
     #sync-combo-note[hidden] { display: none !important; }
+    .sync-impact-list { margin: 4px 0 6px; padding-left: 18px; font-size: 12px; }
+    .sync-impact-list li[data-impact-status="skip"] { color: var(--muted); }
+    .sync-impact-list li[data-impact-status="keep"] { color: var(--muted); }
     #c10-name { width: 100%; box-sizing: border-box; height: 26px; }
     #preset-slot { display: flex; flex-direction: column; gap: 8px; padding: 4px 0; }
     #preset-list { display: flex; flex-direction: column; gap: 4px; }

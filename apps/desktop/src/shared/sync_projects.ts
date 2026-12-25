@@ -16,6 +16,9 @@ export interface SyncProjectRequestParts {
   keys: string[];
   segments: SyncSegmentOptions;
   autoMaskIds: number[];
+  creativeKeys: string[];
+  portraitKeys: string[];
+  lutFromSource: boolean;
   pending: string[];
 }
 
@@ -209,9 +212,9 @@ export function defaultCollapsedGroups(
 }
 
 /**
- * 把已选项目投影为现有正式同步请求字段：
- * 标量/胶片/光色键走 keys，显影与构图各成独立段，局部蒙版传稳定 ID。
- * 尚未接入请求的组（LUT、创意风格、人像）单列 pending，不混入标量键导致整单被拒。
+ * 把已选项目投影为正式同步请求字段：
+ * 标量/胶片/光色键走 keys，显影与构图各成独立段，局部蒙版传稳定 ID，
+ * 全图 LUT 走显式选择、可复用全图创意项与人像强度走独立键。
  */
 export function projectRequestParts(
   catalog: SyncProjectCatalog | null | undefined,
@@ -222,6 +225,9 @@ export function projectRequestParts(
     keys: [],
     segments: { rawDevelop: false, geometry: false },
     autoMaskIds: [],
+    creativeKeys: [],
+    portraitKeys: [],
+    lutFromSource: false,
     pending: [],
   };
   for (const item of allProjectItems(catalog)) {
@@ -234,6 +240,13 @@ export function projectRequestParts(
     } else if (item.kind === "mask") {
       const id = Number(item.sourceId);
       if (Number.isFinite(id)) parts.autoMaskIds.push(id);
+    } else if (item.kind === "lut") {
+      if (item.key === "style.local_lut") parts.lutFromSource = true;
+      else parts.pending.push(item.key);
+    } else if (item.kind === "creative") {
+      parts.creativeKeys.push(item.key);
+    } else if (item.kind === "portrait") {
+      parts.portraitKeys.push(item.key);
     } else {
       parts.pending.push(item.key);
     }
@@ -244,6 +257,9 @@ export function projectRequestParts(
 /** 是否至少有一项能进入当前正式同步请求。 */
 export function hasRequestableProject(parts: SyncProjectRequestParts): boolean {
   return parts.keys.length > 0
+    || parts.creativeKeys.length > 0
+    || parts.portraitKeys.length > 0
+    || parts.lutFromSource
     || parts.segments.rawDevelop === true
     || parts.segments.geometry === true
     || parts.autoMaskIds.length > 0;

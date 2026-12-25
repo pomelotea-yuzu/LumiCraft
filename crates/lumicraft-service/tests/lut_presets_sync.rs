@@ -107,6 +107,9 @@ fn sync_req(
         light_color_keys: Vec::new(),
         segments: lumicraft_service::sync_segments::SegmentSyncOptions::default(),
         auto_mask_ids: Vec::new(),
+        creative_keys: Vec::new(),
+        portrait_keys: Vec::new(),
+        portrait_targets: Vec::new(),
     }
 }
 
@@ -275,4 +278,109 @@ fn selected_missing_lut_resource_is_rejected_before_sync_begin() {
         .unwrap();
     assert!(job.patch.local_lut.is_none());
     service.sync_drive(job.id).unwrap();
+}
+
+#[test]
+fn target_baseline_missing_lut_marks_row_while_valid_target_continues() {
+    let dir = dir("target-missing");
+    for (name, shade) in [("a.png", 20u8), ("b.png", 60), ("c.png", 100)] {
+        fs::write(dir.join(name), png(shade, 30, 40)).unwrap();
+    }
+    let service = EditorService::new();
+    service.attach_archive(&dir.join("workspace")).unwrap();
+    service
+        .open_group(&[dir.join("a.png"), dir.join("b.png"), dir.join("c.png")])
+        .unwrap();
+    let entry_id = |name: &str| -> String {
+        service.workspace_snapshot().unwrap().wire()["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .unwrap()["photoId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let b = entry_id("b.png");
+    let c = entry_id("c.png");
+    service
+        .set_param("tone.contrast", ParamValue::F32(0.3))
+        .unwrap();
+    service.commit().unwrap();
+
+    // 目标 B 的基线绑定了随后失联的 LUT；目标 C 正常。
+    service.activate_photo(&b).unwrap();
+    let reference = import(&service, &dir.join("workspace"), 0.6);
+    set_slot(&service, &reference);
+    let asset = service
+        .archive()
+        .unwrap()
+        .lut_asset_by_content(&reference.content_sha256, LOCAL_LUT_INTERPRETATION)
+        .unwrap()
+        .unwrap();
+    fs::remove_file(asset.absolute_location(&dir.join("workspace"))).unwrap();
+    service.activate_photo(&entry_id("a.png")).unwrap();
+
+    let request = sync_req(
+        &service,
+        vec![b.clone(), c.clone()],
+        &["tone.contrast"],
+        LutPatchSelection::Unselected,
+    );
+    let preview = serde_json::to_value(service.sync_preview(&request, &[]).unwrap()).unwrap();
+    let rows = preview["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let row_b = rows.iter().find(|row| row["photoId"] == b).unwrap();
+    assert_eq!(row_b["changed"], false);
+    assert!(row_b["reason"].as_str().is_some(), "基线缺件行给出原因");
+    let row_c = rows.iter().find(|row| row["photoId"] == c).unwrap();
+    assert_eq!(row_c["changed"], true, "其余有效目标仍可预览");
+}
+
+#[test]
+fn lut_lost_after_preview_skips_row_instead_of_pretending_success() {
+    let dir = dir("post-preview-loss");
+    fs::write(dir.join("a.png"), png(20, 30, 40)).unwrap();
+    fs::write(dir.join("b.png"), png(60, 70, 80)).unwrap();
+    let service = group(&dir);
+    let reference = import(&service, &dir.join("workspace"), 0.5);
+    set_slot(&service, &reference);
+    service
+        .set_param("tone.contrast", ParamValue::F32(0.3))
+        .unwrap();
+    service.commit().unwrap();
+    let request = sync_req(
+        &service,
+        vec![target_id(&service)],
+        &["tone.contrast"],
+        LutPatchSelection::FromSource,
+    );
+    let preview = service.sync_preview(&request, &[]).unwrap();
+    assert_eq!(preview.rows.len(), 1);
+    let preview_json = serde_json::to_value(&preview).unwrap();
+    assert_eq!(preview_json["rows"][0]["changed"], true, "{preview_json}");
+
+    // 预检后依赖失效：写入前复核拒绝该行，不冒充保存成功。
+    let asset = service
+        .archive()
+        .unwrap()
+        .lut_asset_by_content(&reference.content_sha256, LOCAL_LUT_INTERPRETATION)
+        .unwrap()
+        .unwrap();
+    fs::remove_file(asset.absolute_location(&dir.join("workspace"))).unwrap();
+    let job = service.sync_begin_preview(preview.token).unwrap();
+    let batch = service.sync_drive(job.id).unwrap();
+    assert!(
+        matches!(
+            batch.items[0].outcome,
+            lumicraft_service::SyncOutcome::Skipped {
+                reason: "sync.lut_unavailable"
+            }
+        ),
+        "{:?}",
+        batch.items[0].outcome
+    );
+    assert!(!service.sync_busy());
+    fs::remove_dir_all(dir).unwrap();
 }

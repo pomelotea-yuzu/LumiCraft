@@ -452,6 +452,26 @@ pub fn capture_lut(confirmed: &EditDocument, selection: LutPatchSelection) -> Op
     }
 }
 
+/// 校验创意风格选择键：非法或重复整次拒绝，不吞坏项。
+///
+/// # Errors
+/// 选择键不在创意风格白名单，或同一键重复。
+pub fn select_creative_keys(keys: &[String]) -> Result<Vec<&'static str>, PatchError> {
+    let mut selected = Vec::with_capacity(keys.len());
+    for key in keys {
+        let known = lumicraft_core::CREATIVE_STYLE_SELECT_KEYS
+            .iter()
+            .find(|candidate| **candidate == key.as_str())
+            .copied()
+            .ok_or(PatchError::UnknownKey)?;
+        if selected.contains(&known) {
+            return Err(PatchError::DuplicateKey);
+        }
+        selected.push(known);
+    }
+    Ok(selected)
+}
+
 /// 按显式选择投影创意风格分支：只写被选中的可复用项，绑定蒙版/皮肤与带位置的光效
 /// 由 core 的 `capture` 跳过，目标对应项原样保留。未选任何项返回 `None`。
 #[must_use]

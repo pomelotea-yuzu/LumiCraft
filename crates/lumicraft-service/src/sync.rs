@@ -56,6 +56,15 @@ pub struct SyncRequest {
     /// V3-14/4.1：只勾选参考版本里选中的自动蒙版 ID；不传轮廓/笔迹/人物编号。
     #[serde(default)]
     pub auto_mask_ids: Vec<u32>,
+    /// V4-10：显式创意风格按项选择（全图可复用分项）。未选不写分支。
+    #[serde(default)]
+    pub creative_keys: Vec<String>,
+    /// V4-10/7：选择同步的来源人物强度（`portrait.<entry_id>.<texture|tone|light>`）。
+    #[serde(default)]
+    pub portrait_keys: Vec<String>,
+    /// V4-10/7：逐目标确认的人物条目去向或首次应用点选。
+    #[serde(default)]
+    pub portrait_targets: Vec<portrait_plan::PortraitTargetChoice>,
 }
 
 /// UI03 R01：展示时固定的来源确认，来源身份不含原片路径。
@@ -168,12 +177,15 @@ pub enum SyncTargetExpectation {
     NoRecord,
 }
 
+mod impact;
 mod mask_plan;
+mod portrait_plan;
 mod target_pick;
 
 use mask_plan::FrozenSyncRow;
 pub(crate) use mask_plan::PendingSyncPreview;
 pub use mask_plan::{SyncMaskChoice, SyncPreview};
+pub use portrait_plan::{PortraitAction, PortraitTargetChoice};
 
 /// 接纳后冻结的目标：清单顺序去重、排除源。
 #[derive(Debug, Clone, PartialEq)]
@@ -213,6 +225,11 @@ pub struct SyncJob {
     frozen_rows: Option<Arc<BTreeMap<usize, FrozenSyncRow>>>,
     pub source_extent: (u32, u32),
     pub targets: Vec<SyncTarget>,
+    /// V4-10：本次请求选中的稳定项目键（按候选顺序），用于逐行影响清单。
+    impact_keys: Vec<String>,
+    /// V4-10/7：来源人物强度计划与逐目标确认去向。
+    portrait_plans: Vec<portrait_plan::PortraitSourcePlan>,
+    portrait_choices: Vec<portrait_plan::PortraitTargetChoice>,
     undo_predecessor: Option<String>,
 }
 
@@ -275,6 +292,8 @@ pub struct PreparedSyncTarget {
     /// V3-10：写前基线文档与版本，供整批撤销恢复到前态。
     pub before_document: EditDocument,
     pub before_versions: lumicraft_core::ImageVersions,
+    /// V4-10：由实际合并前后内容差异生成的逐项影响。
+    impact: Vec<impact::SyncImpactItem>,
     job: SyncJob,
 }
 
@@ -569,7 +588,9 @@ impl EditorService {
                 && req.light_color_keys.is_empty()
                 && !req.segments.raw_develop
                 && !req.segments.geometry
-                && req.auto_mask_ids.is_empty())
+                && req.auto_mask_ids.is_empty()
+                && req.creative_keys.is_empty()
+                && req.portrait_keys.is_empty())
         {
             return Err(ServiceError::Fault("sync.empty"));
         }
@@ -612,6 +633,8 @@ impl EditorService {
         };
         // C20：非法／重复的胶片选择整单拒绝，不吞坏项。
         patch::select_film_keys(&req.film.keys)?;
+        // V4-10：创意风格选择键同样整单校验。
+        patch::select_creative_keys(&req.creative_keys)?;
         // V3-14/4.1：从参考冻结选中的蒙版意图（只含种类/规则版本/参数，不传轮廓/笔迹）。
         let mask_intents: BTreeMap<_, _> = source_confirmed
             .manual_masks
@@ -632,6 +655,8 @@ impl EditorService {
         let local_lut = patch::capture_lut(&source_confirmed, req.lut);
         let film = patch::capture_film(&source_confirmed, &req.film);
         let light = patch::capture_light(&source_confirmed, &req.light_color_keys)?;
+        let creative = patch::capture_creative_style(&source_confirmed, &req.creative_keys);
+        let portrait_plans = portrait_plan::source_plans(&source_confirmed, &req.portrait_keys)?;
         // V3-10：光色按项使用 v4 信封，可与标量／LUT／胶片共存（与预设流程同规则）。
         if let Some(light) = light {
             patch.format_version = crate::patch::PATCH_FORMAT_VERSION_V4;
@@ -646,6 +671,11 @@ impl EditorService {
             patch.format_version = crate::patch::PATCH_FORMAT_VERSION_V2;
             patch.local_lut = local_lut;
         }
+        // V4-10：创意风格可与标量/光色/LUT/胶片共存，使用 v6 信封。
+        if let Some(creative) = creative {
+            patch.format_version = crate::patch::PATCH_FORMAT_VERSION_V6;
+            patch.creative_style = Some(creative);
+        }
         let segments = req.segments;
         // 选中非零引用时先验资源；失败不占用任何目标，也不部分应用。
         // V3-14/4.1：只选蒙版时 patch 为空（无 LUT/胶片/光色可调），
@@ -653,7 +683,8 @@ impl EditorService {
         let patch_has_content = !patch.entries.is_empty()
             || patch.local_lut.is_some()
             || patch.film.is_some()
-            || patch.light_color.is_some();
+            || patch.light_color.is_some()
+            || patch.creative_style.is_some();
         if patch_has_content {
             self.verify_patch_resources(&patch)?;
         }
@@ -669,6 +700,19 @@ impl EditorService {
         let targets = sync_target_rows(req, &group)?;
         if targets.is_empty() {
             return Err(ServiceError::Fault("sync.empty"));
+        }
+        let mut impact_keys: Vec<String> = selected.iter().map(|key| (*key).to_string()).collect();
+        impact_keys.extend(req.light_color_keys.iter().cloned());
+        impact_keys.extend(req.film.keys.iter().cloned());
+        if req.lut != crate::patch::LutPatchSelection::Unselected {
+            impact_keys.push(crate::patch::LUT_PATCH_KEY.to_string());
+        }
+        impact_keys.extend(req.creative_keys.iter().cloned());
+        if req.segments.raw_develop {
+            impact_keys.push("segment.raw_develop".to_string());
+        }
+        if req.segments.geometry {
+            impact_keys.push("segment.geometry".to_string());
         }
         Ok(SyncJob {
             id: self.sync_seq.fetch_add(1, Ordering::SeqCst),
@@ -688,6 +732,9 @@ impl EditorService {
             frozen_rows: None,
             source_extent,
             targets,
+            impact_keys,
+            portrait_plans,
+            portrait_choices: req.portrait_targets.clone(),
             undo_predecessor: None,
         })
     }
@@ -1333,7 +1380,8 @@ impl EditorService {
         let job_patch_has_content = !job.patch.entries.is_empty()
             || job.patch.local_lut.is_some()
             || job.patch.film.is_some()
-            || job.patch.light_color.is_some();
+            || job.patch.light_color.is_some()
+            || job.patch.creative_style.is_some();
         if job_patch_has_content && self.verify_patch_resources(&job.patch).is_err() {
             return Ok(SyncPrepareOutcome::Skipped {
                 reason: "sync.lut_unavailable",
@@ -1343,20 +1391,23 @@ impl EditorService {
         // 组开关使保留值生效、显式复位与停用组都与单张保存逐字节一致。
         // V3-14/4.1：只选蒙版时 patch 为空，无全局调整可合并，保留目标文档原样；
         // 蒙版变化由提交阶段的重新识别/套参数承担。
+        let mut effect_rows = Vec::new();
         let mut merged = if job_patch_has_content {
-            crate::style_preflight::merge_effective(
+            let outcome = crate::style_preflight::merge_effective(
                 &document,
                 &job.patch,
                 &job.source_confirmed,
                 kind,
                 extent,
-            )?
-            .document
+            )?;
+            effect_rows = outcome.effects;
+            outcome.document
         } else {
             document.clone()
         };
         // V3-10：段同步（RAW 手动显影／几何构图）按保守规则合并。不适用时保留目标原段，
         // 原因由 stable 码记录到诊断；不因此阻断其它已勾选的按项改动。
+        let mut segment_skips = Vec::new();
         if job.segments.raw_develop || job.segments.geometry {
             let mut segment_outcome = crate::sync_segments::merge_segments(
                 &merged,
@@ -1367,7 +1418,7 @@ impl EditorService {
                 job.segments,
             );
             // 不适用的段保留目标原值、不阻断其它已选改动；原因稳定码见 sync_segments。
-            let _ = &segment_outcome.skips;
+            segment_skips.clone_from(&segment_outcome.skips);
             if segment_outcome.changed {
                 let has_positioned_edits = merged.manual_masks.as_ref().is_some_and(|m| !m.is_empty())
                         || merged.sampled_repairs.is_some()
@@ -1400,7 +1451,10 @@ impl EditorService {
         // V3-14/4.1：有蒙版同步意图时在提交阶段才识别/套参数，不能在此判 Unchanged
         // 而跳过整个目标（否则蒙版同步永远不执行）。
         let before = document.clone().normalized(extent);
-        if before.content_key() == merged.content_key() && job.mask_intents.is_empty() {
+        if before.content_key() == merged.content_key()
+            && job.mask_intents.is_empty()
+            && job.portrait_plans.is_empty()
+        {
             return Ok(SyncPrepareOutcome::Unchanged);
         }
         let revision = expected
@@ -1419,6 +1473,7 @@ impl EditorService {
             Some(SyncTargetExpectation::Exact { variant_id, .. }) => Some(variant_id.clone()),
             _ => target.variant_id.clone(),
         };
+        let impact = impact::sync_impact(job, &document, &merged, &effect_rows, &segment_skips);
         Ok(SyncPrepareOutcome::Ready(Box::new(PreparedSyncTarget {
             target: target.clone(),
             session,
@@ -1431,6 +1486,7 @@ impl EditorService {
             revision,
             before_document: document,
             before_versions,
+            impact,
             job: job.clone(),
         })))
     }

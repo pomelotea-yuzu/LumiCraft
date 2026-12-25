@@ -117,6 +117,9 @@ fn formal_sync(
         light_color_keys: Vec::new(),
         segments: lumicraft_service::sync_segments::SegmentSyncOptions::default(),
         auto_mask_ids: Vec::new(),
+        creative_keys: Vec::new(),
+        portrait_keys: Vec::new(),
+        portrait_targets: Vec::new(),
     }
 }
 
@@ -490,6 +493,9 @@ fn browse_saved_reference_keeps_multiple_target_versions_and_undo_rows_separate(
         light_color_keys: Vec::new(),
         segments: lumicraft_service::sync_segments::SegmentSyncOptions::default(),
         auto_mask_ids: Vec::new(),
+        creative_keys: Vec::new(),
+        portrait_keys: Vec::new(),
+        portrait_targets: Vec::new(),
     };
     let mut duplicated = request.clone();
     duplicated

@@ -202,11 +202,12 @@ impl EditorService {
         .map(lumicraft_core::range_binding)
         .collect();
         // V3-15：逐人精修绑定从**观察文档**的段解析，单项/整人前后对照只旁路送显、
-        // 不改档库；缺生效对象即 fail closed。
-        let portrait = self.resolve_portrait_binding(
+        // 不改档库；缺生效对象即 fail closed。V4-10/7：同步候选暂存的范围对象优先。
+        let portrait = self.resolve_portrait_binding_with_staged(
             snapshot.portrait.as_ref(),
             &session.source.identity.as_hex(),
             session.source.effective_size,
+            staged,
         )?;
         let rendered = self.render(
             &session.source,

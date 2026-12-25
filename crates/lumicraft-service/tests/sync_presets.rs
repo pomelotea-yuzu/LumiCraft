@@ -86,6 +86,9 @@ fn sync_request(service: &EditorService, targets: Vec<String>, keys: &[&str]) ->
         light_color_keys: Vec::new(),
         segments: lumicraft_service::sync_segments::SegmentSyncOptions::default(),
         auto_mask_ids: Vec::new(),
+        creative_keys: Vec::new(),
+        portrait_keys: Vec::new(),
+        portrait_targets: Vec::new(),
     }
 }
 

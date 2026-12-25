@@ -186,9 +186,9 @@ pub fn merge_effective(
         // V3-11/R4：Skip 保留目标原槽与范围（蒙版 LUT 跨照片不适用），其余按原子语义。
         match lut {
             crate::patch::LutPatch::Set(reference) => {
-                out.local_lut = Some(reference.clone().with_no_mask());
+                out = out.with_local_lut(Some(reference.clone().with_no_mask()));
             }
-            crate::patch::LutPatch::Reset => out.local_lut = None,
+            crate::patch::LutPatch::Reset => out = out.with_local_lut(None),
             crate::patch::LutPatch::Skip => {} // 保留 out.local_lut 原值。
         }
         effects.push(EffectRow {
@@ -204,7 +204,7 @@ pub fn merge_effective(
         let base_style = out
             .film_style
             .unwrap_or_else(lumicraft_core::FilmStyle::initial);
-        out.film_style = Some(film.merge(base_style));
+        out = out.with_film_style(Some(film.merge(base_style)));
         for key in lumicraft_core::FILM_SELECT_KEYS {
             if film.selected(key).is_some() {
                 effects.push(EffectRow {
@@ -216,9 +216,24 @@ pub fn merge_effective(
         }
     }
 
+    // 2b) V4-10：创意风格按项复用分支，只覆盖补丁携带的分项，其余保留目标原值。
+    if let Some(creative) = &patch.creative_style {
+        let merged = creative.clone().merge(out.creative_style.clone());
+        out = out.with_creative_style(merged);
+        for key in creative_patch_keys(creative) {
+            effects.push(EffectRow {
+                key: key.to_string(),
+                kind: EffectKind::Changed,
+                group: None,
+            });
+        }
+    }
+
     // 3) 光色按项分支（v4）：逐子结构合并，遵守源/目标组暂停语义。
     if let Some(light) = &patch.light_color {
         merge_light(&mut out, light, source, &mut effects);
+        let segment = out.light_color.clone();
+        out = out.with_light_color(segment);
     }
 
     let out = out.normalized(extent);
@@ -480,6 +495,45 @@ fn merge_groups(segment: &mut lumicraft_core::LightColorSegment, groups: &LightC
         grading: groups.grading,
         texture: groups.texture,
     };
+}
+
+fn creative_patch_keys(patch: &lumicraft_core::CreativeStylePatch) -> Vec<&'static str> {
+    use lumicraft_core::{
+        COLOR_DUOTONE_KEY, COLOR_FILM_TONE_KEY, COLOR_GRADIENT_KEY, COLOR_MATCH_KEY,
+        COLOR_SELECTIVE_KEY, COLOR_SPLIT_TONE_KEY,
+    };
+    let mut keys = Vec::new();
+    if patch.reference_match.is_some() {
+        keys.push(COLOR_MATCH_KEY);
+    }
+    if patch.gradient.is_some() {
+        keys.push(COLOR_GRADIENT_KEY);
+    }
+    if patch.duotone.is_some() {
+        keys.push(COLOR_DUOTONE_KEY);
+    }
+    if patch.selective.is_some() {
+        keys.push(COLOR_SELECTIVE_KEY);
+    }
+    if patch.split_tone.is_some() {
+        keys.push(COLOR_SPLIT_TONE_KEY);
+    }
+    if patch.film_tone.is_some() {
+        keys.push(COLOR_FILM_TONE_KEY);
+    }
+    if patch.fade.is_some() {
+        keys.push("style.fx.fade");
+    }
+    if patch.vignette.is_some() {
+        keys.push("style.fx.vignette");
+    }
+    if patch.soft_focus.is_some() {
+        keys.push("style.fx.softFocus");
+    }
+    if patch.glow_ext.is_some() {
+        keys.push("style.fx.glow");
+    }
+    keys
 }
 
 #[cfg(test)]

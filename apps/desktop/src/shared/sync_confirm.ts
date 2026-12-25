@@ -9,6 +9,7 @@ import type {
   SyncMaskCandidate,
   SyncPrecheckRowWire,
   SyncPrecheckStatus,
+  SyncProjectRequestOptions,
   SyncRequestBase,
   SyncRequestWire,
   SyncSegmentOptions,
@@ -191,12 +192,23 @@ export function buildFormalSyncRequest(
   keys: readonly string[] | null | undefined,
   segments: SyncSegmentOptions = {},
   autoMaskIds: ReadonlyArray<number | string | null | undefined> = [],
+  options: SyncProjectRequestOptions = {},
 ): SyncRequestWire | null {
   const hasSegments = segments?.rawDevelop === true || segments?.geometry === true;
   // V3-14/4.1：只选蒙版也能走完同步（无标量键、无段选项时蒙版选择即为有效意图）。
   const maskIds = (autoMaskIds ?? []).filter((id) => id != null).map(Number);
   const hasMasks = maskIds.length > 0;
-  if (!source?.bindingSha256 || (!keys?.length && !hasSegments && !hasMasks) || !targetRows?.length) return null;
+  // V4-10/6：显式 LUT 与可复用全图创意项与标量键并行进入正式请求。
+  const lutFromSource = options?.lutFromSource === true;
+  const creativeKeys = [...(options?.creativeKeys ?? [])];
+  const hasCreative = creativeKeys.length > 0;
+  // V4-10/7：来源人像强度与逐目标条目确认进入正式请求。
+  const portraitKeys = [...(options?.portraitKeys ?? [])];
+  const portraitTargets = [...(options?.portraitTargets ?? [])];
+  const hasPortrait = portraitKeys.length > 0;
+  if (!source?.bindingSha256
+    || (!keys?.length && !hasSegments && !hasMasks && !lutFromSource && !hasCreative && !hasPortrait)
+    || !targetRows?.length) return null;
   // C20：胶片选择键投影为类型化 film 分支；V3-10 光色键投影为 lightColorKeys；
   // C05 标量键仍走原 keys。三者互斥，避免同一键被合并两次。
   const keyList = keys ?? [];
@@ -254,6 +266,10 @@ export function buildFormalSyncRequest(
     },
     // V3-14/4.1：只传选中的蒙版 ID（参考版本内的稳定 ID），不传轮廓/笔迹。
     autoMaskIds: maskIds,
+    lut: lutFromSource ? "from_source" : "unselected",
+    creativeKeys,
+    portraitKeys,
+    portraitTargets,
   };
 }
 

@@ -77,6 +77,52 @@ export interface SyncRequestWire extends SyncRequestBase {
   lightColorKeys: string[];
   segments: { rawDevelop: boolean; geometry: boolean };
   autoMaskIds: number[];
+  lut: string;
+  creativeKeys: string[];
+  portraitKeys: string[];
+  portraitTargets: PortraitTargetChoiceWire[];
+}
+
+export interface SyncProjectRequestOptions {
+  lutFromSource?: boolean;
+  creativeKeys?: readonly string[];
+  portraitKeys?: readonly string[];
+  portraitTargets?: readonly PortraitTargetChoiceWire[];
+}
+
+export type PortraitActionKind = "default" | "skip" | "existing" | "replace" | "newVersion" | "new";
+
+export interface PortraitTargetChoiceWire {
+  photoId: string;
+  variantId?: string | null;
+  sourceEntryId: string;
+  action: PortraitActionKind;
+  targetEntryId?: string;
+  point?: [number, number] | null;
+}
+
+export interface PortraitTargetEntryWire {
+  entryId: string;
+  personObjectId: string;
+  label: string;
+}
+
+export interface PortraitPreviewWire {
+  sourceEntryId: string;
+  name: string;
+  strengths: string[];
+  action: string;
+  reason?: string | null;
+  targetEntries: PortraitTargetEntryWire[];
+  targetEntryId?: string | null;
+  newEntry?: boolean;
+  needsPerson?: boolean;
+}
+
+export interface SyncImpactItemWire {
+  key: string;
+  status: string;
+  reason?: string | null;
 }
 
 export interface SyncTargetRow {

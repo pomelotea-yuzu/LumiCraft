@@ -70,6 +70,10 @@ pub struct PreviewRow {
     photo_id: String,
     variant_id: Option<String>,
     masks: Vec<MaskPreview>,
+    /// V4-10/6：真实合并前后差异生成的逐项影响（新增/替换/复位/保留/不适用）。
+    impact: Vec<super::impact::SyncImpactItem>,
+    /// V4-10/7：目标人像条目的匹配、替换或首次应用范围暂存。
+    portraits: Vec<super::portrait_plan::PortraitPreview>,
     new_version: bool,
     changed: bool,
     reason: Option<String>,
@@ -121,6 +125,7 @@ pub(super) struct SyncMaskCandidate {
     pub(super) new_version: bool,
     _leases: Vec<BudgetLease>,
     masks: Vec<MaskPreview>,
+    pub(super) portraits: Vec<super::portrait_plan::PortraitPreview>,
 }
 
 impl SyncMaskCandidate {
@@ -138,9 +143,24 @@ impl SyncMaskCandidate {
             Some(SyncOutcome::Failed {
                 reason: "sync.mask_recognition".into(),
             })
+        } else if let Some(portrait) = self.portraits.iter().find(|item| item.action == "failed") {
+            Some(SyncOutcome::Failed {
+                reason: portrait
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "portrait.sync_failed".to_string()),
+            })
         } else if self.masks.iter().any(|mask| mask.action == "skipped") {
             Some(SyncOutcome::Skipped {
                 reason: "sync.mask_skipped",
+            })
+        } else if self
+            .portraits
+            .iter()
+            .any(|item| item.action == "skipped" || item.action == "needs")
+        {
+            Some(SyncOutcome::Skipped {
+                reason: "portrait.skipped",
             })
         } else {
             Some(SyncOutcome::Unchanged)
@@ -425,6 +445,8 @@ impl EditorService {
             photo_id: target.photo_id.clone(),
             variant_id: target.variant_id.clone(),
             masks: Vec::new(),
+            impact: Vec::new(),
+            portraits: Vec::new(),
             new_version: false,
             changed: false,
             reason: None,
@@ -443,10 +465,14 @@ impl EditorService {
                     return Ok(FrozenSyncRow::Unavailable(SyncOutcome::Skipped { reason }));
                 }
             };
+            row.impact.clone_from(&prepared.impact);
             let mut candidate = self.plan_sync_masks(&prepared, choices)?;
             let outcome = candidate.no_changes(&prepared);
             row.masks = std::mem::take(&mut candidate.masks);
-            if row.masks.iter().any(|mask| !mask.needs.is_empty()) {
+            row.portraits = std::mem::take(&mut candidate.portraits);
+            if row.masks.iter().any(|mask| !mask.needs.is_empty())
+                || row.portraits.iter().any(|portrait| portrait.needs_person)
+            {
                 let (proxy, _lease) = self.sync_target_proxy(&prepared)?;
                 row.selection_png = Some(encode_png(&lumicraft_io::Srgb8 {
                     width: proxy.width,
@@ -662,6 +688,11 @@ impl EditorService {
             document.manual_masks = Some(segment);
             document.schema = document.effective_schema();
         }
+        let portrait_outcome =
+            self.plan_sync_portraits(prepared, &mut document, &prepared.job.portrait_choices);
+        objects.extend(portrait_outcome.objects);
+        leases.extend(portrait_outcome.leases);
+        new_version |= portrait_outcome.new_version;
         let extent = prepared.session.source.effective_size;
         let document = document.normalized(extent);
         document.validate(extent, prepared.session.source.source_kind())?;
@@ -671,6 +702,7 @@ impl EditorService {
             new_version,
             _leases: leases,
             masks,
+            portraits: portrait_outcome.previews,
         })
     }
 

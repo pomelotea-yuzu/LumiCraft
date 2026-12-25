@@ -386,3 +386,57 @@ test("不可用原因与文件类型给出可读说明", () => {
   assert.equal(syncFileType("B.jpg"), "JPEG");
   assert.equal(syncFileType("C.heic"), "HEIC");
 });
+
+test("正式请求携带显式 LUT 选择与可复用全图创意键，缺省保持未选", () => {
+  const presented = presentTargets({
+    rows: [{
+      photoId: "p2", name: "B.jpg", location: "dir", fileKey: "file-b", status: "ready",
+      bindingSha256: "s".repeat(64), variants: [], currentVariantId: null,
+    }],
+  }, null);
+  const base = { workspaceId: "w" };
+  const source = captureSyncSource(context);
+  const plain = buildFormalSyncRequest(base, source, presented.rows, {}, ["exposure.ev"]);
+  assert.equal(plain.lut, "unselected");
+  assert.deepEqual(plain.creativeKeys, []);
+  assert.deepEqual(plain.portraitKeys, []);
+  assert.deepEqual(plain.portraitTargets, []);
+
+  const rich = buildFormalSyncRequest(
+    base, source, presented.rows, {}, ["exposure.ev"], {}, [], {
+      lutFromSource: true,
+      creativeKeys: ["style.color.gradient", "style.fx.vignette"],
+    },
+  );
+  assert.equal(rich.lut, "from_source");
+  assert.deepEqual(rich.creativeKeys, ["style.color.gradient", "style.fx.vignette"]);
+
+  const portraitTargets = [{
+    photoId: "p2", variantId: null, sourceEntryId: "e1", action: "new", point: [0.5, 0.5],
+  }];
+  const portraitOnly = buildFormalSyncRequest(base, source, presented.rows, {}, [], {}, [], {
+    portraitKeys: ["portrait.e1.tone"],
+    portraitTargets,
+  });
+  assert.ok(portraitOnly, "只选人像强度也能构成请求");
+  assert.deepEqual(portraitOnly.portraitKeys, ["portrait.e1.tone"]);
+  assert.deepEqual(portraitOnly.portraitTargets, portraitTargets);
+
+  const lutOnly = buildFormalSyncRequest(base, source, presented.rows, {}, [], {}, [], {
+    lutFromSource: true,
+  });
+  assert.ok(lutOnly, "只选 LUT 也能构成请求");
+  assert.deepEqual(lutOnly.keys, []);
+  assert.equal(lutOnly.lut, "from_source");
+
+  const creativeOnly = buildFormalSyncRequest(base, source, presented.rows, {}, [], {}, [], {
+    creativeKeys: ["style.fx.fade"],
+  });
+  assert.ok(creativeOnly, "只选可复用创意项也能构成请求");
+  assert.deepEqual(creativeOnly.creativeKeys, ["style.fx.fade"]);
+  assert.equal(
+    buildFormalSyncRequest(base, source, presented.rows, {}, [], {}, [], {}),
+    null,
+    "没有任何项目时不构成请求",
+  );
+});

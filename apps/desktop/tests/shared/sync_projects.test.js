@@ -93,7 +93,7 @@ test("默认仅选相对基线已调且可复用的全局光色与风格；显�
   assert.equal(allProjectItems(mixedCatalog()).length, 13);
 });
 
-test("显影和构图各为独立段，局部蒙版只传稳定 ID，未接通组单列不混入标量键", () => {
+test("显影和构图各为独立段，局部蒙版只传稳定 ID，LUT/创意风格与人像走正式请求", () => {
   const picked = [
     "exposure.ev",
     "style.film_grain",
@@ -108,11 +108,10 @@ test("显影和构图各为独立段，局部蒙版只传稳定 ID，未接通�
   assert.deepEqual(parts.keys, ["exposure.ev", "light.luma_curve", "style.film_grain"]);
   assert.deepEqual(parts.segments, { rawDevelop: true, geometry: false });
   assert.deepEqual(parts.autoMaskIds, [7]);
-  assert.deepEqual(parts.pending, [
-    "style.local_lut",
-    "style.color.gradient",
-    "portrait.p1.texture",
-  ]);
+  assert.deepEqual(parts.creativeKeys, ["style.color.gradient"]);
+  assert.deepEqual(parts.portraitKeys, ["portrait.p1.texture"]);
+  assert.equal(parts.lutFromSource, true);
+  assert.deepEqual(parts.pending, []);
   assert.equal(hasRequestableProject(parts), true);
 
   const geometryOnly = projectRequestParts(mixedCatalog(), ["segment.geometry"]);
@@ -129,12 +128,18 @@ test("显影和构图各为独立段，局部蒙版只传稳定 ID，未接通�
   assert.deepEqual(maskOnly.autoMaskIds, [7]);
   assert.equal(hasRequestableProject(maskOnly), true, "只选蒙版也能提交");
 
-  const pendingOnly = projectRequestParts(mixedCatalog(), [
-    "style.local_lut",
-    "style.color.gradient",
-    "portrait.p1.texture",
-  ]);
-  assert.equal(hasRequestableProject(pendingOnly), false, "仅有未接通组时不能冒充可写入");
+  const lutOnly = projectRequestParts(mixedCatalog(), ["style.local_lut"]);
+  assert.equal(lutOnly.lutFromSource, true);
+  assert.equal(hasRequestableProject(lutOnly), true, "LUT 走显式选择");
+
+  const creativeOnly = projectRequestParts(mixedCatalog(), ["style.color.gradient"]);
+  assert.deepEqual(creativeOnly.creativeKeys, ["style.color.gradient"]);
+  assert.equal(hasRequestableProject(creativeOnly), true, "可复用创意项走独立键");
+
+  const portraitOnly = projectRequestParts(mixedCatalog(), ["portrait.p1.texture"]);
+  assert.deepEqual(portraitOnly.portraitKeys, ["portrait.p1.texture"]);
+  assert.deepEqual(portraitOnly.pending, []);
+  assert.equal(hasRequestableProject(portraitOnly), true, "人像强度走独立键");
 });
 
 const filterCatalog = () => catalog([

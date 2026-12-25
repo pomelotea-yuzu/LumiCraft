@@ -199,6 +199,9 @@ fn request(service: &EditorService, a: &str, b: &str) -> SyncRequest {
         light_color_keys: Vec::new(),
         segments: lumicraft_service::sync_segments::SegmentSyncOptions::default(),
         auto_mask_ids: vec![1],
+        creative_keys: Vec::new(),
+        portrait_keys: Vec::new(),
+        portrait_targets: Vec::new(),
     }
 }
 
@@ -578,6 +581,219 @@ fn replace_keeps_the_selected_local_object_and_stale_preview_cannot_write() {
         doc_for(&service, &b_path, None).revision_token,
         saved.revision_token
     );
+    service.close_archive().unwrap();
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[derive(Debug)]
+struct MissingSkyAuto;
+
+impl AutoProvider for MissingSkyAuto {
+    fn version(&self) -> String {
+        "synthetic-sync-auto-missing-sky".to_string()
+    }
+
+    fn segment(&self, proxy: &ProxyImage, kind: AutoRegionKind) -> Result<RawAuto, ServiceError> {
+        let (w, h) = ((proxy.width / 2).max(2), (proxy.height / 2).max(2));
+        let weight = if kind == AutoRegionKind::Sky {
+            0.0
+        } else {
+            0.9
+        };
+        Ok(RawAuto {
+            kind,
+            width: w,
+            height: h,
+            rect: CoverageRect {
+                x0: 0,
+                y0: 0,
+                x1: w,
+                y1: h,
+            },
+            fraction: weight,
+            samples: vec![weight; (w * h) as usize],
+        })
+    }
+}
+
+fn attach_subject_sky(service: &EditorService, exposure: f32) {
+    use lumicraft_core::{
+        BlendOp, ComponentGeometry, EdgeAdjust, ManualMask, ManualMaskSegment, MaskComponent,
+        ParamSet, ParamValue, SourceKind, spec_for_str,
+    };
+    service
+        .request_auto_candidates(AutoRegionKind::Subject)
+        .unwrap();
+    let subject = service
+        .confirm_auto_range_candidate(AutoSelectKind::Subject, None)
+        .unwrap();
+    service
+        .request_auto_candidates(AutoRegionKind::Sky)
+        .unwrap();
+    let sky = service
+        .confirm_auto_range_candidate(AutoSelectKind::Sky, None)
+        .unwrap();
+    let mut params = ParamSet::new();
+    params
+        .insert(
+            &spec_for_str("exposure.ev").unwrap().key,
+            ParamValue::F32(exposure),
+            SourceKind::Ordinary,
+        )
+        .unwrap();
+    let geometry = |id: u32,
+                    reference: &lumicraft_service::manual_mask_range::RangeConfirmWire,
+                    selection: AutoSelectKind| MaskComponent {
+        id,
+        enabled: true,
+        blend: BlendOp::Add,
+        inverted: false,
+        geometry: ComponentGeometry::Automatic {
+            object_id: reference.object_id.clone(),
+            develop_prefix: reference.develop_prefix.clone(),
+            selection,
+            person_id: String::new(),
+            rule: String::new(),
+            rule_version: 1,
+        },
+    };
+    let mask = ManualMask {
+        id: 1,
+        name: "主体与天空".into(),
+        enabled: true,
+        components: vec![
+            geometry(1, &subject, AutoSelectKind::Subject),
+            geometry(2, &sky, AutoSelectKind::Sky),
+        ],
+        edge: EdgeAdjust::NEUTRAL,
+        refine: Vec::new(),
+        inverted: false,
+        params,
+        boundary: None,
+        protection: None,
+    };
+    service
+        .set_manual_masks(Some(ManualMaskSegment::new(vec![mask])))
+        .unwrap();
+    service.commit().unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn missing_required_component_skips_whole_mask_but_writes_global_adjustment() {
+    let (root, service, a, b) = fixture("missing-component");
+    attach_subject_sky(&service, 0.8);
+    service
+        .set_param("exposure.ev", lumicraft_service::ParamValue::F32(0.4))
+        .unwrap();
+    service.commit().unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    service
+        .set_auto_provider_for_test(Arc::new(MissingSkyAuto))
+        .unwrap();
+    let req = request(&service, &a, &b);
+    let mut req = req;
+    req.keys.push("exposure.ev".into());
+    let preview = preview_json(&service, &req, serde_json::json!([]));
+    let mask = &preview["rows"][0]["masks"][0];
+    assert_eq!(mask["action"], "failed", "缺任一组成区整项不写");
+    assert!(
+        mask["reason"]
+            .as_str()
+            .unwrap()
+            .ends_with("sync.mask_no_result"),
+        "原因指向目标缺少该组成区: {mask}"
+    );
+    assert_eq!(preview["rows"][0]["changed"], true, "独立全局曝光仍可应用");
+    assert_ne!(
+        preview["rows"][0]["beforePng"],
+        preview["rows"][0]["afterPng"]
+    );
+    let batch = apply(&service, &preview);
+    assert!(matches!(batch.items[0].outcome, SyncOutcome::Saved { .. }));
+    let b_path = root.join("b.png");
+    let saved = doc_for(&service, &b_path, None);
+    assert!(
+        saved
+            .document
+            .manual_masks
+            .as_ref()
+            .is_none_or(|segment| segment.masks.is_empty()),
+        "不能只写剩余组成区或留下空蒙版"
+    );
+    let exposure_key = &lumicraft_core::spec_for_str("exposure.ev").unwrap().key;
+    assert_eq!(
+        saved.document.global.get(exposure_key),
+        Some(&lumicraft_service::ParamValue::F32(0.4))
+    );
+    service.close_archive().unwrap();
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn replace_keeps_target_refine_and_lut_reference() {
+    let (root, service, a, b) = fixture("replace-refine");
+    let b_path = root.join("b.png");
+    service.activate_photo(&b).unwrap();
+    attach_subject(&service, 0.2, &["保留一", "保留二"]);
+    let cube = root.join("fixture-refine.cube");
+    std::fs::write(
+        &cube,
+        "LUT_3D_SIZE 2\n0 0 0\n0.8 0 0\n0 1 0\n0.8 1 0\n0 0 1\n0.8 0 1\n0 1 1\n0.8 1 1\n",
+    )
+    .unwrap();
+    let lut = service
+        .lut_library()
+        .unwrap()
+        .import(&cube, "fixture-refine")
+        .unwrap();
+    let lut_ref = lumicraft_core::LocalLutRef::new(
+        lut.asset.content_sha256,
+        lumicraft_core::LOCAL_LUT_INTERPRETATION,
+        60,
+    )
+    .unwrap()
+    .with_mask(2);
+    service.apply_lut_patch(&lut_ref).unwrap();
+    let mut masks = service.document().unwrap().manual_masks.unwrap();
+    masks.masks[1].refine = vec![lumicraft_core::BrushStroke {
+        erase: false,
+        radius: 3.0,
+        feather: 0.2,
+        paths: vec![vec![lumicraft_core::GradientEnd { x: 10.0, y: 10.0 }]],
+    }];
+    let refine = masks.masks[1].refine.clone();
+    service.set_manual_masks(Some(masks)).unwrap();
+    service.commit().unwrap();
+    let baseline = doc_for(&service, &b_path, None);
+    assert_eq!(baseline.document.local_lut, Some(lut_ref.clone()));
+
+    service.activate_photo(&a).unwrap();
+    attach_subject(&service, 1.0, &["同步主体"]);
+    let req = request(&service, &a, &b);
+    let choose = serde_json::json!([
+        {"photoId": b, "sourceMaskId": 1, "action": "replace", "targetMaskId": 2}
+    ]);
+    let preview = preview_json(&service, &req, choose);
+    assert_eq!(preview["rows"][0]["masks"][0]["action"], "replace");
+    let batch = apply(&service, &preview);
+    assert!(matches!(batch.items[0].outcome, SyncOutcome::Saved { .. }));
+    let saved = doc_for(&service, &b_path, None);
+    let before = baseline.document.manual_masks.unwrap().masks;
+    let after = saved.document.manual_masks.unwrap().masks;
+    assert_eq!(after[0], before[0], "未选中的同类蒙版完全不动");
+    assert_eq!(after[1].refine, refine, "目标人工修边保留");
+    assert_eq!(
+        after[1].components[0].geometry,
+        before[1].components[0].geometry
+    );
+    assert_eq!(after[1].name, before[1].name);
+    assert_eq!(
+        saved.document.local_lut,
+        Some(lut_ref),
+        "绑定在目标蒙版上的 LUT 引用保留"
+    );
+    assert_eq!(after[1].param("exposure.ev"), 1.0);
     service.close_archive().unwrap();
     std::fs::remove_dir_all(root).ok();
 }

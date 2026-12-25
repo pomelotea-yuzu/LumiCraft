@@ -1,7 +1,11 @@
 // V4-10/5 · 同步确认窗的对照布局状态：当前行、同步前后、窄窗面板、键盘换行与影响摘要。
 // 纯逻辑，不碰 DOM；正式控制器与 node:test 共用。
 
-import type { SyncVariantWire } from "./sync_contracts.js";
+import type {
+  PortraitPreviewWire,
+  SyncImpactItemWire,
+  SyncVariantWire,
+} from "./sync_contracts.js";
 
 export type SyncCompareSide = "before" | "after";
 export type SyncComparePane = "image" | "settings";
@@ -21,6 +25,8 @@ export interface SyncPreviewRowLike {
   reason?: string | null;
   beforePng?: string | null;
   afterPng?: string | null;
+  impact?: readonly SyncImpactItemWire[] | null;
+  portraits?: readonly PortraitPreviewWire[] | null;
 }
 
 export interface SyncCompareTargetLookup {
@@ -42,6 +48,7 @@ export interface SyncCompareRow {
   reason: string | null;
   beforePng: string | null;
   afterPng: string | null;
+  impact: readonly SyncImpactItemWire[];
 }
 
 export interface SyncCompareKeyContext {
@@ -70,7 +77,93 @@ const REASON_LABELS: Record<string, string> = {
   "sync.mask_pick_ambiguous": "该点落在多个人重叠处，请选一处独立可见的位置",
   "depth_range.bad_rule": "两点深度太接近，请换一组远近点",
   "sync.copy_mask_unavailable": "新版本所需范围未能生成，此目标暂不写入",
+  "light.group_paused": "分组已关闭，组内取值未应用",
+  "light.inactive_by_mono": "黑白开启时分级不生效",
+  "style.lut_masked": "来源 LUT 只作用于蒙版，已跳过",
+  "style.lut_missing": "来源全图 LUT 已失联",
+  "style.protected": "参考匹配带皮肤保护范围，未复用",
+  "style.positioned": "带位置的光效不能跨片复用",
+  "style.scoped": "只作用于局部范围，不能跨片复用",
+  "raw.no_manual": "来源未手调 RAW 显影",
+  "segment.raw_target_not_raw": "目标不是 RAW，不能承接 RAW 显影",
+  "geometry.neutral": "来源未改变构图",
+  "geometry.grid_mismatch": "画幅网格不相容，保留目标构图",
+  "sync.item_unavailable": "当前项目不可用",
+  "sync.lut_unavailable": "LUT 资源不可用",
+  "portrait.needs_person_selection": "需在目标照片上点选人物并核对范围",
+  "portrait.needs_target_entry": "需在目标照片上确认人物条目",
+  "portrait.needs_person_point": "请在目标照片上点选人物",
+  "portrait.conflict": "目标该人物已有精修，默认跳过",
+  "portrait.excluded": "已跳过",
+  "portrait.entry_missing": "目标人物条目不存在",
+  "portrait.entry_disabled": "目标人物条目已停用",
+  "portrait.capacity": "目标人像条目已达上限",
+  "portrait.pick_invalid": "人物落点无效，请重新点选",
+  "portrait.range_empty": "目标上未找到该人物的可用皮肤范围",
+  "portrait.coverage": "未能生成皮肤范围",
+  "portrait.skipped": "人像项未确认或已跳过",
+  "skin.no_face": "目标上未找到可用皮肤部位",
 };
+
+const PORTRAIT_ACTION_LABELS: Record<string, string> = {
+  add: "新增条目",
+  replace: "替换所选强度",
+  newVersion: "另建版本",
+  needs: "待确认",
+  skipped: "跳过",
+  failed: "不可用",
+};
+
+const PORTRAIT_STRENGTH_LABELS: Record<string, string> = {
+  texture: "肤质",
+  tone: "肤色",
+  light: "光影",
+};
+
+export function syncPortraitActionLabel(action: string | null | undefined): string {
+  if (!action) return "";
+  return PORTRAIT_ACTION_LABELS[action] ?? action;
+}
+
+export function syncPortraitStrengthLabel(strength: string): string {
+  return PORTRAIT_STRENGTH_LABELS[strength] ?? strength;
+}
+
+/** 预览回执是否仍属于当前弹窗与当前代次；改选或切行后的迟到回执必须丢弃。 */
+export function shouldAcceptSyncPreview(
+  activeReview: unknown,
+  review: unknown,
+  generation: number,
+  expectedGeneration: number,
+): boolean {
+  return activeReview === review && generation === expectedGeneration;
+}
+
+const IMPACT_STATUS_LABELS: Record<string, string> = {
+  add: "新增",
+  replace: "替换",
+  reset: "复位",
+  keep: "保留",
+  skip: "不适用",
+};
+
+export function syncImpactStatusLabel(status: string): string {
+  return IMPACT_STATUS_LABELS[status] ?? status;
+}
+
+/** 把服务端逐项影响投影成可读行：项目名、状态与不适用原因。 */
+export function syncImpactRows(
+  impact: readonly SyncImpactItemWire[] | null | undefined,
+  labelOf: (key: string) => string,
+): Array<{ key: string; label: string; status: string; statusText: string; note: string | null }> {
+  return (impact ?? []).map((entry) => ({
+    key: entry.key,
+    label: labelOf(entry.key) || entry.key,
+    status: entry.status,
+    statusText: syncImpactStatusLabel(entry.status),
+    note: entry.status === "skip" && entry.reason ? syncReasonLabel(entry.reason) : null,
+  }));
+}
 
 const MASK_ACTION_LABELS: Record<string, string> = {
   add: "新增",
@@ -133,6 +226,7 @@ export function buildSyncCompareRows(
       reason,
       beforePng: row.beforePng ?? null,
       afterPng: row.afterPng ?? null,
+      impact: row.impact ?? [],
     };
   });
 }

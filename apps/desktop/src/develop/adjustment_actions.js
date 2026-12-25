@@ -40,9 +40,13 @@ import {
   selectSyncCompareRow,
   setSyncComparePane,
   setSyncCompareSide,
+  shouldAcceptSyncPreview,
   stepSyncCompareRow,
   syncComparePosition,
+  syncImpactRows,
   syncMaskActionLabel,
+  syncPortraitActionLabel,
+  syncPortraitStrengthLabel,
   syncReasonLabel,
 } from "../shared/sync_compare.js";
 import {
@@ -87,6 +91,7 @@ export function createAdjustmentActions({
     projectCollapsed: new Set(),
     projectCombos: [],
     comboNote: "",
+    portraitChoices: new Map(),
     syncCompare: null,
     syncCompareRows: [],
     syncPreviewRows: [],
@@ -573,6 +578,7 @@ export function createAdjustmentActions({
     state.projectCollapsed = new Set();
     state.projectCombos = [];
     state.comboNote = "";
+    state.portraitChoices = new Map();
     state.syncCompare = null;
     state.syncCompareRows = [];
     state.syncPreviewRows = [];
@@ -626,6 +632,7 @@ export function createAdjustmentActions({
     if (!review) return;
     if (resetChoices) {
       review.choices.clear();
+      state.portraitChoices = new Map();
       previewEl.replaceChildren();
       previewEl.hidden = true;
     }
@@ -796,6 +803,70 @@ export function createAdjustmentActions({
   }
 
   /** V4-10/5：侧栏当前行的影响摘要与蒙版决定。 */
+  function portraitChoiceKey(row, sourceEntryId) {
+    return `${row.photoId}|${row.variantId ?? ""}|${sourceEntryId}`;
+  }
+
+  function setPortraitChoice(row, sourceEntryId, value) {
+    const key = portraitChoiceKey(row, sourceEntryId);
+    if (!value || value.action === "default") {
+      state.portraitChoices.delete(key);
+    } else {
+      state.portraitChoices.set(key, {
+        photoId: row.photoId,
+        variantId: row.variantId ?? null,
+        sourceEntryId,
+        ...value,
+      });
+    }
+    invalidateSyncReview(false);
+    discardImages();
+  }
+
+  function collectPortraitTargets() {
+    return [...state.portraitChoices.values()].map((choice) => {
+      const wire = {
+        photoId: choice.photoId,
+        variantId: choice.variantId ?? null,
+        sourceEntryId: choice.sourceEntryId,
+        action: choice.action,
+      };
+      if (choice.targetEntryId != null) wire.targetEntryId = choice.targetEntryId;
+      if (choice.action === "new") wire.point = choice.point ?? null;
+      return wire;
+    });
+  }
+
+  function portraitPickUi(row, portrait, stored) {
+    const section = document.createElement("div");
+    section.className = "sync-target-picks";
+    const hint = document.createElement("p");
+    const frame = document.createElement("div");
+    frame.className = "sync-pick-frame";
+    const image = document.createElement("img");
+    image.alt = `在目标照片上点选${portrait.name}`;
+    image.src = `data:image/png;base64,${row.selectionPng}`;
+    image.draggable = false;
+    const point = stored?.point ?? null;
+    const marker = document.createElement("span");
+    marker.textContent = "1";
+    if (point) {
+      marker.style.left = `${point[0] * 100}%`;
+      marker.style.top = `${point[1] * 100}%`;
+    }
+    hint.textContent = point ? "已点选人物，可重新预览核对范围" : "请在目标照片上点选要应用强度的人物";
+    frame.replaceChildren(image, ...(point ? [marker] : []));
+    image.addEventListener("click", (event) => {
+      const { width, height, left, top } = image.getBoundingClientRect();
+      const x = (event.clientX - left) / width;
+      const y = (event.clientY - top) / height;
+      if (!(x >= 0 && x < 1 && y >= 0 && y < 1)) return;
+      setPortraitChoice(row, portrait.sourceEntryId, { action: "new", point: [x, y] });
+    });
+    section.append(hint, frame);
+    return section;
+  }
+
   function renderSyncImpact(review, compareRow, rawRow) {
     previewEl.replaceChildren();
     previewEl.hidden = false;
@@ -807,6 +878,25 @@ export function createAdjustmentActions({
     const result = document.createElement("p");
     result.textContent = compareRow.impactText;
     card.append(result);
+    const impactLabels = new Map(
+      allProjectItems(state.syncCandidates).map((item) => [item.key, item.label]),
+    );
+    const impactRows = syncImpactRows(
+      rawRow?.impact,
+      (key) => impactLabels.get(key) ?? key,
+    );
+    if (impactRows.length) {
+      const list = document.createElement("ul");
+      list.className = "sync-impact-list";
+      for (const entry of impactRows) {
+        const item = document.createElement("li");
+        item.dataset.impactKey = entry.key;
+        item.dataset.impactStatus = entry.status;
+        item.textContent = `${entry.label} · ${entry.statusText}${entry.note ? `（${entry.note}）` : ""}`;
+        list.append(item);
+      }
+      card.append(list);
+    }
     for (const mask of rawRow?.masks ?? []) {
       const choice = maskChoice(review, rawRow, mask);
       const line = document.createElement("div");
@@ -853,6 +943,57 @@ export function createAdjustmentActions({
       }
       card.append(line);
     }
+    for (const portrait of rawRow?.portraits ?? []) {
+      const key = portraitChoiceKey(rawRow, portrait.sourceEntryId);
+      const stored = state.portraitChoices.get(key);
+      const line = document.createElement("div");
+      line.className = "sync-portrait-row";
+      line.dataset.portrait = portrait.sourceEntryId;
+      const label = document.createElement("span");
+      const strengths = (portrait.strengths ?? []).map(syncPortraitStrengthLabel).join("/");
+      label.textContent = `${portrait.name} · ${strengths} · ${syncPortraitActionLabel(portrait.action)}${portrait.reason ? `（${syncReasonLabel(portrait.reason)}）` : ""}`;
+      line.append(label);
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", `${heading.textContent} · ${portrait.name}的去向`);
+      const choices = [["default", "默认决定"], ["skip", "跳过"]];
+      for (const target of portrait.targetEntries ?? []) {
+        choices.push([`existing:${target.entryId}`, `使用 ${target.label}`]);
+        choices.push([`replace:${target.entryId}`, `替换 ${target.label} 的所选强度`]);
+        choices.push([`newVersion:${target.entryId}`, `另建版本 · ${target.label}`]);
+      }
+      choices.push(["new", "新建人物条目（点选人物）"]);
+      for (const [value, caption] of choices) {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = caption;
+        select.append(option);
+      }
+      let currentValue = "default";
+      if (stored) {
+        currentValue = ["existing", "replace", "newVersion"].includes(stored.action)
+          ? `${stored.action}:${stored.targetEntryId}`
+          : stored.action;
+      }
+      select.value = choices.some(([value]) => value === currentValue) ? currentValue : "default";
+      select.addEventListener("change", () => {
+        const value = select.value;
+        if (value === "default") {
+          setPortraitChoice(rawRow, portrait.sourceEntryId, null);
+        } else if (value === "skip" || value === "new") {
+          setPortraitChoice(rawRow, portrait.sourceEntryId, { action: value, point: null });
+        } else {
+          const sep = value.indexOf(":");
+          setPortraitChoice(rawRow, portrait.sourceEntryId, {
+            action: value.slice(0, sep),
+            targetEntryId: value.slice(sep + 1),
+          });
+        }
+      });
+      line.append(select);
+      const needsPick = stored?.action === "new" || (!stored && portrait.needsPerson);
+      if (needsPick && rawRow.selectionPng) line.append(portraitPickUi(rawRow, portrait, stored));
+      card.append(line);
+    }
     previewEl.append(card);
   }
 
@@ -887,7 +1028,7 @@ export function createAdjustmentActions({
         const preview = review.retryId == null
           ? await invoke("prod_sync_preview", { req, choices })
           : await invoke("prod_sync_retry_preview", { id: review.retryId, choices });
-        if (state.reviewSync !== review || generation !== review.generation) {
+        if (!shouldAcceptSyncPreview(state.reviewSync, review, generation, review.generation)) {
           discardSyncPreview(preview);
           return;
         }
@@ -1528,6 +1669,12 @@ export function createAdjustmentActions({
             parts.keys,
             parts.segments,
             parts.autoMaskIds,
+            {
+              lutFromSource: parts.lutFromSource,
+              creativeKeys: parts.creativeKeys,
+              portraitKeys: parts.portraitKeys,
+              portraitTargets: collectPortraitTargets(),
+            },
           );
         },
       };

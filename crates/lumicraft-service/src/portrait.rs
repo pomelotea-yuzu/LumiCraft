@@ -146,6 +146,31 @@ impl EditorService {
         source_hex: &str,
         source_size: (u32, u32),
     ) -> Result<Option<lumicraft_core::PortraitBinding>, ServiceError> {
+        self.resolve_portrait_binding_with(segment, source_hex, source_size, &[])
+    }
+
+    /// V4-10/7：解析逐人绑定时可先查到同步候选暂存的范围对象（首次应用尚未落档）。
+    ///
+    /// # Errors
+    ///
+    /// 档库不可用、对象缺失损坏、来源不符或预算不足。
+    pub fn resolve_portrait_binding_with_staged(
+        &self,
+        segment: Option<&PortraitSegment>,
+        source_hex: &str,
+        source_size: (u32, u32),
+        staged: &[StoredRangeObject],
+    ) -> Result<Option<lumicraft_core::PortraitBinding>, ServiceError> {
+        self.resolve_portrait_binding_with(segment, source_hex, source_size, staged)
+    }
+
+    fn resolve_portrait_binding_with(
+        &self,
+        segment: Option<&PortraitSegment>,
+        source_hex: &str,
+        source_size: (u32, u32),
+        staged: &[StoredRangeObject],
+    ) -> Result<Option<lumicraft_core::PortraitBinding>, ServiceError> {
         let Some(segment) = segment else {
             return Ok(None);
         };
@@ -158,9 +183,16 @@ impl EditorService {
                 continue;
             }
             let load = |id: &str| -> Result<lumicraft_core::CoverageMap, ServiceError> {
-                let stored = archive
-                    .load_range_object(id)?
-                    .ok_or(ServiceError::Fault("portrait.range_missing"))?;
+                let stored = if let Some(object) = staged
+                    .iter()
+                    .find(|object| object.reference.object_id == id)
+                {
+                    object.clone()
+                } else {
+                    archive
+                        .load_range_object(id)?
+                        .ok_or(ServiceError::Fault("portrait.range_missing"))?
+                };
                 let binding = stored
                     .binding()
                     .map_err(|_| ServiceError::Fault("portrait.range_coverage"))?;

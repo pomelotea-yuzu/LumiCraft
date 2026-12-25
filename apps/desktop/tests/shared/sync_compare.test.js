@@ -9,9 +9,14 @@ import {
   selectSyncCompareRow,
   setSyncComparePane,
   setSyncCompareSide,
+  shouldAcceptSyncPreview,
   stepSyncCompareRow,
   syncComparePosition,
+  syncImpactRows,
+  syncImpactStatusLabel,
   syncMaskActionLabel,
+  syncPortraitActionLabel,
+  syncPortraitStrengthLabel,
   syncReasonLabel,
 } from "../../src/shared/sync_compare.js";
 
@@ -126,8 +131,68 @@ test("同步原因与蒙版动作中文说明，未知码保留原码", () => {
   assert.equal(syncReasonLabel("service.stale.sync.mask_conflict"), "目标已有同类蒙版，默认跳过");
   assert.equal(syncReasonLabel("sync.unknown_code"), "sync.unknown_code");
   assert.equal(syncReasonLabel(null), "");
+  assert.equal(syncReasonLabel("light.group_paused"), "分组已关闭，组内取值未应用");
+  assert.equal(syncReasonLabel("geometry.grid_mismatch"), "画幅网格不相容，保留目标构图");
+  assert.equal(syncReasonLabel("portrait.conflict"), "目标该人物已有精修，默认跳过");
+  assert.equal(syncReasonLabel("portrait.needs_target_entry"), "需在目标照片上确认人物条目");
+  assert.equal(syncPortraitActionLabel("newVersion"), "另建版本");
+  assert.equal(syncPortraitActionLabel("needs"), "待确认");
+  assert.equal(syncPortraitActionLabel("replace"), "替换所选强度");
+  assert.equal(syncPortraitStrengthLabel("texture"), "肤质");
+  assert.equal(syncPortraitStrengthLabel("tone"), "肤色");
+  assert.equal(syncPortraitStrengthLabel("light"), "光影");
   assert.equal(syncMaskActionLabel("newVersion"), "另建版本");
   assert.equal(syncMaskActionLabel("replace"), "替换指定蒙版");
   assert.equal(syncMaskActionLabel("strange"), "strange");
   assert.equal(syncMaskActionLabel(null), "");
+});
+
+test("逐项影响按真实差异显示新增替换复位保留与不适用原因", () => {
+  const rows = buildSyncCompareRows([
+    {
+      rowId: 1,
+      photoId: "p1",
+      variantId: "v1",
+      changed: true,
+      impact: [
+        { key: "exposure.ev", status: "replace" },
+        { key: "tone.contrast", status: "add" },
+        { key: "style.film_grain", status: "reset" },
+        { key: "light.luma_curve", status: "keep" },
+        { key: "geometry.grid_mismatch", status: "skip", reason: "geometry.grid_mismatch" },
+      ],
+    },
+  ], targets);
+  assert.equal(rows[0].impact.length, 5);
+  assert.equal(syncImpactStatusLabel("add"), "新增");
+  assert.equal(syncImpactStatusLabel("replace"), "替换");
+  assert.equal(syncImpactStatusLabel("reset"), "复位");
+  assert.equal(syncImpactStatusLabel("keep"), "保留");
+  assert.equal(syncImpactStatusLabel("skip"), "不适用");
+  const labels = new Map([
+    ["exposure.ev", "曝光"],
+    ["tone.contrast", "对比度"],
+  ]);
+  const view = syncImpactRows(rows[0].impact, (key) => labels.get(key) ?? key);
+  assert.deepEqual(view[0], {
+    key: "exposure.ev",
+    label: "曝光",
+    status: "replace",
+    statusText: "替换",
+    note: null,
+  });
+  assert.equal(view[1].label, "对比度");
+  assert.equal(view[1].statusText, "新增");
+  assert.equal(view[3].statusText, "保留");
+  assert.equal(view[4].statusText, "不适用");
+  assert.equal(view[4].note, "画幅网格不相容，保留目标构图");
+  assert.equal(view[2].note, null, "非跳过项不附原因");
+});
+
+test("改选或切行后迟到的预览与覆盖回执不再被接纳", () => {
+  const review = { generation: 2 };
+  assert.equal(shouldAcceptSyncPreview(review, review, 2, review.generation), true);
+  assert.equal(shouldAcceptSyncPreview(review, review, 1, review.generation), false, "旧代次回执丢弃");
+  assert.equal(shouldAcceptSyncPreview({}, review, 2, review.generation), false, "已切走的弹窗回执丢弃");
+  assert.equal(shouldAcceptSyncPreview(null, review, 2, review.generation), false);
 });
