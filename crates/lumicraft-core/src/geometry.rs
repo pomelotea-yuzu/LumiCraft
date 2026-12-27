@@ -468,11 +468,13 @@ impl FrameGeometry {
     /// O 像素中心的源坐标。
     #[must_use]
     pub fn output_pixel_center_to_source(&self, x: u32, y: u32) -> Point {
-        let origin = self.crop_origin();
-        self.grid_to_source(Point::new(
-            f64::from(x) + origin.0 + 0.5,
-            f64::from(y) + origin.1 + 0.5,
-        ))
+        self.output_point_to_source(Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5))
+    }
+
+    /// O 连续坐标（像素中心口径）的源坐标；缩放工作格按法线化坐标复用同一几何。
+    #[must_use]
+    pub fn output_point_to_source(&self, point: Point) -> Point {
+        self.grid_to_source(self.output_to_grid(point))
     }
 
     /// O 坐标 → G 坐标（连续值，含平移）。

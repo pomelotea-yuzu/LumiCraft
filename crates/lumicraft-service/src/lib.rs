@@ -3007,6 +3007,13 @@ impl EditorService {
         let working_span = self.trace.timed("working", working_ctx);
         let working = self.working_for_with(source, bytes, &plan, lease)?;
         drop(working_span);
+        // V4-15/13：景深/拖影预览在模糊算子前按预算工作格求值，先按启用项预租工作缓冲。
+        if plan.has_photo_blur()
+            && let Some(rendered) =
+                self.render_photo_blur_work_preview(&plan, &working.image, cancel)?
+        {
+            return Ok(rendered);
+        }
         let ctx = TraceContext::source(session_label(source));
         let _span = self.trace.timed("execute", ctx);
         // C20（D3）：有生效胶片段时先于形变 Fit／整图块分派，统一走完整 O 格生产者。
@@ -3102,6 +3109,118 @@ impl EditorService {
             _lease: None,
             fast: None,
         })
+    }
+
+    /// V4-15/13：景深/拖影预览在模糊算子前按视口需求与可用 Work 预算选择等比工作格。
+    ///
+    /// 先按启用项核算工作格缓冲（帧、渲染/重采样、原图副本、景深四分量场与拖影范围/保护
+    /// 场），在分配前申请 `Work` 租约并持有到交付；额度不足时等比缩格，最小格仍装不下则
+    /// 返回硬超限或可重试预算错误。预算与缩放只改变目标执行计划，不改成像配方或身份。
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::too_many_lines,
+        reason = "工作格预算选择、缩格与持租执行共用一处，避免预览与成片分叉"
+    )]
+    fn render_photo_blur_work_preview(
+        &self,
+        plan: &RenderPlan,
+        working: &lumicraft_core::WorkingImage,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<RenderedWork>, ServiceError> {
+        if matches!(plan.target, RenderTarget::Full) || plan.placed_photo() || plan.has_generative()
+        {
+            return Ok(None);
+        }
+        let (has_dof, has_motion) = plan.photo_blur_items();
+        if !has_dof && !has_motion {
+            return Ok(None);
+        }
+        let source = Extent::new(working.width(), working.height());
+        let full = plan.output_extent(source)?;
+        let Some(desired) =
+            lumicraft_core::photo_blur_preview_work_box((full.width, full.height), &plan.target)
+        else {
+            return Ok(None);
+        };
+        let available = self
+            .budget
+            .available(BudgetKind::Work)
+            .min(self.budget.config().max_work_bytes);
+        let bytes_for = |box_w: u32, box_h: u32| -> Option<(u64, (u32, u32))> {
+            let actual = lumicraft_core::fit_extent((full.width, full.height), box_w, box_h);
+            let bytes =
+                lumicraft_core::photo_blur_work_bytes(actual.0, actual.1, has_dof, has_motion)?;
+            Some((bytes, actual))
+        };
+        let box_at = |scale: f64| -> (u32, u32) {
+            let w = (f64::from(desired.0) * scale)
+                .round()
+                .clamp(1.0, f64::from(desired.0));
+            let h = (f64::from(desired.1) * scale)
+                .round()
+                .clamp(1.0, f64::from(desired.1));
+            (w as u32, h as u32)
+        };
+        let (desired_bytes, desired_actual) =
+            bytes_for(desired.0, desired.1).ok_or(ServiceError::Budget("work_overflow"))?;
+        let short = desired_actual.0.min(desired_actual.1).max(1);
+        let min_short = short.min(32);
+        let min_scale = f64::from(min_short) / f64::from(short);
+        let mut chosen = (desired.0, desired.1, desired_bytes);
+        let mut preselected = None;
+        if desired_bytes > available {
+            let (min_w, min_h) = box_at(min_scale);
+            let (min_bytes, _) =
+                bytes_for(min_w, min_h).ok_or(ServiceError::Budget("work_overflow"))?;
+            if min_bytes > available {
+                // 最小工作格也装不下：申请一次取得准确分类（硬超限/暂时挤占），不留占用。
+                let lease = self.budget.try_acquire(BudgetKind::Work, min_bytes)?;
+                chosen = (min_w, min_h, min_bytes);
+                preselected = Some(lease);
+            } else {
+                let mut lo = min_scale;
+                let mut hi = 1.0f64;
+                for _ in 0..10 {
+                    let mid = f64::midpoint(lo, hi);
+                    let (bw, bh) = box_at(mid);
+                    let (bytes, _) =
+                        bytes_for(bw, bh).ok_or(ServiceError::Budget("work_overflow"))?;
+                    if bytes <= available {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let (bw, bh) = box_at(lo);
+                let (bytes, _) = bytes_for(bw, bh).ok_or(ServiceError::Budget("work_overflow"))?;
+                chosen = (bw, bh, bytes);
+            }
+        }
+        let lease = match preselected {
+            Some(lease) => lease,
+            None => self.budget.try_acquire(BudgetKind::Work, chosen.2)?,
+        };
+        let work_plan = plan
+            .clone()
+            .with_photo_blur_work_box(Some((chosen.0, chosen.1)));
+        let stages = SourceStages::of(&work_plan, working).map(|stages| match cancel {
+            Some(check) => stages.with_cancel(check),
+            None => stages,
+        });
+        let image = lumicraft_core::execute_plan_with_cancel(
+            &work_plan,
+            working,
+            self.budget.config().max_pixels,
+            stages.as_ref(),
+            cancel,
+        )?;
+        Ok(Some(RenderedWork {
+            image,
+            _lease: Some(lease),
+            fast: None,
+        }))
     }
 
     /// Full producer holds one additional immutable O copy for placed photos.
@@ -3874,7 +3993,7 @@ impl EditorService {
         plan: &lumicraft_core::RenderPlan,
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<Option<RenderedWork>, ServiceError> {
-        if source.is_hdr() || plan.color_chain().is_some() {
+        if source.is_hdr() || plan.color_chain().is_some() || plan.has_photo_blur() {
             return Ok(None);
         }
         let Some((chain, prefix)) = plan.source_prefix_plan() else {
@@ -4559,6 +4678,9 @@ impl EditorService {
         hdr_headroom: Option<f32>,
     ) -> Result<Option<RenderedWork>, ServiceError> {
         use lumicraft_core::RenderTarget;
+        if plan.has_photo_blur() {
+            return Ok(None);
+        }
         let direct_region = matches!(plan.target, RenderTarget::Region(_));
         let (region, output_target, out_w, out_h) = match plan.target {
             RenderTarget::Region(region) => {

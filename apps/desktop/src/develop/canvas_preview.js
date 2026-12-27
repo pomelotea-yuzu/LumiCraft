@@ -24,7 +24,7 @@ export function createCanvasPreview({
   document: doc, canvas, overlay, state, invoke, frameProbe, showHistogram, syncFitZoom,
   drawOverlay, scheduleViewportRefresh, fix02, fail, clearError, nativeHeadroom, presentNative,
   onBeforePlan = null, onFrameAccepted = null, onDisplayEnvironmentChanged = null,
-  onDiagnosticsUpdated = null,
+  onDiagnosticsUpdated = null, readPanelMode = () => "",
 }) {
   // V4-5.5/1.4：原生照片层模式下画布需可透明（露出下方原生层），其余保持不透明最快路径。
   let ctx = canvas.getContext("2d", { alpha: Boolean(state.nativePhoto), colorSpace: DISPLAY_SRGB });
@@ -270,7 +270,7 @@ export function createCanvasPreview({
       return { mode: "fit", observe, composition, grid: output, origin: { x: 0, y: 0 } };
     }
     // V4-15/10 · 景深/动态模糊按住对照：沿用当前视图几何，只换观察配方旁路所选子效果。
-    if (state.tool === "style" && state.blurCompare) {
+    if (state.tool === "view" && readPanelMode() === "style" && state.blurCompare) {
       const observe = `blur:${state.blurCompare}`;
       if (state.view === "full100") {
         const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);

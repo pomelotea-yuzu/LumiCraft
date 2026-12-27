@@ -2199,6 +2199,36 @@ impl EffectOps {
         self.neighborhood_halo() > 0
     }
 
+    /// V4-15/13：把象素半径（柔焦/辉光）与颗粒块径等比缩到交互工作格。
+    ///
+    /// 仅用于预告降分辨率的景深/拖影目标执行计划；点光效按归一化坐标自然重投影。
+    /// `scale` 在 (0,1] 内，四舍五入并至少保留 1 像素，保证同相对幅宽。
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "半径与颗粒块径为有界小整数，缩放因子在 (0,1]"
+    )]
+    #[must_use]
+    pub fn scaled_to_grid(&self, scale: f32) -> Self {
+        if !scale.is_finite() || scale >= 1.0 || scale <= 0.0 {
+            return self.clone();
+        }
+        let shrink =
+            |value: u32| -> u32 { ((value as f32 * scale).round() as u32).clamp(1, value.max(1)) };
+        let mut out = self.clone();
+        if let Some((u, r)) = self.soft_focus {
+            out.soft_focus = Some((u, shrink(u32::from(r)) as u8));
+        }
+        if let Some((u, threshold, r)) = self.glow {
+            out.glow = Some((u, threshold, shrink(u32::from(r)) as u8));
+        }
+        if let Some((u, coarseness, seed)) = self.grain {
+            out.grain = Some((u, shrink(u32::from(coarseness)) as u8, seed));
+        }
+        out
+    }
+
     /// GPU 收尾通道的逐像素分量（与 `apply_pixel` 同一份字段；柔焦/辉光按 CPU 口径不含）。
     #[must_use]
     pub(crate) const fn chain_fade(&self) -> Option<f32> {

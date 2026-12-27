@@ -1314,4 +1314,80 @@ mod tests {
         apply_motion_blur(&mut src, w as u32, h as u32, &fields, &params).unwrap();
         assert_eq!(src, before);
     }
+
+    #[test]
+    fn v415_segmented_cancel_stops_long_loops() {
+        use std::cell::Cell;
+
+        let (w, h) = (48usize, 96usize);
+        let mut src = vec![0.2f32; w * h * 4];
+        for v in src.chunks_exact_mut(4) {
+            v[3] = 1.0;
+        }
+        let range = vec![1.0f32; w * h];
+        let protection = vec![0.0f32; w * h];
+        let motion = MotionParams {
+            mode: MotionMode::Directional,
+            angle_degrees: 0.0,
+            center_x: 0.5,
+            center_y: 0.5,
+            length: 1.0,
+            falloff: 0.2,
+        };
+        let fields = MotionFields {
+            range: &range,
+            protection: &protection,
+        };
+        let checks = Cell::new(0usize);
+        let cancel = || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 3
+        };
+        assert_eq!(
+            apply_motion_blur_with_cancel(
+                &mut src,
+                w as u32,
+                h as u32,
+                &fields,
+                &motion,
+                Some(&cancel)
+            ),
+            Err(PhotoBlurError::Cancelled)
+        );
+        assert_eq!(checks.get(), 3, "应在行分块边界取消而非只查入口");
+
+        let mut weights = vec![0.0f32; w * h * 4];
+        for i in 0..w * h {
+            weights[i * 4 + 3] = 1.0;
+        }
+        let depth = vec![0.5f32; w * h];
+        let dof = DofParams {
+            bokeh_shape: BokehShape::Circle,
+            foreground: 0.0,
+            background: 1.0,
+        };
+        let dof_fields = DofFields {
+            weights: &weights,
+            depth: &depth,
+            range: &range,
+            protection: &protection,
+        };
+        let checks = Cell::new(0usize);
+        let cancel = || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 3
+        };
+        assert_eq!(
+            apply_depth_of_field_with_cancel(
+                &mut src,
+                w as u32,
+                h as u32,
+                &dof_fields,
+                &dof,
+                Some(&cancel),
+            ),
+            Err(PhotoBlurError::Cancelled)
+        );
+        assert_eq!(checks.get(), 3, "景深长循环亦按行分块取消");
+    }
 }

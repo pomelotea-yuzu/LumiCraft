@@ -653,6 +653,81 @@ pub fn fit_extent(source: (u32, u32), max_w: u32, max_h: u32) -> (u32, u32) {
     (w as u32, h as u32)
 }
 
+/// V4-15/13：按视口需求选景深/拖影交互工作格的等比上限框（宽,高）。
+///
+/// 仅当预览目标需要低于完整成片的像素密度时才返回 `Some`：适窗按视口适窗尺寸，
+/// 自定倍率按输出/区域比例缩放完整照片，100% 区域保留原密度（返回 `None`）。
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "完整成片与视口尺寸受有界像素约束，缩放后夹在完整成片内"
+)]
+#[must_use]
+pub fn photo_blur_preview_work_box(full: (u32, u32), target: &RenderTarget) -> Option<(u32, u32)> {
+    let (full_w, full_h) = full;
+    if full_w == 0 || full_h == 0 {
+        return None;
+    }
+    let work = match *target {
+        RenderTarget::Full | RenderTarget::Region(_) => return None,
+        RenderTarget::Fit { width, height } => fit_extent(full, width, height),
+        RenderTarget::Scaled {
+            region,
+            width,
+            height,
+        } => {
+            if region.width == 0 || region.height == 0 || width == 0 || height == 0 {
+                return None;
+            }
+            let scale = (f64::from(width) / f64::from(region.width))
+                .min(f64::from(height) / f64::from(region.height))
+                .min(1.0);
+            if scale >= 1.0 {
+                return None;
+            }
+            let w = (f64::from(full_w) * scale)
+                .round()
+                .clamp(1.0, f64::from(full_w)) as u32;
+            let h = (f64::from(full_h) * scale)
+                .round()
+                .clamp(1.0, f64::from(full_h)) as u32;
+            (w, h)
+        }
+    };
+    if work.0 == 0 || work.1 == 0 || (work.0 >= full_w && work.1 >= full_h) {
+        return None;
+    }
+    Some(work)
+}
+
+/// V4-15/13：景深/拖影工作格路径的缓冲上界（按启用项计账）。
+///
+/// 覆盖：工作格照片帧、渲染/尾部重采样临时量、算子原图副本；启用景深时加
+/// 四分量权重 + 深度/范围/保护场（含深度采样），启用拖影时加范围/保护场。
+#[must_use]
+pub fn photo_blur_work_bytes(
+    width: u32,
+    height: u32,
+    has_dof: bool,
+    has_motion: bool,
+) -> Option<u64> {
+    let pixels = u64::from(width).checked_mul(u64::from(height))?;
+    if pixels == 0 {
+        return Some(0);
+    }
+    // 帧 16 + 渲染/重采样 16 + 算子原图副本 16 = 48；景深场 28 + 深度采样 4；
+    // 拖影范围/保护场 8。
+    let mut per_pixel: u64 = 48;
+    if has_dof {
+        per_pixel += 32;
+    }
+    if has_motion {
+        per_pixel += 8;
+    }
+    pixels.checked_mul(per_pixel)
+}
+
 /// 按目标取片／缩放。
 ///
 /// # Errors
@@ -1103,6 +1178,10 @@ fn execute_photo_blur_plan(
     // V4-15/8：完整照片格 P(=O) 到源图 S 的同一映射（构图/翻转/透视/裁剪 + 形变反查）。
     let bounds = (input.width(), input.height());
     let geometry = composition.geometry(bounds)?;
+    let full = (geometry.output().width, geometry.output().height);
+    if full.0 == 0 || full.1 == 0 {
+        return Err(ExecError::Composition("photo_blur.frame"));
+    }
     let stage = SampleStage::of(plan.config());
     let deform = crate::DeformField::with_ranges(stage.warp, stage.refine, stage.refine_ranges)
         .map_err(|_| ExecError::Warp(crate::WarpError::NotInvertible))?;
@@ -1111,14 +1190,25 @@ fn execute_photo_blur_plan(
     } else {
         None
     };
-    // 1) 完整 O 格照片帧（与胶片/lens 路径同源，含主体裁切）。
+    // V4-15/13：交互预览在进入模糊算子前按预算工作格缩小完整照片格，保持完整邻域；
+    // 深度、模糊半径、范围与覆盖按同一源图映射重投影。未设置时仍走完整成片网格。
+    let work_box = if matches!(plan.target, RenderTarget::Full) {
+        None
+    } else {
+        plan.photo_blur_work_box().filter(|&(w, h)| w > 0 && h > 0)
+    };
+    let frame_target = work_box.map_or(RenderTarget::Full, |(w, h)| RenderTarget::Fit {
+        width: w,
+        height: h,
+    });
+    // 1) 完整 O 格照片帧（或工作格帧；与胶片/lens 路径同源，含主体裁切）。
     let mut o_frame = {
         let cut_input = composition.subject_cut_input(input)?;
         let input = cut_input.as_ref();
         execute_with(
             input,
             composition,
-            &RenderTarget::Full,
+            &frame_target,
             max_pixels,
             SampleStage::of(plan.config()),
             stages,
@@ -1146,8 +1236,14 @@ fn execute_photo_blur_plan(
         }
     }
     let pixels = ow as usize * oh as usize;
+    let ratio_x = f64::from(full.0) / f64::from(ow);
+    let ratio_y = f64::from(full.1) / f64::from(oh);
     let source_at = |x: usize, y: usize| -> (f32, f32) {
-        let w = geometry.output_pixel_center_to_source(x as u32, y as u32);
+        // 工作格像素中心对应完整成片格的连续坐标，再按同一几何与形变反查源图。
+        let w = geometry.output_point_to_source(Point::new(
+            (x as f64 + 0.5) * ratio_x,
+            (y as f64 + 0.5) * ratio_y,
+        ));
         let s = warp.map_or(w, |field| field.try_inverse(w).unwrap_or(w));
         (s.x as f32, s.y as f32)
     };
@@ -1253,12 +1349,29 @@ fn execute_photo_blur_plan(
         composition.compose_on_o_grid(o_frame.as_slice_mut(), ow, oh)?;
     }
     // 5) 胶片 + 目标取样（统一尾部，与 lens/film 路径同源）。
-    sample_o_to_target(
-        o_frame,
-        &plan.target,
-        composition.film.as_ref(),
-        composition.effect_ops.as_ref(),
-    )
+    // V4-15/13：工作格上裁后光效的象素半径/颗粒块径按同一比例缩格，避免预览与成片幅宽不一致。
+    if work_box.is_some() && !matches!(plan.target, RenderTarget::Full) {
+        let scale =
+            (f64::from(ow) / f64::from(full.0)).min(f64::from(oh) / f64::from(full.1)) as f32;
+        let scaled_effects = composition
+            .effect_ops
+            .as_ref()
+            .map(|effects| effects.scaled_to_grid(scale));
+        sample_scaled_o_to_target(
+            o_frame,
+            full,
+            &plan.target,
+            composition.film.as_ref(),
+            scaled_effects.as_ref().or(composition.effect_ops.as_ref()),
+        )
+    } else {
+        sample_o_to_target(
+            o_frame,
+            &plan.target,
+            composition.film.as_ref(),
+            composition.effect_ops.as_ref(),
+        )
+    }
 }
 
 /// C20 · 完整 O 格生产者：在成片网格上得到照片帧（可选合成），施加胶片效果后取样。
@@ -1624,34 +1737,38 @@ fn apply_effect_grain(
     }
 }
 
+/// V4-15/13：在成片网格上施加胶片 → 点效果 → 共享邻域 → 颗粒（整幅与缩尺工作格共用）。
+fn apply_o_tail(
+    frame: &mut [f32],
+    ow: u32,
+    oh: u32,
+    film: Option<&crate::FilmOps>,
+    effect_ops: Option<&crate::EffectOps>,
+) -> Result<(), ExecError> {
+    if let Some(film) = film
+        && !film.is_empty()
+    {
+        crate::apply_film(frame, ow, oh, film).map_err(|_| ExecError::Film)?;
+    }
+    // V4-14/6：胶片 → 点效果 → 共享邻域（柔焦 → 扩展辉光）→ 颗粒，整幅与分带同源。
+    if let Some(effects) = effect_ops {
+        apply_effect_points(frame, ow, oh, effects, 0, 0, ow, oh);
+        if effects.has_neighborhood() {
+            crate::creative_style::apply_creative_neighborhood(frame, ow, oh, 0, oh, effects);
+        }
+        apply_effect_grain(frame, ow, oh, effects, 0, 0);
+    }
+    Ok(())
+}
+
 fn sample_o_to_target(
     mut o_frame: WorkingImage,
     target: &RenderTarget,
     film: Option<&crate::FilmOps>,
     effect_ops: Option<&crate::EffectOps>,
 ) -> Result<WorkingImage, ExecError> {
-    if let Some(film) = film
-        && !film.is_empty()
-    {
-        let (ow, oh) = (o_frame.width(), o_frame.height());
-        crate::apply_film(o_frame.as_slice_mut(), ow, oh, film).map_err(|_| ExecError::Film)?;
-    }
-    // V4-14/6：胶片 → 点效果 → 共享邻域（柔焦 → 扩展辉光）→ 颗粒，整幅与分带同源。
-    if let Some(effects) = effect_ops {
-        let (ow, oh) = (o_frame.width(), o_frame.height());
-        apply_effect_points(o_frame.as_slice_mut(), ow, oh, effects, 0, 0, ow, oh);
-        if effects.has_neighborhood() {
-            crate::creative_style::apply_creative_neighborhood(
-                o_frame.as_slice_mut(),
-                ow,
-                oh,
-                0,
-                oh,
-                effects,
-            );
-        }
-        apply_effect_grain(o_frame.as_slice_mut(), ow, oh, effects, 0, 0);
-    }
+    let (ow, oh) = (o_frame.width(), o_frame.height());
+    apply_o_tail(o_frame.as_slice_mut(), ow, oh, film, effect_ops)?;
     match *target {
         RenderTarget::Full => Ok(o_frame),
         RenderTarget::Region(region) => {
@@ -1697,6 +1814,110 @@ fn sample_o_to_target(
                 &local,
                 SampleStage::NONE,
             )
+        }
+    }
+}
+
+/// 把完整成片网格上的区域落到等比工作格：按椭圆比例取最近边界并保证至少一像素。
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "区域与工作格受有界尺寸钳制，映射后落在工作格内"
+)]
+fn map_region_to_work(region: PixelRegion, full: (u32, u32), work: (u32, u32)) -> PixelRegion {
+    let edge = |v: u32, from: u32, to: u32| -> u32 {
+        let scaled = (f64::from(v) * f64::from(to) / f64::from(from.max(1))).round();
+        scaled.clamp(0.0, f64::from(to)) as u32
+    };
+    let clamp_span = |start: u32, end: u32, limit: u32| -> (u32, u32, u32) {
+        if limit == 0 {
+            return (0, 0, 0);
+        }
+        let mut s = start.min(limit - 1);
+        let mut e = end.clamp(s + 1, limit);
+        if e <= s {
+            s = e.saturating_sub(1).min(limit - 1);
+            e = (s + 1).min(limit);
+        }
+        (s, e, e - s)
+    };
+    let (x, _, width) = clamp_span(
+        edge(region.x, full.0, work.0),
+        edge(region.x.saturating_add(region.width), full.0, work.0),
+        work.0,
+    );
+    let (y, _, height) = clamp_span(
+        edge(region.y, full.1, work.1),
+        edge(region.y.saturating_add(region.height), full.1, work.1),
+        work.1,
+    );
+    PixelRegion {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// V4-15/13：工作格成片帧 → 原目标（适窗/区域/自定倍率），胶片与效果已在工作格施加。
+fn sample_scaled_o_to_target(
+    mut o_frame: WorkingImage,
+    full: (u32, u32),
+    target: &RenderTarget,
+    film: Option<&crate::FilmOps>,
+    effect_ops: Option<&crate::EffectOps>,
+) -> Result<WorkingImage, ExecError> {
+    let (ow, oh) = (o_frame.width(), o_frame.height());
+    apply_o_tail(o_frame.as_slice_mut(), ow, oh, film, effect_ops)?;
+    match *target {
+        RenderTarget::Full => Err(ExecError::Composition("photo_blur.work_target")),
+        RenderTarget::Fit { width, height } => {
+            let out = fit_extent(full, width, height);
+            if out == (ow, oh) {
+                return Ok(o_frame);
+            }
+            let local = LocalOps::compile_with_all(&[], (ow, oh), &[], &[], None)
+                .map_err(ExecError::Analysis)?;
+            scale_window(
+                &o_frame,
+                PixelRegion {
+                    x: 0,
+                    y: 0,
+                    width: ow,
+                    height: oh,
+                },
+                out,
+                &local,
+                SampleStage::NONE,
+            )
+        }
+        RenderTarget::Region(region) => {
+            validate_region(region, full)?;
+            let local = LocalOps::compile_with_all(&[], (ow, oh), &[], &[], None)
+                .map_err(ExecError::Analysis)?;
+            if (ow, oh) == full {
+                return take_window(&o_frame, region, &local, SampleStage::NONE);
+            }
+            let mapped = map_region_to_work(region, full, (ow, oh));
+            scale_window(
+                &o_frame,
+                mapped,
+                (region.width, region.height),
+                &local,
+                SampleStage::NONE,
+            )
+        }
+        RenderTarget::Scaled {
+            region,
+            width,
+            height,
+        } => {
+            validate_region(region, full)?;
+            let local = LocalOps::compile_with_all(&[], (ow, oh), &[], &[], None)
+                .map_err(ExecError::Analysis)?;
+            let mapped = map_region_to_work(region, full, (ow, oh));
+            scale_window(&o_frame, mapped, (width, height), &local, SampleStage::NONE)
         }
     }
 }

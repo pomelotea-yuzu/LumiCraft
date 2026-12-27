@@ -2901,6 +2901,303 @@ fn v321_auto_dof_uses_attached_depth_field() {
     assert_eq!((out.width(), out.height()), (32, 24));
 }
 
+#[test]
+fn v415_preview_work_box_follows_viewport_and_budget_items() {
+    use crate::exec::photo_blur_work_bytes;
+    let full = (4000u32, 3000u32);
+    assert_eq!(
+        photo_blur_preview_work_box(
+            full,
+            &RenderTarget::Fit {
+                width: 800,
+                height: 800
+            }
+        ),
+        Some((800, 600)),
+        "适窗按视口等比缩小整幅"
+    );
+    assert_eq!(
+        photo_blur_preview_work_box(
+            full,
+            &RenderTarget::Fit {
+                width: 8000,
+                height: 8000
+            }
+        ),
+        None,
+        "视口不小于完整成片时无需工作格"
+    );
+    assert_eq!(
+        photo_blur_preview_work_box(
+            full,
+            &RenderTarget::Region(PixelRegion {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600
+            })
+        ),
+        None,
+        "100% 区域保留完整像素密度"
+    );
+    assert_eq!(
+        photo_blur_preview_work_box(
+            full,
+            &RenderTarget::Scaled {
+                region: PixelRegion {
+                    x: 0,
+                    y: 0,
+                    width: 4000,
+                    height: 3000
+                },
+                width: 800,
+                height: 600,
+            }
+        ),
+        Some((800, 600)),
+        "自定倍率按输出/区域比例缩放"
+    );
+    assert_eq!(
+        photo_blur_preview_work_box(
+            full,
+            &RenderTarget::Scaled {
+                region: PixelRegion {
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 750
+                },
+                width: 1200,
+                height: 900,
+            }
+        ),
+        None,
+        "放大观察不再缩工作格"
+    );
+    let both = photo_blur_work_bytes(800, 600, true, true).unwrap();
+    let dof_only = photo_blur_work_bytes(800, 600, true, false).unwrap();
+    let motion_only = photo_blur_work_bytes(800, 600, false, true).unwrap();
+    assert!(both > dof_only && dof_only > motion_only);
+}
+
+#[test]
+fn v415_work_grid_matches_full_producer_on_fit_preview() {
+    use crate::photo_blur::{DepthOfFieldItem, MotionBlurItem, PhotoBlurSegment};
+
+    let mut dof = DepthOfFieldItem::manual_initial();
+    dof.enabled = true;
+    dof.foreground_strength = 40;
+    dof.background_strength = 85;
+    let mut motion = MotionBlurItem::initial();
+    motion.enabled = true;
+    motion.angle_degrees = 20.0;
+    motion.length = 500;
+    motion.falloff = 250;
+    let mut snapshot = wb_snapshot(0.0, 0.0, 0.0);
+    snapshot.photo_blur = Some(PhotoBlurSegment {
+        version: crate::PHOTO_BLUR_SEGMENT_VERSION,
+        depth: Some(dof),
+        motion: Some(motion),
+    });
+    snapshot.crop = Some(CropRect {
+        x: 4,
+        y: 2,
+        width: 88,
+        height: 60,
+    });
+    let target = RenderTarget::Fit {
+        width: 44,
+        height: 30,
+    };
+    let full_plan = RenderPlan::compile(&snapshot, target).unwrap();
+    let grid_plan = full_plan.clone().with_photo_blur_work_box(Some((44, 30)));
+    assert_eq!(full_plan.plan_id, grid_plan.plan_id, "工作格不改计划身份");
+
+    let mut src = asymmetric(96, 64);
+    // 加入高反差亮点与竖条，避免平滑渐变被对称模糊相互抵消。
+    for y in 12..52 {
+        src.set_pixel(40, y, [1.0, 0.95, 0.9, 1.0]);
+        src.set_pixel(58, y, [0.05, 0.05, 0.05, 1.0]);
+    }
+    src.set_pixel(40, 32, [1.0, 1.0, 1.0, 1.0]);
+    let full = execute_plan(&full_plan, &src, ALL).unwrap();
+    let grid = execute_plan(&grid_plan, &src, ALL).unwrap();
+    assert_eq!((grid.width(), grid.height()), (44, 30));
+    assert_eq!((full.width(), full.height()), (44, 30));
+    let (mut sum, mut max, mut changed) = (0.0f32, 0.0f32, 0usize);
+    let full_px = full.as_slice().as_chunks::<4>().0;
+    let grid_px = grid.as_slice().as_chunks::<4>().0;
+    for (a, b) in full_px.iter().zip(grid_px.iter()) {
+        assert!(b.iter().all(|v| v.is_finite()), "工作格输出不得含非有限值");
+        let diff = (a[0] - b[0])
+            .abs()
+            .max((a[1] - b[1]).abs())
+            .max((a[2] - b[2]).abs());
+        sum += diff;
+        max = max.max(diff);
+        if diff > 0.002 {
+            changed += 1;
+        }
+        assert_eq!(a[3], b[3], "透明通道语义一致");
+    }
+    let mean = sum / (full.width() * full.height()) as f32;
+    assert!(mean < 0.05, "工作格与完整生产者的平均差应受控: {mean}");
+    assert!(max > 1e-4, "工作格并非空转直通: max={max}");
+    assert!(changed > 0, "裁剪后的缩放工作格应有实际重采样差异");
+
+    // 同一画面的未模糊版本必须与工作格输出明显不同，证明拖影/景深确实生效。
+    let mut plain = snapshot;
+    plain.photo_blur = None;
+    let plain = execute_plan(&RenderPlan::compile(&plain, target).unwrap(), &src, ALL).unwrap();
+    let plain_px = plain.as_slice().as_chunks::<4>().0;
+    let effect: f32 = plain_px
+        .iter()
+        .zip(grid_px.iter())
+        .map(|(a, b)| (a[0] - b[0]).abs())
+        .sum::<f32>()
+        / (plain.width() * plain.height()) as f32;
+    assert!(effect > 0.002, "工作格上应生效模糊: {effect}");
+}
+
+#[test]
+fn v415_work_box_never_changes_full_export_frame() {
+    use crate::photo_blur::{MotionBlurItem, PhotoBlurSegment};
+
+    let mut motion = MotionBlurItem::initial();
+    motion.enabled = true;
+    motion.length = 400;
+    let mut snapshot = wb_snapshot(0.0, 0.0, 0.0);
+    snapshot.photo_blur = Some(PhotoBlurSegment {
+        version: crate::PHOTO_BLUR_SEGMENT_VERSION,
+        depth: None,
+        motion: Some(motion),
+    });
+    let plain = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+    let boxed = plain.clone().with_photo_blur_work_box(Some((16, 12)));
+    let src = asymmetric(48, 32);
+    let expected = execute_plan(&plain, &src, ALL).unwrap();
+    let got = execute_plan(&boxed, &src, ALL).unwrap();
+    assert_eq!(
+        got.as_slice(),
+        expected.as_slice(),
+        "Full 目标忽略交互工作格"
+    );
+    let shared = produce_photo_blur_shared_frame(&boxed, &src, None, None).unwrap();
+    assert_eq!(
+        shared.as_slice(),
+        expected.as_slice(),
+        "导出共享帧不受工作格影响"
+    );
+}
+
+#[test]
+fn v415_work_grid_scaled_protection_and_large_crop() {
+    use crate::photo_blur::{MotionBlurItem, PhotoBlurSegment};
+
+    // A. 大裁切 + 自定倍率缩放目标：完整网格与等比工作格在各自取样后差异受控。
+    let mut motion = MotionBlurItem::initial();
+    motion.enabled = true;
+    motion.length = 800;
+    motion.falloff = 300;
+    let mut snapshot = wb_snapshot(0.0, 0.0, 0.0);
+    snapshot.photo_blur = Some(PhotoBlurSegment {
+        version: crate::PHOTO_BLUR_SEGMENT_VERSION,
+        depth: None,
+        motion: Some(motion),
+    });
+    snapshot.crop = Some(CropRect {
+        x: 150,
+        y: 120,
+        width: 400,
+        height: 300,
+    });
+    let target = RenderTarget::Scaled {
+        region: PixelRegion {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+        },
+        width: 100,
+        height: 75,
+    };
+    let full_plan = RenderPlan::compile(&snapshot, target).unwrap();
+    let work_box = photo_blur_preview_work_box((400, 300), &target).unwrap();
+    assert_eq!(work_box, (100, 75));
+    let grid_plan = full_plan.clone().with_photo_blur_work_box(Some(work_box));
+    let mut src = asymmetric(800, 600);
+    for y in 200..340 {
+        src.set_pixel(350, y, [1.0, 0.9, 0.8, 1.0]);
+        src.set_pixel(420, y, [0.02, 0.02, 0.02, 1.0]);
+    }
+    let full = execute_plan(&full_plan, &src, ALL).unwrap();
+    let grid = execute_plan(&grid_plan, &src, ALL).unwrap();
+    assert_eq!((grid.width(), grid.height()), (100, 75));
+    let (mut sum, mut max) = (0.0f32, 0.0f32);
+    for (a, b) in full
+        .as_slice()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(grid.as_slice().as_chunks::<4>().0.iter())
+    {
+        assert!(b.iter().all(|v| v.is_finite()));
+        let diff = (a[0] - b[0])
+            .abs()
+            .max((a[1] - b[1]).abs())
+            .max((a[2] - b[2]).abs());
+        sum += diff;
+        max = max.max(diff);
+    }
+    let mean = sum / (grid.width() * grid.height()) as f32;
+    assert!(mean < 0.08, "大裁切自定倍率下工作格平均差受控: {mean}");
+    assert!(max > 1e-3, "工作格应有实际差异: max={max}");
+    // B. 羽化保护：保护笔中心在完整网格与工作格上都应保留原像素，未保护区仍被拖影。
+    let mut guarded = MotionBlurItem::initial();
+    guarded.enabled = true;
+    guarded.length = 900;
+    guarded.protection.mode = crate::CoverageMode::Local;
+    guarded.protection.refine.strokes.push(crate::BrushStroke {
+        erase: false,
+        radius: 14.0,
+        feather: 0.4,
+        paths: vec![vec![GradientEnd { x: 80.0, y: 60.0 }]],
+    });
+    let mut guarded_snapshot = wb_snapshot(0.0, 0.0, 0.0);
+    guarded_snapshot.photo_blur = Some(PhotoBlurSegment {
+        version: crate::PHOTO_BLUR_SEGMENT_VERSION,
+        depth: None,
+        motion: Some(guarded),
+    });
+    let target = RenderTarget::Fit {
+        width: 80,
+        height: 60,
+    };
+    let plain_plan = RenderPlan::compile(&guarded_snapshot, target).unwrap();
+    let grid_plan = plain_plan.clone().with_photo_blur_work_box(Some((80, 60)));
+    let mut guarded_src = solid(160, 120, [0.05, 0.05, 0.05, 1.0]);
+    for y in 56..65 {
+        for x in 76..85 {
+            guarded_src.set_pixel(x, y, [1.0, 1.0, 1.0, 1.0]);
+        }
+    }
+    for (label, plan) in [("full", &plain_plan), ("grid", &grid_plan)] {
+        let out = execute_plan(plan, &guarded_src, ALL).unwrap();
+        assert_eq!((out.width(), out.height()), (80, 60), "{label} 输出尺寸");
+        // 保护中心对应缩放后的 (40,30) 应保留高亮原值，远侧未保护区被拖影摊暗。
+        let center = out.pixel(40, 30).unwrap()[0];
+        let far = out.pixel(60, 30).unwrap()[0];
+        assert!(
+            center > 0.8,
+            "{label} 羽化保护中心应基本保留原色: center={center}"
+        );
+        assert!(
+            far < center * 0.5,
+            "{label} 未保护区应被拖影摊暗: far={far} center={center}"
+        );
+    }
+}
+
 // ===== V3-22：图层树经正式配方→执行路径改变出片 =====
 
 #[test]

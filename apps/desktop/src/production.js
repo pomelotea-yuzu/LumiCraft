@@ -992,6 +992,7 @@ const {
   refreshDisplayEnvironment, frameDigest, photoLayerTransformed,
 } = createCanvasPreview({
   document, canvas, overlay, state, invoke, frameProbe, showHistogram, drawOverlay,
+  readPanelMode: () => styleController.mode,
   onBeforePlan: (report, vp) => reconcileViewForReport(report, vp),
   onDiagnosticsUpdated: (update) => handleWorkDiagnosticsUpdated(update),
   onFrameAccepted: (accepted) => {
@@ -1573,12 +1574,19 @@ const lensController = createLensController({
     state.editGeneration = out.renderGeneration;
     syncControlsFrom(state.doc);
     void refreshVariantIdentity();
+    // V4-15：旧镜头确认/开关/强度变化后同步新版面板的「旧版正在生效」标示。
+    queueMicrotask(() => { void photoBlurController?.refresh(); });
   },
   refreshStatus: () => refreshStatus(),
   refreshPanel: () => refreshPanel(),
   requestPreview: () => requestPreview(),
   fix02,
 });
+
+// V4-15：风格分类沿用查看工具承载样式面板，画布操作（模糊焦点/中心/涂画与光效手柄）按面板模式判定。
+function stylePanelActive() {
+  return state.tool === "view" && styleController.mode === "style";
+}
 
 // V4-15/10：按住看调整前的只读对照：只换观察配方旁路所选子效果，不改文档、不推历史。
 function setBlurHoldNote(which, text) {
@@ -1595,7 +1603,7 @@ function syncBlurHoldNote(which) {
 }
 
 function beginBlurHold(which) {
-  if (state.tool !== "style" || state.compare || state.serviceFrozen) return;
+  if (!stylePanelActive() || state.compare || state.serviceFrozen) return;
   state.blurCompare = which;
   setBlurHoldNote(which, "正在显示调整前…");
   void requestPreview().then(() => syncBlurHoldNote(which)).catch(() => {});
@@ -1629,6 +1637,14 @@ function setBlurCandidatePreview(active) {
   void requestPreview();
 }
 
+// V4-15：统一手势控制器在文件后段初始化（依赖确认保存配对）；这里按需转发，
+// 避免在模块顶层初始化顺序里提前取到尚未建立的绑定。
+const blurSharedIntent = {
+  apply: (patches, options) => gestureController.apply(patches, options),
+  finish: () => gestureController.finish(),
+  cancel: () => gestureController.cancel(),
+};
+
 // V3-21 · 景深与动态模糊控制器：与胶片同样的试用互斥，段编辑走草稿链。
 const photoBlurController = createPhotoBlurController({
   document,
@@ -1649,7 +1665,7 @@ const photoBlurController = createPhotoBlurController({
   readPresentedFrame: readPresentedFrameCredential,
   setCandidatePreview: setBlurCandidatePreview,
   // V4-15/9：滑杆与中心拖动走统一意图手势（同一账本、合并草稿、可判别结算）。
-  sharedIntent: gestureController,
+  sharedIntent: blurSharedIntent,
   // V4-15/5：清晰区间/过渡/无深度覆盖预览（只读）。
   setDepthOverlay: (overlay) => {
     state.blurDepthOverlay = overlay;
@@ -2690,7 +2706,7 @@ const overlayRenderer = createOverlayRenderer({
   // V4-14/3：风格工具下绘制定位光效手柄（构图后归一坐标，翻转裁剪后与数值一致）。
   drawDiagnosticOverlay: (ctx, fn) => {
     if (fn) fn(ctx);
-    if (state.tool === "style" && state.mapping && state.composition && !state.compare) {
+    if (stylePanelActive() && state.mapping && state.composition && !state.compare) {
       drawCreativeEffectHandles(
         ctx,
         creativeStyleController.shapeTargets(),
@@ -6550,7 +6566,7 @@ function cancelBlurPointer() {
   scheduleOverlay();
 }
 function drawBlurToolOverlay(ctx) {
-  if (state.tool !== "style" || !state.mapping || !state.composition) return;
+  if (!stylePanelActive() || !state.mapping || !state.composition) return;
   const view = photoBlurController?.overlayState?.();
   if (!view) return;
   const comp = state.composition;
@@ -7658,7 +7674,7 @@ canvas.addEventListener("pointerdown", async (event) => {
     }
   }
   // V4-15/7：风格工具下由当前明确的画布操作（焦点/中心/涂画）决定命中；不拦截普通取景。
-  if (state.tool === "style" && await handleBlurPointerDown(event)) return;
+  if (stylePanelActive() && await handleBlurPointerDown(event)) return;
   try {
     if (state.levelling && state.tool === "crop") {
       // 拉水平：一条两点线，松手时交给 Rust 求角度，预览中只画线
@@ -7848,7 +7864,7 @@ function scheduleOverlay() {
 }
 
 canvas.addEventListener("pointermove", async (event) => {
-  if (state.tool === "style" && (state.blurCenterDrag || state.blurPaint)) {
+  if (stylePanelActive() && (state.blurCenterDrag || state.blurPaint)) {
     if (await handleBlurPointerMove(event)) return;
   }
   if (state.levelLine) {
@@ -8261,7 +8277,7 @@ canvas.addEventListener("pointerdown", (event) => {
   state.canvasPointerId = event.pointerId;
   if (state.panDrag) return;
   // V4-14/3：风格工具下先命中光效定位手柄，命中即接管拖动，不改画布平移或其他工具。
-  if (state.tool === "style" && state.mapping && state.composition) {
+  if (stylePanelActive() && state.mapping && state.composition) {
     const rect = canvas.getBoundingClientRect();
     const point = {
       x: (event.clientX - rect.left) * (canvas.width / (rect.width || canvas.width)),

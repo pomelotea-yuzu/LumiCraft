@@ -416,6 +416,7 @@ impl RenderPlan {
             recipe,
             target,
             plan_id,
+            photo_blur_work_box: None,
         })
     }
 
@@ -1211,6 +1212,33 @@ impl RenderPlan {
             self.recipe.photo_blur_depth = depth;
         }
         self
+    }
+
+    /// V4-15/13：设置景深/拖影交互预览的等比工作格上限框（宽,高）。
+    ///
+    /// 只改变目标执行计划（在模糊算子前按此框缩小完整照片格），不改成像身份、
+    /// 步骤或目标；`None` 或实际工作格等于完整成片网格时按完整网格求值。
+    #[must_use]
+    pub const fn with_photo_blur_work_box(mut self, work: Option<(u32, u32)>) -> Self {
+        self.photo_blur_work_box = work;
+        self
+    }
+
+    /// V4-15/13：当前计划的景深/拖影交互工作格上限框。
+    #[must_use]
+    pub const fn photo_blur_work_box(&self) -> Option<(u32, u32)> {
+        self.photo_blur_work_box
+    }
+
+    /// V4-15/13：生效的景深/拖影启用项（景深, 动态模糊），用于按项预租工作缓冲。
+    #[must_use]
+    pub fn photo_blur_items(&self) -> (bool, bool) {
+        self.recipe
+            .photo_blur
+            .as_ref()
+            .map_or((false, false), |ops| {
+                (ops.dof.is_some(), ops.motion.is_some())
+            })
     }
 
     /// V3-22：把图层树的逐像素求值场（素材/覆盖/供体色）装配进执行配方。

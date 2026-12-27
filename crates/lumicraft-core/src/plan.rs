@@ -2279,6 +2279,9 @@ pub struct RenderPlan {
     pub steps: Vec<PlanStep>,
     /// 编译输入快照镜像。
     pub snapshot: ImagingSnapshot,
+    /// V4-15/13：交互预览的景深/拖影等比工作格上限框（宽,高）。仅改变目标执行计划，
+    /// 不进身份；`None` 或工作格等于完整成片时走完整成片网格。
+    pub(crate) photo_blur_work_box: Option<(u32, u32)>,
 }
 
 impl StepContract {
