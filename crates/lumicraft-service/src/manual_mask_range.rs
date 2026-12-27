@@ -282,6 +282,28 @@ struct RangeBase {
     size: (u32, u32),
 }
 
+/// 等待在途首次保存落定，避免并发高负载下把尚未完成的保存误报为采用失败。
+/// 保存失败仍立即拒绝，不放宽失败语义。
+fn settle_save_queue(
+    queue: &crate::save::SaveQueue,
+    binding: &crate::SourceBinding,
+    revision: u64,
+) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+    loop {
+        if queue.failed_for_binding(binding, revision).is_some() {
+            return false;
+        }
+        if queue.settle(std::time::Duration::ZERO) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn rule_canonical_version(rule: &RangeRuleWire) -> u32 {
     match rule {
         RangeRuleWire::Color { .. } => lumicraft_core::COLOR_RANGE_RULE_VERSION,
@@ -801,12 +823,7 @@ impl EditorService {
                 .ok_or(ServiceError::Fault("archive.detached"))?;
             // 先等已确认修订落定再读方案头：否则后台首存与本次采用交错时，
             // 空方案标识会被当成无档首存，插入冲突被误报为基线过期。
-            if !self.queue.settle(std::time::Duration::ZERO)
-                || self
-                    .queue
-                    .failed_for_binding(&binding, req.revision)
-                    .is_some()
-            {
+            if !settle_save_queue(&self.queue, &binding, req.revision) {
                 return Err(ServiceError::Busy("range.adopt_save"));
             }
             let variant_id = state
@@ -998,9 +1015,7 @@ impl EditorService {
             {
                 return Err(ServiceError::Stale("range.adopt_revision"));
             }
-            if !self.queue.settle(std::time::Duration::ZERO)
-                || self.queue.failed_for_binding(&binding, revision).is_some()
-            {
+            if !settle_save_queue(&self.queue, &binding, revision) {
                 return Err(ServiceError::Busy("range.adopt_save"));
             }
             let saved = archive
