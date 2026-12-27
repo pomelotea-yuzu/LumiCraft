@@ -10,4 +10,4 @@
 - 从「修图 → 修复」点掉瑕疵，或选定源和落点后画笔、仿制、圈选修补。接通三项操作，显示实际的取样与保护范围。取消、失败或离开工具后仍可继续使用最后确认的编辑。
 - 承接 V4-08 的右栏、画布与手势。保存重开、撤销与真实出片继续使用对应版本的范围及修复。按随记 43 实测叠加效果的响应，对照 V4 稳定 60 fps 的产品目标，保留可取消、可恢复的慢路径。
 
-逐人和部位精修由 V4-17 负责，图层树的三个按钮由 V4-18 负责，发送照片及外部处理由 V4-24 负责。 [V4-16 规划](../../../docs/engineering/v4-change-plan.md#v4-16-局部选择和修复) · [随记 19–20](../../../docs/engineering/v4-issues-and-requirements.md#选片修图和排版) · [随记 43](../../../docs/engineering/v4-issues-and-requirements.md#v3-27-追加使用反馈) · [图 34–38 与持续提示](../../../docs/product/v4-ui-walkthrough.md#四局部人像和修复)
+逐人和部位精修由 V4-17 负责，图层树的三个按钮由 V4-18 负责，发送照片及外部处理由 V4-24 负责。 [V4-16 规划](../../../../docs/engineering/v4-change-plan.md#v4-16-局部选择和修复) · [随记 19–20](../../../../docs/engineering/v4-issues-and-requirements.md#选片修图和排版) · [随记 43](../../../../docs/engineering/v4-issues-and-requirements.md#v3-27-追加使用反馈) · [图 34–38 与持续提示](../../../../docs/product/v4-ui-walkthrough.md#四局部人像和修复)

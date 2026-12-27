@@ -301,7 +301,7 @@
 
 **范围边界**　本项负责可复用的局部范围和本机修复。逐人部位归 17，涉及发送照片的操作归 24。
 
-**相关提案、规范与代码**　[活动提案](../../openspec/changes/2026-12-27-refine-local-selection-and-repair/proposal.md) · [手动蒙版](../../openspec/specs/manual-masks-and-local-adjustments/spec.md) · [自动选区](../../openspec/specs/automatic-masks-and-person-parts/spec.md) · [取样修复](../../openspec/specs/sampled-repair/spec.md) · [范围计算](../../crates/lumicraft-service/src/manual_mask_range.rs)
+**相关提案、规范与代码**　[提案](../../openspec/changes/archive/2026-12-27-refine-local-selection-and-repair/proposal.md) · [手动蒙版](../../openspec/specs/manual-masks-and-local-adjustments/spec.md) · [自动选区](../../openspec/specs/automatic-masks-and-person-parts/spec.md) · [取样修复](../../openspec/specs/sampled-repair/spec.md) · [范围计算](../../crates/lumicraft-service/src/manual_mask_range.rs)
 
 ### V4-17 逐人精修与形变
 
