@@ -82,6 +82,7 @@ struct ResolvedTarget {
 }
 
 /// 一项目标的有效覆盖输入。
+#[derive(Clone)]
 pub(crate) struct EffectiveCovers {
     boundary: CoverageMap,
     range: Option<CoverageMap>,
@@ -91,6 +92,10 @@ pub(crate) struct EffectiveCovers {
 }
 
 impl EffectiveCovers {
+    pub(crate) fn boundary_weight_at(&self, x: f32, y: f32) -> f32 {
+        self.boundary.weight_at(x, y).clamp(0.0, 1.0)
+    }
+
     pub(crate) fn weight_at(&self, x: f32, y: f32) -> f32 {
         let boundary = self.boundary.weight_at(x, y).clamp(0.0, 1.0);
         if boundary <= 0.0 {
@@ -118,9 +123,60 @@ impl EffectiveCovers {
             .fold(0.0_f32, f32::max);
         boundary * base * (1.0 - protection) * (1.0 - exclude) * (1.0 - neighbor)
     }
+
+    /// V4-17/10：形变部位在源点的实际位移权重：部位范围 ×(1−保护)×(1−排除)
+    /// ×几何权重（径向×方向）×（1−恢复）。与核心成像使用同一组覆盖对象，
+    /// 使覆盖检查、作用区叠加与成片位移一致。
+    pub(crate) fn shaping_action_weight(
+        &self,
+        x: f32,
+        y: f32,
+        geometry_weight: f64,
+        restore: f64,
+    ) -> f32 {
+        let base = self
+            .range
+            .as_ref()
+            .map_or(0.0, |cover| cover.weight_at(x, y).clamp(0.0, 1.0));
+        if base <= 0.0 || geometry_weight <= 0.0 {
+            return 0.0;
+        }
+        let protection = self
+            .protection
+            .as_ref()
+            .map_or(0.0, |cover| cover.weight_at(x, y).clamp(0.0, 1.0));
+        let exclude = self
+            .exclude
+            .as_ref()
+            .map_or(0.0, |cover| cover.weight_at(x, y).clamp(0.0, 1.0));
+        let weight = f64::from(base)
+            * (1.0 - f64::from(protection))
+            * (1.0 - f64::from(exclude))
+            * geometry_weight
+            * (1.0 - restore);
+        weight.clamp(0.0, 1.0) as f32
+    }
+
+    pub(crate) fn support_weight_at(&self, x: f32, y: f32) -> f32 {
+        self.range
+            .as_ref()
+            .map_or(0.0, |cover| cover.weight_at(x, y).clamp(0.0, 1.0))
+    }
+
+    pub(crate) fn protect_weight_at(&self, x: f32, y: f32) -> f32 {
+        self.protection
+            .as_ref()
+            .map_or(0.0, |cover| cover.weight_at(x, y).clamp(0.0, 1.0))
+    }
+
+    pub(crate) fn exclude_weight_at(&self, x: f32, y: f32) -> f32 {
+        self.exclude
+            .as_ref()
+            .map_or(0.0, |cover| cover.weight_at(x, y).clamp(0.0, 1.0))
+    }
 }
 
-fn load_range_cover(
+pub(crate) fn load_range_cover(
     archive: &Archive,
     id: &str,
     source_hex: &str,
@@ -238,7 +294,7 @@ fn resolve_target(
     Err(ServiceError::Fault("portrait.entry_missing"))
 }
 
-fn neighbor_boundary_ids(doc: &EditDocument, own_person: &str) -> Vec<String> {
+pub(crate) fn neighbor_boundary_ids(doc: &EditDocument, own_person: &str) -> Vec<String> {
     let mut ids = BTreeSet::new();
     if let Some(segment) = doc.portrait.as_ref() {
         for entry in &segment.entries {
@@ -257,7 +313,7 @@ fn neighbor_boundary_ids(doc: &EditDocument, own_person: &str) -> Vec<String> {
     ids.into_iter().collect()
 }
 
-fn load_neighbors(
+pub(crate) fn load_neighbors(
     archive: &Archive,
     doc: &EditDocument,
     own_person: &str,
@@ -270,7 +326,7 @@ fn load_neighbors(
         .collect()
 }
 
-fn optional_cover(
+pub(crate) fn optional_cover(
     archive: &Archive,
     id: Option<&str>,
     source_hex: &str,
@@ -285,7 +341,7 @@ fn optional_cover(
 }
 
 impl EditorService {
-    fn load_effective_covers(
+    pub(crate) fn load_effective_covers(
         doc: &EditDocument,
         entry_id: &str,
         part: &str,
@@ -313,7 +369,22 @@ impl EditorService {
         })
     }
 
-    fn current_doc_and_source(
+    /// 以替换后的保护覆盖求有效覆盖（补画保护前核对已有取样是否失效）。
+    pub(crate) fn effective_covers_with_protection(
+        doc: &EditDocument,
+        entry_id: &str,
+        archive: &Archive,
+        source_hex: &str,
+        source_size: (u32, u32),
+        protection: Option<CoverageMap>,
+    ) -> Result<EffectiveCovers, ServiceError> {
+        let mut covers =
+            Self::load_effective_covers(doc, entry_id, "skin", archive, source_hex, source_size)?;
+        covers.protection = protection;
+        Ok(covers)
+    }
+
+    pub(crate) fn current_doc_and_source(
         &self,
     ) -> Result<(Arc<crate::Session>, EditDocument, u64), ServiceError> {
         let state = crate::lock(&self.state)?;
@@ -467,6 +538,10 @@ impl EditorService {
     /// # Errors
     ///
     /// 笔迹非法、条目/部位不存在、旧范围缺失/来源不符、无会话或档库写失败。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "补擦/保护需在同一处核对旧覆盖、边界、邻人与祛瑕依赖"
+    )]
     pub fn paint_portrait_range(
         &self,
         entry_id: &str,
@@ -545,6 +620,36 @@ impl EditorService {
             weight.clamp(0.0, 1.0)
         });
         let snapshot = lumicraft_io::snapshot_with_document(&session.source, &doc, revision);
+        // V4-17/7：补画保护前核对已归属且启用的祛瑕项；失效时先要求换源或停用。
+        if protection
+            && matches!(part, "protection" | "skin")
+            && doc
+                .portrait
+                .as_ref()
+                .is_some_and(|segment| segment.find(entry_id).is_some())
+        {
+            let cover = crate::blemish_repair::coverage_from_samples(
+                &source_hex,
+                source_size,
+                width,
+                height,
+                samples.clone().into(),
+            )?;
+            let covers = Self::effective_covers_with_protection(
+                &doc,
+                entry_id,
+                &archive,
+                &source_hex,
+                source_size,
+                Some(cover),
+            )?;
+            crate::blemish_repair::validate_blemish_repairs_with_covers(
+                &doc,
+                entry_id,
+                source_size,
+                &covers,
+            )?;
+        }
         self.store_frozen_cover(
             if protection {
                 "portrait-protect-"

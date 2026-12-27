@@ -219,6 +219,9 @@ pub struct PortraitEntry {
     /// V3-16：五官细节、头发与妆容段。可选、带解释版本；缺省即无本次编辑。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<crate::portrait_features::PortraitFeatures>,
+    /// V4-17：本条目归属的取样修复项 ID（逐人祛瑕）；同一修复项只归属一人。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blemish_repair_ids: Vec<u32>,
 }
 
 impl PortraitEntry {
@@ -239,6 +242,7 @@ impl PortraitEntry {
             skin_object_id: None,
             protection_object_id: None,
             features: None,
+            blemish_repair_ids: Vec::new(),
         }
     }
 
@@ -296,6 +300,9 @@ impl PortraitEntry {
         parts.push(self.protection_object_id.clone().unwrap_or_default());
         if let Some(features) = &self.features {
             parts.extend(features.canonical());
+        }
+        for id in &self.blemish_repair_ids {
+            parts.push(format!("blemish:{id}"));
         }
         parts
     }
@@ -390,12 +397,18 @@ impl PortraitSegment {
             return Err(AnalysisError::WeightOutOfRange);
         }
         let mut ids = std::collections::BTreeSet::new();
+        let mut repair_ids = std::collections::BTreeSet::new();
         for entry in &self.entries {
             if entry.entry_id.is_empty()
                 || entry.person_object_id.is_empty()
                 || !ids.insert(entry.entry_id.as_str())
             {
                 return Err(AnalysisError::WeightOutOfRange);
+            }
+            for repair_id in &entry.blemish_repair_ids {
+                if *repair_id == 0 || !repair_ids.insert(*repair_id) {
+                    return Err(AnalysisError::WeightOutOfRange);
+                }
             }
             entry.texture.validate()?;
             entry.tone.validate()?;
@@ -809,6 +822,7 @@ mod tests {
             skin_object_id: None,
             protection_object_id: None,
             features: None,
+            blemish_repair_ids: Vec::new(),
         }
     }
 

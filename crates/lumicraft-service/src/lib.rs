@@ -12,6 +12,7 @@ pub mod auto_mask;
 /// C29 · 本地备份与恢复：一致快照、候选预检与可回退整库切换。
 pub mod backup;
 pub mod batch_export;
+pub mod blemish_repair;
 pub mod block_cache;
 #[cfg(test)]
 mod br03_tests;
@@ -146,6 +147,7 @@ pub mod portrait;
 pub mod portrait_coverage;
 pub mod portrait_features;
 pub mod portrait_range;
+pub mod portrait_shared;
 pub mod preset;
 pub mod preset_convert;
 mod preset_flow;
@@ -155,6 +157,7 @@ mod preview_flow;
 pub mod preview_metal;
 mod project_flow;
 pub mod publish_flow;
+pub mod quick_retouch;
 pub mod refine;
 pub mod refine_candidates;
 pub mod sampled_repair;
@@ -162,6 +165,7 @@ pub mod save;
 /// C32 · 三类任务统一准入与生命周期。
 pub mod scheduler;
 mod session_flow;
+pub mod shaping_support;
 pub use session_flow::ExpectedBrowseVariant;
 pub(crate) use session_flow::PreparedOpen;
 pub mod skin;
@@ -956,6 +960,8 @@ pub struct EditorService {
     part_observations: Mutex<person_parts::PartObservationCache>,
     /// V4-17/4：人像临时范围暂存槽与采用结算（显式采用前不写档库）。
     portrait_stage: Mutex<portrait_range::PortraitStageState>,
+    /// V4-17/8：快速精修采用结算（同请求幂等、丢回执核对）。
+    quick_retouch_log: Mutex<quick_retouch::QuickRetouchLog>,
     /// C14 隔离测试接线：合成人物供应者；产品构建没有安装入口。
     person_provider: Mutex<Option<Arc<dyn person::PersonProvider>>>,
     /// C15 当前代次的皮肤候选集；确认提交后才转成档库中的不可变对象。
@@ -1197,6 +1203,7 @@ impl EditorService {
             person_slot: Mutex::new(person::PersonSlot::default()),
             part_observations: Mutex::new(person_parts::PartObservationCache::default()),
             portrait_stage: Mutex::new(portrait_range::PortraitStageState::default()),
+            quick_retouch_log: quick_retouch::new_quick_retouch_log(),
             person_provider: Mutex::new(None),
             skin_slot: Mutex::new(skin::SkinSlotState::default()),
             skin_provider: Mutex::new(None),

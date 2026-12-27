@@ -9,6 +9,9 @@ import {
   portraitPersonObserve,
   portraitCategoryFromLegacyTool,
   createPortraitWorkspace,
+  createQuickRetouchDraft,
+  quickRetouchActual,
+  quickRetouchSummary,
 } from "../../src/develop/portrait_workspace.js";
 
 function makeNode(tag = "div") {
@@ -553,9 +556,9 @@ test("控制器：切换八类类别更新类别状态与参数区", () => {
     assert.equal(workspace.category(), item.key);
     assert.match(nodes.get("pw-context-tool").textContent, new RegExp(item.label));
   }
-  // 肤色类别包含组控件行 + 4 项肤色 + 3 项光影参数。
+  // 肤色类别包含快速精修行 + 组控件行 + 4 项肤色 + 3 项光影参数。
   workspace.setCategory("tone");
-  assert.equal(nodes.get("pw-params").children.length, 8);
+  assert.equal(nodes.get("pw-params").children.length, 9);
 });
 
 test("控制器：手工建人画人物边界与首个部位一步采用，丢回执按原请求查回，取消清理暂存", async () => {
@@ -883,4 +886,1141 @@ test("控制器：两人不同值换人改一项、停用复位与恢复笔", as
   assert.equal(entries[1].restore_strokes[0].radius, 6);
   assert.deepEqual(entries[1].restore_strokes[0].points, [[10, 12], [11, 12]]);
   assert.equal(entries[0].restore_strokes.length, 0, "恢复笔只写当前人");
+});
+
+test("控制器：逐人祛瑕勾选核对、手工取样、按 ID 换源/停用/删除", async () => {
+  const { doc, nodes } = makeDoc();
+  const calls = [];
+  const fails = [];
+  const repair1 = {
+    entry: "sampled", id: 1, kind: "point", enabled: true, strength: 0.85,
+    target_anchor: { x: 20.5, y: 20.5 }, source_anchor: { x: 30.5, y: 20.5 },
+    donor_cover: { object_id: "donor-1", develop_prefix: "" },
+    target: { kind: "circle", center: { x: 20.5, y: 20.5 }, radius: 5, feather: 0.5 },
+  };
+  const makeDocState = () => ({
+    portrait: {
+      version: 1,
+      entries: [entry({
+        entry_id: "e1", person_object_id: "p1", skin_object_id: "s1",
+        blemish_repair_ids: [1],
+      })],
+    },
+    refine: null,
+    sampled_repairs: { version: 1, items: [repair1] },
+  });
+  let docState = makeDocState();
+  let revision = 2;
+  const workspace = createPortraitWorkspace({
+    document: doc,
+    invoke: async (name, req) => {
+      calls.push([name, req]);
+      if (name === "prod_portrait_blemish_suggest") {
+        return {
+          entry_id: "e1", person_object_id: "p1", source_hex: "aa", revision, activation: 1,
+          skin_object_id: "s1", skin_develop_prefix: "",
+          candidates: [
+            { id: "b:1", x: 20.5, y: 20.5, radius: 5, score: 0.8 },
+            { id: "b:2", x: 24.5, y: 20.5, radius: 5, score: 0.7 },
+          ],
+        };
+      }
+      if (name === "prod_blemish_repair_preview") {
+        const valid = Math.abs(req.req.x - 20.5) < 0.75;
+        return {
+          entryId: "e1", personObjectId: "p1", repairId: valid ? 1 : 2, existing: valid,
+          targetAnchor: [req.req.x, req.req.y], sourceAnchor: [30.5, 20.5], radius: 5,
+          valid, reason: valid ? "" : "target_outside", targetPixels: 20, donorPixels: 20,
+          donorCoverId: "s1",
+        };
+      }
+      if (name === "prod_blemish_repair_adopt") {
+        revision += 1;
+        const item = {
+          ...repair1, id: 2,
+          target_anchor: { x: req.req.x, y: req.req.y },
+          donor_cover: { object_id: "donor-2", develop_prefix: "" },
+        };
+        docState = {
+          ...docState,
+          portrait: {
+            version: 1,
+            entries: [entry({
+              entry_id: "e1", person_object_id: "p1", skin_object_id: "s1",
+              blemish_repair_ids: [1, 2],
+            })],
+          },
+          sampled_repairs: { version: 1, items: [repair1, item] },
+        };
+        return { entryId: "e1", repairId: 2, revision, changed: true, document: docState };
+      }
+      if (name === "prod_blemish_repair_remove") {
+        revision += 1;
+        const ids = docState.portrait.entries[0].blemish_repair_ids.filter((id) => id !== req.req.repairId);
+        docState = {
+          ...docState,
+          portrait: {
+            version: 1,
+            entries: [entry({
+              entry_id: "e1", person_object_id: "p1", skin_object_id: "s1",
+              blemish_repair_ids: ids,
+            })],
+          },
+          sampled_repairs: {
+            version: 1,
+            items: docState.sampled_repairs.items.filter((item) => item.id !== req.req.repairId),
+          },
+        };
+        return { entryId: "e1", repairId: req.req.repairId, revision, changed: true, document: docState };
+      }
+      if (name === "prod_blemish_repair_resample") {
+        revision += 1;
+        const anchor = req.req.sourceAnchor
+          ? { x: req.req.sourceAnchor[0], y: req.req.sourceAnchor[1] }
+          : { x: 34.5, y: 20.5 };
+        const items = docState.sampled_repairs.items.map((item) =>
+          item.id === req.req.repairId ? { ...item, source_anchor: anchor } : item);
+        docState = { ...docState, sampled_repairs: { version: 1, items } };
+        return { entryId: "e1", repairId: req.req.repairId, revision, changed: true, document: docState };
+      }
+      if (name === "prod_blemish_repair_enabled") {
+        revision += 1;
+        const items = docState.sampled_repairs.items.map((item) =>
+          item.id === req.req.repairId ? { ...item, enabled: req.req.enabled } : item);
+        docState = { ...docState, sampled_repairs: { version: 1, items } };
+        return { entryId: "e1", repairId: req.req.repairId, revision, changed: true, document: docState };
+      }
+      return {};
+    },
+    readContext: () => ({
+      portraitSegment: docState.portrait, refineSegment: docState.refine,
+      doc: docState, document: docState,
+      activationId: 1, revision, sourceHex: "aa", compare: false,
+    }),
+    status: () => {}, clearError: () => {}, fail: (message) => fails.push(message),
+    applyRevision: (out) => {
+      if (out.revision < revision) return false;
+      revision = out.revision;
+      docState = out.document;
+      return true;
+    },
+    requestPreview: () => {}, refreshStatus: () => {}, drawOverlay: () => {},
+    applyPatches: async () => {}, readSampledItems: () => [],
+    setObserve: () => {}, readObserve: () => "",
+  });
+  workspace.setVisible(true);
+  workspace.setCategory("blemish");
+  const params = () => nodes.get("pw-params");
+  findById(params(), "pw-blemish-detect").fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const list = findById(params(), "pw-blemish-list");
+  assert.equal(list.children.length, 2);
+  const checks = list.children.map((row) => row.children[0]);
+  assert.equal(checks[0].checked, true, "已归属的候选显示为已纳入");
+  assert.equal(checks[1].checked, false);
+
+  // 勾选第二处：全尺寸足迹越界 → 拒绝且不改文档。
+  checks[1].checked = true;
+  checks[1].fire("change");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(calls.some(([name]) => name === "prod_blemish_repair_preview"));
+  assert.ok(fails.some((message) => message.includes("拒绝采用")), "越界候选给出拒绝理由");
+  assert.deepEqual(docState.portrait.entries[0].blemish_repair_ids, [1]);
+
+  // 取消勾选第一处：按 ID 删除并解除归属。
+  const checksAfterReject = findById(params(), "pw-blemish-list").children.map((row) => row.children[0]);
+  checksAfterReject[0].checked = false;
+  checksAfterReject[0].fire("change");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(calls.some(([name, req]) => name === "prod_blemish_repair_remove" && req.req.repairId === 1));
+  assert.deepEqual(docState.portrait.entries[0].blemish_repair_ids, []);
+
+  // 手工取样：无效位置给出不可用，有效位置采用并关联。
+  findById(params(), "pw-blemish-manual").fire("click");
+  assert.equal(workspace.blemishPickActive(), true);
+  await workspace.pickBlemishAt({ x: 24.5, y: 20.5 });
+  assert.equal(workspace.blemishPickActive(), false);
+  const invalidBox = findById(params(), "pw-blemish-manual-preview");
+  assert.match(invalidBox.children[0].textContent, /不可用/);
+  assert.equal(invalidBox.children[1].disabled, true);
+  await workspace.pickBlemishAt({ x: 20.5, y: 20.5 });
+  const validBox = findById(params(), "pw-blemish-manual-preview");
+  assert.match(validBox.children[0].textContent, /手工取样：目标/);
+  assert.equal(validBox.children[1].disabled, false);
+  validBox.children[1].fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(calls.some(([name]) => name === "prod_blemish_repair_adopt"));
+  assert.deepEqual(docState.portrait.entries[0].blemish_repair_ids, [1, 2]);
+
+  // 已归属列表：按 ID 换源、点选新源、停用与删除。
+  const repairsBox = findById(params(), "pw-blemish-repairs");
+  assert.equal(repairsBox.children.length, 2);
+  const row1 = repairsBox.children[0];
+  row1.children.find((child) => child.dataset?.blemishAction === "resample").fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(calls.some(([name, req]) => name === "prod_blemish_repair_resample" && req.req.repairId === 1));
+  const row1After = findById(params(), "pw-blemish-repairs").children[0];
+  row1After.children.find((child) => child.dataset?.blemishAction === "pick-source").fire("click");
+  assert.equal(workspace.blemishSourcePickActive(), true);
+  await workspace.pickBlemishSourceAt({ x: 36.5, y: 22.5 });
+  const picked = calls.filter(([name]) => name === "prod_blemish_repair_resample").at(-1);
+  assert.deepEqual(picked[1].req.sourceAnchor, [36.5, 22.5]);
+  assert.equal(workspace.blemishSourcePickActive(), false);
+
+  const row1Toggle = findById(params(), "pw-blemish-repairs").children[0];
+  row1Toggle.children.find((child) => child.dataset?.blemishAction === "toggle").fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(calls.some(([name, req]) => name === "prod_blemish_repair_enabled" && req.req.enabled === false));
+  const row1Remove = findById(params(), "pw-blemish-repairs").children[0];
+  row1Remove.children.find((child) => child.dataset?.blemishAction === "remove").fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(docState.portrait.entries[0].blemish_repair_ids, [2]);
+
+  // Esc 退出取样/换源点选。
+  findById(params(), "pw-blemish-manual").fire("click");
+  assert.equal(workspace.handleEscape(), true);
+  assert.equal(workspace.blemishPickActive(), false);
+});
+
+
+test("快速精修草稿：首次默认纳入、原值零默认保留、总强度/固定/0%/停用组", () => {
+  const first = createQuickRetouchDraft(
+    { texture: { smooth: 0 }, tone: { reduce_red: 0 }, light: { under_eye: 0, shine: 0 } },
+    { firstTime: true },
+  );
+  assert.equal(first.total, 100);
+  assert.ok(first.items.every((item) => item.include && item.available));
+  const actual = (draft, key) => quickRetouchActual(draft, draft.items.find((item) => item.key === key));
+  assert.equal(actual(first, "texture.smooth"), 0.25);
+  assert.equal(actual(first, "tone.reduce_red"), 0.15);
+  assert.equal(actual(first, "light.under_eye"), 0.2);
+  assert.equal(actual(first, "light.shine"), 0.15);
+  first.total = 50;
+  assert.ok(Math.abs(actual(first, "texture.smooth") - 0.125) < 1e-6);
+  first.total = 0;
+  assert.equal(actual(first, "texture.smooth"), 0);
+  const smooth = first.items.find((item) => item.key === "texture.smooth");
+  smooth.fixed = true;
+  smooth.candidate = 0.42;
+  smooth.include = true;
+  assert.equal(actual(first, "texture.smooth"), 0.42, "0% 时固定候选仍生效");
+
+  const existing = createQuickRetouchDraft({
+    texture: { smooth: 0.4 },
+    tone: { reduce_red: 0 },
+    light: { under_eye: 0.3, shine: 0 },
+    tone_enabled: false,
+  });
+  const byKey = Object.fromEntries(existing.items.map((item) => [item.key, item]));
+  assert.equal(byKey["texture.smooth"].include, true);
+  assert.equal(byKey["tone.reduce_red"].include, false, "原值为零默认保留");
+  assert.equal(byKey["light.under_eye"].include, true);
+  assert.equal(byKey["light.shine"].include, false);
+  assert.equal(byKey["tone.reduce_red"].available, false, "停用组不可纳入");
+  const summary = quickRetouchSummary(existing);
+  assert.deepEqual(summary.follow.sort(), ["light.under_eye", "texture.smooth"]);
+  assert.ok(summary.kept.includes("tone.reduce_red") && summary.kept.includes("light.shine"));
+  existing.blemishes.add("b:1");
+  assert.deepEqual(quickRetouchSummary(existing).blemishes, ["b:1"]);
+});
+
+test("控制器：快速精修面板采用、丢回执查回、切人不采用与取消", async () => {
+  const { doc, nodes } = makeDoc();
+  const calls = [];
+  let docState = {
+    portrait: {
+      version: 1,
+      entries: [
+        entry({
+          entry_id: "e1", person_object_id: "p1", skin_object_id: "s1",
+          texture: { smooth: 0 }, tone: { even: 0, reduce_red: 0, cool_warm: 0, neck: 0 },
+          light: { under_eye: 0, shine: 0, fine_light: 0 },
+        }),
+        entry({
+          entry_id: "e2", person_object_id: "p2", skin_object_id: "s2",
+          texture: { smooth: 0 }, tone: { even: 0, reduce_red: 0, cool_warm: 0, neck: 0 },
+          light: { under_eye: 0, shine: 0, fine_light: 0 },
+        }),
+      ],
+    },
+    refine: null,
+  };
+  let revision = 3;
+  let applyAttempts = 0;
+  const workspace = createPortraitWorkspace({
+    document: doc,
+    invoke: async (name, req) => {
+      calls.push([name, req]);
+      if (name === "prod_portrait_blemish_suggest") {
+        return {
+          entry_id: "e1", person_object_id: "p1", source_hex: "aa", revision, activation: 1,
+          skin_object_id: "s1", skin_develop_prefix: "",
+          candidates: [{ id: "b:1", x: 32.5, y: 32.5, radius: 5, score: 0.8 }],
+        };
+      }
+      if (name === "prod_portrait_gesture_begin") return { session: 1, gesture: 1 };
+      if (name === "prod_portrait_gesture_draft") return { token: req.req.token };
+      if (name === "prod_portrait_gesture_cancel") return {};
+      if (name === "prod_quick_retouch_apply") {
+        applyAttempts += 1;
+        if (applyAttempts === 1) throw new Error("回执丢失");
+        return { requestId: req.req.requestId, activation: 1, revision, changed: true, document: docState };
+      }
+      if (name === "prod_quick_retouch_query") {
+        revision += 1;
+        docState = {
+          ...docState,
+          portrait: {
+            version: 1,
+            entries: [
+              entry({
+                entry_id: "e1", person_object_id: "p1", skin_object_id: "s1",
+                texture: { smooth: 0.33 }, tone: { even: 0, reduce_red: 0, cool_warm: 0, neck: 0 },
+                light: { under_eye: 0, shine: 0, fine_light: 0 },
+                blemish_repair_ids: [1],
+              }),
+              docState.portrait.entries[1],
+            ],
+          },
+          sampled_repairs: { version: 1, items: [{ entry: "sampled", id: 1, enabled: true }] },
+        };
+        return {
+          requestId: req.req.requestId, activation: 1, revision,
+          entryId: "e1", changed: true, repairIds: [1], donorCoverIds: ["d1"],
+        };
+      }
+      if (name === "prod_document") return docState;
+      return {};
+    },
+    readContext: () => ({
+      portraitSegment: docState.portrait, refineSegment: docState.refine,
+      doc: docState, document: docState,
+      activationId: 1, revision, sourceHex: "aa", compare: false,
+    }),
+    status: () => {}, clearError: () => {}, fail: () => {},
+    applyRevision: (out) => {
+      if (out.revision < revision) return false;
+      revision = out.revision;
+      docState = out.document;
+      return true;
+    },
+    requestPreview: () => {}, refreshStatus: () => {}, drawOverlay: () => {},
+    applyPatches: async () => {}, readSampledItems: () => [],
+    setObserve: () => {}, readObserve: () => "",
+  });
+  workspace.setVisible(true);
+  const params = () => nodes.get("pw-params");
+  findById(params(), "pw-quick-open").fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const panel = () => findById(params(), "pw-quick-panel");
+  assert.ok(panel());
+  // 已存在条目原值全零：默认全部保留；显式勾选柔肤并设总强度 50%，再固定候选值。
+  assert.match(findById(panel(), "pw-quick-summary").textContent, /保留原值/);
+  const smoothCheck = panel().children.find((child) => child.dataset?.quickRow === "texture.smooth")?.children[0];
+  assert.equal(smoothCheck.checked, false);
+  smoothCheck.checked = true;
+  smoothCheck.fire("change");
+  const total = findById(panel(), "pw-quick-total");
+  total.value = "50";
+  total.fire("input");
+  let actual = panel().children.find((child) => child.dataset?.quickRow === "texture.smooth")
+    .children.find((child) => child.dataset?.quickActual === "texture.smooth");
+  assert.equal(actual.textContent, "0.125");
+  const candidate = panel().children.find((child) => child.dataset?.quickRow === "texture.smooth")
+    .children.find((child) => child.dataset?.quickValue === "texture.smooth");
+  candidate.value = "0.33";
+  candidate.fire("change");
+  assert.equal(actual.textContent, "0.330", "固定候选不受总强度影响");
+  // 勾选一处祛瑕（初始未纳入）。
+  const blemishBox = findById(panel(), "pw-quick-blemishes");
+  const blemishCheck = blemishBox.children[0].children[0];
+  assert.equal(blemishCheck.checked, false);
+  blemishCheck.checked = true;
+  blemishCheck.fire("change");
+  assert.match(findById(panel(), "pw-quick-summary").textContent, /勾选祛瑕：1 处/);
+
+  // 采用：丢回执后按原请求查回结算，不重复确认。
+  findById(panel(), "pw-quick-apply").fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const applyCall = calls.find(([name]) => name === "prod_quick_retouch_apply");
+  assert.equal(applyCall[1].req.smooth, 0.33);
+  assert.equal(applyCall[1].req.reduce_red, 0);
+  assert.equal(applyCall[1].req.blemishes.length, 1);
+  assert.ok(calls.some(([name]) => name === "prod_quick_retouch_query"));
+  assert.equal(calls.filter(([name]) => name === "prod_quick_retouch_apply").length, 1, "不重复确认");
+  assert.equal(docState.portrait.entries[0].texture.smooth, 0.33);
+  assert.ok(!params().children.some((child) => child.id === "pw-quick-panel"), "采用后关闭草稿");
+
+  // 切人后采用：不提交并提示草稿未采用。
+  findById(params(), "pw-quick-open").fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  nodes.get("pw-people").children[1].fire("click");
+  const applyCount = calls.filter(([name]) => name === "prod_quick_retouch_apply").length;
+  findById(params(), "pw-quick-apply")?.fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(calls.filter(([name]) => name === "prod_quick_retouch_apply").length, applyCount, "切人后不采用");
+  assert.ok(!params().children.some((child) => child.id === "pw-quick-panel"));
+
+  // 取消恢复原修订（取消草稿手势）。
+  nodes.get("pw-people").children[0].fire("click");
+  findById(params(), "pw-quick-open").fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const beforeCancelRev = revision;
+  findById(params(), "pw-quick-cancel").fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(calls.some(([name]) => name === "prod_portrait_gesture_cancel"));
+  assert.equal(revision, beforeCancelRev);
+  assert.ok(!params().children.some((child) => child.id === "pw-quick-panel"));
+});
+
+
+test("控制器：五官/头发/妆容范围保护入口、缺范围禁用、启停复位与颜色", async () => {
+  const { doc, nodes } = makeDoc();
+  const calls = [];
+  let docState = {
+    portrait: {
+      version: 1,
+      entries: [entry({
+        entry_id: "e1", person_object_id: "p1", skin_object_id: "s1",
+        features: {
+          version: 1, facial_enabled: true, hair_enabled: true, cosmetic_enabled: true,
+          facial: {}, hair: {}, cosmetic: {},
+        },
+      })],
+    },
+    refine: null,
+  };
+  let revision = 5;
+  let makeupConflict = false;
+  let suggestUnreliable = false;
+  const ensureItem = (features, label) => {
+    const family = ["left_eye", "right_eye", "lips", "teeth"].includes(label) ? "facial"
+      : label === "hair" ? "hair" : "cosmetic";
+    if (!features[family]) features[family] = {};
+    if (!features[family][label]) {
+      features[family][label] = {
+        item_id: `e1-${label}`, enabled: true, range_object_id: null, protection_object_id: null,
+        params: family === "cosmetic" ? { color: [0.43, 0.16, 0.11], opacity: 0 } : {},
+      };
+    }
+    return features[family][label];
+  };
+  const workspace = createPortraitWorkspace({
+    document: doc,
+    invoke: async (name, req) => {
+      calls.push([name, req]);
+      if (name === "prod_feature_suggest") {
+        return {
+          entry_id: "e1", person_object_id: "p1", source_hex: "aa", revision, activation: 1,
+          candidates: [{
+            label: "lips", x0: 10, y0: 20, x1: 26, y1: 40,
+            reliability: suggestUnreliable ? 0.4 : 0.9,
+            reason: suggestUnreliable ? "few_points" : "",
+          }],
+        };
+      }
+      if (name === "prod_feature_makeup_conflict") {
+        return { entryId: "e1", label: req.req.label, oldPart: "lip", overlap: makeupConflict ? 0.8 : 0, conflict: makeupConflict };
+      }
+      if (name === "prod_feature_adopt_makeup") {
+        revision += 1;
+        docState = { ...docState, portrait: req.req.segment };
+        return { revision, changed: true, document: docState };
+      }
+      if (name === "prod_feature_paint_range") {
+        revision += 1;
+        const features = docState.portrait.entries[0].features;
+        const item = ensureItem(features, req.req.label);
+        const erase = Boolean(req.req.strokes?.[0]?.erase);
+        if (req.req.protection) {
+          item.protection_object_id = erase ? null : "feat-prot-1";
+        } else {
+          item.range_object_id = "feat-range-1";
+        }
+        docState = { ...docState, portrait: { ...docState.portrait, entries: [...docState.portrait.entries] } };
+        return { entryId: "e1", objectId: req.req.protection ? "feat-prot-1" : "feat-range-1", revision, changed: true, document: docState };
+      }
+      if (name === "prod_portrait_apply") {
+        revision += 1;
+        docState = { ...docState, portrait: req.req.segment };
+        return { revision, changed: true, document: docState };
+      }
+      return {};
+    },
+    readContext: () => ({
+      portraitSegment: docState.portrait, refineSegment: docState.refine,
+      doc: docState, document: docState,
+      activationId: 1, revision, sourceHex: "aa", compare: false,
+    }),
+    status: () => {}, clearError: () => {}, fail: () => {},
+    applyRevision: (out) => {
+      if (out.revision < revision) return false;
+      revision = out.revision;
+      docState = out.document;
+      return true;
+    },
+    requestPreview: () => {}, refreshStatus: () => {}, drawOverlay: () => {},
+    applyPatches: async () => {}, readSampledItems: () => [],
+    setObserve: () => {}, readObserve: () => "",
+  });
+  workspace.setVisible(true);
+  workspace.setCategory("facial");
+  const params = () => nodes.get("pw-params");
+  const findDeep = (predicate) => {
+    const stack = [...(params().children ?? [])];
+    while (stack.length) {
+      const node = stack.shift();
+      if (predicate(node)) return node;
+      stack.push(...(node.children ?? []));
+    }
+    return null;
+  };
+  const findRow = (key) => findDeep((node) => node.dataset?.param === key);
+  // 缺范围：明确提示且参数禁用、尝试调节不提交。
+  assert.match(findById(params(), "pw-feature-range-hint").textContent, /缺范围|尚未建立|无范围时参数禁用/);
+  const whitenRow = findRow("portrait.facial.left_eye.whiten");
+  assert.equal(whitenRow.children[1].children[0].disabled, true);
+  const applyCount = () => calls.filter(([name]) => name === "prod_portrait_apply").length;
+  const before = applyCount();
+  whitenRow.children[1].children[0].value = "0.5";
+  whitenRow.children[1].children[0].fire("change");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(applyCount(), before, "无范围时不得只调参数");
+
+  // 切到嘴唇：识别候选→采用生成裁剪范围，参数解禁。
+  findDeep((node) => node.dataset?.portraitPart === "lips").fire("click");
+  assert.match(findById(params(), "pw-feature-range-hint").textContent, /缺范围|尚未建立|无范围时参数禁用/);
+  // 闭嘴/侧脸等不可靠候选（如 reason=few_points）：采用禁用，改用手绘。
+  suggestUnreliable = true;
+  findById(params(), "pw-feature-suggest").fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const unreliable = findById(params(), "pw-feature-candidates");
+  assert.equal(unreliable.children[0].children.find((child) => child.dataset?.featureAdopt === "lips").disabled, true);
+  suggestUnreliable = false;
+  findById(params(), "pw-feature-suggest").fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const candidates = findById(params(), "pw-feature-candidates");
+  assert.ok(candidates);
+  candidates.children[0].children.find((child) => child.dataset?.featureAdopt === "lips").fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const paintCall = calls.find(([name]) => name === "prod_feature_paint_range");
+  assert.equal(paintCall[1].req.label, "lips");
+  assert.equal(paintCall[1].req.protection, false);
+  assert.equal(docState.portrait.entries[0].features.facial.lips.range_object_id, "feat-range-1");
+  assert.match(findById(params(), "pw-feature-range-hint").textContent, /范围已确认/);
+  assert.equal(findRow("portrait.facial.lips.saturation").children[1].children[0].disabled, false);
+
+  // 调一个字段后复位该部位。
+  const satInput = findRow("portrait.facial.lips.saturation").children[1].children[0];
+  satInput.value = "0.5";
+  satInput.fire("change");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(docState.portrait.entries[0].features.facial.lips.params.saturation, 0.5);
+  findById(params(), "pw-feature-reset").fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(docState.portrait.entries[0].features.facial.lips.params.saturation, 0);
+
+  // 画保护与擦保护：笔迹按保护/擦除提交。
+  findById(params(), "pw-feature-protect").fire("click");
+  assert.equal(workspace.paintRole(), "feature-protect");
+  await workspace.commitPaintStroke({ erase: false, radius: 4, feather: 0.2, paths: [[{ x: 20, y: 30 }]] });
+  const protectCall = calls.filter(([name]) => name === "prod_feature_paint_range").at(-1);
+  assert.equal(protectCall[1].req.protection, true);
+  assert.equal(protectCall[1].req.strokes[0].erase, false);
+  assert.equal(docState.portrait.entries[0].features.facial.lips.protection_object_id, "feat-prot-1");
+  findById(params(), "pw-feature-unprotect").fire("click");
+  assert.equal(workspace.paintRole(), "feature-unprotect");
+  await workspace.commitPaintStroke({ erase: false, radius: 4, feather: 0.2, paths: [[{ x: 20, y: 30 }]] });
+  const eraseCall = calls.filter(([name]) => name === "prod_feature_paint_range").at(-1);
+  assert.equal(eraseCall[1].req.protection, true);
+  assert.equal(eraseCall[1].req.strokes[0].erase, true);
+  assert.equal(docState.portrait.entries[0].features.facial.lips.protection_object_id, null);
+
+  // 逐项停用/启用。
+  findById(params(), "pw-feature-toggle").fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(docState.portrait.entries[0].features.facial.lips.enabled, false);
+  findById(params(), "pw-feature-toggle").fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(docState.portrait.entries[0].features.facial.lips.enabled, true);
+
+  // 妆容：颜色选择与范围入口。
+  workspace.setCategory("makeup");
+  assert.match(findById(params(), "pw-feature-range-hint").textContent, /缺范围|尚未建立|无范围时参数禁用/);
+  findById(params(), "pw-feature-paint").fire("click");
+  assert.equal(workspace.paintRole(), "feature-range");
+  await workspace.commitPaintStroke({ erase: false, radius: 5, feather: 0.2, paths: [[{ x: 30, y: 30 }]] });
+  const makeupCall = calls.filter(([name]) => name === "prod_feature_paint_range").at(-1);
+  assert.equal(makeupCall[1].req.label, "lipstick");
+  const colorSelect = findById(params(), "pw-makeup-color");
+  assert.equal(colorSelect.disabled, false);
+  makeupConflict = true;
+  colorSelect.value = "1";
+  colorSelect.fire("change");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(calls.some(([name]) => name === "prod_feature_adopt_makeup"), "旧唇色重叠时合并一步归零");
+  assert.deepEqual(docState.portrait.entries[0].features.cosmetic.lipstick.params.color, [0.5, 0.12, 0.08]);
+  makeupConflict = false;
+
+  // 头发：范围入口同样可用。
+  workspace.setCategory("hair");
+  findById(params(), "pw-feature-paint").fire("click");
+  await workspace.commitPaintStroke({ erase: false, radius: 6, feather: 0.2, paths: [[{ x: 32, y: 12 }]] });
+  const hairCall = calls.filter(([name]) => name === "prod_feature_paint_range").at(-1);
+  assert.equal(hairCall[1].req.label, "hair");
+  assert.equal(docState.portrait.entries[0].features.hair.hair.range_object_id, "feat-range-1");
+});
+
+test("控制器：脸形/身形候选核对、手工标定、取消重标定、过渡与折叠保留旧编辑、保护与覆盖", async () => {
+  const { doc, nodes } = makeDoc();
+  const calls = [];
+  const overlayTargets = [];
+  let docState = {
+    portrait: { version: 1, entries: [entry({ entry_id: "e1", person_object_id: "p1", skin_object_id: "s1" })] },
+    refine: {
+      version: 2,
+      liquify: { enabled: true, strokes: [], restores: [], freeze: [], freeze_version: 0 },
+      shaping: { enabled: true, entries: [] },
+    },
+  };
+  let revision = 5;
+  let calibrateFailure = null;
+  let adjustReject = false;
+  const ensureRefine = () => {
+    if (!docState.refine) {
+      docState.refine = {
+        version: 2,
+        liquify: { enabled: true, strokes: [], restores: [], freeze: [], freeze_version: 0 },
+        shaping: { enabled: true, entries: [] },
+      };
+    }
+    return docState.refine;
+  };
+  const findShapingPart = (entryId, partId) => docState.refine?.shaping?.entries
+    .find((item) => item.entry_id === entryId)?.parts.find((part) => part.part_id === partId);
+  const workspace = createPortraitWorkspace({
+    document: doc,
+    invoke: async (name, args) => {
+      calls.push([name, args]);
+      if (name === "prod_refine_suggest") {
+        return {
+          entryId: "", personObjectId: "p1", sourceHex: "aa", revision, activation: 1,
+          candidates: [
+            { label: "jaw", kind: "jaw", side: "center", x0: 12, y0: 18, x1: 28, y1: 30, reliability: 0.9, reason: "" },
+            { label: "nose", kind: "nose", side: "center", x0: 16, y0: 20, x1: 24, y1: 28, reliability: 0.85, reason: "" },
+            { label: "mouth", kind: "mouth", side: "center", x0: 0, y0: 0, x1: 0, y1: 0, reliability: 0, reason: "地标点不足，需手绘" },
+            { label: "shoulder_left", kind: "shoulder", side: "left", x0: 0, y0: 0, x1: 0, y1: 0, reliability: 0, reason: "需要手绘标定（缺可靠关节观测）" },
+          ],
+        };
+      }
+      if (name === "prod_shaping_calibrate") {
+        const req = args.req;
+        if (calibrateFailure) {
+          return { ok: false, revision, changed: false, ...calibrateFailure };
+        }
+        revision += 1;
+        const refine = JSON.parse(JSON.stringify(ensureRefine()));
+        let shapingEntry = refine.shaping.entries.find((item) => item.entry_id === req.entryId)
+          ?? refine.shaping.entries.find((item) => item.person_object_id === req.personObjectId);
+        if (!shapingEntry) {
+          shapingEntry = { entry_id: "se1", person_object_id: req.personObjectId, enabled: true, parts: [] };
+          refine.shaping.entries.push(shapingEntry);
+        }
+        const [sx, sy] = req.start;
+        const [ex, ey] = req.end;
+        const length = Math.hypot(ex - sx, ey - sy);
+        const old = shapingEntry.parts.find((part) => part.part_id === req.partId);
+        const kind = req.partId.startsWith("shoulder") ? "shoulder" : req.partId === "nose" ? "nose" : "jaw";
+        const side = req.partId.endsWith("left") ? "left" : "center";
+        const nextPart = {
+          part_id: req.partId, kind, side,
+          enabled: old ? old.enabled : true,
+          geometry: {
+            start: { x: sx, y: sy }, end: { x: ex, y: ey },
+            center: { x: (sx + ex) / 2, y: (sy + ey) / 2 }, boundary: length / 2,
+          },
+          params: {
+            amount: old?.params?.amount ?? 0, axis: [1, 0],
+            inner: Math.max(1, length * 0.25), outer: Math.max(2, length * 0.8),
+          },
+          range_object_id: old?.range_object_id ?? "shape-support-1",
+          protect_object_id: old?.protect_object_id ?? null,
+          exclude_object_id: old?.exclude_object_id ?? null,
+          restore: old?.restore ?? 0,
+        };
+        const previous = old ? JSON.parse(JSON.stringify(old)) : null;
+        if (old) Object.assign(old, nextPart);
+        else shapingEntry.parts.push(nextPart);
+        docState = { ...docState, refine };
+        const wirePart = {
+          ...nextPart, entryId: shapingEntry.entry_id,
+          inner: nextPart.params.inner, outer: nextPart.params.outer,
+          fixedEnd: kind === "shoulder" ? [sx, sy] : null, calibrated: true,
+        };
+        return {
+          ok: true, reason: "",
+          hint: previous ? "已重标定；原位移量、恢复与保护保留，可撤销" : "已标定并生成支撑范围；可调位移量与保护",
+          limit: null, revision, changed: true, entryId: shapingEntry.entry_id,
+          part: wirePart,
+          previous: previous ? { ...previous, entryId: shapingEntry.entry_id, inner: previous.params.inner, outer: previous.params.outer } : null,
+          document: docState,
+        };
+      }
+      if (name === "prod_shaping_adjust") {
+        const req = args.req;
+        if (adjustReject) {
+          return {
+            ok: false, reason: "fold_risk",
+            hint: "该力度可能折叠或拉伸过度；当前边界与过渡下位移量约不超过 0.25，已保留原值",
+            limit: 0.25, revision, changed: false,
+          };
+        }
+        revision += 1;
+        const refine = JSON.parse(JSON.stringify(ensureRefine()));
+        const part = refine.shaping.entries.find((item) => item.entry_id === req.entryId)
+          ?.parts.find((item) => item.part_id === req.partId);
+        if (req.amount != null) part.params.amount = req.amount;
+        if (req.restore != null) part.restore = req.restore;
+        if (req.boundary != null) part.geometry.boundary = req.boundary;
+        docState = { ...docState, refine };
+        return { ok: true, hint: "已更新部位参数", revision, changed: true, document: docState };
+      }
+      if (name === "prod_shaping_paint") {
+        revision += 1;
+        const req = args.req;
+        const refine = JSON.parse(JSON.stringify(ensureRefine()));
+        const part = refine.shaping.entries.find((item) => item.entry_id === req.entryId)
+          ?.parts.find((item) => item.part_id === req.partId);
+        const erase = Boolean(req.strokes?.[0]?.erase);
+        const field = req.mode === "support" ? "range_object_id"
+          : req.mode === "protect" ? "protect_object_id" : "exclude_object_id";
+        part[field] = erase ? null : `shape-${req.mode}-1`;
+        docState = { ...docState, refine };
+        return {
+          ok: true, hint: `${req.mode} 已更新`, revision, changed: true,
+          objectId: `shape-${req.mode}-1`, document: docState,
+        };
+      }
+      if (name === "prod_refine_set_part") {
+        revision += 1;
+        const req = args.req;
+        const refine = JSON.parse(JSON.stringify(ensureRefine()));
+        const part = refine.shaping.entries.find((item) => item.entry_id === req.entryId)
+          ?.parts.find((item) => item.part_id === req.partId);
+        part.enabled = req.enabled;
+        docState = { ...docState, refine };
+        return { revision, changed: true, document: docState };
+      }
+      if (name === "prod_refine_reset_part") {
+        revision += 1;
+        const req = args.req;
+        const refine = JSON.parse(JSON.stringify(ensureRefine()));
+        const part = refine.shaping.entries.find((item) => item.entry_id === req.entryId)
+          ?.parts.find((item) => item.part_id === req.partId);
+        part.params.amount = 0;
+        part.restore = 0;
+        docState = { ...docState, refine };
+        return { revision, changed: true, document: docState };
+      }
+      return {};
+    },
+    readContext: () => ({
+      portraitSegment: docState.portrait, refineSegment: docState.refine,
+      doc: docState, document: docState,
+      activationId: 1, revision, sourceHex: "aa", compare: false,
+    }),
+    status: () => {}, clearError: () => {}, fail: () => {},
+    applyRevision: (out) => {
+      if (out.revision < revision) return false;
+      revision = out.revision;
+      if (out.document) docState = out.document;
+      return true;
+    },
+    requestPreview: () => {}, refreshStatus: () => {}, drawOverlay: () => {},
+    applyPatches: async () => {}, readSampledItems: () => [],
+    setObserve: () => {}, readObserve: () => "",
+    setCoverageOverlay: (target) => { overlayTargets.push(target); },
+    refreshCoverageOverlay: () => {},
+  });
+  workspace.setVisible(true);
+  workspace.setCategory("faceShape");
+  const params = () => nodes.get("pw-params");
+  const findDeep = (predicate) => {
+    const stack = [...(params().children ?? [])];
+    while (stack.length) {
+      const node = stack.shift();
+      if (predicate(node)) return node;
+      stack.push(...(node.children ?? []));
+    }
+    return null;
+  };
+  const byDataset = (key, value) => findDeep((node) => node.dataset?.[key] === value);
+  const wait = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  // 尚未建立形变条目：提示可按同一人物补建；候选可靠项可采、不可靠项转手工标定。
+  assert.match(findById(params(), "pw-shape-hint").textContent, /尚未建立形变条目/);
+  assert.ok(byDataset("shapeCalibrate", "jaw"));
+  findById(params(), "pw-shape-suggest").fire("click");
+  await wait();
+  const candidates = findById(params(), "pw-shape-candidates");
+  assert.ok(candidates, "候选列表应渲染");
+  const mouthAdopt = findDeep((node) => node.dataset?.shapeAdopt === "mouth");
+  assert.equal(mouthAdopt.textContent, "手工标定");
+  mouthAdopt.fire("click");
+  assert.equal(workspace.shapeCalibrationActive(), true);
+  assert.match(findById(params(), "pw-shape-hint").textContent, /请点选/);
+  // 点选起点后 Esc 取消重标定：不写文档，保留原标定。
+  await workspace.pickShapeCalibrationAt({ x: 10, y: 20 });
+  assert.deepEqual(workspace.shapeCalibrationStart(), { x: 10, y: 20 });
+  assert.equal(workspace.handleEscape(), true);
+  assert.equal(workspace.shapeCalibrationActive(), false);
+  assert.equal(calls.filter(([name]) => name === "prod_shaping_calibrate").length, 0);
+
+  // 手工标定下颌：两点提交服务，补建条目与支撑范围。
+  byDataset("shapeCalibrate", "jaw").fire("click");
+  await workspace.pickShapeCalibrationAt({ x: 12, y: 24 });
+  await workspace.pickShapeCalibrationAt({ x: 28, y: 24 });
+  const calibrateCall = calls.find(([name]) => name === "prod_shaping_calibrate");
+  assert.equal(calibrateCall[1].req.partId, "jaw");
+  assert.deepEqual(calibrateCall[1].req.start, [12, 24]);
+  assert.deepEqual(calibrateCall[1].req.end, [28, 24]);
+  assert.equal(docState.refine.shaping.entries[0].parts[0].part_id, "jaw");
+  assert.equal(workspace.shapePartView().part_id, "jaw");
+  assert.match(byDataset("shapeGeometry", "jaw").textContent, /边界/);
+
+  // 采用可靠候选（鼻宽）：以候选矩形两端标定。
+  findById(params(), "pw-shape-suggest").fire("click");
+  await wait();
+  const noseAdopt = findDeep((node) => node.dataset?.shapeAdopt === "nose");
+  assert.equal(noseAdopt.textContent, "采用");
+  noseAdopt.fire("click");
+  await wait();
+  const noseCall = calls.filter(([name]) => name === "prod_shaping_calibrate").at(-1);
+  assert.equal(noseCall[1].req.partId, "nose");
+  assert.deepEqual(noseCall[1].req.start, [16, 24]);
+  assert.deepEqual(noseCall[1].req.end, [24, 24]);
+  assert.ok(findShapingPart("se1", "nose"));
+
+  // 过渡不足/折叠：服务拒绝时保留原值与旧标定。
+  const beforeReject = JSON.parse(JSON.stringify(docState.refine.shaping.entries[0].parts[0]));
+  calibrateFailure = { reason: "transition_insufficient", hint: "过渡空间不足：外半径与内半径至少相差 1.0 源像素" };
+  findById(params(), "pw-shape-recalibrate-jaw").fire("click");
+  await workspace.pickShapeCalibrationAt({ x: 14, y: 24 });
+  await workspace.pickShapeCalibrationAt({ x: 26, y: 24 });
+  assert.match(findById(params(), "pw-shape-hint").textContent, /过渡空间不足/);
+  assert.deepEqual(docState.refine.shaping.entries[0].parts[0], beforeReject);
+  calibrateFailure = null;
+  findById(params(), "pw-shape-recalibrate-jaw").fire("click");
+  await workspace.pickShapeCalibrationAt({ x: 14, y: 24 });
+  await workspace.pickShapeCalibrationAt({ x: 26, y: 24 });
+  assert.ok(findById(params(), "pw-shape-calibrate-diff"), "重标定后显示前后对照");
+  const recalibrated = docState.refine.shaping.entries[0].parts[0];
+  assert.equal(recalibrated.geometry.start.x, 14);
+
+  // 调位移量：折叠风险拒绝保留原值并显示上限提示；正常值写入。
+  adjustReject = true;
+  const amountRow = findDeep((node) => node.dataset?.param === "portrait.shape.jaw");
+  amountRow.children[1].children[0].value = "0.9";
+  amountRow.children[1].children[0].fire("change");
+  await wait();
+  assert.equal(findShapingPart("se1", "jaw").params.amount, 0);
+  assert.match(findById(params(), "pw-shape-hint").textContent, /折叠|0\.25/);
+  adjustReject = false;
+  const amountRow2 = findDeep((node) => node.dataset?.param === "portrait.shape.jaw");
+  amountRow2.children[1].children[0].value = "0.4";
+  amountRow2.children[1].children[0].fire("change");
+  await wait();
+  assert.equal(findShapingPart("se1", "jaw").params.amount, 0.4);
+
+  // 恢复与边界调整。
+  const restoreInput = findById(params(), "pw-shape-restore-jaw");
+  restoreInput.value = "0.5";
+  restoreInput.fire("change");
+  await wait();
+  assert.equal(findShapingPart("se1", "jaw").restore, 0.5);
+  const boundaryInput = findById(params(), "pw-shape-boundary-jaw");
+  boundaryInput.value = "7";
+  boundaryInput.fire("change");
+  await wait();
+  assert.equal(findShapingPart("se1", "jaw").geometry.boundary, 7);
+
+  // 保护/擦保护与排除：笔迹按模式提交并绑定到部位。
+  findById(params(), "pw-shape-protect-jaw").fire("click");
+  assert.equal(workspace.paintRole(), "shape-protect");
+  await workspace.commitPaintStroke({ erase: false, radius: 4, feather: 0.2, paths: [[{ x: 20, y: 24 }]] });
+  const protectCall = calls.filter(([name]) => name === "prod_shaping_paint").at(-1);
+  assert.equal(protectCall[1].req.mode, "protect");
+  assert.equal(protectCall[1].req.strokes[0].erase, false);
+  assert.equal(findShapingPart("se1", "jaw").protect_object_id, "shape-protect-1");
+  findById(params(), "pw-shape-unprotect-jaw").fire("click");
+  await workspace.commitPaintStroke({ erase: false, radius: 4, feather: 0.2, paths: [[{ x: 20, y: 24 }]] });
+  const unprotectCall = calls.filter(([name]) => name === "prod_shaping_paint").at(-1);
+  assert.equal(unprotectCall[1].req.mode, "protect");
+  assert.equal(unprotectCall[1].req.strokes[0].erase, true);
+  findById(params(), "pw-shape-exclude-jaw").fire("click");
+  await workspace.commitPaintStroke({ erase: false, radius: 3, feather: 0.2, paths: [[{ x: 22, y: 24 }]] });
+  assert.equal(findShapingPart("se1", "jaw").exclude_object_id, "shape-exclude-1");
+
+  // 覆盖查看：按所选部位与类型请求作用区视图。
+  findById(params(), "pw-shape-select-jaw").fire("click");
+  findById(params(), "pw-shape-overlay").fire("click");
+  assert.deepEqual(overlayTargets.at(-1), { entryId: "se1", part: "jaw", shaping: true, kind: "action" });
+  const kindSelect = findById(params(), "pw-shape-overlay-kind");
+  kindSelect.value = "support";
+  kindSelect.fire("change");
+  assert.deepEqual(overlayTargets.at(-1), { entryId: "se1", part: "jaw", shaping: true, kind: "support" });
+  findById(params(), "pw-shape-overlay").fire("click");
+  assert.equal(overlayTargets.at(-1), null);
+
+  // 停用/启用与复位保留标定与保护。
+  findById(params(), "pw-shape-toggle-jaw").fire("click");
+  await wait();
+  assert.equal(findShapingPart("se1", "jaw").enabled, false);
+  findById(params(), "pw-shape-toggle-jaw").fire("click");
+  await wait();
+  assert.equal(findShapingPart("se1", "jaw").enabled, true);
+  findById(params(), "pw-shape-reset-jaw").fire("click");
+  await wait();
+  assert.equal(findShapingPart("se1", "jaw").params.amount, 0);
+  assert.equal(findShapingPart("se1", "jaw").restore, 0);
+  assert.ok(findShapingPart("se1", "jaw").geometry);
+  assert.equal(findShapingPart("se1", "jaw").exclude_object_id, "shape-exclude-1");
+
+  // 身形：肩部显示固定端（起点位移为 0）并可手工标定。
+  workspace.setCategory("bodyShape");
+  byDataset("shapeCalibrate", "shoulder_left").fire("click");
+  await workspace.pickShapeCalibrationAt({ x: 14, y: 24 });
+  await workspace.pickShapeCalibrationAt({ x: 26, y: 24 });
+  const shoulderCall = calls.filter(([name]) => name === "prod_shaping_calibrate").at(-1);
+  assert.equal(shoulderCall[1].req.partId, "shoulder_left");
+  assert.match(byDataset("shapeGeometry", "shoulder_left").textContent, /固定端.*位移为 0/);
+  assert.equal(workspace.shapePartView().kind, "shoulder");
+});
+
+test("控制器：多人共同调整标量、混合、显式绝对值、缺范围/停用/冲突重试与回单人", async () => {
+  const { doc, nodes } = makeDoc();
+  const calls = [];
+  const makePerson = (id, person, smooth, even, coolWarm, shine) => entry({
+    entry_id: id, person_object_id: person, skin_object_id: `skin-${id}`,
+    texture_enabled: true, tone_enabled: true, light_enabled: true,
+    texture: { smooth }, tone: { even, reduce_red: 0, cool_warm: coolWarm, neck: 0 },
+    light: { under_eye: 0, shine, fine_light: 0 },
+  });
+  let docState = {
+    portrait: {
+      version: 1,
+      entries: [
+        makePerson("e1", "p1", 0.2, 0.1, 0.4, 0.3),
+        makePerson("e2", "p2", 0.6, 0.5, -0.2, 0.7),
+        makePerson("e3", "p3", 0.4, 0.2, 0.0, 0.1),
+      ],
+    },
+    refine: null,
+  };
+  let revision = 1;
+  let rejectOnce = false;
+  let staleOnce = false;
+  const readValue = (entry, group, field) => Number(entry?.[group]?.[field] ?? 0);
+  const sharedTargets = (req) => req.entryIds.map((entryId) => {
+    const entry = docState.portrait.entries.find((item) => item.entry_id === entryId);
+    if (!entry) return { entryId, eligible: false, reason: "missing_entry", value: 0 };
+    const value = readValue(entry, req.group, req.field);
+    const reason = entry.enabled === false ? "entry_disabled"
+      : entry[`${req.group}_enabled`] === false ? "group_disabled"
+        : !entry.skin_object_id ? "missing_range" : "";
+    return { entryId, eligible: !reason, reason, value };
+  });
+  const workspace = createPortraitWorkspace({
+    document: doc,
+    invoke: async (name, args) => {
+      calls.push([name, args]);
+      if (name === "prod_portrait_shared_adjust") {
+        const req = args.req;
+        if (staleOnce) {
+          staleOnce = false;
+          revision += 1;
+          throw new Error("service.stale.portrait.shared_revision");
+        }
+        const targets = sharedTargets(req);
+        if (rejectOnce) {
+          rejectOnce = false;
+          return {
+            ok: false, reason: "ineligible",
+            hint: "部分目标缺皮肤范围或对应组已停用；请调整选择或先补齐条件，未写入任何人物",
+            revision, changed: false, group: req.group, field: req.field, value: req.value,
+            targets: [{ entryId: req.entryIds[1], eligible: false, reason: "missing_range", value: 0 }],
+          };
+        }
+        if (targets.some((target) => !target.eligible)) {
+          return {
+            ok: false, reason: "ineligible",
+            hint: "部分目标缺皮肤范围或对应组已停用；请调整选择或先补齐条件，未写入任何人物",
+            revision, changed: false, group: req.group, field: req.field, value: req.value, targets,
+          };
+        }
+        revision += 1;
+        const next = JSON.parse(JSON.stringify(docState.portrait));
+        for (const entryId of req.entryIds) {
+          const entry = next.entries.find((item) => item.entry_id === entryId);
+          entry[req.group][req.field] = req.value;
+        }
+        docState = { ...docState, portrait: next };
+        return {
+          ok: true, reason: "", hint: `已共同调整 ${req.entryIds.length} 人；可整步撤销`,
+          revision, changed: true, group: req.group, field: req.field, value: req.value,
+          targets, document: docState,
+        };
+      }
+      if (name === "prod_portrait_apply") {
+        revision += 1;
+        docState = { ...docState, portrait: args.req.segment };
+        return { revision, changed: true, document: docState };
+      }
+      return {};
+    },
+    readContext: () => ({
+      portraitSegment: docState.portrait, refineSegment: docState.refine,
+      activationId: 1, revision, sourceHex: "aa", compare: false,
+    }),
+    status: () => {}, clearError: () => {}, fail: () => {},
+    applyRevision: (out) => {
+      if (out.revision < revision) return false;
+      revision = out.revision;
+      if (out.document) docState = out.document;
+      return true;
+    },
+    requestPreview: () => {}, refreshStatus: () => {}, drawOverlay: () => {},
+    applyPatches: async () => {}, readSampledItems: () => [],
+    setObserve: () => {}, readObserve: () => "",
+  });
+  workspace.setVisible(true);
+  workspace.setCategory("texture");
+  const params = () => nodes.get("pw-params");
+  const findDeep = (predicate) => {
+    const stack = [...(params().children ?? [])];
+    while (stack.length) {
+      const node = stack.shift();
+      if (predicate(node)) return node;
+      stack.push(...(node.children ?? []));
+    }
+    return null;
+  };
+  const findRow = (key) => findDeep((node) => node.dataset?.param === key);
+  const wait = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  // 进入多选并勾选两人：不同原值显示「混合」，显式改值以同一绝对值写入。
+  nodes.get("pw-people-multi").fire("click");
+  nodes.get("pw-people").children[1].fire("click");
+  assert.match(findById(params(), "pw-shared-summary").textContent, /共同调整 2 人/);
+  const smoothRow = () => findRow("portrait.texture.smooth");
+  assert.equal(smoothRow().dataset.mixed, "1");
+  assert.equal(smoothRow().children[1].children[1].textContent, "混合");
+  assert.equal(smoothRow().children[1].children[0].disabled, false);
+  smoothRow().children[1].children[0].value = "0.45";
+  smoothRow().children[1].children[0].fire("change");
+  await wait();
+  let sharedCall = calls.filter(([name]) => name === "prod_portrait_shared_adjust").at(-1);
+  assert.deepEqual(sharedCall[1].req.entryIds, ["e1", "e2"]);
+  assert.equal(sharedCall[1].req.group, "texture");
+  assert.equal(sharedCall[1].req.field, "smooth");
+  assert.equal(sharedCall[1].req.value, 0.45);
+  assert.equal(docState.portrait.entries[0].texture.smooth, 0.45);
+  assert.equal(docState.portrait.entries[1].texture.smooth, 0.45);
+  assert.equal(docState.portrait.entries[2].texture.smooth, 0.4, "未选第三人保持原值");
+  assert.notEqual(smoothRow().dataset.mixed, "1");
+  assert.equal(smoothRow().children[1].children[1].textContent, "0.45");
+
+  // 肤色类别：三人不同值显示混合；改一个字段只写该字段，其余字段保留。
+  nodes.get("pw-people").children[2].fire("click");
+  workspace.setCategory("tone");
+  const coolRow = () => findRow("portrait.tone.cool_warm");
+  assert.equal(coolRow().dataset.mixed, "1");
+  assert.equal(coolRow().children[1].children[1].textContent, "混合");
+  coolRow().children[1].children[0].value = "0.3";
+  coolRow().children[1].children[0].fire("change");
+  await wait();
+  assert.deepEqual(docState.portrait.entries.map((item) => item.tone.cool_warm), [0.3, 0.3, 0.3]);
+  const evenRow = () => findRow("portrait.tone.even");
+  assert.equal(evenRow().dataset.mixed, "1");
+  assert.deepEqual(docState.portrait.entries.map((item) => item.tone.even), [0.1, 0.5, 0.2]);
+
+  // 缺范围/停用组：就地列出原因并禁用该字段行，不悄悄跳过成员。
+  docState = {
+    ...docState,
+    portrait: {
+      ...docState.portrait,
+      entries: docState.portrait.entries.map((item) => item.entry_id === "e2"
+        ? { ...item, tone_enabled: false }
+        : item.entry_id === "e3" ? { ...item, skin_object_id: null } : item),
+    },
+  };
+  workspace.syncFromDocument();
+  const targetsText = findById(params(), "pw-shared-targets").children.map((row) => row.textContent).join("|");
+  assert.match(targetsText, /肤色组已停用/);
+  assert.match(targetsText, /缺皮肤范围/);
+  const disabledEven = findRow("portrait.tone.even");
+  assert.equal(disabledEven.children[1].children[0].disabled, true);
+  assert.match(disabledEven.title, /肤色组已停用/);
+  assert.match(disabledEven.title, /缺皮肤范围/);
+
+  // 服务复核失败：保留原值并显示服务逐人原因；修复后重试成功。
+  docState = {
+    ...docState,
+    portrait: {
+      ...docState.portrait,
+      entries: docState.portrait.entries.map((item) => ({
+        ...item,
+        tone_enabled: true,
+        skin_object_id: `skin-${item.entry_id}`,
+      })),
+    },
+  };
+  workspace.syncFromDocument();
+  rejectOnce = true;
+  const beforeReject = JSON.parse(JSON.stringify(docState.portrait));
+  coolRow().children[1].children[0].value = "0.6";
+  coolRow().children[1].children[0].fire("change");
+  await wait();
+  assert.deepEqual(docState.portrait, beforeReject, "服务拒绝时不得部分写入");
+  assert.match(findById(params(), "pw-shared-hint").textContent, /未写入任何人物/);
+  assert.match(findById(params(), "pw-shared-service-issues").textContent, /缺皮肤范围/);
+  coolRow().children[1].children[0].value = "0.6";
+  coolRow().children[1].children[0].fire("change");
+  await wait();
+  assert.deepEqual(docState.portrait.entries.map((item) => item.tone.cool_warm), [0.6, 0.6, 0.6]);
+
+  // 修订冲突：保留原值并提示重试；下一次按新基线成功。
+  staleOnce = true;
+  const beforeStale = JSON.parse(JSON.stringify(docState.portrait));
+  evenRow().children[1].children[0].value = "0.33";
+  evenRow().children[1].children[0].fire("change");
+  await wait();
+  assert.deepEqual(docState.portrait, beforeStale, "修订冲突不得写入");
+  assert.match(findById(params(), "pw-shared-hint").textContent, /修订已变化.*重试/);
+  const retryRevision = revision;
+  evenRow().children[1].children[0].value = "0.33";
+  evenRow().children[1].children[0].fire("change");
+  await wait();
+  sharedCall = calls.filter(([name]) => name === "prod_portrait_shared_adjust").at(-1);
+  assert.equal(sharedCall[1].req.revision, retryRevision, "重试使用刷新后的共同基线");
+  assert.deepEqual(docState.portrait.entries.map((item) => item.tone.even), [0.33, 0.33, 0.33]);
+
+  // 其他类别多人时提示仅支持肤质/肤色/光影，避免误改单人目标。
+  workspace.setCategory("facial");
+  assert.match(findById(params(), "pw-shared-notice").textContent, /仅支持肤质、肤色和光影标量/);
+  workspace.setCategory("tone");
+
+  // 退出多选回到单人：显示所选人自己的值，可继续独立修改且不影响另一人。
+  nodes.get("pw-people-multi").fire("click");
+  const singleEven = findRow("portrait.tone.even");
+  assert.equal(singleEven.children[1].children[0].value, "0.33");
+  singleEven.children[1].children[0].value = "0.9";
+  singleEven.children[1].children[0].fire("change");
+  await wait();
+  const applyCall = calls.filter(([name]) => name === "prod_portrait_apply").at(-1);
+  assert.ok(applyCall, "回到单人后走单人提交");
+  assert.deepEqual(docState.portrait.entries.map((item) => item.tone.even), [0.33, 0.33, 0.9]);
 });

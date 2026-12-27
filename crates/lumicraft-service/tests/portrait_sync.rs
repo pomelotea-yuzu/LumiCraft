@@ -58,6 +58,7 @@ fn entry(id: &str, person: &str) -> PortraitEntry {
         skin_object_id: Some("ref-skin-object".to_string()),
         protection_object_id: Some("ref-protect-object".to_string()),
         features: None,
+        blemish_repair_ids: Vec::new(),
     }
 }
 

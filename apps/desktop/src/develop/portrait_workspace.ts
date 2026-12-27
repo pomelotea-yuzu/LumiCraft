@@ -8,8 +8,6 @@
 
 import { createParamRow } from "../shared/param_row.js";
 import type { ParamItem, ParamRow } from "../shared/param_row.js";
-// 复用已有取样修复候选转换（JS 模块，浏览器与 node:test 共用）。
-import { syncCandidateRepairs } from "./blemish_candidates.js";
 import {
   createSelectionState,
   enterMulti,
@@ -431,6 +429,32 @@ const PART_LABELS: Record<string, string> = {
   leg_left: "左腿", leg_right: "右腿",
 };
 
+// V4-17/10：脸形/身形待设部位顺序与覆盖类型（作用区/支撑/保护/排除）。
+const FACE_SHAPE_TEMPLATES = [
+  "face_left", "face_right", "jaw", "eye_left", "eye_right",
+  "brow_left", "brow_right", "nose", "mouth",
+];
+const BODY_SHAPE_TEMPLATES = [
+  "shoulder_left", "shoulder_right", "neck", "waist",
+  "arm_left", "arm_right", "leg_left", "leg_right",
+];
+const SHAPE_OVERLAY_KINDS = [
+  { key: "action", label: "实际作用区" },
+  { key: "support", label: "支撑" },
+  { key: "protect", label: "保护" },
+  { key: "exclude", label: "排除" },
+];
+
+function shapePoint(value: any): { x: number; y: number } {
+  if (Array.isArray(value)) return { x: Number(value[0] ?? 0), y: Number(value[1] ?? 0) };
+  return { x: Number(value?.x ?? 0), y: Number(value?.y ?? 0) };
+}
+
+function shapeFixedEndKind(kindOrId: string): boolean {
+  return kindOrId === "shoulder" || kindOrId === "upper_limb" || kindOrId === "lower_limb"
+    || kindOrId.startsWith("shoulder_") || kindOrId.startsWith("arm_") || kindOrId.startsWith("leg_");
+}
+
 function getPath(target: any, path: string): number {
   const parts = path.split(".");
   let node = target;
@@ -478,7 +502,9 @@ export interface PortraitWorkspaceDeps {
   /** 缺少自动观测时的手动入口（切到旧局部子工具的手绘/标定）。 */
   manualFallback?: (category: PortraitCategory) => void;
   /** V4-17/5：显示或隐藏有效覆盖视图（按当前呈现帧映射）；null 清空。 */
-  setCoverageOverlay?: (target: { entryId: string; part: string } | null) => void;
+  setCoverageOverlay?: (
+    target: { entryId: string; part: string; shaping?: boolean; kind?: string } | null,
+  ) => void;
   /** V4-17/5：修订或范围变化后刷新有效覆盖视图。 */
   refreshCoverageOverlay?: () => void;
 }
@@ -525,7 +551,109 @@ export interface PortraitWorkspaceController {
   paintRole(): string;
   /** 画布松手后提交一笔手绘笔迹到当前暂存目标。 */
   commitPaintStroke(stroke: any): Promise<void>;
+  /** V4-17/7：手工取样祛瑕的画布点选模式。 */
+  blemishPickActive(): boolean;
+  pickBlemishAt(source: { x: number; y: number }): Promise<void>;
+  /** V4-17/7：按 ID 换源的画布点选模式。 */
+  blemishSourcePickActive(): boolean;
+  pickBlemishSourceAt(source: { x: number; y: number }): Promise<void>;
+  /** V4-17/10：脸形/身形手工标定的画布点选模式。 */
+  shapeCalibrationActive(): boolean;
+  pickShapeCalibrationAt(source: { x: number; y: number }): Promise<void>;
+  /** 当前选中形变部位（供画布绘制标定/固定端引导）。 */
+  shapePartView(): any | null;
+  /** 标定已点的起点（尚未完成时）。 */
+  shapeCalibrationStart(): { x: number; y: number } | null;
+  /** 当前作用区覆盖类型（action/support/protect/exclude）。 */
+  shapeOverlayKind(): string;
   dispose(): void;
+}
+
+// ---------- V4-17/8：快速精修草稿（纯函数，供面板与测试共用） ----------
+
+export const QUICK_RETOUCH_ITEMS = [
+  { key: "texture.smooth", group: "texture", label: "保纹理柔肤", suggested: 0.25 },
+  { key: "tone.reduce_red", group: "tone", label: "减红", suggested: 0.15 },
+  { key: "light.under_eye", group: "light", label: "眼下", suggested: 0.20 },
+  { key: "light.shine", group: "light", label: "减油光", suggested: 0.15 },
+] as const;
+
+export interface QuickItemState {
+  key: string;
+  group: "texture" | "tone" | "light";
+  label: string;
+  original: number;
+  suggested: number;
+  include: boolean;
+  fixed: boolean;
+  candidate: number;
+  available: boolean;
+}
+
+export interface QuickRetouchDraft {
+  total: number;
+  items: QuickItemState[];
+  blemishes: Set<string>;
+  firstTime: boolean;
+}
+
+function readQuickOriginal(entry: any, key: string): number {
+  const [group, field] = key.split(".");
+  const value = Number(entry?.[group]?.[field] ?? 0);
+  return Number.isFinite(value) ? value : 0;
+}
+
+/** 打开快速精修时的默认草稿：首次引导默认勾选；已存在条目原值为零的项默认保留。 */
+export function createQuickRetouchDraft(
+  entry: any,
+  options?: { firstTime?: boolean },
+): QuickRetouchDraft {
+  const firstTime = Boolean(options?.firstTime);
+  const entryEnabled = entry?.enabled !== false;
+  const items: QuickItemState[] = QUICK_RETOUCH_ITEMS.map((item) => {
+    const original = readQuickOriginal(entry, item.key);
+    const available = entryEnabled && entry?.[`${item.group}_enabled`] !== false;
+    const include = available && (firstTime || original !== 0);
+    return {
+      key: item.key,
+      group: item.group,
+      label: item.label,
+      original,
+      suggested: item.suggested,
+      include,
+      fixed: false,
+      candidate: item.suggested,
+      available,
+    };
+  });
+  return { total: 100, items, blemishes: new Set<string>(), firstTime };
+}
+
+/** 按总强度、逐项纳入与固定候选求某项实际写入值。 */
+export function quickRetouchActual(draft: QuickRetouchDraft, item: QuickItemState): number {
+  if (!item.available || !item.include) return item.original;
+  if (item.fixed) return Math.max(0, Math.min(1, Number(item.candidate) || 0));
+  const t = Math.max(0, Math.min(100, Number(draft.total) || 0)) / 100;
+  const value = item.original + (item.suggested - item.original) * t;
+  return Math.max(0, Math.min(1, value));
+}
+
+/** 面板汇总：跟随总强度、固定候选、保留原值与勾选的祛瑕。 */
+export function quickRetouchSummary(draft: QuickRetouchDraft): {
+  follow: string[];
+  fixed: string[];
+  kept: string[];
+  blemishes: string[];
+} {
+  const follow: string[] = [];
+  const fixed: string[] = [];
+  const kept: string[] = [];
+  for (const item of draft.items) {
+    if (!item.available || !item.include) kept.push(item.key);
+    else if (item.fixed) fixed.push(item.key);
+    else follow.push(item.key);
+  }
+  return { follow, fixed, kept, blemishes: [...draft.blemishes] };
 }
 
 export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWorkspaceController {
@@ -587,6 +715,34 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
   let compareKind: "" | "item" | "person" | "all" = "";
   let blemishWire: any = null;
   let blemishSelected = new Set<string>();
+  // V4-17/7：手工取样、换源点选与采用前预览。
+  let blemishPick = false;
+  let blemishManual: { x: number; y: number; radius: number; preview: any } | null = null;
+  let blemishSourcePick: number | null = null;
+  // V4-17/8：快速精修草稿（本次操作状态，不落文档）。
+  let quickOpen = false;
+  let quickDraft: QuickRetouchDraft | null = null;
+  let quickEntryId = "";
+  let quickRequestId = "";
+  let quickPending: Promise<void> = Promise.resolve();
+  const firstRangeAdopted = new Set<string>();
+  // V4-17/12：多人共同调整标量的提示与逐人失败回执。
+  let sharedHint = "";
+  let sharedIssues: any[] = [];
+  // V4-17/9：五官/头发/妆容候选与范围状态。
+  let featureCandidates: any[] = [];
+  let featureSuggestFor = "";
+  // V4-17/10：脸形/身形候选、手工标定与作用区状态。
+  let shapeCandidates: any[] = [];
+  let shapeSuggestFor = "";
+  let shapeCalibration: {
+    partId: string;
+    start: { x: number; y: number } | null;
+    previous: any | null;
+  } | null = null;
+  let shapeHint = "";
+  let shapeCalibrateDiff: { partId: string; previous: any } | null = null;
+  let shapeOverlayKind = "action";
   // V4-17/3：人物观测摘要缓存（同版本同人切回复用；切人/切版本丢弃迟到回执）。
   const observationCache = new Map<string, any>();
   let observationKey = "";
@@ -656,6 +812,36 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     return currentGroup()?.shapingEntry ?? null;
   }
 
+  function shapeTemplates(): string[] {
+    return category === "faceShape" ? FACE_SHAPE_TEMPLATES : BODY_SHAPE_TEMPLATES;
+  }
+
+  function currentShapePart(partId?: string): any | null {
+    const id = partId ?? shapePart;
+    if (!id) return null;
+    return (currentShaping()?.parts ?? []).find((part) => part.part_id === id) ?? null;
+  }
+
+  function shapePartGeometryText(part: any): string {
+    const geometry = part?.geometry;
+    if (!geometry) return "未标定";
+    const start = shapePoint(geometry.start);
+    const end = shapePoint(geometry.end);
+    const inner = Number(part?.inner ?? part?.params?.inner ?? 0);
+    const outer = Number(part?.outer ?? part?.params?.outer ?? 0);
+    const boundary = Number(geometry.boundary ?? 0);
+    const fixed = shapeFixedEndKind(String(part?.kind ?? part?.part_id ?? ""))
+      ? `固定端 (${start.x.toFixed(1)}, ${start.y.toFixed(1)})（位移为 0）→ `
+      : `起点 (${start.x.toFixed(1)}, ${start.y.toFixed(1)}) → `;
+    return `${fixed}移动端 (${end.x.toFixed(1)}, ${end.y.toFixed(1)}) · 边界 ${boundary.toFixed(1)} · 内/外 ${inner.toFixed(1)}/${outer.toFixed(1)}`;
+  }
+
+  function shapeOverlayTarget(): { entryId: string; part: string; shaping: true; kind: string } | null {
+    const group = currentGroup();
+    if (!group?.shapingEntryId || !shapePart) return null;
+    return { entryId: group.shapingEntryId, part: shapePart, shaping: true, kind: shapeOverlayKind };
+  }
+
   function setStatus(text: string): void {
     if (el.status) el.status.textContent = text;
   }
@@ -671,6 +857,20 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       detection = { activation: null, key: "", candidates: [], selected: -1 };
       candidate = null;
       recomputeWire = null;
+      quickOpen = false;
+      quickDraft = null;
+      quickRequestId = "";
+      firstRangeAdopted.clear();
+      featureCandidates = [];
+      featureSuggestFor = "";
+      shapeCandidates = [];
+      shapeSuggestFor = "";
+      shapeCalibration = null;
+      shapeHint = "";
+      shapeCalibrateDiff = null;
+      shapeOverlayKind = "action";
+      sharedHint = "";
+      sharedIssues = [];
       coverageVisible = false;
       deps.setCoverageOverlay?.(null);
       paintPart = "";
@@ -692,6 +892,13 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     portraitSegment = clone(ctx.portraitSegment ?? null);
     refineSegment = clone(ctx.refineSegment ?? ctx.refine ?? null);
     persons = portraitPersons(portraitSegment, refineSegment, coverageOf);
+    if (shapePart && !(currentShaping()?.parts ?? []).some((part) => part.part_id === shapePart)) {
+      shapePart = "";
+      if (coverageVisible && (category === "faceShape" || category === "bodyShape")) {
+        coverageVisible = false;
+        deps.setCoverageOverlay?.(null);
+      }
+    }
     const before = selection.primary;
     selection = pruneSelection(selection, persons.map((group) => group.key));
     if (before !== selection.primary) {
@@ -753,9 +960,23 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       const next = toggleSelected(selection, key);
       const primaryChanged = next.primary !== selection.primary;
       selection = next;
+      sharedHint = "";
+      sharedIssues = [];
       if (primaryChanged) {
         void cancelGesture();
         cancelStaged();
+        featureCandidates = [];
+        featureSuggestFor = "";
+        shapeCandidates = [];
+        shapeSuggestFor = "";
+        shapeCalibration = null;
+        shapeHint = "";
+        shapeCalibrateDiff = null;
+        shapePart = "";
+        if (coverageVisible && (category === "faceShape" || category === "bodyShape")) {
+          coverageVisible = false;
+          deps.setCoverageOverlay?.(null);
+        }
         candidate = null;
         recomputeWire = null;
         rangeRequest += 1;
@@ -771,6 +992,18 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     if (selection.primary === key) return;
     void cancelGesture();
     cancelStaged();
+    shapeCandidates = [];
+    shapeSuggestFor = "";
+    shapeCalibration = null;
+    shapeHint = "";
+    shapeCalibrateDiff = null;
+    shapePart = "";
+    sharedHint = "";
+    sharedIssues = [];
+    if (coverageVisible && (category === "faceShape" || category === "bodyShape")) {
+      coverageVisible = false;
+      deps.setCoverageOverlay?.(null);
+    }
     selection = selectSingle(selection, key);
     candidate = null;
     recomputeWire = null;
@@ -933,14 +1166,22 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     if (el.manualCancel) el.manualCancel.disabled = !manualRequestId && !paintPart;
     const entry = group?.portraitEntry ?? null;
     const canAdjust = Boolean(group?.portraitEntryId) && entryHasRange(entry) && !busy;
+    const shapeCategory = category === "faceShape" || category === "bodyShape";
+    const coverageReady = shapeCategory
+      ? Boolean(group?.shapingEntryId && shapePart)
+      : Boolean(group?.portraitEntryId);
     if (el.coverageView) {
-      el.coverageView.disabled = busy || !hasSource() || !group?.portraitEntryId;
+      el.coverageView.disabled = busy || !hasSource() || !coverageReady;
       el.coverageView.setAttribute("aria-pressed", String(coverageVisible));
       el.coverageView.dataset.active = coverageVisible ? "1" : "0";
       el.coverageView.textContent = coverageVisible ? "隐藏有效覆盖" : "查看有效覆盖";
-      el.coverageView.title = group?.portraitEntryId
-        ? "按当前呈现帧查看有效覆盖（部位∩本人边界，扣除保护与邻人）"
-        : "先有当前人物条目再查看有效覆盖";
+      el.coverageView.title = coverageReady
+        ? (shapeCategory
+          ? "按当前呈现帧查看所选部位的作用区/支撑/保护/排除（扣邻人）"
+          : "按当前呈现帧查看有效覆盖（部位∩本人边界，扣除保护与邻人）")
+        : shapeCategory
+          ? "先标定并选择脸形/身形部位"
+          : "先有当前人物条目再查看有效覆盖";
     }
     if (el.rangeErase) {
       el.rangeErase.disabled = !canAdjust || !hasSource();
@@ -1177,13 +1418,533 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     await commitPortrait(next, "已复位本组参数");
   }
 
+  // ---------- 快速精修（V4-17/8） ----------
+
+  function quickAllOriginalZero(entry: any): boolean {
+    return QUICK_RETOUCH_ITEMS.every((item) => readQuickOriginal(entry, item.key) === 0);
+  }
+
+  function quickDraftSegment(): any | null {
+    if (!quickDraft) return null;
+    const actual = new Map(quickDraft.items.map((item) => [item.key, quickRetouchActual(quickDraft!, item)]));
+    const next = draftSegment((entry) => {
+      entry.texture = { ...(entry.texture ?? {}), smooth: actual.get("texture.smooth") ?? 0 };
+      entry.tone = { ...(entry.tone ?? {}), reduce_red: actual.get("tone.reduce_red") ?? 0 };
+      entry.light = {
+        ...(entry.light ?? {}),
+        under_eye: actual.get("light.under_eye") ?? 0,
+        shine: actual.get("light.shine") ?? 0,
+      };
+    });
+    return next;
+  }
+
+  function queueQuickPreview(): void {
+    const next = quickDraftSegment();
+    if (!next) return;
+    quickPending = quickPending.then(async () => {
+      try {
+        const token = await ensureGesture();
+        if (!quickOpen || activation() !== context().activationId) return;
+        await deps.invoke("prod_portrait_gesture_draft", {
+          req: { token, segment: next, activation: activation() },
+        });
+        deps.requestPreview();
+      } catch (error: any) {
+        deps.fail(error?.message || String(error));
+      }
+    });
+  }
+
+  async function openQuickRetouch(): Promise<void> {
+    if (busy || !hasSource()) return;
+    const entry = currentEntry();
+    const entryId = currentGroup()?.portraitEntryId;
+    if (!entryId || !entry?.skin_object_id || entry.enabled === false) {
+      setStatus("先采用有效范围并启用当前人物再快速精修");
+      return;
+    }
+    quickEntryId = entryId;
+    const firstTime = firstRangeAdopted.has(entryId) && quickAllOriginalZero(entry);
+    quickDraft = createQuickRetouchDraft(entry, { firstTime });
+    quickOpen = true;
+    quickRequestId = nextStageRequestId("quick");
+    if (!blemishWire) void detectBlemishes();
+    renderParams();
+    queueQuickPreview();
+    deps.status("快速精修草稿：可调总强度、逐项纳入或固定候选；取消不改原修订");
+  }
+
+  async function cancelQuickRetouch(): Promise<void> {
+    if (!quickOpen && !quickDraft) return;
+    if (gesture) await cancelGesture();
+    quickOpen = false;
+    quickDraft = null;
+    renderParams();
+    deps.status("已取消快速精修草稿，原修订不变");
+  }
+
+  async function applyQuickRetouch(): Promise<void> {
+    if (!quickDraft || busy) return;
+    const draft = quickDraft;
+    const entryId = quickEntryId;
+    const requestId = quickRequestId;
+    const act = activation();
+    if (act == null) return;
+    if (currentGroup()?.portraitEntryId !== entryId) {
+      await cancelQuickRetouch();
+      setStatus("已切换人物，快速精修草稿未采用");
+      return;
+    }
+    const revision = Number(context().revision ?? 0);
+    const actual = new Map(draft.items.map((item) => [item.key, quickRetouchActual(draft, item)]));
+    const candidates: any[] = blemishWire?.candidates ?? [];
+    const blemishes = [...draft.blemishes]
+      .map((id) => candidates.find((item: any) => item.id === id))
+      .filter(Boolean)
+      .map((item: any) => ({ x: item.x, y: item.y, radius: item.radius }));
+    const req = {
+      requestId,
+      activation: act,
+      revision,
+      entryId,
+      smooth: actual.get("texture.smooth") ?? 0,
+      reduce_red: actual.get("tone.reduce_red") ?? 0,
+      under_eye: actual.get("light.under_eye") ?? 0,
+      shine: actual.get("light.shine") ?? 0,
+      blemishes,
+    };
+    busy = true;
+    renderParams();
+    try {
+      if (gesture) await cancelGesture();
+      let out: any;
+      try {
+        out = await deps.invoke("prod_quick_retouch_apply", { req });
+      } catch (error) {
+        // 丢回执：按原请求身份查回结算；查不到再报错。
+        const queried = await deps
+          .invoke("prod_quick_retouch_query", { req: { requestId, activation: act } })
+          .catch(() => null);
+        if (!queried) throw error;
+        const doc = await deps.invoke("prod_document").catch(() => null);
+        out = { ...queried, document: doc ?? queried.document, revision: queried.revision };
+      }
+      if (act !== activation()) return;
+      const switched = currentGroup()?.portraitEntryId !== entryId;
+      if (out?.document && deps.applyRevision(out, act) === false) return;
+      if (!switched) {
+        if (out?.changed === false) {
+          deps.status("快速精修没有有效变更，未记录历史");
+        } else {
+          firstRangeAdopted.delete(entryId);
+          deps.status("快速精修已采用；可继续逐项微调或整次撤销");
+        }
+        quickOpen = false;
+        quickDraft = null;
+        deps.clearError?.();
+      } else {
+        quickOpen = false;
+        quickDraft = null;
+      }
+      deps.refreshStatus?.();
+      deps.requestPreview();
+      syncFromDocument();
+    } catch (error: any) {
+      if (act === activation()) {
+        deps.fail(error?.message || String(error));
+        renderParams();
+      }
+    } finally {
+      busy = false;
+      renderParams();
+    }
+  }
+
+  function quickSummaryText(draft: QuickRetouchDraft): string {
+    const summary = quickRetouchSummary(draft);
+    const label = (key: string) => QUICK_RETOUCH_ITEMS.find((item) => item.key === key)?.label ?? key;
+    const parts: string[] = [];
+    if (summary.follow.length) parts.push(`跟随总强度：${summary.follow.map(label).join("、")}`);
+    if (summary.fixed.length) parts.push(`固定候选：${summary.fixed.map(label).join("、")}`);
+    if (summary.kept.length) parts.push(`保留原值：${summary.kept.map(label).join("、")}`);
+    if (summary.blemishes.length) parts.push(`勾选祛瑕：${summary.blemishes.length} 处`);
+    else parts.push("祛瑕：未纳入");
+    return parts.join("；");
+  }
+
+  function renderQuickPanel(): any {
+    const panel = doc.createElement("div");
+    panel.id = "pw-quick-panel";
+    panel.className = "portrait-subpanel";
+    const draft = quickDraft;
+    if (!draft) return panel;
+    const summary = doc.createElement("p");
+    summary.id = "pw-quick-summary";
+    summary.className = "tool-hint";
+    summary.textContent = quickSummaryText(draft);
+    panel.appendChild(summary);
+    const totalRow = doc.createElement("label");
+    totalRow.className = "tool-row";
+    const totalText = doc.createElement("span");
+    totalText.textContent = `总强度 ${Math.round(draft.total)}%`;
+    totalRow.appendChild(totalText);
+    const total = doc.createElement("input");
+    total.type = "range";
+    total.id = "pw-quick-total";
+    total.min = "0";
+    total.max = "100";
+    total.step = "1";
+    total.value = String(draft.total);
+    total.disabled = busy;
+    total.addEventListener("input", () => {
+      draft.total = Number(total.value);
+      totalText.textContent = `总强度 ${Math.round(draft.total)}%`;
+      updateQuickDisplay();
+      queueQuickPreview();
+    });
+    totalRow.appendChild(total);
+    panel.appendChild(totalRow);
+    const actualSpans = new Map<string, any>();
+    const updateQuickDisplay = (): void => {
+      summary.textContent = quickSummaryText(draft);
+      for (const item of draft.items) {
+        const span = actualSpans.get(item.key);
+        if (span) span.textContent = quickRetouchActual(draft, item).toFixed(3);
+      }
+    };
+    for (const item of draft.items) {
+      const row = doc.createElement("div");
+      row.className = "tool-row";
+      row.dataset.quickRow = item.key;
+      const check = doc.createElement("input");
+      check.type = "checkbox";
+      check.dataset.quickItem = item.key;
+      check.checked = item.include;
+      check.disabled = busy || !item.available;
+      check.addEventListener("change", () => {
+        item.include = check.checked;
+        updateQuickDisplay();
+        queueQuickPreview();
+      });
+      row.appendChild(check);
+      const label = doc.createElement("span");
+      label.textContent = `${item.label}${item.available ? "" : "（组已停用）"} · 原 ${item.original.toFixed(2)}`;
+      row.appendChild(label);
+      const candidate = doc.createElement("input");
+      candidate.type = "text";
+      candidate.dataset.quickValue = item.key;
+      candidate.value = String(item.candidate);
+      candidate.disabled = busy || !item.available;
+      candidate.title = "输入候选实际值后固定，不再随总强度变化";
+      candidate.addEventListener("change", () => {
+        const parsed = Number(candidate.value);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+          candidate.value = String(item.candidate);
+          deps.fail("候选值需在 0–1 之间");
+          return;
+        }
+        item.candidate = parsed;
+        item.fixed = true;
+        item.include = true;
+        check.checked = true;
+        updateQuickDisplay();
+        queueQuickPreview();
+      });
+      row.appendChild(candidate);
+      const actual = doc.createElement("span");
+      actual.id = `pw-quick-actual-${item.key}`;
+      actual.dataset.quickActual = item.key;
+      actual.textContent = quickRetouchActual(draft, item).toFixed(3);
+      actualSpans.set(item.key, actual);
+      row.appendChild(actual);
+      panel.appendChild(row);
+    }
+    const blemishBox = doc.createElement("div");
+    blemishBox.id = "pw-quick-blemishes";
+    for (const [index, candidate] of (blemishWire?.candidates ?? []).entries()) {
+      const row = doc.createElement("label");
+      const check = doc.createElement("input");
+      check.type = "checkbox";
+      check.dataset.quickBlemish = candidate.id;
+      check.checked = draft.blemishes.has(candidate.id);
+      check.disabled = busy;
+      check.addEventListener("change", () => {
+        if (check.checked) draft.blemishes.add(candidate.id);
+        else draft.blemishes.delete(candidate.id);
+        updateQuickDisplay();
+      });
+      row.appendChild(check);
+      const text = doc.createElement("span");
+      text.textContent = `祛瑕 #${index + 1} r${candidate.radius} · ${Number(candidate.score ?? 0).toFixed(2)}`;
+      row.appendChild(text);
+      blemishBox.appendChild(row);
+    }
+    if (!blemishWire) {
+      const hint = doc.createElement("p");
+      hint.className = "tool-hint";
+      hint.textContent = "祛瑕候选加载中；默认不纳入，可逐处勾选。";
+      blemishBox.appendChild(hint);
+    }
+    panel.appendChild(blemishBox);
+    const actions = doc.createElement("div");
+    actions.className = "tool-row";
+    const apply = doc.createElement("button");
+    apply.type = "button";
+    apply.id = "pw-quick-apply";
+    apply.textContent = "采用快速精修";
+    apply.disabled = busy;
+    apply.addEventListener("click", () => { void applyQuickRetouch(); });
+    actions.appendChild(apply);
+    const cancel = doc.createElement("button");
+    cancel.type = "button";
+    cancel.id = "pw-quick-cancel";
+    cancel.textContent = "取消";
+    cancel.disabled = busy;
+    cancel.addEventListener("click", () => { void cancelQuickRetouch(); });
+    actions.appendChild(cancel);
+    panel.appendChild(actions);
+    return panel;
+  }
+
+  // ---------- V4-17/12：多人共同调整肤质/肤色/光影标量 ----------
+
+  function sharedActive(): boolean {
+    return selection.multi && (category === "texture" || category === "tone");
+  }
+
+  function selectedGroups(): PersonGroup[] {
+    const keys = selection.multi ? selection.selected : selection.primary ? [selection.primary] : [];
+    return keys
+      .map((key) => persons.find((group) => group.key === key))
+      .filter((group): group is PersonGroup => Boolean(group));
+  }
+
+  function sharedFieldGroups(): Array<"texture" | "tone" | "light"> {
+    return category === "texture" ? ["texture"] : ["tone", "light"];
+  }
+
+  function fieldGroupOf(path: string): "texture" | "tone" | "light" {
+    const head = path.split(".")[0];
+    return head === "texture" ? "texture" : head === "light" ? "light" : "tone";
+  }
+
+  function sharedTargetIssue(group: PersonGroup, fieldGroup: "texture" | "tone" | "light"): string {
+    const entry = group.portraitEntry;
+    if (!group.portraitEntryId || !entry) return "未建档";
+    if (entry.enabled === false) return "条目已停用";
+    if (!entry.skin_object_id) return "缺皮肤范围";
+    if ((entry as any)[`${fieldGroup}_enabled`] === false) {
+      return fieldGroup === "texture" ? "肤质组已停用" : fieldGroup === "tone" ? "肤色组已停用" : "光影组已停用";
+    }
+    return "";
+  }
+
+  function sharedIssueText(reason: string): string {
+    switch (reason) {
+      case "missing_entry": return "未建档";
+      case "entry_disabled": return "条目已停用";
+      case "group_disabled": return "对应组已停用";
+      case "missing_range": return "缺皮肤范围";
+      default: return reason || "不可用";
+    }
+  }
+
+  function sharedRowState(path: string, fieldGroup: "texture" | "tone" | "light"): {
+    values: number[];
+    mixed: boolean;
+    issues: Array<{ label: string; reason: string }>;
+    allEligible: boolean;
+  } {
+    const groups = selectedGroups();
+    const values = groups.map((group) => {
+      const value = getPath(group.portraitEntry ?? {}, path);
+      return Number.isFinite(value) ? value : 0;
+    });
+    const issues = groups
+      .map((group) => ({ label: group.label, reason: sharedTargetIssue(group, fieldGroup) }))
+      .filter((item) => Boolean(item.reason));
+    const unique = new Set(values.map((value) => value.toFixed(4)));
+    return {
+      values,
+      mixed: unique.size > 1,
+      issues,
+      allEligible: groups.length > 0 && issues.length === 0,
+    };
+  }
+
+  function applySharedRowDisplay(row: ParamRow, item: SliderSpec): void {
+    const fieldGroup = fieldGroupOf(item.path);
+    const state = sharedRowState(item.path, fieldGroup);
+    const output = row.output as any;
+    const number = row.number as any;
+    if (state.mixed) {
+      (row.row as any).dataset.mixed = "1";
+      output.textContent = "混合";
+      if (number && doc.activeElement !== row.input && doc.activeElement !== row.number) {
+        number.value = "";
+        number.placeholder = "混合";
+      }
+    } else {
+      delete (row.row as any).dataset.mixed;
+      row.setValue(state.values[0] ?? 0);
+      if (number) number.placeholder = "";
+    }
+    row.setDisabled(busy || !state.allEligible);
+    (row.row as any).title = !state.allEligible
+      ? state.issues.map((issue) => `${issue.label}：${issue.reason}`).join("；")
+      : "";
+  }
+
+  function bindSharedInput(input: any, groupName: string, field: string): () => void {
+    const commit = (): void => {
+      void commitSharedScalar(groupName, field, Number(input?.value ?? 0));
+    };
+    input?.addEventListener?.("change", commit);
+    return () => input?.removeEventListener?.("change", commit);
+  }
+
+  async function commitSharedScalar(groupName: string, field: string, value: number): Promise<void> {
+    const groups = selectedGroups();
+    const entryIds = groups
+      .map((group) => group.portraitEntryId)
+      .filter((id): id is string => Boolean(id));
+    const act = activation();
+    if (!entryIds.length || act == null || busy) return;
+    const revision = Number(context().revision ?? 0);
+    busy = true;
+    try {
+      const out = await deps.invoke("prod_portrait_shared_adjust", {
+        req: { entryIds, group: groupName, field, value, revision, activation: act },
+      });
+      if (act !== activation()) return;
+      if (out?.ok === false) {
+        sharedHint = String(out?.hint ?? "共同调整未写入；请调整选择或先补齐条件");
+        sharedIssues = Array.isArray(out?.targets) ? out.targets : [];
+        deps.fail(sharedHint);
+        renderParams();
+        return;
+      }
+      if (out?.document && deps.applyRevision(out, act) === false) return;
+      sharedHint = String(out?.hint ?? `已共同调整 ${entryIds.length} 人`);
+      sharedIssues = [];
+      deps.status(sharedHint);
+      deps.clearError?.();
+      deps.refreshStatus?.();
+      deps.requestPreview();
+      syncFromDocument();
+    } catch (error: any) {
+      if (act === activation()) {
+        const message = String(error?.message ?? error ?? "");
+        sharedHint = message.includes("shared_revision")
+          ? "修订已变化：原有值已保留，请重试共同调整"
+          : message;
+        sharedIssues = [];
+        deps.fail(sharedHint);
+        deps.refreshStatus?.();
+        syncFromDocument();
+      }
+    } finally {
+      busy = false;
+      renderParams();
+    }
+  }
+
+  function renderSharedPanel(): any {
+    const box = doc.createElement("div");
+    box.className = "portrait-subpanel";
+    box.id = "pw-shared-panel";
+    const groups = selectedGroups();
+    const summary = doc.createElement("p");
+    summary.className = "tool-hint";
+    summary.id = "pw-shared-summary";
+    summary.textContent = `共同调整 ${groups.length} 人：${groups.map((group) => group.label).join("、")}`;
+    box.appendChild(summary);
+    const hint = doc.createElement("p");
+    hint.className = "tool-hint";
+    hint.id = "pw-shared-hint";
+    hint.textContent = sharedHint
+      || "不同值显示「混合」；拖动或输入后以同一绝对值写入所选人物，其余字段各自保留。";
+    box.appendChild(hint);
+    const targetList = doc.createElement("div");
+    targetList.id = "pw-shared-targets";
+    for (const group of groups) {
+      const row = doc.createElement("p");
+      row.className = "tool-hint";
+      row.dataset.sharedTarget = group.key;
+      const reasons: string[] = [];
+      for (const fieldGroup of sharedFieldGroups()) {
+        const reason = sharedTargetIssue(group, fieldGroup);
+        if (reason && !reasons.includes(reason)) reasons.push(reason);
+      }
+      row.textContent = `${group.label} · ${reasons.length ? reasons.join(" / ") : "可用"}`;
+      targetList.appendChild(row);
+    }
+    box.appendChild(targetList);
+    if (sharedIssues.length) {
+      const issueLine = doc.createElement("p");
+      issueLine.className = "tool-hint";
+      issueLine.id = "pw-shared-service-issues";
+      issueLine.textContent = `服务核对：${sharedIssues
+        .map((target: any) => `${target.entryId} ${sharedIssueText(String(target.reason ?? ""))}`)
+        .join("；")}`;
+      box.appendChild(issueLine);
+    }
+    const specs = category === "texture" ? TEXTURE_SLIDERS : TONE_SLIDERS;
+    for (const item of specs) {
+      const groupName = fieldGroupOf(item.path);
+      const field = item.path.split(".").slice(1).join(".");
+      const row = createParamRow(doc, item, {
+        onBind: (input) => bindSharedInput(input as any, groupName, field),
+        onCommit: (_key, value) => { void commitSharedScalar(groupName, field, value); },
+        onReset: () => { void commitSharedScalar(groupName, field, 0); },
+        onInvalid: (_key, message) => setStatus(message),
+      });
+      rows.set(item.key, row);
+      box.appendChild(row.row);
+      applySharedRowDisplay(row, item);
+    }
+    return box;
+  }
+
   function renderParams(): void {
     if (!el.params) return;
     for (const row of rows.values()) row.dispose();
     rows.clear();
     refreshObservation();
     const nodes: any[] = [];
+    if (selection.multi) {
+      if (sharedActive()) {
+        nodes.push(renderSharedPanel());
+      } else {
+        const notice = doc.createElement("p");
+        notice.className = "tool-hint";
+        notice.id = "pw-shared-notice";
+        notice.textContent = "共同调整仅支持肤质、肤色和光影标量；祛瑕、五官、头发、妆容、脸形身形与快速精修请退出多选后逐人调整。";
+        nodes.push(notice);
+      }
+      el.params.replaceChildren?.(...nodes);
+      paintRows();
+      return;
+    }
     const entry = currentEntry();
+    if (category === "texture" || category === "tone") {
+      const quickRow = doc.createElement("div");
+      quickRow.className = "tool-row";
+      quickRow.id = "pw-quick-row";
+      const quickButton = doc.createElement("button");
+      quickButton.type = "button";
+      quickButton.id = "pw-quick-open";
+      quickButton.textContent = quickOpen ? "收起快速精修" : "快速精修";
+      quickButton.disabled = busy || !entry?.skin_object_id || entry.enabled === false;
+      quickButton.addEventListener("click", () => {
+        if (quickOpen) void cancelQuickRetouch();
+        else void openQuickRetouch();
+      });
+      quickRow.appendChild(quickButton);
+      nodes.push(quickRow);
+      if (quickOpen && quickDraft) nodes.push(renderQuickPanel());
+    }
     const appendRows = (specs: SliderSpec[]): void => {
       for (const item of specs) {
         const row = createParamRow(doc, item, {
@@ -1208,6 +1969,7 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     } else if (category === "facial") {
       nodes.push(renderFacialPanel());
     } else if (category === "hair") {
+      nodes.push(renderFeatureRangeControls("hair", currentEntry()?.features?.hair?.hair ?? null));
       appendRows(HAIR_SLIDERS);
     } else if (category === "makeup") {
       nodes.push(renderMakeupPanel());
@@ -1225,6 +1987,10 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     for (const [key, row] of rows) {
       const specItem = findSpec(key);
       if (!specItem) continue;
+      if (selection.multi) {
+        if (sharedActive()) applySharedRowDisplay(row, specItem);
+        continue;
+      }
       let value = 0;
       if (category === "facial") {
         value = Number(currentFeatureItem()?.params?.[specItem.path] ?? 0);
@@ -1234,15 +2000,27 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
         value = entry ? getPath(entry, specItem.path) : 0;
       }
       if (doc.activeElement !== row.input && doc.activeElement !== row.number) row.setValue(value);
-      const disabled = busy || !entry || !entry.skin_object_id || entry.enabled === false;
-      row.setDisabled(disabled);
-      (row.row as any).title = disabled
-        ? !entry
+      let disabled = busy || !entry || !entry.skin_object_id || entry.enabled === false;
+      let reason = disabled
+        ? (!entry
           ? "先采用当前人物的范围并建档"
           : !entry.skin_object_id
             ? "先采用范围后调节参数"
-            : "当前人物已停用；启用后可调"
+            : "当前人物已停用；启用后可调")
         : "";
+      if (!disabled && (category === "facial" || category === "hair" || category === "makeup")) {
+        const item = currentFeatureEntry();
+        if (!item || item.enabled === false || !item.range_object_id) {
+          disabled = true;
+          reason = !item
+            ? "该部位尚未建立范围"
+            : item.enabled === false
+              ? "该部位已停用；启用后可调"
+              : "缺部位范围：先识别候选或手绘范围后再调参数";
+        }
+      }
+      row.setDisabled(disabled);
+      (row.row as any).title = reason;
     }
   }
 
@@ -1269,6 +2047,216 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     return features.cosmetic?.[makeupPart] ?? null;
   }
 
+  function currentFeatureLabel(): string {
+    if (category === "facial") return featurePart;
+    if (category === "hair") return "hair";
+    if (category === "makeup") return makeupPart;
+    return "";
+  }
+
+  function currentFeatureEntry(): any {
+    const entry = currentEntry();
+    if (!entry) return null;
+    if (category === "facial") return currentFeatureItem();
+    if (category === "hair") return entry.features?.hair?.hair ?? null;
+    if (category === "makeup") return currentMakeupItem();
+    return null;
+  }
+
+  async function suggestFeatureCandidates(label: string): Promise<void> {
+    const entryId = currentGroup()?.portraitEntryId;
+    const act = activation();
+    if (!entryId || act == null || busy) return;
+    try {
+      const wire = await deps.invoke("prod_feature_suggest", { req: { entryId, activation: act } });
+      if (act !== activation() || currentGroup()?.portraitEntryId !== entryId) return;
+      if (wire?.entry_id !== entryId) return;
+      featureSuggestFor = label;
+      featureCandidates = (wire?.candidates ?? []).filter((item: any) => item?.label === label);
+      renderParams();
+      deps.status(featureCandidates.length ? "部位候选已就绪；采用时会裁剪到有效皮肤并避开保护" : "未获得该部位候选，可手绘范围");
+    } catch (error: any) {
+      if (act === activation()) deps.fail(error?.message || String(error));
+    }
+  }
+
+  async function commitFeatureRange(label: string, protection: boolean, strokes: any[]): Promise<void> {
+    const entryId = currentGroup()?.portraitEntryId;
+    const act = activation();
+    if (!entryId || act == null || busy) return;
+    busy = true;
+    try {
+      const out = await deps.invoke("prod_feature_paint_range", {
+        req: { entryId, label, protection, strokes, activation: act },
+      });
+      if (act !== activation()) return;
+      if (out?.document && deps.applyRevision(out, act) === false) return;
+      deps.status(protection ? "部位保护已更新；可撤销" : "部位范围已确认；可调参数");
+      deps.clearError?.();
+      deps.refreshStatus?.();
+      deps.requestPreview();
+      syncFromDocument();
+    } catch (error: any) {
+      if (act === activation()) {
+        const message = error?.message || String(error);
+        deps.fail(message.includes("range_empty")
+          ? "候选越界或已被保护覆盖，部位范围缺失，参数保持禁用；可改区或先擦保护。"
+          : message);
+      }
+    } finally {
+      busy = false;
+      renderParams();
+    }
+  }
+
+  async function adoptFeatureCandidate(label: string, candidate: any): Promise<void> {
+    const cx = (Number(candidate.x0) + Number(candidate.x1)) / 2;
+    const cy = (Number(candidate.y0) + Number(candidate.y1)) / 2;
+    const radius = Math.max(2, Math.round(Math.max(
+      Number(candidate.x1) - Number(candidate.x0),
+      Number(candidate.y1) - Number(candidate.y0),
+    ) / 2));
+    await commitFeatureRange(label, false, [
+      { erase: false, radius, feather: 0.25, paths: [[{ x: cx, y: cy }]] },
+    ]);
+    featureCandidates = [];
+    featureSuggestFor = "";
+    renderParams();
+  }
+
+  async function toggleFeatureItem(): Promise<void> {
+    const item = currentFeatureEntry();
+    if (!item || busy) return;
+    const next = draftFeatures((entry) => {
+      const target = featureTarget(entry);
+      if (target) target.enabled = target.enabled === false;
+    });
+    if (!next) return;
+    await commitPortrait(next, item.enabled === false ? "已启用该部位" : "已停用该部位（参数保留）");
+  }
+
+  async function resetFeatureItem(): Promise<void> {
+    const item = currentFeatureEntry();
+    if (!item || busy) return;
+    const next = draftFeatures((entry) => {
+      const target = featureTarget(entry);
+      if (!target) return;
+      if (category === "facial") {
+        if (featurePart === "lips") target.params = { hue: 0, saturation: 0, wrinkle: 0 };
+        else if (featurePart === "teeth") target.params = { reduce_cast: 0, whiten: 0 };
+        else target.params = { whiten: 0, reduce_cast: 0, iris_detail: 0, sparkle: 0 };
+      } else if (category === "hair") {
+        target.params = { tint: 0, gloss: 0 };
+      } else {
+        target.params = { color: target.params?.color ?? [0.43, 0.16, 0.11], opacity: 0 };
+      }
+    });
+    if (next) await commitPortrait(next, "已复位该部位");
+  }
+
+  function renderFeatureRangeControls(label: string, item: any): any {
+    const box = doc.createElement("div");
+    box.className = "portrait-subpanel";
+    box.id = "pw-feature-range";
+    const entry = currentEntry();
+    const hasSkin = Boolean(entry?.skin_object_id);
+    const hasRange = Boolean(item?.range_object_id);
+    const hint = doc.createElement("p");
+    hint.className = "tool-hint";
+    hint.id = "pw-feature-range-hint";
+    hint.textContent = !hasSkin
+      ? "先采用当前人物的皮肤范围，再建立部位范围。"
+      : !item
+        ? "该部位尚未建立；可识别候选或手绘范围；无范围时参数禁用。"
+        : !hasRange
+          ? "缺范围：该部位参数已禁用；请识别候选或手绘范围（裁剪到有效皮肤并避开保护）。"
+          : item.protection_object_id
+            ? "范围已确认，保护已设置；可继续保护或擦除。"
+            : "范围已确认；可画保护/擦除或复位该部位。";
+    box.appendChild(hint);
+    const row = doc.createElement("div");
+    row.className = "tool-row";
+    const addButton = (id: string, text: string, disabled: boolean, handler: () => void): any => {
+      const button = doc.createElement("button");
+      button.type = "button";
+      button.id = id;
+      button.textContent = text;
+      button.disabled = disabled;
+      button.addEventListener("click", handler);
+      row.appendChild(button);
+      return button;
+    };
+    addButton("pw-feature-suggest", "识别候选", busy || !hasSkin, () => {
+      void suggestFeatureCandidates(label);
+    });
+    const paint = addButton(
+      "pw-feature-paint",
+      paintPart === "feature-range" ? "退出手绘" : "手绘范围",
+      busy || !hasSkin,
+      () => {
+        paintPart = paintPart === "feature-range" ? "" : "feature-range";
+        deps.status(paintPart ? `在画面涂抹${label} 范围（Esc 取消）` : "");
+        renderParams();
+        deps.drawOverlay?.();
+      },
+    );
+    paint.setAttribute("aria-pressed", String(paintPart === "feature-range"));
+    const protect = addButton(
+      "pw-feature-protect",
+      "画保护",
+      busy || !hasRange,
+      () => {
+        paintPart = paintPart === "feature-protect" ? "" : "feature-protect";
+        deps.status(paintPart ? "在画面涂抹部位保护（Esc 取消）" : "");
+        renderParams();
+        deps.drawOverlay?.();
+      },
+    );
+    protect.setAttribute("aria-pressed", String(paintPart === "feature-protect"));
+    const unprotect = addButton(
+      "pw-feature-unprotect",
+      "擦保护",
+      busy || !item?.protection_object_id,
+      () => {
+        paintPart = paintPart === "feature-unprotect" ? "" : "feature-unprotect";
+        deps.status(paintPart ? "在画面擦除部位保护（Esc 取消）" : "");
+        renderParams();
+        deps.drawOverlay?.();
+      },
+    );
+    unprotect.setAttribute("aria-pressed", String(paintPart === "feature-unprotect"));
+    addButton(
+      "pw-feature-toggle",
+      item?.enabled === false ? "启用该部位" : "停用该部位",
+      busy || !item,
+      () => { void toggleFeatureItem(); },
+    );
+    addButton("pw-feature-reset", "复位该部位", busy || !item, () => { void resetFeatureItem(); });
+    box.appendChild(row);
+    if (featureSuggestFor === label && featureCandidates.length) {
+      const list = doc.createElement("div");
+      list.id = "pw-feature-candidates";
+      for (const [index, candidate] of featureCandidates.entries()) {
+        const candidateRow = doc.createElement("div");
+        candidateRow.className = "tool-row";
+        const text = doc.createElement("span");
+        const reliable = Number(candidate.reliability ?? 0) >= 0.6 && !candidate.reason;
+        text.textContent = `候选 #${index + 1} ${candidate.x0},${candidate.y0}–${candidate.x1},${candidate.y1}${reliable ? "" : `（不可靠：${candidate.reason || "低置信"}）`}`;
+        candidateRow.appendChild(text);
+        const adopt = doc.createElement("button");
+        adopt.type = "button";
+        adopt.dataset.featureAdopt = label;
+        adopt.textContent = "采用";
+        adopt.disabled = busy || !reliable || !hasSkin;
+        adopt.addEventListener("click", () => { void adoptFeatureCandidate(label, candidate); });
+        candidateRow.appendChild(adopt);
+        list.appendChild(candidateRow);
+      }
+      box.appendChild(list);
+    }
+    return box;
+  }
+
   function renderFacialPanel(): any {
     const box = doc.createElement("div");
     box.className = "portrait-subpanel";
@@ -1291,6 +2279,7 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     }
     box.appendChild(tabs);
     const item = currentFeatureItem();
+    box.appendChild(renderFeatureRangeControls(featurePart, item));
     const fields = FACIAL_PARTS.find((part) => part.label === featurePart)?.fields ?? [];
     for (const [field, label] of fields) {
       const row = createParamRow(doc, {
@@ -1309,15 +2298,9 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       });
       rows.set(`portrait.facial.${featurePart}.${field}`, row);
       row.setValue(Number(item?.params?.[field] ?? 0));
-      row.setDisabled(busy || !item || item.enabled === false);
+      row.setDisabled(busy || !item || item.enabled === false || !item.range_object_id);
       box.appendChild(row.row);
     }
-    const hint = doc.createElement("p");
-    hint.className = "tool-hint";
-    hint.textContent = item
-      ? (item.range_object_id ? "该部位已建档；参数只作用于确认过的范围。" : "该部位待设置范围；确认范围后生效。")
-      : "当前人物尚未建立该部位；可识别候选或手绘范围。";
-    box.appendChild(hint);
     return box;
   }
 
@@ -1343,6 +2326,38 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     }
     box.appendChild(tabs);
     const item = currentMakeupItem();
+    box.appendChild(renderFeatureRangeControls(makeupPart, item));
+    const colorPresets: Array<{ name: string; color: number[] }> = [
+      { name: "自然", color: [0.43, 0.16, 0.11] },
+      { name: "红棕", color: [0.5, 0.12, 0.08] },
+      { name: "粉调", color: [0.6, 0.25, 0.22] },
+    ];
+    const colorRow = doc.createElement("label");
+    colorRow.className = "tool-row";
+    const colorLabel = doc.createElement("span");
+    colorLabel.textContent = "颜色";
+    colorRow.appendChild(colorLabel);
+    const colorSelect = doc.createElement("select");
+    colorSelect.id = "pw-makeup-color";
+    for (const [index, preset] of colorPresets.entries()) {
+      const option = doc.createElement("option");
+      option.value = String(index);
+      option.textContent = preset.name;
+      colorSelect.appendChild(option);
+    }
+    colorSelect.disabled = busy || !item || item.enabled === false || !item.range_object_id;
+    colorSelect.addEventListener("change", () => {
+      const preset = colorPresets[Number(colorSelect.value)] ?? colorPresets[0];
+      const next = draftFeatures((entry) => {
+        const target = featureTarget(entry);
+        if (!target) return;
+        if (!target.params) target.params = {};
+        target.params.color = [...preset.color];
+      });
+      if (next) void commitPortrait(next, "妆容颜色已更新");
+    });
+    colorRow.appendChild(colorSelect);
+    box.appendChild(colorRow);
     const opacity = createParamRow(doc, {
       key: `portrait.makeup.${makeupPart}.opacity`,
       label: "浓度",
@@ -1359,58 +2374,263 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     });
     rows.set(`portrait.makeup.${makeupPart}.opacity`, opacity);
     opacity.setValue(Number(item?.params?.opacity ?? 0));
-    opacity.setDisabled(busy || !item || item.enabled === false);
+    opacity.setDisabled(busy || !item || item.enabled === false || !item.range_object_id);
     box.appendChild(opacity.row);
-    const hint = doc.createElement("p");
-    hint.className = "tool-hint";
-    hint.textContent = item ? "选择颜色与浓度；采用前会核对是否与旧唇色/腮红重叠。" : "当前人物尚未建立该妆容部位。";
-    box.appendChild(hint);
     return box;
   }
 
   function renderShapePanel(kind: "faceShape" | "bodyShape"): any {
     const box = doc.createElement("div");
     box.className = "portrait-subpanel";
+    const group = currentGroup();
     const shaping = currentShaping();
-    const parts = (shaping?.parts ?? []).filter((part) => {
-      const face = FACE_PART_IDS.has(part.part_id);
-      return kind === "faceShape" ? face : !face;
+    const parts = shaping?.parts ?? [];
+    const hint = doc.createElement("p");
+    hint.className = "tool-hint";
+    hint.id = "pw-shape-hint";
+    hint.textContent = !group?.personObjectId
+      ? "先选择或采用当前人物范围，再核对候选或手工标定。"
+      : shapeCalibration
+        ? (shapeHint || "在画面点选锚点；Esc 取消并保留原标定")
+        : shapeHint || (shaping
+          ? "先核对当前标定、支撑、保护与固定端；可调位移量、边界或保护。"
+          : "尚未建立形变条目；识别候选或手工标定时会按同一人物补建。");
+    box.appendChild(hint);
+
+    const tools = doc.createElement("div");
+    tools.className = "tool-row";
+    const suggest = doc.createElement("button");
+    suggest.type = "button";
+    suggest.id = "pw-shape-suggest";
+    suggest.textContent = "识别候选";
+    suggest.disabled = busy || !group?.personObjectId || shapeCalibration != null;
+    suggest.title = "按当前人物核对人脸与姿态候选；不可靠项交手绘标定";
+    suggest.addEventListener("click", () => { void suggestShapeCandidates(); });
+    tools.appendChild(suggest);
+    const cancel = doc.createElement("button");
+    cancel.type = "button";
+    cancel.id = "pw-shape-calibrate-cancel";
+    cancel.textContent = "取消标定";
+    cancel.hidden = !shapeCalibration;
+    cancel.disabled = !shapeCalibration;
+    cancel.addEventListener("click", () => cancelShapeCalibration());
+    tools.appendChild(cancel);
+    const overlaySelect = doc.createElement("select");
+    overlaySelect.id = "pw-shape-overlay-kind";
+    overlaySelect.disabled = busy || !shapePart;
+    for (const item of SHAPE_OVERLAY_KINDS) {
+      const option = doc.createElement("option");
+      option.value = item.key;
+      option.textContent = item.label;
+      overlaySelect.appendChild(option);
+    }
+    overlaySelect.value = shapeOverlayKind;
+    overlaySelect.addEventListener("change", () => {
+      shapeOverlayKind = String(overlaySelect.value || "action");
+      if (coverageVisible) deps.setCoverageOverlay?.(shapeOverlayTarget());
+      renderParams();
     });
-    if (!shaping) {
-      const hint = doc.createElement("p");
-      hint.className = "tool-hint";
-      hint.textContent = "当前人物尚未建立形变条目；确认范围后可为同一人物补建脸形/身形。";
-      box.appendChild(hint);
-      return box;
+    tools.appendChild(overlaySelect);
+    const overlayButton = doc.createElement("button");
+    overlayButton.type = "button";
+    overlayButton.id = "pw-shape-overlay";
+    overlayButton.textContent = coverageVisible ? "隐藏覆盖" : "查看覆盖";
+    overlayButton.setAttribute("aria-pressed", String(coverageVisible));
+    overlayButton.disabled = busy || !hasSource() || !group?.shapingEntryId || !shapePart;
+    overlayButton.title = "按当前呈现帧查看所选部位的作用区/支撑/保护/排除";
+    overlayButton.addEventListener("click", () => toggleShapeOverlay());
+    tools.appendChild(overlayButton);
+    box.appendChild(tools);
+
+    if (shapeSuggestFor && shapeSuggestFor === group?.personObjectId && shapeCandidates.length) {
+      const list = doc.createElement("div");
+      list.id = "pw-shape-candidates";
+      for (const candidate of shapeCandidates) {
+        const face = FACE_PART_IDS.has(candidate.label);
+        if ((kind === "faceShape") !== face) continue;
+        const row = doc.createElement("div");
+        row.className = "tool-row";
+        const reliable = Number(candidate.reliability ?? 0) >= 0.6 && !candidate.reason;
+        const text = doc.createElement("span");
+        text.textContent = `${PART_LABELS[candidate.label] ?? candidate.label} · ${reliable ? "可用" : `不可靠（${candidate.reason || "低置信"}）`}`;
+        row.appendChild(text);
+        const adopt = doc.createElement("button");
+        adopt.type = "button";
+        adopt.dataset.shapeAdopt = candidate.label;
+        adopt.textContent = reliable ? "采用" : "手工标定";
+        adopt.disabled = busy || !group?.personObjectId;
+        adopt.addEventListener("click", () => {
+          if (reliable) void adoptShapeCandidate(candidate);
+          else startShapeCalibration(candidate.label);
+        });
+        row.appendChild(adopt);
+        list.appendChild(row);
+      }
+      if (list.children.length) box.appendChild(list);
     }
-    if (!parts.length) {
-      const hint = doc.createElement("p");
-      hint.className = "tool-hint";
-      hint.textContent = kind === "faceShape"
-        ? "还没有脸形部位；在下方识别候选或手工标定。"
-        : "还没有身形部位；在下方识别候选或手工标定。";
-      box.appendChild(hint);
-      return box;
-    }
-    for (const part of parts) {
-      const row = createParamRow(doc, {
-        key: `portrait.shape.${part.part_id}`,
-        label: PART_LABELS[part.part_id] ?? part.part_id,
+
+    for (const partId of shapeTemplates()) {
+      const part = parts.find((item) => item.part_id === partId);
+      const row = doc.createElement("div");
+      row.className = "portrait-shape-part";
+      row.dataset.shapePart = partId;
+      const head = doc.createElement("p");
+      head.className = "tool-hint";
+      head.textContent = `${PART_LABELS[partId] ?? partId}${part ? (part.enabled === false ? " · 已停用" : " · 已标定") : " · 待标定"}`;
+      row.appendChild(head);
+      if (!part) {
+        const calibrateBtn = doc.createElement("button");
+        calibrateBtn.type = "button";
+        calibrateBtn.dataset.shapeCalibrate = partId;
+        calibrateBtn.textContent = shapeCalibration?.partId === partId ? "标定中…" : "手工标定";
+        calibrateBtn.disabled = busy || !group?.personObjectId
+          || (shapeCalibration != null && shapeCalibration.partId !== partId);
+        calibrateBtn.addEventListener("click", () => {
+          if (shapeCalibration?.partId === partId) cancelShapeCalibration();
+          else startShapeCalibration(partId);
+        });
+        row.appendChild(calibrateBtn);
+        box.appendChild(row);
+        continue;
+      }
+      const info = doc.createElement("p");
+      info.className = "tool-hint";
+      info.dataset.shapeGeometry = partId;
+      info.textContent = `${shapePartGeometryText(part)}${part.range_object_id ? " · 支撑已确认" : " · 缺支撑"}${part.protect_object_id ? " · 保护已设" : ""}${part.exclude_object_id ? " · 排除已设" : ""} · 恢复 ${Math.round(Number(part.restore ?? 0) * 100)}%`;
+      row.appendChild(info);
+      if (shapeCalibrateDiff?.partId === partId) {
+        const diff = doc.createElement("p");
+        diff.className = "tool-hint";
+        diff.id = "pw-shape-calibrate-diff";
+        diff.textContent = `重标定前后：${shapePartGeometryText(shapeCalibrateDiff.previous)} → ${shapePartGeometryText(part)}`;
+        row.appendChild(diff);
+      }
+      const amountRow = createParamRow(doc, {
+        key: `portrait.shape.${partId}`,
+        label: PART_LABELS[partId] ?? partId,
         min: -1,
         max: 1,
         step: 0.01,
         default: 0,
         unit: "float",
       }, {
-        onBind: (input) => bindShapeInput(input as any, part.part_id),
-        onInput: (key, value) => onShapeInput(part.part_id, value),
-        onCommit: (key, value) => void onShapeCommit(part.part_id, value),
-        onReset: (key) => void onShapeCommit(part.part_id, 0, true),
+        onBind: (input) => bindShapeInput(input as any, partId),
+        onInput: () => { /* 松手后统一核对过渡与折叠并提交 */ },
+        onCommit: (_key, value) => { void onShapeCommit(partId, value); },
+        onReset: () => { void onShapeCommit(partId, 0, true); },
       });
-      rows.set(`portrait.shape.${part.part_id}`, row);
-      row.setValue(Number(part.params?.amount ?? 0));
-      row.setDisabled(busy || part.enabled === false || !part.range_object_id);
-      box.appendChild(row.row);
+      rows.set(`portrait.shape.${partId}`, amountRow);
+      amountRow.setValue(Number(part.params?.amount ?? 0));
+      amountRow.setDisabled(busy || part.enabled === false || !part.range_object_id || !part.geometry);
+      (amountRow.row as any).title = !part.geometry
+        ? "先标定该部位"
+        : !part.range_object_id
+          ? "缺支撑：请画支撑或重新标定"
+          : "";
+      row.appendChild(amountRow.row);
+
+      const restoreRow = doc.createElement("label");
+      restoreRow.className = "tool-row";
+      const restoreText = doc.createElement("span");
+      restoreText.textContent = `恢复 ${Math.round(Number(part.restore ?? 0) * 100)}%`;
+      restoreRow.appendChild(restoreText);
+      const restore = doc.createElement("input");
+      restore.type = "range";
+      restore.id = `pw-shape-restore-${partId}`;
+      restore.dataset.shapeRestore = partId;
+      restore.min = "0";
+      restore.max = "1";
+      restore.step = "0.05";
+      restore.value = String(Number(part.restore ?? 0));
+      restore.disabled = busy || part.enabled === false;
+      restore.addEventListener("change", () => {
+        void commitShapeAdjust(partId, { restore: Number(restore.value) });
+      });
+      restoreRow.appendChild(restore);
+      row.appendChild(restoreRow);
+
+      const boundaryRow = doc.createElement("label");
+      boundaryRow.className = "tool-row";
+      const boundaryText = doc.createElement("span");
+      const currentBoundary = Number((part.geometry as any)?.boundary ?? 4);
+      boundaryText.textContent = `边界 ${currentBoundary.toFixed(1)}`;
+      boundaryRow.appendChild(boundaryText);
+      const boundary = doc.createElement("input");
+      boundary.type = "range";
+      boundary.id = `pw-shape-boundary-${partId}`;
+      boundary.dataset.shapeBoundary = partId;
+      boundary.min = "1";
+      boundary.max = String(Math.max(8, Math.round(currentBoundary * 3)));
+      boundary.step = "0.5";
+      boundary.value = String(currentBoundary);
+      boundary.disabled = busy || part.enabled === false || !part.geometry;
+      boundary.addEventListener("change", () => {
+        void commitShapeAdjust(partId, { boundary: Number(boundary.value) });
+      });
+      boundaryRow.appendChild(boundary);
+      row.appendChild(boundaryRow);
+
+      const actions = doc.createElement("div");
+      actions.className = "tool-row";
+      const addButton = (
+        id: string,
+        text: string,
+        disabled: boolean,
+        handler: () => void,
+        pressed?: boolean,
+      ): any => {
+        const button = doc.createElement("button");
+        button.type = "button";
+        button.id = `${id}-${partId}`;
+        button.dataset.shapeAction = id;
+        button.textContent = text;
+        button.disabled = disabled;
+        if (pressed != null) button.setAttribute("aria-pressed", String(pressed));
+        button.addEventListener("click", handler);
+        actions.appendChild(button);
+        return button;
+      };
+      const selected = shapePart === partId;
+      addButton("pw-shape-select", selected ? "已选该部位" : "选择该部位", busy, () => {
+        shapePart = partId;
+        renderParams();
+        deps.drawOverlay?.();
+      }, selected);
+      addButton("pw-shape-recalibrate", shapeCalibration?.partId === partId ? "标定中…" : "重标定",
+        busy || !group?.personObjectId, () => {
+          if (shapeCalibration?.partId === partId) cancelShapeCalibration();
+          else startShapeCalibration(partId);
+        });
+      const paintButton = (id: string, text: string, role: string, disabled: boolean): void => {
+        addButton(id, paintPart === role ? `退出${text}` : text, disabled, () => {
+          shapePart = partId;
+          paintPart = paintPart === role ? "" : role;
+          shapeCalibration = null;
+          shapeHint = paintPart
+            ? `在画面涂抹${PART_LABELS[partId] ?? partId}${text}（Esc 取消）`
+            : "";
+          renderParams();
+          deps.drawOverlay?.();
+          if (shapeHint) deps.status(shapeHint);
+        }, paintPart === role);
+      };
+      paintButton("pw-shape-support", "支撑", "shape-support",
+        busy || !hasSource() || !group?.shapingEntryId);
+      paintButton("pw-shape-protect", "画保护", "shape-protect",
+        busy || !hasSource() || !group?.shapingEntryId);
+      paintButton("pw-shape-unprotect", "擦保护", "shape-unprotect",
+        busy || !hasSource() || !part.protect_object_id);
+      paintButton("pw-shape-exclude", "画排除", "shape-exclude",
+        busy || !hasSource() || !group?.shapingEntryId);
+      paintButton("pw-shape-unexclude", "擦排除", "shape-unexclude",
+        busy || !hasSource() || !part.exclude_object_id);
+      addButton("pw-shape-toggle", part.enabled === false ? "启用" : "停用",
+        busy || !group?.shapingEntryId, () => { void toggleShapePart(partId); });
+      addButton("pw-shape-reset", "复位", busy || !group?.shapingEntryId, () => {
+        void onShapeCommit(partId, 0, true);
+      });
+      row.appendChild(actions);
+      box.appendChild(row);
     }
     return box;
   }
@@ -1418,21 +2638,39 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
   function renderBlemishPanel(): any {
     const box = doc.createElement("div");
     box.className = "portrait-subpanel";
+    const entry = currentEntry();
+    const hasSkin = Boolean(entry?.skin_object_id);
     const detect = doc.createElement("button");
     detect.type = "button";
     detect.id = "pw-blemish-detect";
     detect.textContent = "检测瑕疵候选";
-    detect.disabled = busy || !currentEntry()?.skin_object_id;
-    detect.title = currentEntry()?.skin_object_id ? "在当前人的皮肤范围内查找候选" : "先采用皮肤范围";
+    detect.disabled = busy || !hasSkin;
+    detect.title = hasSkin ? "在当前人的皮肤范围内查找候选" : "先采用皮肤范围";
     detect.addEventListener("click", () => { void detectBlemishes(); });
     box.appendChild(detect);
+    const manual = doc.createElement("button");
+    manual.type = "button";
+    manual.id = "pw-blemish-manual";
+    manual.textContent = blemishPick ? "取消手工取样" : "手工取样";
+    manual.setAttribute("aria-pressed", String(blemishPick));
+    manual.disabled = busy || !hasSkin || !hasSource();
+    manual.title = "在画面点选祛瑕位置；采用前会核对全尺寸目标与供体足迹";
+    manual.addEventListener("click", () => {
+      blemishPick = !blemishPick;
+      blemishSourcePick = null;
+      if (!blemishPick) blemishManual = null;
+      renderParams();
+      deps.drawOverlay?.();
+      if (blemishPick) deps.status("在画面点选祛瑕位置（Esc 取消）");
+    });
+    box.appendChild(manual);
     const status = doc.createElement("p");
     status.className = "tool-hint";
     status.textContent = blemishWire
       ? (blemishWire.candidates?.length
-          ? `检出 ${blemishWire.candidates.length} 处，默认未勾选`
-          : "未检出候选，可在「修复」手动点修")
-      : "候选只在当前人的皮肤覆盖内、保护外；勾选后才取样修复。";
+          ? `检出 ${blemishWire.candidates.length} 处；勾选后先核对全尺寸足迹再采用`
+          : "未检出候选，可手工取样或到「修复」手动点修")
+      : "候选只在当前人的有效皮肤内、保护外；采用前核对全尺寸目标与供体足迹。";
     box.appendChild(status);
     const list = doc.createElement("div");
     list.id = "pw-blemish-list";
@@ -1441,19 +2679,102 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       const row = doc.createElement("label");
       const check = doc.createElement("input");
       check.type = "checkbox";
-      check.checked = blemishSelected.has(item.id);
+      const adoptedId = repairIdForCandidate(item);
+      check.checked = adoptedId != null || blemishSelected.has(item.id);
+      check.disabled = busy || !hasSkin;
       check.addEventListener("change", () => {
-        if (check.checked) blemishSelected.add(item.id);
-        else blemishSelected.delete(item.id);
-        void commitBlemishes();
+        void toggleCandidateRepair(item, check.checked);
       });
       row.appendChild(check);
       const text = doc.createElement("span");
-      text.textContent = `#${index + 1} r${item.radius} · ${Number(item.score ?? 0).toFixed(2)}${blemishSelected.has(item.id) ? " · 已纳入" : ""}`;
+      text.textContent = `#${index + 1} r${item.radius} · ${Number(item.score ?? 0).toFixed(2)}${adoptedId != null || blemishSelected.has(item.id) ? " · 已纳入" : ""}`;
       row.appendChild(text);
       list.appendChild(row);
     }
     box.appendChild(list);
+    if (blemishManual) {
+      const preview = blemishManual.preview;
+      const previewBox = doc.createElement("div");
+      previewBox.id = "pw-blemish-manual-preview";
+      const info = doc.createElement("p");
+      info.className = "tool-hint";
+      const ta = preview?.target_anchor ?? [blemishManual.x, blemishManual.y];
+      const sa = preview?.source_anchor ?? [0, 0];
+      info.textContent = preview?.valid
+        ? `手工取样：目标 (${Number(ta[0]).toFixed(1)}, ${Number(ta[1]).toFixed(1)}) · 来源 (${Number(sa[0]).toFixed(1)}, ${Number(sa[1]).toFixed(1)})`
+        : `手工取样不可用：${preview?.reason === "target_outside" ? "目标越出本人有效皮肤/落在保护或邻人区" : "找不到可靠供体，可换区或改源"}`;
+      previewBox.appendChild(info);
+      const adopt = doc.createElement("button");
+      adopt.type = "button";
+      adopt.id = "pw-blemish-manual-adopt";
+      adopt.textContent = "采用手工祛瑕";
+      adopt.disabled = busy || !preview?.valid;
+      adopt.addEventListener("click", () => { void adoptManualBlemish(); });
+      previewBox.appendChild(adopt);
+      const cancel = doc.createElement("button");
+      cancel.type = "button";
+      cancel.id = "pw-blemish-manual-cancel";
+      cancel.textContent = "取消";
+      cancel.addEventListener("click", () => {
+        blemishManual = null;
+        blemishPick = false;
+        renderParams();
+      });
+      previewBox.appendChild(cancel);
+      box.appendChild(previewBox);
+    }
+    const repairs = associatedBlemishRepairs();
+    const repairsBox = doc.createElement("div");
+    repairsBox.id = "pw-blemish-repairs";
+    repairsBox.setAttribute("role", "listbox");
+    for (const repair of repairs) {
+      const row = doc.createElement("div");
+      row.className = "tool-row";
+      row.dataset.repairId = String(repair.id);
+      const label = doc.createElement("span");
+      label.textContent = `#${repair.id} 点修${repair.enabled === false ? " · 已停用" : ""}${blemishSourcePick === Number(repair.id) ? " · 点选新源" : ""}`;
+      row.appendChild(label);
+      const resample = doc.createElement("button");
+      resample.type = "button";
+      resample.textContent = "换源";
+      resample.dataset.blemishAction = "resample";
+      resample.disabled = busy;
+      resample.title = "自动在本人有效皮肤内重新寻找可靠供体";
+      resample.addEventListener("click", () => { void resampleRepair(Number(repair.id)); });
+      row.appendChild(resample);
+      const pick = doc.createElement("button");
+      pick.type = "button";
+      pick.textContent = "点选新源";
+      pick.dataset.blemishAction = "pick-source";
+      pick.setAttribute("aria-pressed", String(blemishSourcePick === Number(repair.id)));
+      pick.disabled = busy;
+      pick.addEventListener("click", () => {
+        blemishSourcePick = blemishSourcePick === Number(repair.id) ? null : Number(repair.id);
+        blemishPick = false;
+        renderParams();
+        deps.drawOverlay?.();
+        if (blemishSourcePick != null) deps.status(`在画面点选祛瑕 #${repair.id} 的新来源（Esc 取消）`);
+      });
+      row.appendChild(pick);
+      const toggle = doc.createElement("button");
+      toggle.type = "button";
+      toggle.textContent = repair.enabled === false ? "启用" : "停用";
+      toggle.dataset.blemishAction = "toggle";
+      toggle.disabled = busy;
+      toggle.addEventListener("click", () => {
+        void toggleRepairEnabled(Number(repair.id), repair.enabled === false);
+      });
+      row.appendChild(toggle);
+      const remove = doc.createElement("button");
+      remove.type = "button";
+      remove.textContent = "删除";
+      remove.dataset.blemishAction = "remove";
+      remove.disabled = busy;
+      remove.addEventListener("click", () => { void removeRepair(Number(repair.id)); });
+      row.appendChild(remove);
+      repairsBox.appendChild(row);
+    }
+    box.appendChild(repairsBox);
     return box;
   }
 
@@ -1473,7 +2794,7 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
 
   function syncContextBar(): void {
     const group = currentGroup();
-    const selectedCount = 1;
+    const selectedCount = selectionCount(selection);
     let detail = "";
     if (entryHasRange(group?.portraitEntry ?? null)) {
       detail = category === "texture" || category === "tone" || category === "blemish"
@@ -1650,8 +2971,34 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     const act = activation();
     busy = true;
     try {
-      const out = await deps.invoke("prod_portrait_apply", { req: { segment, activation: act } });
+      let out: any = null;
+      let finalNote = note;
+      const entryId = selection.primary;
+      if (category === "makeup" && (makeupPart === "lipstick" || makeupPart === "blush") && entryId) {
+        // 旧唇色/腮红槽重叠：确认后旧项归零与采用新项合成一步（可整步撤销）。
+        const conflict = await deps
+          .invoke("prod_feature_makeup_conflict", { req: { entryId, label: makeupPart } })
+          .catch(() => null);
+        if (conflict?.conflict) {
+          const partName = makeupPart === "lipstick" ? "旧唇色" : "旧腮红";
+          const confirmFn = (doc as any).defaultView?.confirm;
+          const agreed = confirmFn
+            ? confirmFn(`${partName}与新部位重叠，采用新项会把${partName}归零（可整步撤销）。继续？`)
+            : true;
+          if (!agreed) {
+            deps.status("已取消；旧妆容保持不变");
+            return;
+          }
+          out = await deps.invoke("prod_feature_adopt_makeup", {
+            req: { label: makeupPart, segment, activation: act },
+          });
+          finalNote = `已采用新妆容并将${partName}归零（可撤销）`;
+        }
+      }
+      if (!out) out = await deps.invoke("prod_portrait_apply", { req: { segment, activation: act } });
       if (deps.applyRevision(out, act) === false) return;
+      note = finalNote;
+      if (selection.primary) firstRangeAdopted.delete(selection.primary);
       deps.status(note);
       deps.clearError?.();
       deps.refreshStatus?.();
@@ -1733,6 +3080,8 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
   }
 
   function onFeatureInput(key: string, value: number): void {
+    const item = currentFeatureEntry();
+    if (!item || !item.range_object_id || item.enabled === false) return;
     const field = key.split(".").pop() ?? "";
     const next = draftFeatures((entry) => {
       const target = featureTarget(entry);
@@ -1757,6 +3106,13 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
 
   async function onFeatureCommit(key: string, value: number, reset = false): Promise<void> {
     const field = key.split(".").pop() ?? "";
+    if (!reset) {
+      const item = currentFeatureEntry();
+      if (!item || !item.range_object_id || item.enabled === false) {
+        setStatus("该部位缺少范围或已停用；先确认范围并启用后再调参数");
+        return;
+      }
+    }
     if (reset) {
       if (gesture) await cancelGesture();
       const next = draftFeatures((entry) => {
@@ -1781,36 +3137,312 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     if (next) await commitPortrait(next, "人像参数已更新");
   }
 
-  // 脸形/身形：写 refine 段（沿用现有补丁路径）。
+  // ---------- V4-17/10：脸形/身形候选、标定、作用区与保护 ----------
+
   function bindShapeInput(input: any, partId: string): () => void {
     const commitValue = (): void => { void onShapeCommit(partId, Number(input?.value ?? 0)); };
     input?.addEventListener?.("change", commitValue);
     return () => input?.removeEventListener?.("change", commitValue);
   }
 
-  function onShapeInput(partId: string, value: number): void {
-    const next = draftShape(partId, value);
-    if (!next) return;
-    void deps.applyPatches?.([{ kind: "refine", segmentJson: JSON.stringify(next) }]);
-  }
-
   async function onShapeCommit(partId: string, value: number, reset = false): Promise<void> {
-    const next = draftShape(partId, value);
-    if (!next) return;
-    await deps.applyPatches?.([{ kind: "refine", segmentJson: JSON.stringify(next) }], { commit: true });
-    deps.requestPreview();
-    if (reset) deps.status("已复位该部位");
+    if (reset) {
+      const group = currentGroup();
+      const act = activation();
+      if (!group?.shapingEntryId || act == null || busy) return;
+      busy = true;
+      try {
+        const out = await deps.invoke("prod_refine_reset_part", {
+          req: { entryId: group.shapingEntryId, partId, activation: act },
+        });
+        if (act !== activation()) return;
+        if (out?.document && deps.applyRevision(out, act) === false) return;
+        shapeHint = "已复位该部位（保留标定与保护）";
+        deps.status(shapeHint);
+        deps.clearError?.();
+        deps.refreshStatus?.();
+        deps.requestPreview();
+        syncFromDocument();
+      } catch (error: any) {
+        if (act === activation()) {
+          shapeHint = error?.message || String(error);
+          deps.fail(shapeHint);
+        }
+      } finally {
+        busy = false;
+        renderParams();
+      }
+      return;
+    }
+    await commitShapeAdjust(partId, { amount: value });
   }
 
-  function draftShape(partId: string, value: number): any | null {
-    if (!refineSegment) return null;
-    const next = clone(refineSegment);
-    const entry = next.shaping?.entries?.find((item: ShapingEntryLike) => item.entry_id === currentGroup()?.shapingEntryId);
-    const part = entry?.parts?.find((item: ShapingPartLike) => item.part_id === partId);
-    if (!part) return null;
-    if (!part.params) part.params = {};
-    part.params.amount = value;
-    return next;
+  async function suggestShapeCandidates(): Promise<void> {
+    const group = currentGroup();
+    const act = activation();
+    if (!group?.personObjectId || act == null || busy) return;
+    const entryId = group.shapingEntryId || group.portraitEntryId || "";
+    if (!entryId) {
+      setStatus("先采用当前人物范围或选择人物");
+      return;
+    }
+    try {
+      const wire = await deps.invoke("prod_refine_suggest", { entryId });
+      const ctx = context();
+      if (act !== activation() || currentGroup()?.personObjectId !== group.personObjectId) return;
+      if (wire?.personObjectId !== group.personObjectId) return;
+      if (Number(wire?.revision) !== Number(ctx.revision) || Number(wire?.activation) !== Number(act)) return;
+      shapeSuggestFor = group.personObjectId;
+      shapeCandidates = wire.candidates ?? [];
+      renderParams();
+      deps.status(shapeCandidates.some((item: any) => Number(item.reliability ?? 0) >= 0.6)
+        ? "候选已就绪：可靠项可直接采用，其余需手工标定"
+        : "没有可靠候选；可用手工标定补足待设部位");
+    } catch (error: any) {
+      if (act === activation()) deps.fail(error?.message || String(error));
+    }
+  }
+
+  async function adoptShapeCandidate(candidate: any): Promise<void> {
+    const group = currentGroup();
+    if (!group?.personObjectId || busy) return;
+    if (!(Number(candidate?.reliability ?? 0) >= 0.6) || candidate?.reason) {
+      startShapeCalibration(candidate.label);
+      return;
+    }
+    const x0 = Number(candidate.x0);
+    const x1 = Number(candidate.x1);
+    const y0 = Number(candidate.y0);
+    const y1 = Number(candidate.y1);
+    const cy = (y0 + y1) / 2;
+    await commitShapeCalibrate(candidate.label, { x: x0, y: cy }, { x: x1, y: cy });
+  }
+
+  function startShapeCalibration(partId: string): void {
+    if (busy || !hasSource()) return;
+    const group = currentGroup();
+    if (!group?.personObjectId) {
+      setStatus("先选择或采用当前人物");
+      return;
+    }
+    if (paintPart) paintPart = "";
+    const existing = currentShapePart(partId);
+    shapeCalibration = {
+      partId,
+      start: null,
+      previous: existing ? clone(existing) : null,
+    };
+    shapePart = partId;
+    shapeCalibrateDiff = null;
+    shapeHint = shapeFixedEndKind(String(existing?.kind ?? partId))
+      ? `请点选${PART_LABELS[partId] ?? partId}的固定端（位移为 0 的起点）；Esc 取消并保留原标定`
+      : `请点选${PART_LABELS[partId] ?? partId}的起点；Esc 取消并保留原标定`;
+    renderParams();
+    deps.drawOverlay?.();
+    deps.status(shapeHint);
+  }
+
+  function cancelShapeCalibration(): void {
+    if (!shapeCalibration) return;
+    shapeCalibration = null;
+    shapeHint = "已取消重标定；原标定、位移量与保护保持不变";
+    renderParams();
+    deps.drawOverlay?.();
+    deps.status(shapeHint);
+  }
+
+  function shapeCalibrationActive(): boolean {
+    return visible && Boolean(shapeCalibration);
+  }
+
+  async function pickShapeCalibrationAt(source: { x: number; y: number }): Promise<void> {
+    const cal = shapeCalibration;
+    if (!cal || !visible) return;
+    const x = Number(source?.x ?? NaN);
+    const y = Number(source?.y ?? NaN);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    if (!cal.start) {
+      cal.start = { x, y };
+      const existing = currentShapePart(cal.partId);
+      shapeHint = `起点 (${x.toFixed(1)}, ${y.toFixed(1)}) 已设置；请点选${shapeFixedEndKind(String(existing?.kind ?? cal.partId)) ? "移动端（固定端保持不动）" : "终点"}；Esc 取消并保留原标定`;
+      renderParams();
+      deps.status(shapeHint);
+      deps.drawOverlay?.();
+      return;
+    }
+    const start = cal.start;
+    shapeCalibration = null;
+    await commitShapeCalibrate(cal.partId, start, { x, y });
+    deps.drawOverlay?.();
+  }
+
+  async function commitShapeCalibrate(
+    partId: string,
+    start: { x: number; y: number },
+    end: { x: number; y: number },
+  ): Promise<void> {
+    const group = currentGroup();
+    const act = activation();
+    if (!group?.personObjectId || act == null || busy) return;
+    busy = true;
+    try {
+      const out = await deps.invoke("prod_shaping_calibrate", {
+        req: {
+          entryId: group.shapingEntryId ?? "",
+          personObjectId: group.personObjectId,
+          partId,
+          start: [start.x, start.y],
+          end: [end.x, end.y],
+          activation: act,
+        },
+      });
+      if (act !== activation()) return;
+      if (out?.ok === false) {
+        shapeHint = String(out?.hint ?? "标定未通过；已保留此前编辑");
+        deps.fail(shapeHint);
+        renderParams();
+        return;
+      }
+      if (out?.document && deps.applyRevision(out, act) === false) return;
+      shapePart = partId;
+      shapeCalibrateDiff = out?.previous ? { partId, previous: out.previous } : null;
+      shapeHint = String(out?.hint ?? "已标定");
+      shapeCandidates = [];
+      shapeSuggestFor = "";
+      deps.status(shapeHint);
+      deps.clearError?.();
+      deps.refreshStatus?.();
+      deps.requestPreview();
+      syncFromDocument();
+      deps.refreshCoverageOverlay?.();
+    } catch (error: any) {
+      if (act === activation()) {
+        shapeHint = error?.message || String(error);
+        deps.fail(shapeHint);
+      }
+    } finally {
+      busy = false;
+      renderParams();
+    }
+  }
+
+  async function commitShapeAdjust(
+    partId: string,
+    adjust: Record<string, number>,
+  ): Promise<void> {
+    const group = currentGroup();
+    const act = activation();
+    if (!group?.shapingEntryId || act == null || busy) {
+      if (!group?.shapingEntryId) setStatus("先标定该部位");
+      return;
+    }
+    busy = true;
+    try {
+      const out = await deps.invoke("prod_shaping_adjust", {
+        req: { entryId: group.shapingEntryId, partId, ...adjust, activation: act },
+      });
+      if (act !== activation()) return;
+      if (out?.ok === false) {
+        shapeHint = String(out?.hint ?? "参数未通过；已保留原值");
+        deps.fail(shapeHint);
+        renderParams();
+        return;
+      }
+      if (out?.document && deps.applyRevision(out, act) === false) return;
+      shapeHint = String(out?.hint ?? "已更新部位参数");
+      deps.status(shapeHint);
+      deps.clearError?.();
+      deps.refreshStatus?.();
+      deps.requestPreview();
+      syncFromDocument();
+      deps.refreshCoverageOverlay?.();
+    } catch (error: any) {
+      if (act === activation()) {
+        shapeHint = error?.message || String(error);
+        deps.fail(shapeHint);
+      }
+    } finally {
+      busy = false;
+      renderParams();
+    }
+  }
+
+  async function toggleShapePart(partId: string): Promise<void> {
+    const group = currentGroup();
+    const act = activation();
+    const part = currentShapePart(partId);
+    if (!group?.shapingEntryId || !part || act == null || busy) return;
+    busy = true;
+    try {
+      const out = await deps.invoke("prod_refine_set_part", {
+        req: { entryId: group.shapingEntryId, partId, enabled: part.enabled === false, activation: act },
+      });
+      if (act !== activation()) return;
+      if (out?.document && deps.applyRevision(out, act) === false) return;
+      shapeHint = part.enabled === false
+        ? "已启用该部位"
+        : "已停用该部位（参数与标定保留）";
+      deps.status(shapeHint);
+      deps.clearError?.();
+      deps.refreshStatus?.();
+      deps.requestPreview();
+      syncFromDocument();
+    } catch (error: any) {
+      if (act === activation()) {
+        shapeHint = error?.message || String(error);
+        deps.fail(shapeHint);
+      }
+    } finally {
+      busy = false;
+      renderParams();
+    }
+  }
+
+  async function commitShapePaint(stroke: any): Promise<void> {
+    const group = currentGroup();
+    const act = activation();
+    if (!group?.shapingEntryId || !shapePart || act == null || busy) return;
+    const mode = paintPart === "shape-support"
+      ? "support"
+      : paintPart === "shape-protect" || paintPart === "shape-unprotect"
+        ? "protect"
+        : "exclude";
+    const erase = paintPart === "shape-unprotect" || paintPart === "shape-unexclude";
+    busy = true;
+    try {
+      const out = await deps.invoke("prod_shaping_paint", {
+        req: {
+          entryId: group.shapingEntryId,
+          partId: shapePart,
+          mode,
+          strokes: [{ ...stroke, erase }],
+          activation: act,
+        },
+      });
+      if (act !== activation()) return;
+      if (out?.ok === false) {
+        shapeHint = String(out?.hint ?? "笔迹未生效；已保留原编辑");
+        deps.fail(shapeHint);
+        renderParams();
+        return;
+      }
+      if (out?.document && deps.applyRevision(out, act) === false) return;
+      shapeHint = String(out?.hint ?? "已更新");
+      deps.status(shapeHint);
+      deps.clearError?.();
+      deps.refreshStatus?.();
+      deps.requestPreview();
+      syncFromDocument();
+      deps.refreshCoverageOverlay?.();
+    } catch (error: any) {
+      if (act === activation()) {
+        shapeHint = error?.message || String(error);
+        deps.fail(shapeHint);
+      }
+    } finally {
+      busy = false;
+      renderParams();
+    }
   }
 
   // ---------- 范围识别与采用 ----------
@@ -2020,7 +3652,10 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       if (act !== activation()) return;
       if (out?.document && deps.applyRevision(out, act) === false) return;
       const entryId = String(out?.entryId ?? "");
-      if (entryId) selection = selectSingle(selection, entryId);
+      if (entryId) {
+        selection = selectSingle(selection, entryId);
+        firstRangeAdopted.add(entryId);
+      }
       candidate = null;
       recomputeWire = null;
       manualRequestId = "";
@@ -2062,12 +3697,37 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
         return featurePart;
       case "makeup":
         return makeupPart;
+      case "faceShape":
+      case "bodyShape":
+        return shapePart;
       default:
         return "skin";
     }
   }
 
+  function toggleShapeOverlay(kind?: string): void {
+    if (kind) shapeOverlayKind = kind;
+    const target = shapeOverlayTarget();
+    if (!target) {
+      setStatus("先标定并选择脸形/身形部位");
+      return;
+    }
+    if (!coverageVisible) {
+      coverageVisible = true;
+      deps.setCoverageOverlay?.(target);
+    } else {
+      coverageVisible = false;
+      deps.setCoverageOverlay?.(null);
+    }
+    renderRange();
+    renderParams();
+  }
+
   function toggleCoverageView(): void {
+    if (category === "faceShape" || category === "bodyShape") {
+      toggleShapeOverlay();
+      return;
+    }
     const entryId = currentGroup()?.portraitEntryId;
     if (!entryId) {
       setStatus("先有当前人物条目再查看有效覆盖");
@@ -2304,6 +3964,19 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
   }
 
   async function commitPaintStroke(stroke: any): Promise<void> {
+    if (paintPart.startsWith("shape-")) {
+      await commitShapePaint(stroke);
+      return;
+    }
+    if (paintPart === "feature-range" || paintPart === "feature-protect" || paintPart === "feature-unprotect") {
+      const label = currentFeatureLabel();
+      if (label) {
+        const protection = paintPart !== "feature-range";
+        const strokeToSend = { ...stroke, erase: paintPart === "feature-unprotect" };
+        await commitFeatureRange(label, protection, [strokeToSend]);
+      }
+      return;
+    }
     if (paintPart === "erase" || paintPart === "protect-range") {
       await commitRangePaint(stroke);
       return;
@@ -2381,6 +4054,40 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
   function clearBlemishes(): void {
     blemishWire = null;
     blemishSelected = new Set<string>();
+    blemishPick = false;
+    blemishManual = null;
+    blemishSourcePick = null;
+  }
+
+  function associatedBlemishRepairs(): any[] {
+    const entry = currentEntry();
+    const ids: number[] = Array.isArray(entry?.blemish_repair_ids)
+      ? entry!.blemish_repair_ids!.map(Number)
+      : [];
+    if (!ids.length) return [];
+    const ctx = context();
+    const seg = ctx.doc?.sampled_repairs ?? ctx.document?.sampled_repairs ?? null;
+    const items: any[] = seg?.items ?? [];
+    return ids
+      .map((id) => items.find((item: any) => item?.entry === "sampled" && Number(item?.id) === id))
+      .filter(Boolean);
+  }
+
+  function repairIdForCandidate(candidate: any): number | null {
+    const hit = associatedBlemishRepairs().find((item) =>
+      item?.target_anchor
+      && Math.abs(Number(item.target_anchor.x) - Number(candidate.x)) < 0.75
+      && Math.abs(Number(item.target_anchor.y) - Number(candidate.y)) < 0.75);
+    return hit ? Number(hit.id) : null;
+  }
+
+  async function refreshAfterBlemish(out: any, act: number | undefined): Promise<void> {
+    if (act !== activation()) return;
+    if (out?.document) deps.applyRevision(out, act);
+    deps.clearError?.();
+    deps.refreshStatus?.();
+    deps.requestPreview();
+    syncFromDocument();
   }
 
   async function detectBlemishes(): Promise<void> {
@@ -2395,18 +4102,187 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       blemishWire = wire;
       blemishSelected = new Set<string>();
       renderParams();
-      deps.status("瑕疵候选已就绪，逐处勾选后才会取样修复");
+      deps.status("瑕疵候选已就绪，逐处勾选并核对全尺寸足迹后采用");
     } catch (error: any) {
       if (act === activation()) deps.fail(error?.message || String(error));
     }
   }
 
-  async function commitBlemishes(): Promise<void> {
-    if (!blemishWire || !deps.applyPatches || !deps.readSampledItems) return;
-    const items = syncCandidateRepairs(deps.readSampledItems(), blemishWire, blemishSelected);
-    await deps.applyPatches([{ kind: "sampledRepairs", segmentJson: JSON.stringify({ version: 1, items }) }], { commit: true });
-    deps.requestPreview();
-    renderParams();
+  async function toggleCandidateRepair(candidate: any, checked: boolean): Promise<void> {
+    const entryId = currentGroup()?.portraitEntryId;
+    if (!entryId || busy) return;
+    const act = activation();
+    busy = true;
+    try {
+      if (checked) {
+        const preview = await deps.invoke("prod_blemish_repair_preview", {
+          req: { entryId, x: candidate.x, y: candidate.y, radius: candidate.radius, activation: act },
+        });
+        if (act !== activation()) return;
+        if (!preview?.valid) {
+          deps.fail(
+            preview?.reason === "target_outside"
+              ? "候选足迹越出本人有效皮肤或落在保护/邻人区，已拒绝采用；可缩小范围或改源。"
+              : "找不到可靠供体，已拒绝采用；可改源或取消。",
+          );
+          renderParams();
+          return;
+        }
+        const out = await deps.invoke("prod_blemish_repair_adopt", {
+          req: { entryId, x: candidate.x, y: candidate.y, radius: candidate.radius, activation: act },
+        });
+        if (act !== activation()) return;
+        blemishSelected.add(candidate.id);
+        await refreshAfterBlemish(out, act);
+        deps.status(`已采用一处祛瑕 #${out?.repairId ?? ""}`);
+      } else {
+        const repairId = repairIdForCandidate(candidate);
+        if (repairId != null) {
+          const out = await deps.invoke("prod_blemish_repair_remove", {
+            req: { entryId, repairId, activation: act },
+          });
+          if (act !== activation()) return;
+          await refreshAfterBlemish(out, act);
+        }
+        blemishSelected.delete(candidate.id);
+        renderParams();
+      }
+    } catch (error: any) {
+      if (act === activation()) {
+        blemishSelected.delete(candidate.id);
+        deps.fail(error?.message || String(error));
+        renderParams();
+      }
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function adoptManualBlemish(): Promise<void> {
+    const entryId = currentGroup()?.portraitEntryId;
+    const manual = blemishManual;
+    if (!entryId || !manual || busy) return;
+    const act = activation();
+    busy = true;
+    try {
+      const out = await deps.invoke("prod_blemish_repair_adopt", {
+        req: { entryId, x: manual.x, y: manual.y, radius: manual.radius, activation: act },
+      });
+      if (act !== activation()) return;
+      blemishManual = null;
+      await refreshAfterBlemish(out, act);
+      deps.status(`已采用手工祛瑕 #${out?.repairId ?? ""}`);
+    } catch (error: any) {
+      if (act === activation()) deps.fail(error?.message || String(error));
+    } finally {
+      busy = false;
+      renderParams();
+    }
+  }
+
+  async function resampleRepair(repairId: number, sourceAnchor?: [number, number]): Promise<void> {
+    const entryId = currentGroup()?.portraitEntryId;
+    if (!entryId || busy) return;
+    const act = activation();
+    busy = true;
+    try {
+      const out = await deps.invoke("prod_blemish_repair_resample", {
+        req: { entryId, repairId, sourceAnchor: sourceAnchor ?? null, activation: act },
+      });
+      if (act !== activation()) return;
+      blemishSourcePick = null;
+      await refreshAfterBlemish(out, act);
+      deps.status(`已换源祛瑕 #${repairId}`);
+    } catch (error: any) {
+      if (act === activation()) deps.fail(error?.message || String(error));
+    } finally {
+      busy = false;
+      renderParams();
+    }
+  }
+
+  async function toggleRepairEnabled(repairId: number, enabled: boolean): Promise<void> {
+    const entryId = currentGroup()?.portraitEntryId;
+    if (!entryId || busy) return;
+    const act = activation();
+    busy = true;
+    try {
+      const out = await deps.invoke("prod_blemish_repair_enabled", {
+        req: { entryId, repairId, enabled, activation: act },
+      });
+      if (act !== activation()) return;
+      await refreshAfterBlemish(out, act);
+      deps.status(enabled ? `已启用祛瑕 #${repairId}` : `已停用祛瑕 #${repairId}`);
+    } catch (error: any) {
+      if (act === activation()) deps.fail(error?.message || String(error));
+    } finally {
+      busy = false;
+      renderParams();
+    }
+  }
+
+  async function removeRepair(repairId: number): Promise<void> {
+    const entryId = currentGroup()?.portraitEntryId;
+    if (!entryId || busy) return;
+    const act = activation();
+    busy = true;
+    try {
+      const out = await deps.invoke("prod_blemish_repair_remove", {
+        req: { entryId, repairId, activation: act },
+      });
+      if (act !== activation()) return;
+      blemishSelected.clear();
+      await refreshAfterBlemish(out, act);
+      deps.status(`已删除祛瑕 #${repairId}`);
+    } catch (error: any) {
+      if (act === activation()) deps.fail(error?.message || String(error));
+    } finally {
+      busy = false;
+      renderParams();
+    }
+  }
+
+  function blemishPickActive(): boolean {
+    return visible && blemishPick;
+  }
+
+  async function pickBlemishAt(source: { x: number; y: number }): Promise<void> {
+    const entryId = currentGroup()?.portraitEntryId;
+    if (!entryId || !visible) return;
+    const act = activation();
+    const x = Number(source?.x ?? NaN);
+    const y = Number(source?.y ?? NaN);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    try {
+      const preview = await deps.invoke("prod_blemish_repair_preview", {
+        req: { entryId, x, y, radius: 6, activation: act },
+      });
+      if (act !== activation()) return;
+      blemishManual = { x, y, radius: 6, preview };
+      blemishPick = false;
+      renderParams();
+      if (preview?.valid) {
+        const ta = preview.target_anchor ?? [x, y];
+        const sa = preview.source_anchor ?? [0, 0];
+        deps.status(`手工取样就绪：目标 (${Number(ta[0]).toFixed(1)}, ${Number(ta[1]).toFixed(1)})，来源 (${Number(sa[0]).toFixed(1)}, ${Number(sa[1]).toFixed(1)})`);
+      } else {
+        deps.status("手工取样位置无效或供体越界；可换一处或调整范围");
+      }
+    } catch (error: any) {
+      if (act === activation()) deps.fail(error?.message || String(error));
+    }
+  }
+
+  function blemishSourcePickActive(): boolean {
+    return visible && blemishSourcePick != null;
+  }
+
+  async function pickBlemishSourceAt(source: { x: number; y: number }): Promise<void> {
+    if (blemishSourcePick == null) return;
+    const x = Number(source?.x ?? NaN);
+    const y = Number(source?.y ?? NaN);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    await resampleRepair(blemishSourcePick, [x, y]);
   }
 
   // ---------- 对照 ----------
@@ -2463,7 +4339,10 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     on(el.rangeRecompute, "click", () => { void recomputeRange(); });
     on(el.peopleMulti, "click", () => {
       if (persons.length < 2) return;
+      void cancelGesture();
       selection = selection.multi ? exitMulti(selection) : enterMulti(selection);
+      sharedHint = "";
+      sharedIssues = [];
       renderAll();
       deps.drawOverlay?.();
     });
@@ -2508,6 +4387,23 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
   /** Esc / 失焦 / 指针取消：退出画布命中提示与未采用的临时范围。 */
   function handleEscape(): boolean {
     if (!visible) return false;
+    if (shapeCalibration) {
+      cancelShapeCalibration();
+      return true;
+    }
+    if (quickOpen) {
+      void cancelQuickRetouch();
+      return true;
+    }
+    if (blemishPick || blemishManual || blemishSourcePick != null) {
+      blemishPick = false;
+      blemishManual = null;
+      blemishSourcePick = null;
+      setStatus("已退出祛瑕取样");
+      renderParams();
+      deps.drawOverlay?.();
+      return true;
+    }
     const hadCandidate = Boolean(candidate) || rangeStatus === "picking" || Boolean(pickHint)
       || Boolean(paintPart) || Boolean(manualRequestId);
     if (!hadCandidate) return false;
@@ -2535,6 +4431,19 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
   /** 进入对照或离开工具：清理提示、未采用候选与画布捕获状态。 */
   function resetInteraction(): void {
     pickHint = "";
+    blemishPick = false;
+    blemishManual = null;
+    blemishSourcePick = null;
+    shapeCalibration = null;
+    shapeCandidates = [];
+    shapeSuggestFor = "";
+    shapeHint = "";
+    shapeCalibrateDiff = null;
+    sharedHint = "";
+    sharedIssues = [];
+    quickOpen = false;
+    quickDraft = null;
+    quickRequestId = "";
     if (candidate || rangeStatus === "picking" || rangeStatus === "candidate"
       || paintPart || manualRequestId) {
       rangeRequest += 1;
@@ -2561,6 +4470,20 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     void cancelGesture();
     clearBlemishes();
     if (paintPart) paintPart = "";
+    featureCandidates = [];
+    featureSuggestFor = "";
+    shapeCandidates = [];
+    shapeSuggestFor = "";
+    shapeCalibration = null;
+    shapeHint = "";
+    shapeCalibrateDiff = null;
+    sharedHint = "";
+    sharedIssues = [];
+    if (quickOpen) {
+      quickOpen = false;
+      quickDraft = null;
+      quickRequestId = "";
+    }
     category = mapped;
     shapePart = "";
     if (compareKind === "item") {
@@ -2568,8 +4491,13 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       deps.setObserve?.("");
     }
     if (coverageVisible) {
-      const entryId = currentGroup()?.portraitEntryId;
-      deps.setCoverageOverlay?.(entryId ? { entryId, part: coveragePart() } : null);
+      if (category === "faceShape" || category === "bodyShape") {
+        coverageVisible = false;
+        deps.setCoverageOverlay?.(null);
+      } else {
+        const entryId = currentGroup()?.portraitEntryId;
+        deps.setCoverageOverlay?.(entryId ? { entryId, part: coveragePart() } : null);
+      }
     }
     renderAll();
   }
@@ -2606,6 +4534,15 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     resetInteraction,
     paintRole: () => paintPart,
     commitPaintStroke,
+    blemishPickActive,
+    pickBlemishAt,
+    blemishSourcePickActive,
+    pickBlemishSourceAt,
+    shapeCalibrationActive,
+    pickShapeCalibrationAt,
+    shapePartView: () => currentShapePart(),
+    shapeCalibrationStart: () => shapeCalibration?.start ?? null,
+    shapeOverlayKind: () => shapeOverlayKind,
     dispose: () => {
       for (const row of rows.values()) row.dispose();
       rows.clear();

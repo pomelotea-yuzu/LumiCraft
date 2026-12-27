@@ -651,6 +651,28 @@ impl RefineField<'_> {
     }
 }
 
+/// 部位在源点 `s` 的几何权重：径向衰减（`inner` 内全强度、`outer` 处为 0）乘方向因子
+/// （固定端/宽度/径向）。不含位移量、范围、保护与恢复，供服务层按实际位移作用区
+/// 求覆盖与校准核对共用同一口径。
+#[must_use]
+pub fn part_geometry_weight(
+    part: &crate::BodyPart,
+    geometry: &crate::PartGeometry,
+    point: Point,
+) -> f64 {
+    let dist = (point.x - geometry.center.x).hypot(point.y - geometry.center.y);
+    if dist >= part.params.outer {
+        return 0.0;
+    }
+    let weight = if dist <= part.params.inner {
+        1.0
+    } else {
+        (part.params.outer - dist) / (part.params.outer - part.params.inner)
+    };
+    let (_, factor) = shaping_direction(part, geometry, point);
+    weight * factor
+}
+
 fn shaping_direction(
     part: &crate::BodyPart,
     geometry: &crate::PartGeometry,

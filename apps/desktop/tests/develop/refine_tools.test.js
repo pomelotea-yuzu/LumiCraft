@@ -172,3 +172,62 @@ test("compare toggles off when same group pressed again", () => {
   assert.equal(nextCompare("liquify", "liquify"), "");
   assert.equal(nextCompare("shaping", "liquify"), "liquify");
 });
+
+test("push stroke break leaves zero delta between blank gap", () => {
+  const stroke = buildPushStroke({
+    id: "s1",
+    points: [{ x: 12, y: 24 }, { x: 16, y: 24 }, { x: 32, y: 24 }, { x: 36, y: 24 }],
+    size: 4,
+    strength: 0.5,
+    breaks: [2],
+  });
+  assert.equal(stroke.anchors.length, 4);
+  assert.equal(stroke.brushes.length, 4);
+  assert.deepEqual(stroke.deltas, [[4, 0], [0, 0], [4, 0]]);
+  assert.equal(
+    buildPushStroke({
+      id: "zero",
+      points: [{ x: 12, y: 24 }, { x: 16, y: 24 }],
+      breaks: [1],
+    }),
+    null,
+    "全部断点或零位移的笔迹不产生记录",
+  );
+});
+
+test("freeze archive keeps old stroke reference and accumulates current freeze", () => {
+  let seg = emptySegment();
+  const f1 = buildFreezeStroke({ id: "f1", points: [{ x: 24, y: 12 }, { x: 24, y: 36 }], size: 5 });
+  seg = applyFreeze(seg, f1);
+  seg.liquify.strokes.push(buildPushStroke({ id: "s1", points: [{ x: 20, y: 24 }, { x: 28, y: 24 }] }));
+  seg.liquify.strokes[0].freeze_ref = 1;
+  // 再加一片冻结：旧版本归档给已落笔，当前冻结区累加。
+  const f2 = buildFreezeStroke({ id: "f2", points: [{ x: 40, y: 12 }, { x: 40, y: 36 }], size: 5 });
+  seg = applyFreeze(seg, f2);
+  assert.equal(seg.liquify.freeze_version, 2);
+  assert.equal(seg.liquify.freeze.length, 2);
+  assert.equal(seg.liquify.frozen_versions[1].length, 1);
+  assert.equal(seg.liquify.strokes[0].freeze_ref, 1);
+  seg.liquify.strokes.push(buildPushStroke({ id: "s2", points: [{ x: 40, y: 24 }, { x: 44, y: 24 }] }));
+  seg.liquify.strokes[1].freeze_ref = 2;
+  // 解冻（清空当前冻结区）：当前版本归档，旧笔仍引用旧冻结，新笔不再引用。
+  seg = applyFreeze(seg, null);
+  assert.equal(seg.liquify.freeze.length, 0);
+  assert.equal(seg.liquify.freeze_version, 3);
+  assert.equal(seg.liquify.frozen_versions[1][0].id, "f1");
+  assert.equal(seg.liquify.frozen_versions[2].length, 2);
+  assert.equal(seg.liquify.strokes[0].freeze_ref, 1);
+  assert.equal(seg.liquify.strokes[1].freeze_ref, 2);
+});
+
+test("empty restore draft equals baseline and does not enter as a new edit", () => {
+  const baseline = emptySegment();
+  const restored = applyLiquifyRestore(baseline, {
+    id: "r1",
+    targets: [],
+    weights: [],
+    center: { x: 10, y: 10 },
+  });
+  assert.deepEqual(restored.liquify.restores, []);
+  assert.equal(JSON.stringify(restored), JSON.stringify(baseline));
+});

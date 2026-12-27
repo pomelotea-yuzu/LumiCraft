@@ -135,7 +135,12 @@ function drawOverlay() {
   else if (view.tool === "gradient" && view.localTool === "makeup") drawMakeupOverlay();
   else if (view.tool === "gradient" && view.localTool === "skin") drawSkinSpots();
   else if (view.tool === "gradient") drawRegionOverlay(doc);
-  if (view.tool === "portrait") drawPortraitPaintOverlay();
+  if (view.tool === "portrait") {
+    // V4-17/10：当前标定部位的内外半径、起止点与固定端；标定中显示已点起点。
+    if (view.shapePart) drawShapingGuide(view.shapePart);
+    if (view.shapeCalibrationStart) drawShapeCalibrationStart(view.shapeCalibrationStart);
+    drawPortraitPaintOverlay();
+  }
   if (view.tool === "repair") {
     drawRepairOverlay(doc);
     drawSampledRepairOverlay();
@@ -197,6 +202,27 @@ function drawShapingGuide(part) {
   ctx.lineTo(endPoint.x, endPoint.y);
   ctx.stroke();
   ctx.fillRect(fixed.x - 4, fixed.y - 4, 8, 8);
+  ctx.restore();
+}
+
+/** V4-17/10：手工标定已点起点（等待移动端；Esc 取消不改编辑）。 */
+function drawShapeCalibrationStart(start) {
+  const m = view.mapping;
+  if (!m || view.compare) return;
+  const p = composedToDevice(m, overlayPoint(start));
+  ctx.save();
+  ctx.strokeStyle = "#f2c14e";
+  ctx.fillStyle = "#f2c14e";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, 5, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(p.x - 8, p.y);
+  ctx.lineTo(p.x + 8, p.y);
+  ctx.moveTo(p.x, p.y - 8);
+  ctx.lineTo(p.x, p.y + 8);
+  ctx.stroke();
   ctx.restore();
 }
 

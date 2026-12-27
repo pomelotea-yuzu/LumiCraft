@@ -513,6 +513,13 @@ impl EditorService {
             if !person_object_id.is_empty() && entry.person_object_id != person_object_id {
                 return Err(ServiceError::Fault("features.person_binding"));
             }
+            // V4-17/9：先设范围再调参数；绑定范围时按需建立该部位项。
+            if entry.features.is_none() {
+                entry.features = Some(lumicraft_core::PortraitFeatures::default());
+            }
+            if let Some(features) = entry.features.as_mut() {
+                ensure_item(features, label, &format!("{entry_id}-{label}"))?;
+            }
             set_item_range(entry, label, object_id, protection)?;
             entry_id.to_string()
         };
@@ -525,6 +532,122 @@ impl EditorService {
             revision: outcome.revision(),
             changed: outcome.changed(),
         })
+    }
+
+    /// V4-17/9：为五官/头发/妆容部位生成范围或保护/擦除覆盖。
+    ///
+    /// 部位范围限制在「本人边界 ∩ 皮肤 − 人物保护 − 部位保护 − 邻人交叠」内；
+    /// 保护笔限制在本人边界内并可擦除；范围被保护全部覆盖时返回空范围错误。
+    ///
+    /// # Errors
+    ///
+    /// 部位标签非法、笔迹非法/为空、条目或范围对象缺失/损坏、无会话或档库写失败。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "部位范围需在同一处读取有效覆盖、部位保护并生成裁剪后覆盖"
+    )]
+    pub fn paint_feature_range(
+        &self,
+        entry_id: &str,
+        label: &str,
+        protection: bool,
+        strokes: &[lumicraft_core::BrushStroke],
+    ) -> Result<crate::manual_mask_range::RangeConfirmWire, ServiceError> {
+        let known = [
+            labels::LEFT_EYE,
+            labels::RIGHT_EYE,
+            labels::LIPS,
+            labels::TEETH,
+            labels::HAIR,
+            labels::BROW,
+            labels::EYESHADOW,
+            labels::BLUSH,
+            labels::LIPSTICK,
+        ];
+        if !known.contains(&label) {
+            return Err(ServiceError::Fault("features.label_invalid"));
+        }
+        if strokes.is_empty() {
+            return Err(ServiceError::Fault("features.stroke_empty"));
+        }
+        for stroke in strokes {
+            stroke
+                .validate()
+                .map_err(|_| ServiceError::Fault("features.stroke"))?;
+        }
+        let (session, doc, revision) = self.current_doc_and_source()?;
+        let source_hex = session.source.identity.as_hex();
+        let source_size = session.source.effective_size;
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let entry = doc
+            .portrait
+            .as_ref()
+            .and_then(|segment| segment.find(entry_id))
+            .ok_or(ServiceError::Fault("features.entry_missing"))?;
+        let old_id = item_range(entry, label, protection).map(str::to_string);
+        let old = match &old_id {
+            Some(id) => Some(self.load_feature_cover(id, &source_hex, source_size)?.0),
+            None => None,
+        };
+        let covers = Self::load_effective_covers(
+            &doc,
+            entry_id,
+            "skin",
+            &archive,
+            &source_hex,
+            source_size,
+        )?;
+        let feature_protection = if protection {
+            None
+        } else {
+            match item_range(entry, label, true) {
+                Some(id) => Some(self.load_feature_cover(id, &source_hex, source_size)?.0),
+                None => None,
+            }
+        };
+        let (sw, sh) = source_size;
+        let (width, height) = crate::mask_overlay::cover_dimensions(sw, sh);
+        let _lease = self.budget.try_acquire(
+            crate::budget::BudgetKind::External,
+            u64::from(width) * u64::from(height) * 4,
+        )?;
+        let samples = crate::mask_overlay::cover_samples(sw, sh, width, height, |x, y| {
+            // 范围候选/手绘替换旧范围；保护笔在既有保护上叠加或擦除。
+            let previous = if protection {
+                old.as_ref()
+                    .map_or(0.0, |cover| cover.weight_at(x, y).clamp(0.0, 1.0))
+            } else {
+                0.0
+            };
+            let mut weight = lumicraft_core::local::compose_strokes_from(previous, strokes, x, y)
+                .clamp(0.0, 1.0);
+            if protection {
+                weight *= covers.boundary_weight_at(x, y);
+            } else {
+                weight *= covers.weight_at(x, y);
+                if let Some(protect) = feature_protection.as_ref() {
+                    weight *= 1.0 - protect.weight_at(x, y).clamp(0.0, 1.0);
+                }
+            }
+            weight.clamp(0.0, 1.0)
+        });
+        if !protection && samples.iter().all(|value| *value <= 1.0e-6) {
+            return Err(ServiceError::Fault("features.range_empty"));
+        }
+        let snapshot = lumicraft_io::snapshot_with_document(&session.source, &doc, revision);
+        self.store_frozen_cover(
+            if protection {
+                "portrait-feature-protect-"
+            } else {
+                "portrait-feature-"
+            },
+            &snapshot,
+            source_size,
+            (width, height),
+            samples,
+        )
     }
 
     /// 1.4：渲染某条某部位的覆盖（灰度=权重，color=青色叠加）。未绑定返回透明图。

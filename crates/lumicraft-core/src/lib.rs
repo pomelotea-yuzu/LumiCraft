@@ -361,6 +361,7 @@ pub use refine::{
 };
 pub use refine_field::{
     DeformField, RefineField, RefineFieldError, RefineGroups, composed_forward, composed_inverse,
+    part_geometry_weight,
 };
 pub use repair::{
     DEFAULT_REPAIR_RADIUS, MAX_REPAIR_RADIUS, MAX_REPAIR_SPOTS, MIN_REPAIR_RADIUS, RepairSpot,

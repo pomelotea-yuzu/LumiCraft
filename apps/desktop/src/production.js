@@ -2224,16 +2224,27 @@ async function refreshPortraitOverlay() {
   const seq = ++portraitOverlaySeq;
   const activation = state.activationId;
   try {
-    const out = await invoke("prod_portrait_overlay_view", {
-      req: {
-        entryId: target.entryId,
-        part: target.part,
-        spec: { ...spec, mode: "color", maxSide: 512 },
-      },
-    });
+    const out = target.shaping
+      ? await invoke("prod_shaping_overlay_view", {
+        req: {
+          entryId: target.entryId,
+          partId: target.part,
+          kind: target.kind || "action",
+          spec: { ...spec, mode: "color", maxSide: 512 },
+        },
+      })
+      : await invoke("prod_portrait_overlay_view", {
+        req: {
+          entryId: target.entryId,
+          part: target.part,
+          spec: { ...spec, mode: "color", maxSide: 512 },
+        },
+      });
     if (seq !== portraitOverlaySeq || activation !== state.activationId) return;
     if (state.tool !== "portrait" || !state.portraitOverlayTarget) return;
-    state.portraitOverlay = out && out.width ? { ...out, key: `${spec.viewKey}|${target.entryId}|${target.part}` } : null;
+    state.portraitOverlay = out && out.width
+      ? { ...out, key: `${spec.viewKey}|${target.entryId}|${target.part}|${target.kind ?? ""}` }
+      : null;
     drawOverlay();
   } catch {
     if (seq === portraitOverlaySeq) {
@@ -8821,6 +8832,10 @@ function drawOverlay() {
     repairProtectPaint: state.tool === "repair" && !state.compare ? state.repairProtectPaint : null,
     portraitPaint: state.tool === "portrait" && !state.compare ? state.portraitPaint : null,
     portraitOverlay: state.tool === "portrait" && !state.compare ? state.portraitOverlay : null,
+    shapePart: state.tool === "portrait" && !state.compare ? portraitWorkspace?.shapePartView?.() ?? null : null,
+    shapeCalibrationStart: state.tool === "portrait" && !state.compare
+      ? portraitWorkspace?.shapeCalibrationStart?.() ?? null
+      : null,
     person: state.person,
     liquifyHover: state.liquifyHover,
     refinePart: refineController.selectedPart(),
@@ -9175,22 +9190,80 @@ function toolWarpIdentity() {
 async function toolSource(event) {
   const point = pointerSource(event);
   if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return null;
+  // V4-17/11：新形变段生效时按完整形变（旧槽 + 新段 + 范围）回投源网格，
+  // 使形变后再补绘人物范围、局部蒙版或修复位置与呈现帧对齐。
+  const refine = current()?.refine;
+  if (refine && !state.compare && !comparison.comparing && !state.draft) {
+    try {
+      const out = await invoke("prod_refine_project", {
+        req: {
+          activation: state.activationId,
+          revision: state.revision,
+          direction: "toSource",
+          points: [[point.x, point.y]],
+        },
+      });
+      const q = out?.points?.[0];
+      if (Array.isArray(q) && Number.isFinite(q[0]) && Number.isFinite(q[1])) {
+        return { x: q[0], y: q[1] };
+      }
+    } catch {
+      // 形变映射失配或核心拒绝：不接该落点。
+    }
+    return null;
+  }
   const projected = await warpProjector.project(
     [point], "toSource", toolWarpIdentity(), warpActive(current()?.warp),
   );
   return projected?.[0] ?? null;
 }
 
+/** V4-17/10：形变标定/支撑笔迹的源坐标落点（与 toolSource 同一完整形变口径）。 */
+async function shapeToolSource(event) {
+  return toolSource(event);
+}
+
 /**
  * C16-02 · 标记显示的投影：把 S 锚点投到形变后 W，供覆盖层定位。
  * 批量且失配时保留原点（只影响标记，不影响已存数据）。
  */
-async function marksToWarp(points) {
+function refineProjectionIdentity() {
+  if (state.compare || comparison.comparing || state.draft) return null;
+  if (!current()?.refine) return null;
+  return { activation: state.activationId, revision: state.revision };
+}
+
+async function projectMarksToView(points) {
   if (!points.length) return points;
+  const refine = refineProjectionIdentity();
+  if (refine) {
+    try {
+      const out = await invoke("prod_refine_project", {
+        req: {
+          activation: refine.activation,
+          revision: refine.revision,
+          direction: "toView",
+          points: points.map((p) => [p.x, p.y]),
+        },
+      });
+      const projected = (out?.points ?? []).map(([x, y]) => ({ x, y }));
+      if (projected.length === points.length
+          && projected.every((p) => Number.isFinite(p.x) && Number.isFinite(p.y))) {
+        return projected;
+      }
+    } catch {
+      // 映射失配时退回原坐标，不阻断覆盖显示。
+    }
+    return points;
+  }
   const projected = await warpProjector.project(
     points, "toWarp", toolWarpIdentity(), warpActive(current()?.warp),
   );
   return projected ?? points;
+}
+
+async function marksToWarp(points) {
+  return projectMarksToView(points);
 }
 
 // 显示侧投影缓存：覆盖层同步绘制，不能 await。异步投影后写缓存再重绘。
@@ -9201,7 +9274,8 @@ async function refreshWarpMarks() {
   if (warpMarkPending) return;
   warpMarkPending = true;
   try {
-    const identity = toolWarpIdentity();
+    const refine = refineProjectionIdentity();
+    const identity = refine ?? toolWarpIdentity();
     if (!identity) {
       if (warpMarkCache.key !== "") {
         warpMarkCache = { key: "", map: new Map() };
@@ -9216,9 +9290,11 @@ async function refreshWarpMarks() {
     } else if (state.tool === "gradient" && state.localTool === "skin") {
       for (const spot of skinController.spots()) marks.push({ x: spot.x, y: spot.y });
     }
-    const key = `${identity.activation}|${identity.revision}|${marks.map((p) => `${p.x},${p.y}`).join(";")}`;
+    const key = `${refine ? "r" : "w"}|${identity.activation}|${identity.revision}|${marks.map((p) => `${p.x},${p.y}`).join(";")}`;
     if (key === warpMarkCache.key) return;
-    const projected = await warpProjector.project(marks, "toWarp", identity, true);
+    const projected = refine
+      ? await projectMarksToView(marks)
+      : await warpProjector.project(marks, "toWarp", identity, true);
     if (!projected) return;
     const map = new Map();
     marks.forEach((p, i) => map.set(`${p.x},${p.y}`, projected[i]));
@@ -9913,11 +9989,36 @@ canvas.addEventListener("pointerdown", async (event) => {
     } else if (state.tool === "gradient" && state.localTool === "warp") {
       return; // 自动工具只在右栏编辑，不落通用局部选区。
     } else if (state.tool === "portrait") {
+      // V4-17/10：脸形/身形手工标定点选（起点 → 移动端；Esc 取消保留原标定）。
+      if (portraitWorkspace?.shapeCalibrationActive?.()) {
+        event.preventDefault();
+        const source = await shapeToolSource(event);
+        if (source && state.tool === "portrait") await portraitWorkspace.pickShapeCalibrationAt(source);
+        drawOverlay();
+        return;
+      }
+      // V4-17/7：逐人祛瑕手工取样 / 按 ID 换源点选。
+      if (portraitWorkspace?.blemishPickActive?.()) {
+        event.preventDefault();
+        const source = await toolSource(event);
+        if (source && state.tool === "portrait") await portraitWorkspace.pickBlemishAt(source);
+        drawOverlay();
+        return;
+      }
+      if (portraitWorkspace?.blemishSourcePickActive?.()) {
+        event.preventDefault();
+        const source = await toolSource(event);
+        if (source && state.tool === "portrait") await portraitWorkspace.pickBlemishSourceAt(source);
+        drawOverlay();
+        return;
+      }
       // V4-17/4：手工建人时在画面涂抹范围；松手后暂存到服务，不写当前修订。
       const paintRole = portraitWorkspace?.paintRole?.() ?? "";
       if (paintRole) {
         event.preventDefault();
-        const point = await toolSource(event);
+        const point = paintRole.startsWith("shape-")
+          ? await shapeToolSource(event)
+          : await toolSource(event);
         if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
         canvas.setPointerCapture(event.pointerId);
         const edge = Math.min(state.size?.width ?? 64, state.size?.height ?? 64);
@@ -10014,7 +10115,9 @@ canvas.addEventListener("pointermove", async (event) => {
   if (state.portraitPaint) {
     const paint = state.portraitPaint;
     if (paint.pointerId === event.pointerId) {
-      const point = await toolSource(event);
+      const point = String(paint.role ?? "").startsWith("shape-")
+        ? await shapeToolSource(event)
+        : await toolSource(event);
       if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
         const last = paint.paths.at(-1)?.at(-1);
         if (!last || Math.hypot(point.x - last.x, point.y - last.y) >= 0.5) {
@@ -10230,7 +10333,9 @@ canvas.addEventListener("pointerup", async (event) => {
     const paint = state.portraitPaint;
     if (paint.pointerId !== event.pointerId) return;
     state.portraitPaint = null;
-    const point = await toolSource(event);
+    const point = String(paint.role ?? "").startsWith("shape-")
+      ? await shapeToolSource(event)
+      : await toolSource(event);
     if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
       const last = paint.paths.at(-1)?.at(-1);
       if (!last || Math.hypot(point.x - last.x, point.y - last.y) >= 0.5) {

@@ -197,3 +197,211 @@ fn refine_edit_json(state: &ProdState, outcome: &CommitOutcome) -> serde_json::V
         "renderGeneration": state.service.render_generation(),
     })
 }
+
+// ---------- V4-17/10 · 脸形/身形标定、参数调整、支撑/保护/排除与作用区 ----------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShapingCalibrateReq {
+    #[serde(default)]
+    pub entry_id: String,
+    #[serde(default)]
+    pub person_object_id: String,
+    pub part_id: String,
+    pub start: [f64; 2],
+    pub end: [f64; 2],
+    #[serde(default)]
+    pub boundary: Option<f64>,
+    #[serde(default)]
+    pub inner: Option<f64>,
+    #[serde(default)]
+    pub outer: Option<f64>,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// 手工标定/重标定部位：不通过时 `ok=false` 且保留此前编辑。
+#[tauri::command]
+pub fn prod_shaping_calibrate(
+    state: State<'_, ProdState>,
+    req: ShapingCalibrateReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .calibrate_shaping_part(
+            &lumicraft_service::shaping_support::ShapingCalibrateRequest {
+                entry_id: req.entry_id,
+                person_object_id: req.person_object_id,
+                part_id: req.part_id,
+                start: req.start,
+                end: req.end,
+                boundary: req.boundary,
+                inner: req.inner,
+                outer: req.outer,
+            },
+        )
+        .map_err(|e| state.fail(e))?;
+    shaping_action_json(&state, &wire)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShapingAdjustReq {
+    pub entry_id: String,
+    pub part_id: String,
+    #[serde(default)]
+    pub amount: Option<f64>,
+    #[serde(default)]
+    pub boundary: Option<f64>,
+    #[serde(default)]
+    pub inner: Option<f64>,
+    #[serde(default)]
+    pub outer: Option<f64>,
+    #[serde(default)]
+    pub restore: Option<f64>,
+    #[serde(default)]
+    pub axis: Option<[f64; 2]>,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// 调整部位位移量/边界/过渡/恢复：折叠或过渡不足时 `ok=false` 并给出上限。
+#[tauri::command]
+pub fn prod_shaping_adjust(
+    state: State<'_, ProdState>,
+    req: ShapingAdjustReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .adjust_shaping_part(
+            &req.entry_id,
+            &req.part_id,
+            &lumicraft_service::shaping_support::ShapingPartAdjust {
+                amount: req.amount,
+                boundary: req.boundary,
+                inner: req.inner,
+                outer: req.outer,
+                restore: req.restore,
+                axis: req.axis,
+            },
+        )
+        .map_err(|e| state.fail(e))?;
+    shaping_action_json(&state, &wire)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShapingPaintReq {
+    pub entry_id: String,
+    pub part_id: String,
+    pub mode: String,
+    pub strokes: Vec<lumicraft_core::BrushStroke>,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// 补画/擦除部位支撑、保护或排除，并绑定到部位（一步确认，可撤销）。
+#[tauri::command]
+pub fn prod_shaping_paint(
+    state: State<'_, ProdState>,
+    req: ShapingPaintReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let cover = state
+        .service
+        .paint_shaping_range(&req.entry_id, &req.part_id, &req.mode, &req.strokes)
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .bind_shaping_range(&req.entry_id, &req.part_id, &cover.object_id, &req.mode)
+        .map_err(|e| state.fail(e))?;
+    let mut value = shaping_action_json(&state, &wire)?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("objectId".into(), json!(cover.object_id));
+    }
+    Ok(value)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShapingOverlayReq {
+    pub entry_id: String,
+    pub part_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub mode: String,
+}
+
+/// 生成部位作用区/支撑/保护/排除检查图（源网格，只读）。
+#[tauri::command]
+pub fn prod_shaping_effective_overlay(
+    state: State<'_, ProdState>,
+    req: ShapingOverlayReq,
+) -> Result<serde_json::Value, String> {
+    let kind = if req.kind.is_empty() {
+        "action"
+    } else {
+        &req.kind
+    };
+    let overlay = state
+        .service
+        .shaping_effective_overlay(&req.entry_id, &req.part_id, kind, &req.mode)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(overlay).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShapingOverlayViewReq {
+    pub entry_id: String,
+    pub part_id: String,
+    #[serde(default)]
+    pub kind: String,
+    pub spec: lumicraft_service::mask_overlay::MaskOverlayViewSpec,
+}
+
+/// 按呈现帧可见网格渲染部位作用区/支撑/保护/排除视图。
+#[tauri::command]
+pub fn prod_shaping_overlay_view(
+    state: State<'_, ProdState>,
+    req: ShapingOverlayViewReq,
+) -> Result<serde_json::Value, String> {
+    let kind = if req.kind.is_empty() {
+        "action"
+    } else {
+        &req.kind
+    };
+    let view = state
+        .service
+        .shaping_overlay_view(&req.entry_id, &req.part_id, kind, &req.spec)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(view).map_err(|e| e.to_string())
+}
+
+fn shaping_action_json(
+    state: &ProdState,
+    wire: &lumicraft_service::shaping_support::ShapingActionWire,
+) -> Result<serde_json::Value, String> {
+    let mut value = serde_json::to_value(wire).map_err(|e| e.to_string())?;
+    if wire.ok {
+        if let Some(document) = state.service.document() {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("document".into(), document_json(&document));
+                obj.insert(
+                    "renderGeneration".into(),
+                    json!(state.service.render_generation()),
+                );
+            }
+        }
+    }
+    Ok(value)
+}

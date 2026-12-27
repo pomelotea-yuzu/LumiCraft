@@ -52,7 +52,7 @@ pub(crate) struct PartTemplate {
     pub landmark: Option<LandmarkPart>,
 }
 
-fn kind_str(kind: BodyPartKind) -> &'static str {
+pub(crate) fn kind_str(kind: BodyPartKind) -> &'static str {
     match kind {
         BodyPartKind::FaceContour => "face_contour",
         BodyPartKind::Jaw => "jaw",
@@ -68,12 +68,20 @@ fn kind_str(kind: BodyPartKind) -> &'static str {
     }
 }
 
-fn side_str(side: BodySide) -> &'static str {
+pub(crate) fn side_str(side: BodySide) -> &'static str {
     match side {
         BodySide::Center => "center",
         BodySide::Left => "left",
         BodySide::Right => "right",
     }
+}
+
+/// 按稳定标签取部位模板（标定/手工补设时用于确定部位类型与侧别）。
+#[must_use]
+pub(crate) fn template_for(label: &str) -> Option<PartTemplate> {
+    part_templates()
+        .into_iter()
+        .find(|item| item.label == label)
 }
 
 /// 全部可微调部位模板。五官双侧用人物自身侧别；身形项多用中线或成侧肢段。
@@ -237,7 +245,7 @@ pub(crate) fn part_from_candidate(
 
 impl EditorService {
     /// 从草稿文档与源身份取当前形变段与源信息。
-    fn refine_doc_and_source(
+    pub(crate) fn refine_doc_and_source(
         &self,
     ) -> Result<(lumicraft_core::EditDocument, String, (u32, u32)), ServiceError> {
         let state = crate::lock(&self.state)?;
@@ -286,12 +294,19 @@ impl EditorService {
                 state.activation_id,
             )
         };
-        let entry = doc
+        // 共用人物选择下尚未建立形变条目时，按同一人物的精修条目或本人对象核对候选；
+        // 采用/标定时再由服务补建形变条目，避免仅查看候选就自动增编辑。
+        let (resolved_entry_id, person_object_id) = if let Some(entry) = doc
             .refine
             .as_ref()
             .and_then(|seg| seg.shaping.entries.iter().find(|e| e.entry_id == entry_id))
-            .ok_or(ServiceError::Fault("refine.entry_missing"))?;
-        let person_object_id = entry.person_object_id.clone();
+        {
+            (entry.entry_id.clone(), entry.person_object_id.clone())
+        } else if let Some(portrait) = doc.portrait.as_ref().and_then(|seg| seg.find(entry_id)) {
+            (String::new(), portrait.person_object_id.clone())
+        } else {
+            return Err(ServiceError::Fault("refine.entry_missing"));
+        };
 
         let session = {
             let state = crate::lock(&self.state)?;
@@ -432,7 +447,7 @@ impl EditorService {
         }
 
         Ok(ShapingSuggestWire {
-            entry_id: entry_id.to_string(),
+            entry_id: resolved_entry_id,
             person_object_id,
             source_hex,
             revision,

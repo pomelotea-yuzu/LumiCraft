@@ -12,6 +12,54 @@ pub struct PortraitApplyReq {
     pub activation: Option<u64>,
 }
 
+// ---------- V4-17/12 · 多人共同调整肤质/肤色/光影标量 ----------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortraitSharedReq {
+    pub entry_ids: Vec<String>,
+    pub group: String,
+    pub field: String,
+    pub value: f64,
+    pub revision: u64,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// 共同调整所选人物同一标量：整批一次提交，失败不产生部分写入。
+#[tauri::command]
+pub fn prod_portrait_shared_adjust(
+    state: State<'_, ProdState>,
+    req: PortraitSharedReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .adjust_shared_portrait_scalar(
+            req.revision,
+            &req.entry_ids,
+            &req.group,
+            &req.field,
+            req.value,
+        )
+        .map_err(|e| state.fail(e))?;
+    let mut value = serde_json::to_value(&wire).map_err(|e| e.to_string())?;
+    if wire.ok {
+        if let Some(document) = state.service.document() {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("document".into(), document_json(&document));
+                obj.insert(
+                    "renderGeneration".into(),
+                    json!(state.service.render_generation()),
+                );
+            }
+        }
+    }
+    Ok(value)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PortraitBindReq {
@@ -710,6 +758,280 @@ pub fn prod_portrait_recompute_preview(
         .portrait_recompute_preview(&req.request_id, req.activation)
         .map_err(|e| state.fail(e))?;
     serde_json::to_value(wire).map_err(|e| e.to_string())
+}
+
+// ---------- V4-17/7 · 逐人祛瑕：全尺寸校验、采用、按 ID 换源/删除/启停 ----------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlemishRepairReq {
+    pub entry_id: String,
+    #[serde(flatten)]
+    pub request: lumicraft_service::blemish_repair::BlemishRepairRequest,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V4-17/7：全尺寸足迹核对（只提示，不写编辑）。
+#[tauri::command]
+pub fn prod_blemish_repair_preview(
+    state: State<'_, ProdState>,
+    req: BlemishRepairReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .preview_blemish_repair(&req.entry_id, &req.request)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(wire).map_err(|e| e.to_string())
+}
+
+/// V4-17/7：采用一处逐人祛瑕并关联人物条目（一步历史）。
+#[tauri::command]
+pub fn prod_blemish_repair_adopt(
+    state: State<'_, ProdState>,
+    req: BlemishRepairReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .adopt_blemish_repair(&req.entry_id, &req.request)
+        .map_err(|e| state.fail(e))?;
+    let document = state
+        .service
+        .document()
+        .ok_or_else(|| state.fail(ServiceError::NoSession))?;
+    Ok(json!({
+        "entryId": wire.entry_id,
+        "repairId": wire.repair_id,
+        "revision": wire.revision,
+        "changed": wire.changed,
+        "targetAnchor": wire.target_anchor,
+        "sourceAnchor": wire.source_anchor,
+        "donorCoverId": wire.donor_cover_id,
+        "document": document_json(&document),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlemishResampleReq {
+    pub entry_id: String,
+    pub repair_id: u32,
+    #[serde(default)]
+    pub source_anchor: Option<[f32; 2]>,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V4-17/7：按 ID 换源（保留 ID、归属与顺序）。
+#[tauri::command]
+pub fn prod_blemish_repair_resample(
+    state: State<'_, ProdState>,
+    req: BlemishResampleReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .resample_blemish_repair(&req.entry_id, req.repair_id, req.source_anchor)
+        .map_err(|e| state.fail(e))?;
+    let document = state
+        .service
+        .document()
+        .ok_or_else(|| state.fail(ServiceError::NoSession))?;
+    Ok(json!({
+        "entryId": wire.entry_id,
+        "repairId": wire.repair_id,
+        "revision": wire.revision,
+        "changed": wire.changed,
+        "targetAnchor": wire.target_anchor,
+        "sourceAnchor": wire.source_anchor,
+        "donorCoverId": wire.donor_cover_id,
+        "document": document_json(&document),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlemishRemoveReq {
+    pub entry_id: String,
+    pub repair_id: u32,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V4-17/7：按 ID 删除逐人祛瑕并解除归属（一步可撤销）。
+#[tauri::command]
+pub fn prod_blemish_repair_remove(
+    state: State<'_, ProdState>,
+    req: BlemishRemoveReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .remove_blemish_repair(&req.entry_id, req.repair_id)
+        .map_err(|e| state.fail(e))?;
+    let document = state
+        .service
+        .document()
+        .ok_or_else(|| state.fail(ServiceError::NoSession))?;
+    Ok(json!({
+        "entryId": wire.entry_id,
+        "repairId": wire.repair_id,
+        "revision": wire.revision,
+        "changed": wire.changed,
+        "document": document_json(&document),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlemishEnabledReq {
+    pub entry_id: String,
+    pub repair_id: u32,
+    pub enabled: bool,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V4-17/7：启停逐人祛瑕（启用前核对新保护/邻人下足迹）。
+#[tauri::command]
+pub fn prod_blemish_repair_enabled(
+    state: State<'_, ProdState>,
+    req: BlemishEnabledReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .set_blemish_repair_enabled(&req.entry_id, req.repair_id, req.enabled)
+        .map_err(|e| state.fail(e))?;
+    let document = state
+        .service
+        .document()
+        .ok_or_else(|| state.fail(ServiceError::NoSession))?;
+    Ok(json!({
+        "entryId": wire.entry_id,
+        "repairId": wire.repair_id,
+        "revision": wire.revision,
+        "changed": wire.changed,
+        "document": document_json(&document),
+    }))
+}
+
+// ---------- V4-17/9 · 五官/头发/妆容范围与保护入口 ----------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeaturePaintRangeReq {
+    pub entry_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub protection: bool,
+    pub strokes: Vec<BrushStroke>,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V4-17/9：生成裁剪到有效覆盖的部位范围/保护并绑定（一步确认，可撤销）。
+#[tauri::command]
+pub fn prod_feature_paint_range(
+    state: State<'_, ProdState>,
+    req: FeaturePaintRangeReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .paint_feature_range(&req.entry_id, &req.label, req.protection, &req.strokes)
+        .map_err(|e| state.fail(e))?;
+    let bound = state
+        .service
+        .bind_feature_range(
+            &req.entry_id,
+            "",
+            &req.label,
+            &wire.object_id,
+            req.protection,
+        )
+        .map_err(|e| state.fail(e))?;
+    let document = state
+        .service
+        .document()
+        .ok_or_else(|| state.fail(ServiceError::NoSession))?;
+    Ok(json!({
+        "entryId": bound.entry_id,
+        "objectId": wire.object_id,
+        "revision": bound.revision,
+        "changed": bound.changed,
+        "document": document_json(&document),
+    }))
+}
+
+// ---------- V4-17/8 · 快速精修 ----------
+
+/// V4-17/8：一次手势采用快速精修（实际逐项值 + 勾选祛瑕），同请求幂等。
+#[tauri::command]
+pub fn prod_quick_retouch_apply(
+    state: State<'_, ProdState>,
+    req: lumicraft_service::quick_retouch::QuickRetouchRequest,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(Some(req.activation))
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .apply_quick_retouch(&req)
+        .map_err(|e| state.fail(e))?;
+    let document = state
+        .service
+        .document()
+        .ok_or_else(|| state.fail(ServiceError::NoSession))?;
+    Ok(json!({
+        "requestId": wire.request_id,
+        "activation": wire.activation,
+        "revision": wire.revision,
+        "entryId": wire.entry_id,
+        "changed": wire.changed,
+        "repairIds": wire.repair_ids,
+        "donorCoverIds": wire.donor_cover_ids,
+        "document": document_json(&document),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickRetouchQueryReq {
+    pub request_id: String,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V4-17/8：按原请求身份查回快速精修结算（丢回执核对）。
+#[tauri::command]
+pub fn prod_quick_retouch_query(
+    state: State<'_, ProdState>,
+    req: QuickRetouchQueryReq,
+) -> Result<serde_json::Value, String> {
+    Ok(
+        match state
+            .service
+            .query_quick_retouch(&req.request_id, req.activation)
+        {
+            Some(wire) => serde_json::to_value(wire).map_err(|e| e.to_string())?,
+            None => serde_json::Value::Null,
+        },
+    )
 }
 
 // ---------- V3-16 · 五官细节、头发与妆容 ----------
