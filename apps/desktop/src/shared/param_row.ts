@@ -11,7 +11,7 @@ import {
   validateInput,
 } from "./numeric_input.js";
 
-export type ParamUnit = "ev" | "offset" | "percent" | "degree" | "raw";
+export type ParamUnit = "ev" | "offset" | "percent" | "degree" | "raw" | "float";
 
 export interface ParamItem {
   key: string;

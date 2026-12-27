@@ -886,39 +886,130 @@ pub fn prod_unbind_luts_for_mask(
 }
 
 /// V3-11：从显影底图按规则生成颜色／亮度范围候选。只读，不写编辑、不进存档。
+/// V4-16：候选绑定请求代次、激活、确认基线、目标蒙版／组成区与取样点。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RangeCandidateReq {
+    pub rule_json: String,
+    pub request_id: String,
+    pub activation: u64,
+    pub revision: u64,
+    pub mask_id: u32,
+    #[serde(default)]
+    pub component_id: Option<u32>,
+    #[serde(default)]
+    pub sample: Option<[f32; 2]>,
+}
+
 #[tauri::command]
-pub fn prod_request_range_candidate(
+pub async fn prod_request_range_candidate(
     state: State<'_, ProdState>,
-    rule_json: String,
-    activation: Option<u64>,
+    req: RangeCandidateReq,
 ) -> Result<serde_json::Value, String> {
     state
-        .guard_activation(activation)
+        .guard_activation(Some(req.activation))
         .map_err(|e| state.fail(e))?;
     let rule =
-        serde_json::from_str::<lumicraft_service::manual_mask_range::RangeRuleWire>(&rule_json)
+        serde_json::from_str::<lumicraft_service::manual_mask_range::RangeRuleWire>(&req.rule_json)
             .map_err(|e| format!("range.rule: {e}"))?;
-    let wire = state
-        .service
-        .request_range_candidate(rule)
-        .map_err(|e| state.fail(e))?;
+    let request = lumicraft_service::manual_mask_range::RangeCandidateRequest {
+        request_id: req.request_id,
+        activation: req.activation,
+        revision: req.revision,
+        mask_id: req.mask_id,
+        component_id: req.component_id,
+        rule,
+        sample: req.sample,
+    };
+    // V4-16/13：范围生成放到后台线程，指针与笔迹不被重成像阻塞；取消/新请求可中止并归还租约。
+    let service = std::sync::Arc::clone(&state.service);
+    let joined =
+        tauri::async_runtime::spawn_blocking(move || service.request_range_candidate(request))
+            .await
+            .map_err(|e| format!("range.join: {e}"))?;
+    let wire = joined.map_err(|e| state.fail(e))?;
     serde_json::to_value(wire).map_err(|e| format!("range.wire: {e}"))
 }
 
-/// V3-11：确认当前范围候选，把覆盖对象写入档库并返回引用身份。
+/// V4-16：从生成覆盖的同一份显影底图读真实点的线性工作 RGB（颜色范围取样）。
 #[tauri::command]
-pub fn prod_confirm_range_candidate(
+pub async fn prod_sample_range_color(
     state: State<'_, ProdState>,
+    x: u32,
+    y: u32,
     activation: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     state
         .guard_activation(activation)
         .map_err(|e| state.fail(e))?;
-    let wire = state
+    let service = std::sync::Arc::clone(&state.service);
+    let joined = tauri::async_runtime::spawn_blocking(move || service.sample_range_color_at(x, y))
+        .await
+        .map_err(|e| format!("range.sample.join: {e}"))?;
+    let sample = joined.map_err(|e| state.fail(e))?;
+    serde_json::to_value(sample).map_err(|e| format!("range.sample: {e}"))
+}
+
+/// V4-16：取消指定请求代次或当前激活代的范围候选。
+#[tauri::command]
+pub fn prod_cancel_range_candidate(
+    state: State<'_, ProdState>,
+    request_id: Option<String>,
+    activation: Option<u64>,
+) -> Result<bool, String> {
+    state
         .service
-        .confirm_range_candidate()
+        .cancel_range_candidate(request_id.as_deref(), activation)
+        .map_err(|e| state.fail(e))
+}
+
+/// V4-16：采用当前范围候选：同一事务写入范围对象、新修订与历史。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RangeConfirmReq {
+    pub request_id: String,
+    pub activation: u64,
+    pub revision: u64,
+    pub mask_id: u32,
+    #[serde(default)]
+    pub component_id: Option<u32>,
+}
+
+#[tauri::command]
+pub async fn prod_confirm_range_candidate(
+    state: State<'_, ProdState>,
+    req: RangeConfirmReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(Some(req.activation))
         .map_err(|e| state.fail(e))?;
+    let request = lumicraft_service::manual_mask_range::RangeConfirmRequest {
+        request_id: req.request_id,
+        activation: req.activation,
+        revision: req.revision,
+        mask_id: req.mask_id,
+        component_id: req.component_id,
+    };
+    let service = std::sync::Arc::clone(&state.service);
+    let joined =
+        tauri::async_runtime::spawn_blocking(move || service.confirm_range_candidate(request))
+            .await
+            .map_err(|e| format!("range.confirm.join: {e}"))?;
+    let wire = joined.map_err(|e| state.fail(e))?;
     serde_json::to_value(wire).map_err(|e| format!("range.confirm: {e}"))
+}
+
+/// V4-16：按原请求身份查询采用结算（确认回执丢失时核对）。
+#[tauri::command]
+pub fn prod_query_range_adopt(
+    state: State<'_, ProdState>,
+    request_id: String,
+    activation: Option<u64>,
+) -> Result<Option<serde_json::Value>, String> {
+    let settled = state.service.query_range_adopt(&request_id, activation);
+    settled
+        .map(|wire| serde_json::to_value(wire).map_err(|e| format!("range.adopt: {e}")))
+        .transpose()
 }
 
 /// 6.1：确认快照。导出只接受这里交出去的已提交值。

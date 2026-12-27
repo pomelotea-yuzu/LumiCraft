@@ -30,10 +30,12 @@ use crate::plan::digest;
 
 /// 颜色范围规则的解释版本；改变色相解释、距离度量或软化方式必须递增。
 pub const COLOR_RANGE_RULE_VERSION: u32 = 1;
-/// 亮度范围规则的解释版本。
-pub const LUMINANCE_RANGE_RULE_VERSION: u32 = 1;
+/// 亮度范围规则的解释版本；V4-16 起零软过渡按包含阈值的硬边界解释。
+pub const LUMINANCE_RANGE_RULE_VERSION: u32 = 2;
 /// 固定范围对象的存档／解释规范版本。
 pub const RANGE_OBJECT_SCHEMA_VERSION: u32 = 1;
+/// 固定范围覆盖栅格的样点硬上限（存档案与候选生成共用）。
+pub const RANGE_MAX_SAMPLES: u64 = 2 * 1024 * 1024;
 /// 自动选区规则的解释版本；种类语义、落点换算或软过渡变化时必须递增。
 pub const AUTO_REGION_RULE_VERSION: u32 = 1;
 /// 源几何解释版本；方向校正或构图基线语义变化必须递增。
@@ -422,10 +424,34 @@ fn hue_distance(a: f32, b: f32) -> f32 {
 }
 
 impl ColorRangeRule {
+    /// 规则输入校验：有限数值、色相半宽与软过渡 0–180 度。非法输入不进入候选。
+    ///
+    /// # Errors
+    ///
+    /// 样本或参数非有限、或色相范围越界。
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.sample_rgb.iter().any(|v| !v.is_finite())
+            || !self.hue_width.is_finite()
+            || !self.softness.is_finite()
+        {
+            return Err("range.rule_not_finite");
+        }
+        if !(0.0..=180.0).contains(&self.hue_width) || !(0.0..=180.0).contains(&self.softness) {
+            return Err("range.rule_range");
+        }
+        Ok(())
+    }
+
     /// 样本是否近灰（色相不可靠，界面应提示改用亮度或换取样点）。
     #[must_use]
     pub fn sample_near_gray(&self) -> bool {
-        proxy_hue_chroma(self.sample_rgb).1 < NEAR_GRAY_CHROMA
+        Self::rgb_near_gray(self.sample_rgb)
+    }
+
+    /// 任意线性工作 RGB 样本是否近灰（色度低于近灰阈值）。
+    #[must_use]
+    pub fn rgb_near_gray(rgb: [f32; 3]) -> bool {
+        proxy_hue_chroma(rgb).1 < NEAR_GRAY_CHROMA
     }
 
     /// 单像素颜色权重。全透明像素权重恒为零。
@@ -447,7 +473,8 @@ impl ColorRangeRule {
         let dist = hue_distance(sample_hue, hue);
         let half = self.hue_width.clamp(0.0, 180.0);
         let soft = self.softness.clamp(0.0, 180.0);
-        // 半宽内为满权重，外侧 softness 平滑衰减；softness 为 0 时是硬边。
+        // 半宽内为满权重，外侧 softness 平滑衰减；softness 为 0 时是硬边，
+        // 半宽边界仍参与原有色度权重。
         let fade = if soft <= f32::EPSILON {
             if dist <= half { 1.0 } else { 0.0 }
         } else if dist <= half {
@@ -460,16 +487,221 @@ impl ColorRangeRule {
 }
 
 impl LuminanceRangeRule {
+    /// 规则输入校验：有限数值、`0 ≤ 下限 ≤ 上限`、两端软过渡非负。
+    ///
+    /// # Errors
+    ///
+    /// 数值非有限、倒置或软过渡为负。
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if [self.low, self.high, self.soft_low, self.soft_high]
+            .iter()
+            .any(|v| !v.is_finite())
+        {
+            return Err("range.rule_not_finite");
+        }
+        if self.low < 0.0 || self.high < self.low {
+            return Err("range.rule_range");
+        }
+        if self.soft_low < 0.0 || self.soft_high < 0.0 {
+            return Err("range.rule_range");
+        }
+        Ok(())
+    }
+
     /// 单像素亮度权重。全透明像素权重恒为零。
+    ///
+    /// V4-16：零软过渡按包含阈值的硬边界解释（`luma >= low` 与 `luma <= high` 均保留）；
+    /// 非零软过渡仍在阈值处平滑过渡。
     #[must_use]
     pub fn weight(&self, pixel: [f32; 4]) -> f32 {
         if pixel[3] <= 0.0 {
             return 0.0;
         }
         let luma = LUMA_R * pixel[0] + LUMA_G * pixel[1] + LUMA_B * pixel[2];
-        let lo = smoothstep((luma - self.low) / self.soft_low.max(f32::EPSILON) + 0.5);
-        let hi = 1.0 - smoothstep((luma - self.high) / self.soft_high.max(f32::EPSILON) + 0.5);
+        let lo = if self.soft_low <= f32::EPSILON {
+            if luma >= self.low { 1.0 } else { 0.0 }
+        } else {
+            smoothstep((luma - self.low) / self.soft_low + 0.5)
+        };
+        let hi = if self.soft_high <= f32::EPSILON {
+            if luma <= self.high { 1.0 } else { 0.0 }
+        } else {
+            1.0 - smoothstep((luma - self.high) / self.soft_high + 0.5)
+        };
         (lo * hi).clamp(0.0, 1.0)
+    }
+}
+
+/// V4-16：随固定范围组成区保存的规则、取样位置与样本摘要。
+/// 既有只有覆盖引用的版本没有该字段（`None`），继续按档库覆盖读取；
+/// 编辑规则时由界面提示补录。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RangeRecipe {
+    Color {
+        /// 取样点在方向校正后的源网格 S 上的坐标。
+        sample: [f32; 2],
+        /// 显影底图读出的线性工作 RGB 样本。
+        sample_rgb: [f32; 3],
+        hue_width: f32,
+        softness: f32,
+        chroma_gate: bool,
+        #[serde(default = "default_color_rule_version")]
+        rule_version: u32,
+    },
+    Luminance {
+        low: f32,
+        high: f32,
+        soft_low: f32,
+        soft_high: f32,
+        #[serde(default = "default_luminance_rule_version")]
+        rule_version: u32,
+    },
+}
+
+const fn default_color_rule_version() -> u32 {
+    COLOR_RANGE_RULE_VERSION
+}
+
+const fn default_luminance_rule_version() -> u32 {
+    LUMINANCE_RANGE_RULE_VERSION
+}
+
+impl RangeRecipe {
+    /// 规则种类是否与组件种类一致。
+    #[must_use]
+    pub fn matches_kind(&self, kind: &RangeKind) -> bool {
+        matches!(
+            (self, kind),
+            (Self::Color { .. }, RangeKind::Color) | (Self::Luminance { .. }, RangeKind::Luminance)
+        )
+    }
+
+    /// 规则解释版本是否与当前构建兼容。
+    #[must_use]
+    pub fn rule_version(&self) -> u32 {
+        match self {
+            Self::Color { rule_version, .. } | Self::Luminance { rule_version, .. } => {
+                *rule_version
+            }
+        }
+    }
+
+    /// 规则输入校验（与候选生成同口径）。
+    ///
+    /// # Errors
+    ///
+    /// 数值非有限、越界、倒置，或未知规则版本。
+    pub fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Color {
+                sample,
+                sample_rgb,
+                hue_width,
+                softness,
+                chroma_gate,
+                rule_version,
+            } => {
+                if !sample.iter().all(|v| v.is_finite())
+                    || !sample_rgb.iter().all(|v| v.is_finite())
+                {
+                    return Err("range.rule_not_finite");
+                }
+                if *rule_version != COLOR_RANGE_RULE_VERSION {
+                    return Err("range.rule_version");
+                }
+                ColorRangeRule {
+                    sample_rgb: *sample_rgb,
+                    hue_width: *hue_width,
+                    softness: *softness,
+                    chroma_gate: *chroma_gate,
+                }
+                .validate()
+            }
+            Self::Luminance {
+                low,
+                high,
+                soft_low,
+                soft_high,
+                rule_version,
+            } => {
+                if *rule_version != LUMINANCE_RANGE_RULE_VERSION {
+                    return Err("range.rule_version");
+                }
+                LuminanceRangeRule {
+                    low: *low,
+                    high: *high,
+                    soft_low: *soft_low,
+                    soft_high: *soft_high,
+                }
+                .validate()
+            }
+        }
+    }
+
+    /// 从颜色规则与取样点构造记录。
+    #[must_use]
+    pub fn color(sample: [f32; 2], rule: &ColorRangeRule) -> Self {
+        Self::Color {
+            sample,
+            sample_rgb: rule.sample_rgb,
+            hue_width: rule.hue_width,
+            softness: rule.softness,
+            chroma_gate: rule.chroma_gate,
+            rule_version: COLOR_RANGE_RULE_VERSION,
+        }
+    }
+
+    /// 从亮度规则构造记录。
+    #[must_use]
+    pub fn luminance(rule: &LuminanceRangeRule) -> Self {
+        Self::Luminance {
+            low: rule.low,
+            high: rule.high,
+            soft_low: rule.soft_low,
+            soft_high: rule.soft_high,
+            rule_version: LUMINANCE_RANGE_RULE_VERSION,
+        }
+    }
+
+    /// 规范文本（进入内容身份）。
+    #[must_use]
+    pub fn canonical(&self) -> String {
+        match self {
+            Self::Color {
+                sample,
+                sample_rgb,
+                hue_width,
+                softness,
+                chroma_gate,
+                rule_version,
+            } => format!(
+                "rc:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+                crate::manual_mask::canonical_f32(sample[0]),
+                crate::manual_mask::canonical_f32(sample[1]),
+                crate::manual_mask::canonical_f32(sample_rgb[0]),
+                crate::manual_mask::canonical_f32(sample_rgb[1]),
+                crate::manual_mask::canonical_f32(sample_rgb[2]),
+                crate::manual_mask::canonical_f32(*hue_width),
+                crate::manual_mask::canonical_f32(*softness),
+                u8::from(*chroma_gate),
+                rule_version
+            ),
+            Self::Luminance {
+                low,
+                high,
+                soft_low,
+                soft_high,
+                rule_version,
+            } => format!(
+                "rl:{}:{}:{}:{}:{}",
+                crate::manual_mask::canonical_f32(*low),
+                crate::manual_mask::canonical_f32(*high),
+                crate::manual_mask::canonical_f32(*soft_low),
+                crate::manual_mask::canonical_f32(*soft_high),
+                rule_version
+            ),
+        }
     }
 }
 

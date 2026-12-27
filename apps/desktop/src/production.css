@@ -2255,3 +2255,43 @@ body[data-panning="1"] #view-canvas { cursor: grabbing !important; }
 #motion-box .param-row[hidden], #dof-box .param-row[hidden], #motion-center-params .param-row[hidden] {
   display: none !important;
 }
+
+/* ---- V4-16：局部与修复的上下文栏、共用参数区与提示 ---- */
+.tool-context {
+  position: sticky; top: -12px; z-index: 4; margin: -12px -14px 8px;
+  padding: 8px 14px 7px; background: var(--surface);
+  border-bottom: 1px solid var(--line-soft); display: flex; flex-direction: column; gap: 2px;
+}
+.tool-context[hidden] { display: none !important; }
+.tool-context .context-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.tool-context strong { font-size: 12px; font-weight: 600; white-space: nowrap; word-break: keep-all; }
+.context-badge {
+  margin-left: auto; padding: 0 5px; border: 1px solid var(--line); border-radius: 3px;
+  font-size: 10px; color: var(--text-2); white-space: nowrap; word-break: keep-all;
+}
+.context-badge[data-status="candidate"] { border-color: var(--accent); color: var(--gold-text); }
+.context-badge[data-status="picking"], .context-badge[data-status="waiting"] { border-color: var(--warn-text, #c77f3a); color: var(--warn-text, #c77f3a); }
+.context-badge[data-status="failed"] { border-color: var(--danger, #d33); color: var(--danger, #d33); }
+.tool-context .context-target { margin: 0; font-size: 11px; color: var(--text-2); overflow-wrap: anywhere; }
+.tool-context .context-step { margin: 0; font-size: 12px; color: var(--text); line-height: 1.4; overflow-wrap: anywhere; }
+.tool-context .context-exit { margin: 0; font-size: 11px; color: var(--muted); line-height: 1.4; overflow-wrap: anywhere; }
+.tool-context p { min-width: 0; }
+.tool-params { display: flex; flex-direction: column; gap: 2px; margin: 4px 0 6px; }
+.tool-params .param-row { grid-template-columns: minmax(62px, max-content) 1fr 44px 16px; }
+.tool-params .param-name { word-break: keep-all; }
+.tool-params .param-row[hidden] { display: none !important; }
+.tool-params .param-row .param-error { grid-column: 1 / -1; font-size: 11px; color: var(--danger, #d33); margin: 0; }
+.tool-params .param-row .param-error[hidden] { display: none !important; }
+.tool-params .param-row[data-invalid="1"] input[type="range"] { outline: 1px solid var(--danger, #d33); }
+.range-swatch {
+  display: inline-block; width: 14px; height: 14px; border-radius: 3px;
+  border: 1px solid var(--line); vertical-align: middle;
+}
+.range-swatch[hidden] { display: none !important; }
+#range-hint[data-state="error"] { color: var(--danger, #d33); }
+#range-hint[data-state="candidate"] { color: var(--text-2); }
+.mask-component-select {
+  padding: 0 4px; height: 20px; font-size: 11px; border: 1px solid transparent;
+  background: transparent; color: var(--text); text-align: left; cursor: pointer;
+}
+.mask-component-select[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--gold-text); }

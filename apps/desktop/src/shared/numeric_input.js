@@ -11,7 +11,8 @@
 
 function unitOf(item) {
   const unit = item?.unit;
-  return unit === "ev" || unit === "percent" || unit === "degree" || unit === "raw" ? unit : "offset";
+  return unit === "ev" || unit === "percent" || unit === "degree" || unit === "raw" || unit === "float"
+    ? unit : "offset";
 }
 
 /** 单位后缀（读数旁单独显示，不进入数值文本）。 */
@@ -32,6 +33,7 @@ export function formatForInput(item, value) {
     case "percent": return String(Math.round(v) / 10);
     case "degree": return (Math.round(v) / 10).toFixed(1);
     case "raw": return String(Math.round(v));
+    case "float": return String(Math.round(v * 1000) / 1000);
     default: return String(Math.round(v * 100));
   }
 }
@@ -51,6 +53,7 @@ export function parseInput(item, text) {
     case "percent": return Math.round(n * 10);
     case "degree": return Math.round(n * 10);
     case "raw": return Math.round(n);
+    case "float": return n;
     default: return n / 100;
   }
 }
@@ -63,6 +66,8 @@ export function rangeText(item) {
     case "degree":
       return `${(Number(item.min) / 10).toFixed(1)}…${(Number(item.max) / 10).toFixed(1)} °`;
     case "raw": return `${Number(item.min)}…${Number(item.max)}`;
+    case "float":
+      return `${Math.round(Number(item.min) * 1000) / 1000}…${Math.round(Number(item.max) * 1000) / 1000}`;
     default:
       return `${Math.round(Number(item.min) * 100)}…${Math.round(Number(item.max) * 100)}`;
   }
@@ -79,7 +84,7 @@ export function validateInput(item, text) {
     return { ok: false, value: null, message: `请输入数字，范围 ${shown}` };
   }
   const unit = unitOf(item);
-  const tolerance = unit === "ev" || unit === "offset" ? 1e-6 : 0;
+  const tolerance = unit === "ev" || unit === "offset" || unit === "float" ? 1e-6 : 0;
   if (value < Number(item.min) - tolerance || value > Number(item.max) + tolerance) {
     return { ok: false, value: null, message: `超出范围 ${shown}` };
   }

@@ -40,6 +40,25 @@ function drawOverlay() {
     });
     view.fix02Pending = 0;
   }
+  if (view.colorSampleMark?.device) {
+    // V4-16/3：颜色范围取样标记——用同帧设备坐标，不随旧映射漂移。
+    const d = view.colorSampleMark.device;
+    const rgb = view.colorSampleMark.displayRgb ?? [255, 255, 255];
+    ctx.save();
+    ctx.strokeStyle = "#f2c14e";
+    ctx.lineWidth = 2;
+    const r = 10;
+    ctx.beginPath();
+    ctx.moveTo(d.x - r, d.y); ctx.lineTo(d.x + r, d.y);
+    ctx.moveTo(d.x, d.y - r); ctx.lineTo(d.x, d.y + r);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(d.x, d.y, 5, 0, Math.PI * 2);
+    ctx.fillStyle = `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
   if (!view.mapping || view.compare) return;
   const m = view.mapping;
   // V3-08：取样位置十字标记（查看状态，跟随成片映射、不写历史）。
@@ -117,6 +136,9 @@ function drawOverlay() {
   if (view.tool === "repair") {
     drawRepairOverlay(doc);
     drawSampledRepairOverlay();
+    drawPendingRepairSource();
+    drawRepairStrokeOverlay();
+    drawRepairProtectOverlay();
   }
 }
 
@@ -175,9 +197,75 @@ function drawShapingGuide(part) {
   ctx.restore();
 }
 
+/** V4-16：按源坐标点映射到设备坐标（形变缓存优先）。 */
+function repairDevicePoint(point) {
+  return composedToDevice(view.mapping, overlayPoint(warpMarkPoint(point)));
+}
+
+/** V4-16：画修复目标/保护形状轮廓（源坐标）。 */
+function drawRepairShape(shape, style, width, dashed = false) {
+  if (!shape) return;
+  const m = view.mapping;
+  const scale = (m.scale || 1) * (m.backing || 1);
+  ctx.save();
+  ctx.strokeStyle = style;
+  ctx.lineWidth = width;
+  ctx.setLineDash(dashed ? [5, 4] : []);
+  if (shape.kind === "circle") {
+    const c = repairDevicePoint(shape.center);
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, Math.max(3, shape.radius * scale), 0, Math.PI * 2);
+    ctx.stroke();
+  } else if (shape.kind === "brush") {
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    for (const stroke of shape.strokes ?? []) {
+      ctx.lineWidth = Math.max(1.5, stroke.radius * 2 * scale);
+      for (const path of stroke.paths ?? []) {
+        if (!path.length) continue;
+        ctx.beginPath();
+        path.forEach((point, index) => {
+          const p = repairDevicePoint(point);
+          if (index === 0) ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+        });
+        if (path.length === 1) {
+          const p = repairDevicePoint(path[0]);
+          ctx.lineTo(p.x + 0.01, p.y);
+        }
+        ctx.stroke();
+      }
+    }
+  } else if (shape.kind === "area") {
+    ctx.lineWidth = width;
+    for (const component of shape.components ?? []) {
+      const g = component.geometry;
+      if (!g) continue;
+      if (g.kind === "lasso" && (g.points ?? []).length >= 3) {
+        ctx.beginPath();
+        g.points.forEach((point, index) => {
+          const p = repairDevicePoint(point);
+          if (index === 0) ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+        });
+        ctx.closePath();
+        ctx.stroke();
+      } else if (g.kind === "radial") {
+        const c = repairDevicePoint(g.center);
+        ctx.beginPath();
+        ctx.ellipse(c.x, c.y, Math.max(2, g.radius_x * scale), Math.max(2, g.radius_y * scale), 0, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (g.kind === "brush") {
+        drawRepairShape({ kind: "brush", strokes: g.strokes ?? [] }, style, width, dashed);
+      }
+    }
+  }
+  ctx.restore();
+}
+
 /**
- * V3-12：取样修复标记——目标实线、取样源同形虚线+连线、保护斜纹。
- * 隐藏辅助标记后完全不画；标记不进成片也不进导出。只画选中项及其余项的目标轮廓。
+ * V3-12：取样修复标记——目标形状/取样源同形虚线+连线、保护轮廓。
+ * 隐藏辅助标记后完全不画；标记不进成片也不进导出。
  */
 function drawSampledRepairOverlay() {
   const m = view.mapping;
@@ -194,13 +282,26 @@ function drawSampledRepairOverlay() {
     const t = composedToDevice(m, overlayPoint(warpMarkPoint(target)));
     const s = composedToDevice(m, overlayPoint(warpMarkPoint(source)));
     const color = selected ? "#f2c14e" : "rgba(78,168,242,0.85)";
-    // 目标实线圆
+    // 目标实线圆（锚点）
     ctx.strokeStyle = color;
     ctx.lineWidth = selected ? 2.5 : 1.5;
     ctx.setLineDash([]);
     ctx.beginPath();
     ctx.arc(t.x, t.y, 8 * scale, 0, Math.PI * 2);
     ctx.stroke();
+    if (selected) {
+      // V4-16：显示实际目标形状轮廓与保护笔迹，区分目标、保护与生效范围。
+      drawRepairShape(item.target, color, 1.5, false);
+      const protStrokes = item.protection?.shape?.kind === "brush"
+        ? item.protection.shape.strokes ?? [] : [];
+      for (const stroke of protStrokes) {
+        drawRepairShape({ kind: "brush", strokes: [stroke] },
+          stroke.erase ? "rgba(235,120,120,0.75)" : "rgba(106,214,140,0.8)", 1.2, false);
+      }
+      if (item.protection && item.protection.shape?.kind !== "brush") {
+        drawRepairShape(item.protection.shape, "rgba(106,214,140,0.8)", 1.2, true);
+      }
+    }
     // 取样源虚线圆 + 连线
     ctx.setLineDash([5, 4]);
     ctx.beginPath();
@@ -223,6 +324,125 @@ function drawSampledRepairOverlay() {
       }
     }
   }
+}
+
+/** V4-16：正在落笔的修复笔迹与成对来源标记（仿制源随目标按偏移移动）。 */
+function drawRepairStrokeOverlay() {
+  const stroke = view.repairStroke;
+  const m = view.mapping;
+  if (!stroke || !m || view.compare) return;
+  const scale = (m.scale || 1) * (m.backing || 1);
+  const color = "#f2c14e";
+  if (stroke.tool === "brush" || stroke.tool === "clone") {
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = color;
+    ctx.lineWidth = Math.max(1.5, stroke.radius * 2 * scale);
+    for (const path of stroke.paths ?? []) {
+      if (!path.length) continue;
+      ctx.beginPath();
+      path.forEach((point, index) => {
+        const p = composedToDevice(m, overlayPoint(warpMarkPoint(point)));
+        if (index === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+      });
+      if (path.length === 1) {
+        const p = composedToDevice(m, overlayPoint(warpMarkPoint(path[0])));
+        ctx.lineTo(p.x + 0.01, p.y);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  } else if (stroke.tool === "area") {
+    const points = (stroke.paths ?? []).flat();
+    if (points.length >= 2) {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      points.forEach((point, index) => {
+        const p = composedToDevice(m, overlayPoint(warpMarkPoint(point)));
+        if (index === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+      });
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+  // 成对来源标记：仿制/已指定来源时随目标轮廓移动。
+  if (stroke.sourceAnchor) {
+    const s = repairDevicePoint(stroke.sourceAnchor);
+    const first = stroke.paths?.[0]?.[0];
+    const t = first ? repairDevicePoint(first) : null;
+    ctx.save();
+    ctx.strokeStyle = "#7ad7ff";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, Math.max(4, 8 * scale), 0, Math.PI * 2);
+    ctx.stroke();
+    if (t) {
+      ctx.beginPath();
+      ctx.moveTo(t.x, t.y);
+      ctx.lineTo(s.x, s.y);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+}
+
+/** V4-16：正在绘制的保护笔迹（绿=补画，红=擦除）。 */
+function drawRepairProtectOverlay() {
+  const paint = view.repairProtectPaint;
+  const m = view.mapping;
+  if (!paint || !m || view.compare) return;
+  const scale = (m.scale || 1) * (m.backing || 1);
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = paint.erase ? "rgba(235,120,120,0.8)" : "rgba(106,214,140,0.85)";
+  ctx.lineWidth = Math.max(1.5, paint.radius * 2 * scale);
+  for (const path of paint.paths ?? []) {
+    if (!path.length) continue;
+    ctx.beginPath();
+    path.forEach((point, index) => {
+      const p = composedToDevice(m, overlayPoint(warpMarkPoint(point)));
+      if (index === 0) ctx.moveTo(p.x, p.y);
+      else ctx.lineTo(p.x, p.y);
+    });
+    if (path.length === 1) {
+      const p = composedToDevice(m, overlayPoint(warpMarkPoint(path[0])));
+      ctx.lineTo(p.x + 0.01, p.y);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/** 待用来源标记（指定取样后等待落笔）。 */
+function drawPendingRepairSource() {
+  const source = view.pendingRepairSource;
+  const m = view.mapping;
+  if (!source || !m || view.compare) return;
+  const scale = (m.scale || 1) * (m.backing || 1);
+  const p = composedToDevice(m, overlayPoint(warpMarkPoint(source)));
+  ctx.save();
+  ctx.strokeStyle = "#7ad7ff";
+  ctx.lineWidth = 2;
+  ctx.setLineDash([5, 4]);
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, Math.max(4, 8 * scale), 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.beginPath();
+  ctx.moveTo(p.x - 5, p.y);
+  ctx.lineTo(p.x + 5, p.y);
+  ctx.moveTo(p.x, p.y - 5);
+  ctx.lineTo(p.x, p.y + 5);
+  ctx.stroke();
+  ctx.restore();
 }
 
 /** C14：把已检测的候选覆盖框投到画布；只画覆盖层，不进照片帧。 */

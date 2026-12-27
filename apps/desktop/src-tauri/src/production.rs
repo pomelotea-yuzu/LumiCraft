@@ -75,6 +75,7 @@ pub(crate) mod recent;
 pub(crate) mod reference;
 /// V3-17 · 液化、脸形与身形命令。
 pub(crate) mod refine;
+pub(crate) mod repair;
 /// V3-26 · 资源分享包命令。
 pub(crate) mod share;
 pub(crate) mod skin;
@@ -757,17 +758,22 @@ pub fn prod_draft_document(state: State<'_, ProdState>) -> Option<serde_json::Va
 /// 提交当前隐式草稿（V3-11）：进入画布绘制前把面板建立的蒙版段落为确认基线，
 /// 否则隐式手势仍占用账本，画布的显式手势补丁会被 `service.gesture.owned` 拒绝。
 /// 读取当前范围候选的覆盖预览（V3-11 候选覆盖对照）。只读，不写编辑、不进存档。
+/// V4-16：按请求代次核对，迟到请求不发布到新候选。
 #[tauri::command]
 pub fn prod_range_candidate_preview(
     state: State<'_, ProdState>,
+    request_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let preview = state.service.range_candidate_preview();
+    let preview = state.service.range_candidate_preview(request_id.as_deref());
     Ok(match preview {
         Some(p) => json!({
+            "requestId": p.request_id,
             "rgba": p.rgba, "width": p.width, "height": p.height,
             "rect": [p.rect_x0, p.rect_y0, p.rect_x1, p.rect_y1],
         }),
-        None => json!({ "rgba": [], "width": 0, "height": 0, "rect": [0, 0, 0, 0] }),
+        None => {
+            json!({ "requestId": "", "rgba": [], "width": 0, "height": 0, "rect": [0, 0, 0, 0] })
+        }
     })
 }
 
@@ -818,6 +824,43 @@ pub fn prod_mask_overlay(
         "width": overlay.width,
         "height": overlay.height,
     }))
+}
+
+/// V4-16/6：按呈现帧可见网格与几何／形变逆映射生成蒙版覆盖视图。
+#[tauri::command]
+pub async fn prod_mask_overlay_view(
+    state: State<'_, ProdState>,
+    spec: lumicraft_service::mask_overlay::MaskOverlayViewSpec,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(Some(spec.activation))
+        .map_err(|e| state.fail(e))?;
+    let service = Arc::clone(&state.service);
+    let joined = tauri::async_runtime::spawn_blocking(move || service.mask_overlay_view(&spec))
+        .await
+        .map_err(|e| format!("mask.overlay_view.join: {e}"))?;
+    let view = joined.map_err(|e| state.fail(e))?;
+    serde_json::to_value(view).map_err(|e| format!("mask.overlay_view: {e}"))
+}
+
+/// V4-16/6：把范围候选按呈现帧可见网格渲染成对齐覆盖（彩色）。
+#[tauri::command]
+pub async fn prod_range_candidate_view_overlay(
+    state: State<'_, ProdState>,
+    request_id: String,
+    spec: lumicraft_service::mask_overlay::MaskOverlayViewSpec,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(Some(spec.activation))
+        .map_err(|e| state.fail(e))?;
+    let service = Arc::clone(&state.service);
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        service.range_candidate_view_overlay(&request_id, &spec)
+    })
+    .await
+    .map_err(|e| format!("range.view_overlay.join: {e}"))?;
+    let view = joined.map_err(|e| state.fail(e))?;
+    serde_json::to_value(view).map_err(|e| format!("range.view_overlay: {e}"))
 }
 
 #[tauri::command]

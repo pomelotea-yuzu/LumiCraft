@@ -1886,6 +1886,8 @@ pub(crate) fn interpret_record_variant(
             | lumicraft_core::CREATIVE_STYLE_V2_DOCUMENT_SCHEMA_VERSION
             // V4-15：修正解释的景深与动态模糊段文档（schema v31）也要能随档重开。
             | lumicraft_core::PHOTO_BLUR_V2_DOCUMENT_SCHEMA_VERSION
+            // V4-16：局部选择与修复新解释文档（schema v32）也要能随档重开。
+            | lumicraft_core::LOCAL_REPAIR_DOCUMENT_SCHEMA_VERSION
     ) {
         return reject(IncompatibleReason::DocumentSchema);
     }

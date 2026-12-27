@@ -19,9 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
-use lumicraft_core::{
-    BlendOp, ComponentGeometry, EdgeAdjust, ManualMask, ManualMaskSegment, MaskComponent, ParamSet,
-};
+use lumicraft_core::{ComponentGeometry, EdgeAdjust, ManualMask, ManualMaskSegment, ParamSet};
 use lumicraft_service::manual_mask_range::RangeRuleWire;
 use lumicraft_service::{EditorService, ExportSpec, ExportStart, OutputFormat, ParamValue};
 
@@ -60,40 +58,6 @@ fn service(dir: &PathBuf) -> EditorService {
     s
 }
 
-fn segment_with_range(object_id: &str, develop_prefix: &str, ev: f32) -> ManualMaskSegment {
-    let component = MaskComponent {
-        id: 2,
-        enabled: true,
-        blend: BlendOp::Add,
-        inverted: false,
-        geometry: ComponentGeometry::ColorRange {
-            object_id: object_id.to_string(),
-            develop_prefix: develop_prefix.to_string(),
-        },
-    };
-    let mut mask = ManualMask {
-        id: 1,
-        name: "局部提亮".to_string(),
-        enabled: true,
-        components: vec![component],
-        edge: EdgeAdjust::NEUTRAL,
-        refine: Vec::new(),
-        inverted: false,
-        params: ParamSet::new(),
-        boundary: None,
-        protection: None,
-    };
-    let spec = lumicraft_core::param::spec_for_str("exposure.ev").unwrap();
-    mask.params
-        .insert(
-            &spec.key,
-            ParamValue::F32(ev),
-            lumicraft_core::SourceKind::Ordinary,
-        )
-        .unwrap();
-    ManualMaskSegment::new(vec![mask])
-}
-
 fn export_png(service: &EditorService, target: &PathBuf) {
     let snapshot = service.committed().expect("已提交快照");
     let start = service
@@ -120,26 +84,69 @@ fn fixed_range_reaches_export_and_plan_id_is_stable() {
 
     let service = service(&dir);
     service.commit().unwrap();
+    // 先建立空蒙版作为固定范围确认基线（V4-16 候选绑定目标蒙版与修订）。
+    let empty = ManualMaskSegment::new(vec![ManualMask {
+        id: 1,
+        name: "局部提亮".to_string(),
+        enabled: true,
+        components: Vec::new(),
+        edge: EdgeAdjust::NEUTRAL,
+        refine: Vec::new(),
+        inverted: false,
+        params: ParamSet::new(),
+        boundary: None,
+        protection: None,
+    }]);
+    service.set_manual_masks(Some(empty)).unwrap();
+    let base = service.commit().unwrap();
+    let activation = service.activation_id();
 
-    // 生成并确认固定范围（颜色范围：取蓝色样本）。
+    // 生成并采用固定范围（颜色范围：取蓝色样本）；采用一次事务写入对象与组件。
     service
-        .request_range_candidate(RangeRuleWire::Color {
-            sample_rgb: [0.1, 0.2, 0.9],
-            hue_width: 40.0,
-            softness: 10.0,
-            chroma_gate: true,
+        .request_range_candidate(
+            lumicraft_service::manual_mask_range::RangeCandidateRequest {
+                request_id: "export-range".to_string(),
+                activation,
+                revision: base.revision,
+                mask_id: 1,
+                component_id: None,
+                rule: RangeRuleWire::Color {
+                    sample_rgb: [0.1, 0.2, 0.9],
+                    hue_width: 40.0,
+                    softness: 10.0,
+                    chroma_gate: true,
+                },
+                sample: Some([4.0, 4.0]),
+            },
+        )
+        .unwrap();
+    service
+        .confirm_range_candidate(lumicraft_service::manual_mask_range::RangeConfirmRequest {
+            request_id: "export-range".to_string(),
+            activation,
+            revision: base.revision,
+            mask_id: 1,
+            component_id: None,
         })
         .unwrap();
-    let confirm = service.confirm_range_candidate().unwrap();
 
-    // 把范围挂到带局部曝光的蒙版并提交。
-    service
-        .set_manual_masks(Some(segment_with_range(
-            &confirm.object_id,
-            &confirm.develop_prefix,
-            3.0,
-        )))
+    // 给含范围的蒙版加局部曝光并提交。
+    let doc = service.document().unwrap();
+    let mut updated = doc.manual_masks.clone().unwrap();
+    assert!(matches!(
+        updated.masks[0].components[0].geometry,
+        ComponentGeometry::ColorRange { .. }
+    ));
+    let spec = lumicraft_core::param::spec_for_str("exposure.ev").unwrap();
+    updated.masks[0]
+        .params
+        .insert(
+            &spec.key,
+            ParamValue::F32(3.0),
+            lumicraft_core::SourceKind::Ordinary,
+        )
         .unwrap();
+    service.set_manual_masks(Some(updated)).unwrap();
     service.commit().unwrap();
 
     // 若执行端用空范围表重编，plan_id 会不等而 Stale("plan")；能导出即证明一致。

@@ -1394,6 +1394,7 @@ fn repair_only_range_dependencies_use_the_same_recipe_as_masks() {
         geometry: ComponentGeometry::ColorRange {
             object_id: object_id.into(),
             develop_prefix: "dev".into(),
+            recipe: None,
         },
     };
     let cover = |id: &str| {

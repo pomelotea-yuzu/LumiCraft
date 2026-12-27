@@ -170,10 +170,11 @@ pub use document::{
     CURVE_TICKS, ColorMix, CropRect, CurveChannel, CurveInterpolation, CurvePoint, Curves,
     DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, FINE_ANGLE_LIMIT_TENTHS, Framing,
     GLOBAL_PARAM_KEYS, GradientEnd, HUE_SHIFT_LIMIT, HueBand, InputProfile,
-    LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS, LUT_DOCUMENT_SCHEMA_VERSION,
-    LUT_STACK_DOCUMENT_SCHEMA_VERSION, LUT_STACK_ENGINE_VERSION, LegacyDocument, LinearGradient,
-    MAKEUP_DOCUMENT_SCHEMA_VERSION, MAX_QUARTER_TURNS, PERSON_DOCUMENT_SCHEMA_VERSION,
-    PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope, PreviousDocument, SKIN_DOCUMENT_SCHEMA_VERSION,
+    LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS, LOCAL_REPAIR_DOCUMENT_SCHEMA_VERSION,
+    LOCAL_REPAIR_ENGINE_VERSION, LUT_DOCUMENT_SCHEMA_VERSION, LUT_STACK_DOCUMENT_SCHEMA_VERSION,
+    LUT_STACK_ENGINE_VERSION, LegacyDocument, LinearGradient, MAKEUP_DOCUMENT_SCHEMA_VERSION,
+    MAX_QUARTER_TURNS, PERSON_DOCUMENT_SCHEMA_VERSION, PREVIOUS_DOCUMENT_SCHEMA_VERSION,
+    ParamScope, PreviousDocument, SKIN_DOCUMENT_SCHEMA_VERSION,
     SMOOTH_CURVE_DOCUMENT_SCHEMA_VERSION, SMOOTH_CURVE_ENGINE_VERSION, ToneCurve,
     WARP_DOCUMENT_SCHEMA_VERSION, local_exposure_spec, migrate_gradient,
 };
@@ -293,8 +294,8 @@ pub use manual_mask::{
 };
 pub use manual_mask_range::{
     AUTO_REGION_RULE_VERSION, AutoSelectKind, COLOR_RANGE_RULE_VERSION, ColorRangeRule,
-    LUMINANCE_RANGE_RULE_VERSION, LuminanceRangeRule, RANGE_GEOMETRY_VERSION,
-    RANGE_OBJECT_SCHEMA_VERSION, RangeKind, RangeObjectBinding, RangeObjectRef,
+    LUMINANCE_RANGE_RULE_VERSION, LuminanceRangeRule, RANGE_GEOMETRY_VERSION, RANGE_MAX_SAMPLES,
+    RANGE_OBJECT_SCHEMA_VERSION, RangeKind, RangeObjectBinding, RangeObjectRef, RangeRecipe,
     build_range_coverage, color_coverage, luminance_coverage, range_binding,
 };
 pub use mix::ColorMixOps;
@@ -368,8 +369,9 @@ pub use repair::{
 pub use sampled_repair::{
     CoverageRefine, Protection, RepairEntry, RepairKind, RepairShape,
     SAMPLED_REPAIR_DOCUMENT_SCHEMA_VERSION, SAMPLED_REPAIR_ENGINE_VERSION,
-    SAMPLED_REPAIR_OPERATOR_VERSION, SAMPLED_REPAIR_SEGMENT_VERSION, SampledRepair,
-    SampledRepairId, SampledRepairResolver, SampledRepairSegment, SourceMode,
+    SAMPLED_REPAIR_OPERATOR_V1, SAMPLED_REPAIR_OPERATOR_VERSION, SAMPLED_REPAIR_SEGMENT_VERSION,
+    SampledRepair, SampledRepairId, SampledRepairResolver, SampledRepairSegment, SourceMode,
+    SourceSuggestion, repair_protection_weight, search_sampled_source,
 };
 pub use skin::{
     SKIN_COVERAGE_RESULT_TYPE, SKIN_HALO, SKIN_MAPPING_VERSION, SKIN_MASK_SCHEMA_VERSION,

@@ -1080,6 +1080,15 @@
         </fieldset>
         <fieldset id="local-controls" class="tool-group" hidden>
           <legend>局部 · 选区</legend>
+          <div id="local-context" class="tool-context" role="status" aria-live="polite">
+            <div class="context-line">
+              <strong id="local-context-tool">局部 · 线性渐变</strong>
+              <span id="local-context-badge" class="context-badge">已确认</span>
+            </div>
+            <p id="local-context-target" class="context-target"></p>
+            <p id="local-context-action" class="context-step"></p>
+            <p id="local-context-exit" class="context-exit"></p>
+          </div>
           <div class="tool-row" id="local-tools">
             <button data-local-tool="linear">线性</button>
             <button data-local-tool="radial">径向</button>
@@ -1153,6 +1162,15 @@
               <button data-overlay="grayscale" type="button">黑白</button>
               <button data-overlay="hidden" type="button">隐藏</button>
             </div>
+            <div class="tool-row" id="mask-overlay-scope-row">
+              <label>显示范围
+                <select id="mask-overlay-scope" aria-label="覆盖显示范围">
+                  <option value="mask">整个命名蒙版</option>
+                  <option value="component">选中组成区</option>
+                </select>
+              </label>
+              <span id="mask-overlay-note" class="tool-hint" hidden></span>
+            </div>
             <div class="tool-row" id="mask-compare-row">
               <button id="mask-compare-open" type="button" disabled>覆盖对照</button>
             </div>
@@ -1162,10 +1180,11 @@
               <button id="range-confirm" type="button" disabled>应用候选</button>
               <button id="range-cancel" type="button" disabled>取消</button>
             </div>
+            <div id="range-params" class="tool-params"></div>
             <div class="tool-row" id="range-threshold-row">
-              <label>色相宽 <input id="range-hue-width" type="number" min="1" max="180" step="1" value="30" aria-label="色相宽度" /></label>
-              <label>软过渡 <input id="range-softness" type="number" min="0" max="90" step="1" value="10" aria-label="软过渡" /></label>
-              <button id="range-recompute" type="button" disabled>重算</button>
+              <span id="range-sample-swatch" class="range-swatch" hidden></span>
+              <span id="range-sample-basis" class="tool-hint" hidden></span>
+              <button id="range-recompute" type="button" disabled>生成候选</button>
             </div>
             <p class="tool-hint" id="range-hint" hidden></p>
             <div class="tool-row" id="mask-brush-row">
@@ -1455,26 +1474,22 @@
         </fieldset>
           <div id="repair-controls" class="tool-group" hidden>
             <legend>修复</legend>
+            <div id="repair-context" class="tool-context" role="status" aria-live="polite">
+              <div class="context-line">
+                <strong id="repair-context-tool">修复 · 点修</strong>
+                <span id="repair-context-badge" class="context-badge">已确认</span>
+              </div>
+              <p id="repair-context-target" class="context-target"></p>
+              <p id="repair-context-action" class="context-step"></p>
+              <p id="repair-context-exit" class="context-exit"></p>
+            </div>
             <div id="repair-tools" class="tool-row" role="tablist" aria-label="修复工具">
               <button type="button" data-repair-tool="point" aria-pressed="true">点修</button>
               <button type="button" data-repair-tool="brush" aria-pressed="false">修复画笔</button>
               <button type="button" data-repair-tool="clone" aria-pressed="false">仿制图章</button>
               <button type="button" data-repair-tool="area" aria-pressed="false">区域修补</button>
             </div>
-            <div class="tool-row">
-              <label>半径
-                <input id="repair-radius" type="range" min="3" max="64" step="1" value="12"
-                       aria-label="半径" />
-                <output id="repair-radius-out">12</output>
-              </label>
-            </div>
-            <div class="tool-row">
-              <label>强度
-                <input id="sampled-strength" type="range" min="0" max="100" step="1" value="100"
-                       aria-label="强度" />
-                <output id="sampled-strength-out">100%</output>
-              </label>
-            </div>
+            <div id="repair-params" class="tool-params"></div>
             <div class="tool-row">
               <button id="sampled-source-btn" type="button">指定取样</button>
               <button id="sampled-relocate-btn" type="button">重新查找</button>
@@ -1486,6 +1501,17 @@
                 <option value="protection">保护所选范围</option>
               </select>
               <button id="sampled-borrow-btn" type="button" disabled>借用蒙版范围</button>
+            </div>
+            <div class="tool-row" id="repair-protect-tools" hidden>
+              <span>保护画笔</span>
+              <button type="button" data-protect-brush="paint" aria-pressed="true">补画保护</button>
+              <button type="button" data-protect-brush="erase" aria-pressed="false">擦除保护</button>
+              <span class="tool-hint" id="repair-protect-hint">全保护处保留该项之前像素</span>
+            </div>
+            <div class="tool-row" id="repair-candidate-row" hidden>
+              <span id="repair-candidate-text" class="tool-hint"></span>
+              <button id="repair-candidate-adopt" type="button">采用</button>
+              <button id="repair-candidate-cancel" type="button">取消</button>
             </div>
             <p class="tool-hint" id="repair-hint">在画面上点击瑕疵落点；点已有标记可选中并拖动。</p>
             <div id="repair-list" role="listbox" aria-label="修补点"></div>

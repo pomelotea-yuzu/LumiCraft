@@ -16,8 +16,8 @@
 use crate::archive::StoredRangeObject;
 use crate::manual_mask_range::RangeConfirmWire;
 use lumicraft_core::{
-    CompiledMasks, CoverageRect, RANGE_GEOMETRY_VERSION, RANGE_OBJECT_SCHEMA_VERSION, RangeKind,
-    RangeObjectRef,
+    CompiledMasks, CoverageRect, DeformField, Extent, FrameGeometry, Point, RANGE_GEOMETRY_VERSION,
+    RANGE_OBJECT_SCHEMA_VERSION, RangeKind, RangeObjectRef,
 };
 
 use crate::EditorService;
@@ -38,6 +38,120 @@ pub struct MaskOverlay {
 pub struct MaskCoverageComparison {
     pub before: MaskOverlay,
     pub after: MaskOverlay,
+}
+
+/// V4-16：覆盖视图请求——与呈现帧的可见网格（O 或裁剪工具 G）对齐。
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaskOverlayViewSpec {
+    /// 前端呈现帧身份（激活｜修订｜取景｜编辑代次｜区域），回显供过期网格拒贴。
+    pub view_key: String,
+    pub activation: u64,
+    pub revision: u64,
+    /// 可见网格中本次呈现区域（成片 O 或裁剪工具 G 坐标）。
+    pub grid_width: u32,
+    pub grid_height: u32,
+    pub origin_x: u32,
+    pub origin_y: u32,
+    /// 裁剪工具视图（可见网格为 G）；否则为成片 O。
+    pub crop_view: bool,
+    #[serde(default)]
+    pub max_side: Option<u32>,
+    /// "color" | "gray"
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub mask_id: Option<u32>,
+    #[serde(default)]
+    pub component_id: Option<u32>,
+}
+
+/// V4-16：对齐呈现帧的覆盖视图回执。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaskOverlayView {
+    pub view_key: String,
+    pub request_id: String,
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub origin_x: u32,
+    pub origin_y: u32,
+    pub region_width: u32,
+    pub region_height: u32,
+    pub crop_view: bool,
+}
+
+/// 逐点把可见网格反投到源坐标求权重；留白与源外区域透明。
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "可见网格与源尺寸受上限约束，格点与权重钳制后转 u8 安全"
+)]
+fn render_view_overlay(
+    geometry: &FrameGeometry,
+    deform: Option<&DeformField<'_>>,
+    source_size: (u32, u32),
+    spec: &MaskOverlayViewSpec,
+    gray: bool,
+    weight_at: impl Fn(f32, f32) -> f32,
+) -> Result<(Vec<u8>, u32, u32), ServiceError> {
+    let visible = if spec.crop_view {
+        geometry.grid()
+    } else {
+        geometry.output()
+    };
+    let right = spec.origin_x.checked_add(spec.grid_width);
+    let bottom = spec.origin_y.checked_add(spec.grid_height);
+    if spec.grid_width == 0
+        || spec.grid_height == 0
+        || right.is_none_or(|x| x > visible.width)
+        || bottom.is_none_or(|y| y > visible.height)
+    {
+        return Err(ServiceError::Stale("mask.view_geometry"));
+    }
+    let max_side = spec.max_side.unwrap_or(512).clamp(16, 1024);
+    let scale = (f64::from(max_side) / f64::from(spec.grid_width.max(spec.grid_height))).min(1.0);
+    let gw = ((f64::from(spec.grid_width) * scale).round() as u32).max(1);
+    let gh = ((f64::from(spec.grid_height) * scale).round() as u32).max(1);
+    let (sw, sh) = (f64::from(source_size.0), f64::from(source_size.1));
+    let mut rgba = Vec::with_capacity((gw * gh) as usize * 4);
+    for gy in 0..gh {
+        for gx in 0..gw {
+            let vx = f64::from(spec.origin_x)
+                + (f64::from(gx) + 0.5) * f64::from(spec.grid_width) / f64::from(gw);
+            let vy = f64::from(spec.origin_y)
+                + (f64::from(gy) + 0.5) * f64::from(spec.grid_height) / f64::from(gh);
+            let displayed = if spec.crop_view {
+                geometry.grid_to_source(Point::new(vx, vy))
+            } else {
+                geometry.output_point_to_source(Point::new(vx, vy))
+            };
+            let q = if let Some(field) = deform {
+                if let Ok(q) = field.try_inverse(displayed) {
+                    q
+                } else {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                    continue;
+                }
+            } else {
+                displayed
+            };
+            if !(q.x >= 0.0 && q.y >= 0.0 && q.x < sw && q.y < sh) {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let value = weight_at(q.x as f32, q.y as f32).clamp(0.0, 1.0);
+            let code = (value * 255.0).round() as u8;
+            if gray {
+                rgba.extend_from_slice(&[code, code, code, 255]);
+            } else {
+                rgba.extend_from_slice(&[0, 190, 230, code]);
+            }
+        }
+    }
+    Ok((rgba, gw, gh))
 }
 
 impl EditorService {
@@ -275,7 +389,7 @@ impl EditorService {
         .map(Some)
     }
 
-    fn store_frozen_cover(
+    pub(crate) fn store_frozen_cover(
         &self,
         prefix: &str,
         snapshot: &lumicraft_core::ImagingSnapshot,
@@ -375,6 +489,186 @@ impl EditorService {
             },
         ))
     }
+
+    /// V4-16：按呈现帧的可见网格与几何／形变逆映射生成蒙版覆盖视图。
+    ///
+    /// # Errors
+    /// 无会话、激活／修订不符、几何或形变不可用、目标蒙版不存在或预算不足。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "覆盖视图需在同一处核对帧身份、解析范围与形变并求值"
+    )]
+    pub fn mask_overlay_view(
+        &self,
+        spec: &MaskOverlayViewSpec,
+    ) -> Result<MaskOverlayView, ServiceError> {
+        let (source_size, snapshot, doc) = {
+            let state = crate::batch_export::lock(&self.state)?;
+            let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            if state.activation_id != spec.activation || ledger.revision() != spec.revision {
+                return Err(ServiceError::Stale("mask.view_revision"));
+            }
+            let doc = ledger.draft().unwrap_or_else(|| ledger.confirmed()).clone();
+            let snapshot =
+                lumicraft_io::snapshot_with_document(&session.source, &doc, ledger.revision());
+            (session.source.effective_size, snapshot, doc)
+        };
+        let (sw, sh) = source_size;
+        let geometry = frame_geometry_of(&doc, source_size)?;
+        let ranges =
+            crate::manual_mask_range::resolve_range_bindings(self, &snapshot, source_size)?;
+        let person = crate::person::resolve_person_attachment(self, &snapshot)?;
+        let warp = crate::warp::resolve_warp_attachment(
+            self,
+            &snapshot,
+            doc.warp.as_ref(),
+            person.as_ref(),
+        )?;
+        let deform = DeformField::with_ranges(
+            warp.as_ref().map(|a| &a.binding),
+            doc.refine.as_ref(),
+            &ranges,
+        )
+        .map_err(|_| ServiceError::Fault("mask.deform"))?;
+        let compiled = CompiledMasks::compile(snapshot.manual_masks.as_ref(), &ranges);
+        let mask_index = match spec.mask_id {
+            Some(mask_id) => Some(
+                compiled
+                    .iter()
+                    .position(|mask| mask.id() == mask_id)
+                    .ok_or(ServiceError::Fault("mask.target_missing"))?,
+            ),
+            None => None,
+        };
+        let max_side = spec.max_side.unwrap_or(512).clamp(16, 1024);
+        let _lease = self.budget.try_acquire(
+            crate::budget::BudgetKind::External,
+            u64::from(max_side) * u64::from(max_side) * 4 + 128 * 1024,
+        )?;
+        let gray = spec.mode.as_deref() == Some("gray");
+        let component_id = spec.component_id;
+        let (rgba, width, height) = render_view_overlay(
+            &geometry,
+            deform.is_effective().then_some(&deform),
+            (sw, sh),
+            spec,
+            gray,
+            |x, y| match (mask_index, component_id) {
+                (Some(index), Some(cid)) => compiled.component_weight_at(index, cid, x, y),
+                (Some(index), None) => compiled.weight_at(index, x, y),
+                (None, _) => compiled.final_weight_at(x, y),
+            },
+        )?;
+        {
+            let state = crate::batch_export::lock(&self.state)?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            if state.activation_id != spec.activation || ledger.revision() != spec.revision {
+                return Err(ServiceError::Stale("mask.view_revision"));
+            }
+        }
+        Ok(MaskOverlayView {
+            view_key: spec.view_key.clone(),
+            request_id: String::new(),
+            rgba,
+            width,
+            height,
+            origin_x: spec.origin_x,
+            origin_y: spec.origin_y,
+            region_width: spec.grid_width,
+            region_height: spec.grid_height,
+            crop_view: spec.crop_view,
+        })
+    }
+
+    /// V4-16：把当前范围候选按呈现帧可见网格渲染成对齐覆盖（彩色）。
+    ///
+    /// # Errors
+    /// 无候选／请求代次不符、帧身份过期、几何或形变不可用或预算不足。
+    pub fn range_candidate_view_overlay(
+        &self,
+        request_id: &str,
+        spec: &MaskOverlayViewSpec,
+    ) -> Result<MaskOverlayView, ServiceError> {
+        let candidate = crate::batch_export::lock(&self.range_slot)?
+            .as_ref()
+            .filter(|candidate| candidate.request_id == request_id)
+            .cloned()
+            .ok_or(ServiceError::Stale("range.candidate"))?;
+        let (source_size, snapshot, doc) = {
+            let state = crate::batch_export::lock(&self.state)?;
+            let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            if state.activation_id != spec.activation
+                || state.activation_id != candidate.activation
+                || ledger.revision() != spec.revision
+                || ledger.revision() != candidate.revision
+            {
+                return Err(ServiceError::Stale("range.view_revision"));
+            }
+            let doc = ledger.confirmed().clone();
+            let snapshot =
+                lumicraft_io::snapshot_with_document(&session.source, &doc, ledger.revision());
+            (session.source.effective_size, snapshot, doc)
+        };
+        let geometry = frame_geometry_of(&doc, source_size)?;
+        let ranges =
+            crate::manual_mask_range::resolve_range_bindings(self, &snapshot, source_size)?;
+        let person = crate::person::resolve_person_attachment(self, &snapshot)?;
+        let warp = crate::warp::resolve_warp_attachment(
+            self,
+            &snapshot,
+            doc.warp.as_ref(),
+            person.as_ref(),
+        )?;
+        let deform = DeformField::with_ranges(
+            warp.as_ref().map(|a| &a.binding),
+            doc.refine.as_ref(),
+            &ranges,
+        )
+        .map_err(|_| ServiceError::Fault("mask.deform"))?;
+        let max_side = spec.max_side.unwrap_or(512).clamp(16, 1024);
+        let _lease = self.budget.try_acquire(
+            crate::budget::BudgetKind::External,
+            u64::from(max_side) * u64::from(max_side) * 4 + 128 * 1024,
+        )?;
+        let coverage = &candidate.coverage;
+        let (rgba, width, height) = render_view_overlay(
+            &geometry,
+            deform.is_effective().then_some(&deform),
+            source_size,
+            spec,
+            false,
+            |x, y| coverage.weight_at(x, y),
+        )?;
+        // 迟到回包不发布：计算期间取消/替换候选或修订变化一律作废。
+        {
+            let state = crate::batch_export::lock(&self.state)?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            if state.activation_id != spec.activation || ledger.revision() != spec.revision {
+                return Err(ServiceError::Stale("range.view_revision"));
+            }
+            let slot = crate::batch_export::lock(&self.range_slot)?;
+            if slot
+                .as_ref()
+                .is_none_or(|current| current.request_id != candidate.request_id)
+            {
+                return Err(ServiceError::Stale("range.candidate"));
+            }
+        }
+        Ok(MaskOverlayView {
+            view_key: spec.view_key.clone(),
+            request_id: candidate.request_id,
+            rgba,
+            width,
+            height,
+            origin_x: spec.origin_x,
+            origin_y: spec.origin_y,
+            region_width: spec.grid_width,
+            region_height: spec.grid_height,
+            crop_view: spec.crop_view,
+        })
+    }
 }
 
 pub(crate) fn coverage_overlay(
@@ -405,7 +699,7 @@ pub(crate) fn coverage_overlay(
     }
 }
 
-fn cover_dimensions(sw: u32, sh: u32) -> (u32, u32) {
+pub(crate) fn cover_dimensions(sw: u32, sh: u32) -> (u32, u32) {
     let scale = (1024.0 / sw.max(sh) as f32).min(1.0);
     (
         (sw as f32 * scale).round().max(1.0) as u32,
@@ -413,7 +707,7 @@ fn cover_dimensions(sw: u32, sh: u32) -> (u32, u32) {
     )
 }
 
-fn cover_samples(
+pub(crate) fn cover_samples(
     sw: u32,
     sh: u32,
     width: u32,
@@ -438,4 +732,18 @@ pub(crate) fn transparent_overlay() -> MaskOverlay {
         width: 0,
         height: 0,
     }
+}
+
+/// 从文档的构图／裁框／扩展段编译帧几何（形状与成像共用同一口径）。
+fn frame_geometry_of(
+    doc: &lumicraft_core::EditDocument,
+    source_size: (u32, u32),
+) -> Result<FrameGeometry, ServiceError> {
+    let extent = Extent::new(source_size.0, source_size.1);
+    let geometry = if doc.crop.is_some() {
+        FrameGeometry::new_extras(extent, doc.framing, doc.crop, doc.frame_extras.clone())
+    } else {
+        FrameGeometry::grid_of_extras(extent, doc.framing, doc.frame_extras.clone())
+    };
+    geometry.map_err(|_| ServiceError::Fault("mask.view_geometry"))
 }

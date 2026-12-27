@@ -397,6 +397,8 @@ fn sample_b_bilinear(
 struct CompiledRepair {
     kind: RepairKind,
     enabled: bool,
+    /// V4-16：v2 解释（固定来源 + 单层保护扣权）。
+    operator_v2: bool,
     strength: f32,
     target: RepairShape,
     target_refine: CoverageRefine,
@@ -563,6 +565,60 @@ impl<'a> SampledRepairResolver<'a> {
     }
 }
 
+/// V4-16：新保护笔迹按序混合——补画趋向全保护、擦除趋向零，按笔尖覆盖量线性混合。
+fn compose_protection_strokes(mut coverage: f32, strokes: &[BrushStroke], x: f32, y: f32) -> f32 {
+    for stroke in strokes {
+        let w = crate::local::brush_coverage(stroke, x, y).clamp(0.0, 1.0);
+        if w <= 0.0 {
+            continue;
+        }
+        let target = if stroke.erase { 0.0 } else { 1.0 };
+        coverage = coverage * (1.0 - w) + target * w;
+    }
+    coverage.clamp(0.0, 1.0)
+}
+
+/// V4-16：单项保护在同一套解释下的有效权重（v1 双层扣权；v2 单层混合）。
+/// 供服务在把旧双层保护迁入新解释时冻结旧有效权重为底。
+#[must_use]
+pub fn repair_protection_weight(
+    repair: &SampledRepair,
+    bindings: &[RangeBinding],
+    x: f32,
+    y: f32,
+) -> f32 {
+    let ranges = RangeLookup::new(bindings);
+    let cover = repair
+        .protection_cover
+        .as_ref()
+        .map_or(0.0, |cover| ranges.weight(&cover.object_id, x, y))
+        .clamp(0.0, 1.0);
+    let operator_v2 = repair.algorithm_version >= super::SAMPLED_REPAIR_OPERATOR_VERSION;
+    if operator_v2 {
+        let mut effective = cover;
+        if let Some(p) = &repair.protection {
+            match &p.shape {
+                RepairShape::Brush { strokes } => {
+                    effective = compose_protection_strokes(effective, strokes, x, y);
+                    effective = compose_protection_strokes(effective, &p.refine.strokes, x, y);
+                }
+                other => {
+                    let shape_layer = coverage_weight(other, &p.refine, x, y, &ranges);
+                    effective = effective.max(shape_layer);
+                }
+            }
+        }
+        effective.clamp(0.0, 1.0)
+    } else {
+        let old_shape = repair
+            .protection
+            .as_ref()
+            .map_or(0.0, |p| coverage_weight(&p.shape, &p.refine, x, y, &ranges))
+            .clamp(0.0, 1.0);
+        1.0 - (1.0 - old_shape) * (1.0 - cover)
+    }
+}
+
 fn blend(rgb: &mut [f32; 3], donor: [f32; 3], weight: f32) {
     let w = weight.clamp(0.0, 1.0);
     for channel in 0..3 {
@@ -591,22 +647,39 @@ fn apply_sampled(
     if target <= 0.0 {
         return;
     }
-    let protection = repair.protection.as_ref().map_or(0.0, |p| {
-        coverage_weight(&p.shape, &p.refine, px, py, &resolver.ranges)
-    });
-    // V3-14：人物边界 P′ 以 min 限定目标（审阅 R2：半覆盖 0.5 不衰减成 0.25），
-    // 最终保护覆盖在整项之后乘 (1−protection)，全保护处原样。
+    // V3-14：人物边界 P′ 以 min 限定目标（审阅 R2：半覆盖 0.5 不衰减成 0.25）。
     let limited = match repair.boundary {
         Some(index) => target.min(resolver.ranges.coverage_at(index, px, py)),
         None => target,
     };
     let cover = repair
         .protection_cover
-        .map_or(0.0, |index| resolver.ranges.coverage_at(index, px, py));
-    let weight = limited
-        * (1.0 - protection.clamp(0.0, 1.0))
-        * (1.0 - cover.clamp(0.0, 1.0))
-        * repair.strength;
+        .map_or(0.0, |index| resolver.ranges.coverage_at(index, px, py))
+        .clamp(0.0, 1.0);
+    let protection = if repair.operator_v2 {
+        // V4-16：新保护以借用权重为底，按笔迹顺序混合；成像只按最终保护权重扣一次。
+        let mut effective = cover;
+        if let Some(p) = &repair.protection {
+            match &p.shape {
+                RepairShape::Brush { strokes } => {
+                    effective = compose_protection_strokes(effective, strokes, px, py);
+                    effective = compose_protection_strokes(effective, &p.refine.strokes, px, py);
+                }
+                other => {
+                    let shape_layer = coverage_weight(other, &p.refine, px, py, &resolver.ranges);
+                    effective = effective.max(shape_layer);
+                }
+            }
+        }
+        effective
+    } else {
+        // v1 旧双层扣权：手绘保护与借用覆盖分别扣一次（1−(1−p)(1−c)）。
+        let old_shape = repair.protection.as_ref().map_or(0.0, |p| {
+            coverage_weight(&p.shape, &p.refine, px, py, &resolver.ranges)
+        });
+        1.0 - (1.0 - old_shape.clamp(0.0, 1.0)) * (1.0 - cover)
+    };
+    let weight = limited * (1.0 - protection.clamp(0.0, 1.0)) * repair.strength;
     if weight <= 0.0 {
         return;
     }
@@ -670,7 +743,9 @@ fn compile_repair(
     } else {
         None
     };
-    let source_anchor = if repair.source_mode == SourceMode::Auto {
+    let operator_v2 = repair.algorithm_version >= super::SAMPLED_REPAIR_OPERATOR_VERSION;
+    // V4-16：v2 固定使用确认时的锚点；v1 旧 Auto 保留动态搜索与原回退。
+    let source_anchor = if !operator_v2 && repair.source_mode == SourceMode::Auto {
         find_source(image, repair, ranges).unwrap_or(repair.source_anchor)
     } else {
         repair.source_anchor
@@ -683,6 +758,7 @@ fn compile_repair(
     CompiledRepair {
         kind: repair.kind,
         enabled: repair.enabled,
+        operator_v2,
         strength: repair.strength.min(STRENGTH_LIMIT),
         target: repair.target.clone(),
         target_refine: repair.target_refine.clone(),
@@ -793,6 +869,270 @@ fn stroke_scale(strokes: &[BrushStroke]) -> f32 {
         }
     }
     scale
+}
+
+/// V4-16：新修复操作的找源建议。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SourceSuggestion {
+    pub anchor: GradientEnd,
+    /// 目标内部有像素落在透明/越界供体上（预览需标出，成像保留目标像素）。
+    pub partial: bool,
+    /// 有效供体像素占比（0…1）。
+    pub valid_ratio: f32,
+}
+
+/// 目标实际足迹尺度：按形状外接框与半径计算，不再取绝对坐标最大值。
+fn target_footprint_scale(shape: &RepairShape, anchor: GradientEnd) -> f32 {
+    match shape {
+        RepairShape::Circle { radius, .. } => (*radius).max(1.0),
+        RepairShape::Brush { strokes } => {
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let mut radius = 1.0f32;
+            for stroke in strokes {
+                radius = radius.max(stroke.radius);
+                for path in &stroke.paths {
+                    for p in path {
+                        min_x = min_x.min(p.x);
+                        max_x = max_x.max(p.x);
+                        min_y = min_y.min(p.y);
+                        max_y = max_y.max(p.y);
+                    }
+                }
+            }
+            if !min_x.is_finite() {
+                return 2.0;
+            }
+            let width = (max_x - min_x).max(0.0) + 2.0 * radius;
+            let height = (max_y - min_y).max(0.0) + 2.0 * radius;
+            (width.max(height) * 0.5).max(1.0)
+        }
+        RepairShape::Area { components, .. } => {
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let mut touch = |x: f32, y: f32| {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            };
+            for component in components {
+                if !component.enabled {
+                    continue;
+                }
+                match &component.geometry {
+                    crate::manual_mask::ComponentGeometry::Linear { start, end } => {
+                        touch(start.x, start.y);
+                        touch(end.x, end.y);
+                    }
+                    crate::manual_mask::ComponentGeometry::Radial {
+                        center,
+                        radius_x,
+                        radius_y,
+                        ..
+                    } => {
+                        touch(center.x - radius_x, center.y - radius_y);
+                        touch(center.x + radius_x, center.y + radius_y);
+                    }
+                    crate::manual_mask::ComponentGeometry::Lasso { points, .. } => {
+                        for p in points {
+                            touch(p.x, p.y);
+                        }
+                    }
+                    crate::manual_mask::ComponentGeometry::Brush { strokes } => {
+                        for stroke in strokes {
+                            for path in &stroke.paths {
+                                for p in path {
+                                    touch(p.x - stroke.radius, p.y - stroke.radius);
+                                    touch(p.x + stroke.radius, p.y + stroke.radius);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !min_x.is_finite() {
+                return 2.0;
+            }
+            (anchor.x - min_x)
+                .abs()
+                .max((anchor.x - max_x).abs())
+                .max((anchor.y - min_y).abs())
+                .max((anchor.y - max_y).abs())
+                .max(1.0)
+        }
+    }
+}
+
+/// V4-16：有界找源——按实际足迹尺度限定搜索距离，并核对位移后目标内部有可用供体。
+///
+/// 全透明或全越界的来源不能通过；部分无效时返回 `partial` 提示，成像保留目标像素。
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "搜索点与图像尺寸都在有限源网格内，坐标钳制后取样"
+)]
+pub fn search_sampled_source(
+    image: &WorkingImage,
+    repair: &SampledRepair,
+    bindings: &[RangeBinding],
+) -> Option<SourceSuggestion> {
+    let ranges = RangeLookup::new(bindings);
+    let scale = target_footprint_scale(&repair.target, repair.target_anchor).max(2.0);
+    let (width, height) = (image.width(), image.height());
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let distances = [1.5f32, 2.1, 2.8, 3.6];
+    let mut best: Option<(f32, SourceSuggestion)> = None;
+    let directions = [
+        SOURCE_DIRECTIONS[0],
+        SOURCE_DIRECTIONS[1],
+        SOURCE_DIRECTIONS[2],
+        SOURCE_DIRECTIONS[3],
+        SOURCE_DIRECTIONS[4],
+        SOURCE_DIRECTIONS[5],
+        SOURCE_DIRECTIONS[6],
+        SOURCE_DIRECTIONS[7],
+    ];
+    for direction in directions {
+        for ratio in distances {
+            let candidate = GradientEnd {
+                x: repair.target_anchor.x + direction[0] * scale * ratio,
+                y: repair.target_anchor.y + direction[1] * scale * ratio,
+            };
+            if !(0.0..=f64::from(width)).contains(&f64::from(candidate.x))
+                || !(0.0..=f64::from(height)).contains(&f64::from(candidate.y))
+            {
+                continue;
+            }
+            if coverage_weight(
+                &repair.target,
+                &repair.target_refine,
+                candidate.x,
+                candidate.y,
+                &ranges,
+            ) > 0.05
+            {
+                continue;
+            }
+            let Some((score, pairs)) =
+                bounded_boundary_score(image, repair, candidate, scale, &ranges)
+            else {
+                continue;
+            };
+            if pairs < MIN_EDGE_PAIRS {
+                continue;
+            }
+            let valid_ratio = donor_validity(image, repair, candidate, scale, &ranges);
+            if valid_ratio <= 0.0 {
+                continue;
+            }
+            let total = score + (1.0 - valid_ratio) * 0.5;
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| total < *best_score)
+            {
+                best = Some((
+                    total,
+                    SourceSuggestion {
+                        anchor: candidate,
+                        partial: valid_ratio < 0.999,
+                        valid_ratio,
+                    },
+                ));
+            }
+        }
+    }
+    best.map(|(_, suggestion)| suggestion)
+}
+
+/// 外环评分（按足迹尺度定环带半径）。
+fn bounded_boundary_score(
+    image: &WorkingImage,
+    repair: &SampledRepair,
+    source: GradientEnd,
+    scale: f32,
+    ranges: &RangeLookup<'_>,
+) -> Option<(f32, usize)> {
+    let ring = scale * 1.15;
+    let offset = (
+        source.x - repair.target_anchor.x,
+        source.y - repair.target_anchor.y,
+    );
+    let mut pairs = 0usize;
+    let mut error = 0f64;
+    for direction in RING_DIRECTIONS.iter().take(RING_SAMPLES) {
+        let tx = repair.target_anchor.x + direction[0] * ring;
+        let ty = repair.target_anchor.y + direction[1] * ring;
+        if coverage_weight(&repair.target, &repair.target_refine, tx, ty, ranges) > 0.15 {
+            continue;
+        }
+        let (Some(t), Some(s)) = (
+            raw_b_pixel_at(image, tx, ty),
+            raw_b_pixel_at(image, tx + offset.0, ty + offset.1),
+        ) else {
+            continue;
+        };
+        pairs += 1;
+        let luma_gap = (luma(t) - luma(s)).abs();
+        let chroma_gap = (0..3).map(|c| (t[c] - s[c]).abs()).fold(0f32, f32::max);
+        error += f64::from(luma_gap + 0.5 * chroma_gap);
+    }
+    if pairs == 0 {
+        None
+    } else {
+        Some(((error / pairs as f64) as f32, pairs))
+    }
+}
+
+/// 目标内部取样点位移后的供体有效性占比；全无效返回 0（不代表可用来源）。
+fn donor_validity(
+    image: &WorkingImage,
+    repair: &SampledRepair,
+    source: GradientEnd,
+    scale: f32,
+    ranges: &RangeLookup<'_>,
+) -> f32 {
+    let offset = (
+        source.x - repair.target_anchor.x,
+        source.y - repair.target_anchor.y,
+    );
+    let span = scale.clamp(1.0, 64.0);
+    let mut total = 0usize;
+    let mut valid = 0usize;
+    let steps = 5;
+    for iy in 0..steps {
+        for ix in 0..steps {
+            let fx = (ix as f32 + 0.5) / steps as f32 * 2.0 - 1.0;
+            let fy = (iy as f32 + 0.5) / steps as f32 * 2.0 - 1.0;
+            let tx = repair.target_anchor.x + fx * span;
+            let ty = repair.target_anchor.y + fy * span;
+            if coverage_weight(&repair.target, &repair.target_refine, tx, ty, ranges) <= 0.15 {
+                continue;
+            }
+            total += 1;
+            let sx = tx + offset.0;
+            let sy = ty + offset.1;
+            if raw_b_pixel_at(image, sx, sy).is_some() {
+                valid += 1;
+            }
+        }
+    }
+    if total == 0 {
+        // 轮廓极细时退回目标锚点本身。
+        let sx = repair.target_anchor.x + offset.0;
+        let sy = repair.target_anchor.y + offset.1;
+        return f32::from(u8::from(raw_b_pixel_at(image, sx, sy).is_some()));
+    }
+    valid as f32 / total as f32
 }
 
 /// 在无点算子的工作图上取一个像素（选源评分只看线性色，避免与补偿重复）。

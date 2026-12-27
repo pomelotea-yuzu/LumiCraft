@@ -14,8 +14,8 @@
 
 use lumicraft_core::{
     CoverageRefine, GradientEnd, Protection, RepairEntry, RepairKind, RepairShape,
-    SAMPLED_REPAIR_OPERATOR_VERSION, SAMPLED_REPAIR_SEGMENT_VERSION, SampledRepair,
-    SampledRepairResolver, SampledRepairSegment, SourceMode, WorkingImage,
+    SAMPLED_REPAIR_OPERATOR_V1, SAMPLED_REPAIR_OPERATOR_VERSION, SAMPLED_REPAIR_SEGMENT_VERSION,
+    SampledRepair, SampledRepairResolver, SampledRepairSegment, SourceMode, WorkingImage,
 };
 
 fn identity(_: &mut [f32; 3], _: u32, _: u32) {}
@@ -213,6 +213,8 @@ fn auto_source_finds_matching_texture_instead_of_dark_defect() {
     fill_rect(&mut b, 38, 38, 43, 43, 0.05); // 暗瑕疵
     let mut repair = point_repair(1, RepairKind::Point, 40.5, 40.5, 0.0, 0.0, 1.0);
     repair.source_mode = SourceMode::Auto;
+    // 旧 v1 Auto 保留动态找源；v2 固定使用确认时的来源锚点。
+    repair.algorithm_version = SAMPLED_REPAIR_OPERATOR_V1;
     let seg = segment(vec![RepairEntry::Sampled(repair)]);
     let resolver = SampledRepairResolver::new(&b, Some(&seg), &[]);
     // 目标中心经自动选源后应被正常背景修复，而不是保持暗点或变成全黑。

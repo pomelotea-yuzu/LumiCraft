@@ -380,7 +380,11 @@ impl EditorService {
         );
         // V4-15/11：新票据以 0.35.0 标记修正解释（文档本身仍保留原存档引擎）；
         // 旧队列行保留当初保存的旧引擎标签与执行解释。
-        if item.imaging_engine == lumicraft_core::PHOTO_BLUR_V2_ENGINE_VERSION {
+        if matches!(
+            item.imaging_engine.as_str(),
+            lumicraft_core::PHOTO_BLUR_V2_ENGINE_VERSION
+                | lumicraft_core::LOCAL_REPAIR_ENGINE_VERSION
+        ) {
             snapshot.versions.engine.clone_from(&item.imaging_engine);
         }
         if snapshot.versions.engine != item.imaging_engine {

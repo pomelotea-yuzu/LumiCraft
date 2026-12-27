@@ -80,6 +80,10 @@ pub const PHOTO_BLUR_V2_DOCUMENT_SCHEMA_VERSION: u32 =
     crate::photo_blur::PHOTO_BLUR_V2_DOCUMENT_SCHEMA_VERSION;
 /// V4-15：schema v31 配套存档引擎标签。
 pub const PHOTO_BLUR_V2_ENGINE_VERSION: &str = crate::photo_blur::PHOTO_BLUR_V2_ENGINE_VERSION;
+/// V4-16：局部选择与修复新解释（固定范围规则回填、固定来源与单层保护）写出的存档 schema。
+pub const LOCAL_REPAIR_DOCUMENT_SCHEMA_VERSION: u32 = 32;
+/// V4-16 存档引擎标签。
+pub const LOCAL_REPAIR_ENGINE_VERSION: &str = "0.36.0";
 
 /// C07 的文档 schema：多选区局部调整，无修补点。读档时按当时的规则校验。
 pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 3;
@@ -1358,10 +1362,17 @@ impl EditDocument {
     ) -> Self {
         let mut segment = segment.filter(|seg| !seg.is_empty());
         if let (Some(seg), false) = (segment.as_mut(), self.repair_spots.is_empty()) {
+            // V4-16：已由调用方原位转换／带入的旧圆点 ID 不重复追加。
+            let existing: std::collections::BTreeSet<u32> = seg
+                .items
+                .iter()
+                .map(crate::sampled_repair::RepairEntry::id)
+                .collect();
             let legacy: Vec<crate::sampled_repair::RepairEntry> = self
                 .repair_spots
                 .iter()
                 .copied()
+                .filter(|spot| !existing.contains(&spot.id))
                 .map(crate::sampled_repair::RepairEntry::Legacy)
                 .collect();
             let mut items = legacy;
@@ -1424,8 +1435,11 @@ impl EditDocument {
     /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
+        // V4-16：局部选择与修复新解释（范围规则回填／固定来源／单层保护）优先判定。
+        if self.has_local_repair_v2() {
+            LOCAL_REPAIR_DOCUMENT_SCHEMA_VERSION
         // V4-15：修正解释的景深与动态模糊段（段版本 2）优先于其他判定。
-        if self
+        } else if self
             .photo_blur
             .as_ref()
             .is_some_and(|seg| seg.version >= crate::PHOTO_BLUR_V2_SEGMENT_VERSION)
@@ -1522,6 +1536,37 @@ impl EditDocument {
         } else {
             DOCUMENT_SCHEMA_VERSION
         }
+    }
+
+    /// V4-16：文档是否含新局部选择／修复解释（范围规则回填或 v2 修复项）。
+    #[must_use]
+    pub fn has_local_repair_v2(&self) -> bool {
+        let range_recipe = self.manual_masks.as_ref().is_some_and(|seg| {
+            seg.masks.iter().any(|mask| {
+                mask.components.iter().any(|component| {
+                    matches!(
+                        &component.geometry,
+                        crate::manual_mask::ComponentGeometry::ColorRange {
+                            recipe: Some(_),
+                            ..
+                        } | crate::manual_mask::ComponentGeometry::LuminanceRange {
+                            recipe: Some(_),
+                            ..
+                        }
+                    )
+                })
+            })
+        });
+        let fixed_repair = self.sampled_repairs.as_ref().is_some_and(|seg| {
+            seg.items.iter().any(|entry| {
+                matches!(
+                    entry,
+                    crate::sampled_repair::RepairEntry::Sampled(repair)
+                        if repair.algorithm_version >= crate::sampled_repair::SAMPLED_REPAIR_OPERATOR_VERSION
+                )
+            })
+        });
+        range_recipe || fixed_repair
     }
 
     /// 是否含人物区（含停用状态）；对象本体不内联在文档里。

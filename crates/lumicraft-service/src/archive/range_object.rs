@@ -13,7 +13,10 @@ use lumicraft_core::{
 use rusqlite::{OptionalExtension, params};
 
 use super::variants::save_exact_variant_in;
-use super::{Archive, ArchiveError, EditDocument, ImageVersions, SourceBinding, now_seconds};
+use super::{
+    Archive, ArchiveError, EditDocument, HistoryPosition, HistoryStepRecord, ImageVersions,
+    SourceBinding, now_seconds,
+};
 use crate::error::ServiceError;
 
 /// 只加表；已有照片行、方案指针与当前方案都不迁写。
@@ -37,7 +40,11 @@ pub(crate) const RANGE_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS range_obje
          ON range_object (source_hex);";
 
 /// 范围栅格长边硬上限（源格尺寸，与自动区同量级留余量）。
-const MAX_RANGE_SAMPLES: usize = 2 * 1024 * 1024;
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "上限为 2M，落在 usize 可表示范围内"
+)]
+const MAX_RANGE_SAMPLES: usize = lumicraft_core::RANGE_MAX_SAMPLES as usize;
 
 /// 档库中一条固定范围对象（引用 + 规范样点）。
 #[derive(Debug, Clone, PartialEq)]
@@ -211,6 +218,73 @@ impl Archive {
             save_exact_variant_in(
                 &tx, binding, variant_id, expected, revision, document, versions,
             )
+        })();
+        match result {
+            Ok(saved) => {
+                super::variants::commit_barrier(tx, self)?;
+                Ok(saved)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// V4-16：一次事务同时提交确认范围对象、方案新修订与历史步骤／位置；
+    /// 任一步失败整批回滚，不留下半途对象或虚假的完成状态。
+    ///
+    /// # Errors
+    ///
+    /// 封档、版本不配对、对象超限或坏对象、方案头已被更新或历史写入失败。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "确认写必须一次冻结源、修订、文档、版本、对象与历史"
+    )]
+    pub fn save_range_adopt_confirmation(
+        &self,
+        binding: &SourceBinding,
+        variant_id: Option<&str>,
+        expected: Option<u64>,
+        revision: u64,
+        document: &EditDocument,
+        versions: &ImageVersions,
+        object: &StoredRangeObject,
+        history: Option<(&[HistoryStepRecord], &HistoryPosition)>,
+    ) -> Result<super::VariantSave, ArchiveError> {
+        if self.is_sealed() {
+            return Err(ArchiveError::Sealed);
+        }
+        if revision == 0 || !versions.accepts_document_schema(document.schema) {
+            return Err(ArchiveError::Write("range_document_version"));
+        }
+        let mut guard = self.connection()?;
+        let conn: &mut rusqlite::Connection = &mut guard;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ArchiveError::Write("range_begin"))?;
+        let result = (|| {
+            Self::insert_range_object_in(&tx, object)?;
+            let saved = save_exact_variant_in(
+                &tx, binding, variant_id, expected, revision, document, versions,
+            )?;
+            if let Some((steps, position)) = history {
+                // 历史必须记在实际落库的方案 ID 上（首存时这里才生成方案 ID）。
+                let resolved: String = tx
+                    .query_row(
+                        "SELECT variant_id FROM photo_edit WHERE photo_id = ?1",
+                        params![saved.photo_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| ArchiveError::Write("range_history_variant"))?;
+                Self::write_history_in(
+                    &tx,
+                    binding,
+                    &resolved,
+                    saved.revision,
+                    &saved.revision_token,
+                    steps,
+                    position,
+                )?;
+            }
+            Ok(saved)
         })();
         match result {
             Ok(saved) => {

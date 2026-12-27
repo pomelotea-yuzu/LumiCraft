@@ -192,7 +192,7 @@ import {
 } from "./develop/layer_tree_controller.js";
 import { maskWhite, maskBlack, setEdge } from "./develop/layer_tree_mask.js";
 import { createManualMaskPanel } from "./develop/manual_mask_panel.js";
-import { setMaskParam, maskParam, addRefineStroke, automaticComponent, createMask, allocateMaskId, attachAutoMask } from "./develop/manual_mask_tools.js";
+import { setMaskParam, maskParam, addRefineStroke, automaticComponent, createMask, allocateMaskId, attachAutoMask, componentKindLabel } from "./develop/manual_mask_tools.js";
 import { createDepthBandController } from "./develop/depth_band_controller.js";
 import { depthBandUsable, depthRangeRequest } from "./develop/depth_band_ui.js";
 import { createMaskCompareController } from "./develop/mask_compare_controller.js";
@@ -204,6 +204,14 @@ import {
 } from "./develop/mask_draw.js";
 import { drawMaskOverlay, imageDataFromOverlay } from "./develop/mask_overlay_view.js";
 import { acceptsEdgeStroke, strokeFrameFromPaint } from "./develop/layer_transform.js";
+import {
+  createLocalRepairModes,
+  describeLocal,
+  describeRepair,
+  localToolName,
+  repairToolName,
+} from "./develop/local_repair_modes.js";
+import { createParamRow } from "./shared/param_row.js";
 
 // FIX08/R03：修边落笔守卫。只有已绘制、未叠层变换、同激活同修订的 c18-tool 帧可接源落点。
 function edgeStrokeAllowed() {
@@ -406,20 +414,47 @@ const brushFeatherEl = document.getElementById("brush-feather");
 const brushFeatherOut = document.getElementById("brush-feather-out");
 const brushEraseEl = document.getElementById("brush-erase");
 const repairControlsEl = document.getElementById("repair-controls");
-const repairRadiusEl = document.getElementById("repair-radius");
-const repairRadiusOut = document.getElementById("repair-radius-out");
+// V4-16：修复半径与强度改由共用参数行承载（见 buildRepairParams）。
+const repairParamsEl = document.getElementById("repair-params");
 const repairDeleteBtn = document.getElementById("repair-delete");
 const repairListEl = document.getElementById("repair-list");
 const repairHintEl = document.getElementById("repair-hint");
 const sampledBorrowBtn = document.getElementById("sampled-borrow-btn");
-// V3-12：四种取样修复工具控件。
+// V3-12：四种取样修复工具控件；V4-16：指定取样/重新查找/绘制保护按钮。
 const repairToolsEl = document.getElementById("repair-tools");
 const sampledListEl = document.getElementById("sampled-list");
-const sampledStrengthEl = document.getElementById("sampled-strength");
-const sampledStrengthOut = document.getElementById("sampled-strength-out");
+const sampledSourceBtn = document.getElementById("sampled-source-btn");
+const sampledRelocateBtn = document.getElementById("sampled-relocate-btn");
+const sampledProtectBtn = document.getElementById("sampled-protect-btn");
+const repairCandidateRowEl = document.getElementById("repair-candidate-row");
+const repairCandidateTextEl = document.getElementById("repair-candidate-text");
+const repairCandidateAdoptEl = document.getElementById("repair-candidate-adopt");
+const repairCandidateCancelEl = document.getElementById("repair-candidate-cancel");
+const repairProtectToolsEl = document.getElementById("repair-protect-tools");
+const repairProtectHintEl = document.getElementById("repair-protect-hint");
 const sampledToggleBtn = document.getElementById("sampled-toggle-btn");
 const sampledDeleteBtn = document.getElementById("sampled-delete-btn");
 const sampledMarkersBtn = document.getElementById("sampled-markers-btn");
+const localRangeParamsEl = document.getElementById("range-params");
+const rangeSampleBasisEl = document.getElementById("range-sample-basis");
+const maskOverlayScopeEl = document.getElementById("mask-overlay-scope");
+const maskOverlayNoteEl = document.getElementById("mask-overlay-note");
+const localContextEl = {
+  box: document.getElementById("local-context"),
+  tool: document.getElementById("local-context-tool"),
+  badge: document.getElementById("local-context-badge"),
+  target: document.getElementById("local-context-target"),
+  action: document.getElementById("local-context-action"),
+  exit: document.getElementById("local-context-exit"),
+};
+const repairContextEl = {
+  box: document.getElementById("repair-context"),
+  tool: document.getElementById("repair-context-tool"),
+  badge: document.getElementById("repair-context-badge"),
+  target: document.getElementById("repair-context-target"),
+  action: document.getElementById("repair-context-action"),
+  exit: document.getElementById("repair-context-exit"),
+};
 const regionToggleBtn = document.getElementById("region-toggle");
 const regionDeleteBtn = document.getElementById("region-delete");
 const regionResetBtn = document.getElementById("region-reset");
@@ -777,14 +812,12 @@ const state = {
   // 局部：工具、选中选区、画笔设置、拖拽中的候选与编辑上下文
   localTool: "linear",
   selectedRegionId: null,
+  selectedComponentId: null,
   nextRegionId: 1,
   brush: { radius: 40, feather: 0.5, erase: false },
   // V3-14/3.3：补擦模式——画笔写入选中蒙版的 refine 而非组件几何。
-  refineMode: false,
-  paintProtection: false,
-  // V3-11：画布绘制目标。为 null 时画布写旧局部区；为蒙版 ID 时写该蒙版的组件
-  // （regionPatch 在提交边界翻译成 manualMasks 整段补丁，走同一手势账本）。
-  maskDrawTarget: null,
+  // V4-16/2：画布模式（补擦/保护/取色/取源）与绘制目标由 canvasModes 控制器管理。
+
   // V3-11：命名蒙版段的权威前端镜像。面板段替换与画布绘制共用，避免服务隐式草稿
   // 被切工具/无效化取消后丢失对象；每次提交仍由服务按整段严格校验（不绕过门禁）。
   manualMaskSegment: null,
@@ -794,11 +827,21 @@ const state = {
   // V3-11：范围候选覆盖预览（对照用），随候选生成/取消刷新。
   rangeCandidateOverlay: null,
   rangeKind: null,
+  // V4-16：显影底图颜色取样标记（同帧设备坐标；跨帧或上下文变化清除）。
+  colorSampleMark: null,
+  overlayScope: "mask",
   // C14：候选只在本代次有效；确认前不写文档，所有点选都经服务复核。
   person: { candidates: [], handle: null, status: "" },
   repair: { radius: DEFAULT_REPAIR_RADIUS, selectedId: null },
   // V3-12：四种取样修复工具与当前工具/选中项。
-  sampledRepair: { tool: TOOL_KINDS.point, selectedId: null, radius: 12, strength: 1 },
+  // V4-16：来源取点目标、待用来源、仿制偏移、待采用候选、按序队列与保护画笔。
+  sampledRepair: {
+    tool: TOOL_KINDS.point, selectedId: null, radius: 12, strength: 1, lastSource: null,
+    pickTarget: "next", pendingSource: null, cloneSource: null, cloneOffset: null,
+    pendingCandidate: null, candidateBusy: false, relocateSeq: 0,
+    queue: [], queueBusy: false, failedHead: null, protectBrush: "paint",
+  },
+  repairProtectPaint: null,
   nextSpotId: 1,
   localDrag: null,
   editContext: 0,
@@ -825,6 +868,122 @@ const createDiagnostics = (enabled) => createSwitchDiagnostics({
 state.switchDiagnostics = createDiagnostics(
   diagnosticsEnabled({ search: window.location?.search, host: window }),
 );
+// V4-16：局部/修复的画布模式与目标互斥由严格 TS 控制器统一管理。
+const canvasModes = createLocalRepairModes();
+// V4-08/2.2：空格临时抓手（V4-16：指针形状随画布模式切换，空格期间统一为抓手指针）。
+let spaceHeld = false;
+
+function syncCanvasCursor() {
+  if (!canvas) return;
+  canvas.style.cursor = canvasModes.cursor(spaceHeld || state.tempHand);
+}
+
+/** 「局部」上下文栏：滚动、窄窗或切换工具后仍显示当前对象、动作与退出方式。 */
+function syncLocalContextBar() {
+  if (!localContextEl.box) return;
+  const modes = canvasModes.snapshot();
+  const seg = state.manualMaskSegment ?? current()?.manual_masks;
+  const maskId = maskPanel.state.selectedMaskId;
+  const mask = (seg?.masks ?? []).find((m) => m.id === maskId) ?? null;
+  let component = null;
+  const componentId = state.selectedComponentId ?? (modes.maskDrawTarget != null ? state.selectedRegionId : null);
+  if (mask && componentId != null) {
+    const found = (mask.components ?? []).find((c) => c.id === componentId);
+    if (found) {
+      component = {
+        id: found.id,
+        kind: found.geometry?.kind === "automatic" ? "自动选区" : componentKindLabel(found.geometry?.kind),
+        inverted: Boolean(found.inverted),
+      };
+    }
+  }
+  const candidate = rangeFlow.candidate;
+  const overlayLabel = maskPanel.state.overlay === "grayscale"
+    ? "黑白蒙版" : maskPanel.state.overlay === "hidden" ? "隐藏覆盖" : "彩色叠加";
+  const text = describeLocal({
+    localTool: state.localTool,
+    mask: mask ? { id: mask.id, name: mask.name } : null,
+    component,
+    overlayLabel,
+    maskDrawTarget: modes.maskDrawTarget,
+    refineMode: modes.refineMode,
+    paintMaskProtection: modes.paintMaskProtection,
+    rangeColorPick: modes.rangeColorPick,
+    rangeKind: state.rangeKind,
+    candidate: Boolean(candidate),
+    status: modes.rangeColorPick ? "picking" : (candidate ? "candidate" : modes.status),
+    statusText: state.localContextStatus ?? undefined,
+  });
+  localContextEl.tool.textContent = text.toolLine;
+  localContextEl.badge.textContent = text.badge;
+  localContextEl.badge.dataset.status = modes.rangeColorPick ? "picking" : (candidate ? "candidate" : (modes.status || "idle"));
+  localContextEl.target.textContent = text.targetLine;
+  localContextEl.action.textContent = text.actionLine;
+  localContextEl.exit.textContent = text.exitLine;
+}
+
+/** 「修复」上下文栏：显示当前工具、作用对象、来源条件与下一步。 */
+function syncRepairContextBar() {
+  if (!repairContextEl.box) return;
+  const modes = canvasModes.snapshot();
+  const sr = state.sampledRepair;
+  const target = repairPickTargetItem();
+  const targetItem = target?.item ?? null;
+  let targetLabel = null;
+  if (target) {
+    targetLabel = targetItem
+      ? repairLabel(targetItem, 0)
+      : (target.spot ? spotLabel(target.spot, 0) : `#${target.id}`);
+  }
+  const bare = targetItem && targetItem.entry !== "legacy" ? targetItem : null;
+  const anchor = bare?.source_anchor;
+  let sourceText;
+  if (bare && anchor) {
+    sourceText = `${bare.source_mode === "manual" ? "手动" : "自动"} (${Math.round(anchor.x)}, ${Math.round(anchor.y)})`;
+  } else if (target?.spot || targetItem?.entry === "legacy") {
+    sourceText = "原有点修";
+  } else if (sr.pendingSource) {
+    sourceText = `手动 (${Math.round(sr.pendingSource.x)}, ${Math.round(sr.pendingSource.y)})`;
+  } else if (sr.cloneSource && sr.cloneOffset == null) {
+    sourceText = `仿制来源 (${Math.round(sr.cloneSource.x)}, ${Math.round(sr.cloneSource.y)})`;
+  } else if (sr.cloneOffset) {
+    sourceText = `仿制沿用偏移 (${Math.round(sr.cloneOffset.x)}, ${Math.round(sr.cloneOffset.y)})`;
+  } else {
+    sourceText = "自动就近";
+  }
+  const cloneNeedsSource = sr.tool === TOOL_KINDS.clone
+    && !modes.rangeColorPick
+    && !sr.cloneSource && !sr.cloneOffset
+    && !(bare && bare.source_mode === "manual");
+  let status = modes.status;
+  let statusText;
+  if (sr.pendingCandidate) {
+    status = "candidate";
+    statusText = "候选待采用";
+  } else if (sr.failedHead) {
+    status = "failed";
+    statusText = sr.failedHead.error === "confirm_unknown" ? "确认状态未明" : "找源失败";
+  } else if (sr.queueBusy || sr.queue.length) {
+    status = "waiting";
+    statusText = `等待处理 ${sr.queue.length} 笔`;
+  }
+  const text = describeRepair({
+    repairTool: sr.tool,
+    targetLabel,
+    sourcePick: modes.repairSourcePick,
+    repairProtection: modes.repairProtection,
+    cloneNeedsSource,
+    sourceText,
+    status,
+    statusText,
+  });
+  repairContextEl.tool.textContent = text.toolLine;
+  repairContextEl.badge.textContent = text.badge;
+  repairContextEl.badge.dataset.status = status || "idle";
+  repairContextEl.target.textContent = text.targetLine;
+  repairContextEl.action.textContent = text.actionLine;
+  repairContextEl.exit.textContent = text.exitLine;
+}
 // V4-12/7：同一次页面会话内的观察点记忆（按照片身份 + 版本，有界淘汰）。
 const observationMemory = createObservationMemory();
 // V4-12/9：编辑器原生 EDR 层最近一次 claim 的所有者与显示代次。
@@ -1010,6 +1169,13 @@ const {
     // V4-15/10：对照帧实际被接纳呈现后再把按钮旁状态切到「调整前」。
     queueMicrotask(() => {
       if (state.blurCompare) syncBlurHoldNote(state.blurCompare);
+      // V4-16/6：新取景帧接纳后按新网格刷新覆盖与候选覆盖（过期网格不贴新帧）。
+      if (state.tool === "gradient" && maskPanel.state.overlay !== "hidden") {
+        void refreshMaskOverlay({ contentChanged: false });
+      }
+      if (rangeFlow.requestId && rangeFlow.candidate) {
+        void refreshRangeCandidateOverlay(rangeFlow.requestId);
+      }
     });
   },
   onDisplayEnvironmentChanged: (env) => {
@@ -1836,8 +2002,6 @@ const maskPanelEl = {
   rangeConfirm: document.getElementById("range-confirm"),
   rangeCancel: document.getElementById("range-cancel"),
   rangeHint: document.getElementById("range-hint"),
-  hueWidth: document.getElementById("range-hue-width"),
-  softness: document.getElementById("range-softness"),
   recompute: document.getElementById("range-recompute"),
   brushRadius: document.getElementById("mask-brush-radius"),
   brushSize: document.getElementById("mask-brush-size"),
@@ -1919,30 +2083,103 @@ const maskPanel = createManualMaskPanel({
 });
 
 /**
- * V3-11：从服务取蒙版权重覆盖预览（共享 CompiledMasks 求值器），贴到画布覆盖层。
- * 隐藏模式或没有源/会话时清空。请求序号守卫丢弃迟到回包。
+ * V4-16/6：按实际呈现帧的取景与几何／形变，从服务取可见网格覆盖视图。
+ * 取景变化请求新网格；过期网格不贴到新帧；在途请求合并为最新一次。
  */
-async function refreshMaskOverlay() {
+let maskOverlayBusy = false;
+let maskOverlayDirty = false;
+let maskOverlayEpoch = 0;
+
+function currentFrameViewSpec() {
+  const frame = state.paintedEdit;
+  if (!frame || !frame.drawn || !frame.composition || !frame.mapping) return null;
+  if (frame.frameActivation !== state.activationId) return null;
+  if (state.compare || comparison.comparing || state.serviceFrozen) return null;
+  if (!(frame.grid?.width > 0 && frame.grid?.height > 0)) return null;
+  const key = [
+    frame.frameActivation, frame.frameRevision, frame.generation, frame.view,
+    frame.mode, `${frame.origin.x},${frame.origin.y},${frame.grid.width}x${frame.grid.height}`,
+    `${canvas.width}x${canvas.height}`,
+  ].join("|");
+  return {
+    viewKey: key,
+    activation: state.activationId,
+    revision: frame.frameRevision,
+    gridWidth: frame.grid.width,
+    gridHeight: frame.grid.height,
+    originX: frame.origin.x,
+    originY: frame.origin.y,
+    cropView: frame.mode === "cropview",
+    maxSide: 512,
+  };
+}
+
+function syncOverlayNote() {
+  if (!maskOverlayNoteEl) return;
+  const candidate = rangeFlow?.candidate;
+  const hidden = maskPanel.state.overlay === "hidden";
+  if (hidden && !candidate) {
+    maskOverlayNoteEl.hidden = true;
+    maskOverlayNoteEl.textContent = "";
+    return;
+  }
+  const parts = [];
+  if (candidate) parts.push("候选覆盖待采用");
+  if (!hidden) {
+    const componentId = state.overlayScope === "component" ? state.selectedComponentId : null;
+    const maskId = maskPanel.state.selectedMaskId;
+    const scope = componentId != null ? `组成区 #${componentId}`
+      : (maskId != null ? `蒙版 #${maskId}` : "全部蒙版");
+    parts.push(`覆盖：${scope}`);
+  }
+  maskOverlayNoteEl.hidden = false;
+  maskOverlayNoteEl.textContent = parts.join(" · ");
+}
+
+async function refreshMaskOverlay({ contentChanged = true } = {}) {
+  if (contentChanged) maskOverlayEpoch += 1;
   const mode = maskPanel.state.overlay;
-  const seq = ++state.maskOverlaySeq;
-  const activation = state.activationId;
-  if (mode === "hidden" || !state.sourceId) {
+  const spec = currentFrameViewSpec();
+  if (mode === "hidden" || !state.sourceId || !spec) {
     state.maskOverlay = null;
     drawOverlay();
     return;
   }
+  const maskId = maskPanel.state.selectedMaskId ?? null;
+  const componentId = state.overlayScope === "component" ? (state.selectedComponentId ?? null) : null;
+  const key = `${spec.viewKey}|${maskOverlayEpoch}|${mode}|${maskId ?? "all"}|${componentId ?? ""}`;
+  if (state.maskOverlay?.key === key) return;
+  if (maskOverlayBusy) {
+    maskOverlayDirty = true;
+    return;
+  }
+  maskOverlayBusy = true;
+  const seq = ++state.maskOverlaySeq;
+  const activation = state.activationId;
   try {
-    const maskIndex = (state.manualMaskSegment ?? current()?.manual_masks)?.masks
-      .findIndex((mask) => mask.id === maskPanel.state.selectedMaskId) ?? -1;
-    const out = await invoke("prod_mask_overlay", {
-      mode: mode === "grayscale" ? "gray" : "color",
-      maskIndex: maskIndex >= 0 ? maskIndex : null,
+    const out = await invoke("prod_mask_overlay_view", {
+      spec: {
+        ...spec,
+        mode: mode === "grayscale" ? "gray" : "color",
+        maskId,
+        componentId,
+      },
     });
-    if (seq !== state.maskOverlaySeq || activation !== state.activationId) return;
-    state.maskOverlay = out && out.width ? out : null;
+    if (activation !== state.activationId || seq !== state.maskOverlaySeq) return;
+    state.maskOverlay = out && out.width ? { ...out, key } : null;
     drawOverlay();
   } catch {
-    if (seq === state.maskOverlaySeq && activation === state.activationId) { state.maskOverlay = null; drawOverlay(); }
+    if (activation === state.activationId && seq === state.maskOverlaySeq) {
+      // 帧几何尚未对应当前修订时保留上一份覆盖？设计：过期网格不贴到新帧 → 清空等待新帧。
+      state.maskOverlay = null;
+      drawOverlay();
+    }
+  } finally {
+    maskOverlayBusy = false;
+    if (maskOverlayDirty) {
+      maskOverlayDirty = false;
+      void refreshMaskOverlay({ contentChanged: false });
+    }
   }
 }
 
@@ -1961,8 +2198,9 @@ function renderMaskPanel() {
     label.textContent = mask.label;
     label.addEventListener("click", () => {
       maskPanel.selectMask(mask.id);
+      state.selectedComponentId = null;
       // 绘制模式开启时，选中蒙版即切换绘制目标。
-      if (state.maskDrawTarget != null) state.maskDrawTarget = mask.id;
+      canvasModes.selectMask(mask.id);
       renderMaskPanel();
       refreshDepthBandPanel();
       void refreshMaskOverlay();
@@ -1986,8 +2224,21 @@ function renderMaskPanel() {
         const line = document.createElement("div");
         line.className = "mask-component";
         line.dataset.componentId = String(comp.id);
-        const info = document.createElement("span");
+        const info = document.createElement("button");
+        info.type = "button";
+        info.className = "mask-component-select";
         info.textContent = `#${comp.id} ${comp.kind} · ${comp.blend}${comp.inverted ? " · 反选" : ""}${comp.enabled ? "" : " · 停用"}`;
+        info.setAttribute("aria-pressed", String(state.selectedComponentId === comp.id));
+        info.title = "选中此组成区（范围规则与重算作用于所选项）";
+        info.addEventListener("click", () => {
+          state.selectedComponentId = state.selectedComponentId === comp.id ? null : comp.id;
+          renderMaskPanel();
+          syncAutoPanel();
+          syncLocalContextBar();
+          syncRangeUi();
+          void refreshMaskOverlay();
+          drawOverlay();
+        });
         line.append(info);
         const toggle = document.createElement("button");
         toggle.type = "button";
@@ -2036,7 +2287,7 @@ function renderMaskPanel() {
   if (maskPanelEl.boundary) maskPanelEl.boundary.disabled = !hasAutoRef;
   if (maskPanelEl.protection) {
     maskPanelEl.protection.disabled = !selected;
-    maskPanelEl.protection.setAttribute("aria-pressed", String(state.paintProtection));
+    maskPanelEl.protection.setAttribute("aria-pressed", String(canvasModes.snapshot().paintMaskProtection));
   }
   const clearProtection = document.getElementById("mask-clear-protection");
   if (clearProtection) {
@@ -2050,6 +2301,7 @@ function renderMaskPanel() {
   syncMaskDrawButton();
   // V3-14/3.1：选中蒙版变化后回填六项光色，禁用态随选中项走。
   syncMaskParams();
+  syncOverlayNote();
 }
 
 maskPanelEl.newMask?.addEventListener("click", () => {
@@ -2063,8 +2315,8 @@ maskPanelEl.delete?.addEventListener("click", () => {
   const id = maskPanel.state.selectedMaskId;
   if (id != null) {
     void maskPanel.deleteMask(id).then(() => {
-      if (state.maskDrawTarget === id) {
-        state.maskDrawTarget = null;
+      if (canvasModes.snapshot().maskDrawTarget === id) {
+        canvasModes.exitMaskDraw();
         state.selectedRegionId = null;
         syncMaskDrawButton();
       }
@@ -2088,19 +2340,35 @@ maskPanelEl.invert?.addEventListener("click", () => {
  */
 function syncMaskDrawButton() {
   if (!maskPanelEl.draw) return;
-  const on = state.maskDrawTarget != null;
+  const modes = canvasModes.snapshot();
+  const on = modes.maskDrawTarget != null;
   maskPanelEl.draw.setAttribute("aria-pressed", on ? "true" : "false");
   maskPanelEl.draw.textContent = on ? "退出蒙版绘制" : "在选中蒙版上绘制";
+  maskPanelEl.draw.title = on ? "退出当前蒙版的画布绘制" : "开启后画布绘制写入选中蒙版";
   if (maskPanelEl.refine) {
-    maskPanelEl.refine.setAttribute("aria-pressed", state.refineMode ? "true" : "false");
+    maskPanelEl.refine.setAttribute("aria-pressed", modes.refineMode ? "true" : "false");
     maskPanelEl.refine.disabled = !on;
+    maskPanelEl.refine.title = on ? "在选中蒙版上加画或擦除" : "先开启蒙版绘制才能补擦";
   }
+  if (maskPanelEl.protection) {
+    maskPanelEl.protection.title = maskPanel.state.selectedMaskId != null
+      ? "在画布上涂画最终保护范围"
+      : "先选中一张蒙版再绘制保护";
+  }
+  syncCanvasCursor();
+  syncLocalContextBar();
 }
 maskPanelEl.refine?.addEventListener("click", () => {
-  if (state.maskDrawTarget == null) return;
-  state.refineMode = !state.refineMode;
+  const modes = canvasModes.snapshot();
+  if (modes.maskDrawTarget == null) {
+    status("先开启「在选中蒙版上绘制」再补擦");
+    return;
+  }
+  const on = !modes.refineMode;
+  canvasModes.setRefine(on);
   syncMaskDrawButton();
-  status(state.refineMode
+  drawOverlay();
+  status(on
     ? "补擦模式：画笔在选中蒙版上加画/擦除（首笔须加画）。"
     : "已退出补擦模式：画笔写组件几何。");
 });
@@ -2121,18 +2389,24 @@ maskPanelEl.boundary?.addEventListener("click", () => {
 });
 maskPanelEl.protection?.addEventListener("click", async () => {
   const id = maskPanel.state.selectedMaskId;
-  if (id == null) return;
-  if (state.paintProtection) {
-    state.paintProtection = false;
+  if (id == null) {
+    status("先选中一张蒙版再绘制保护");
+    return;
+  }
+  if (canvasModes.snapshot().paintMaskProtection) {
+    canvasModes.setMaskProtection(false);
     renderMaskPanel();
+    drawOverlay();
     return;
   }
   try {
     await commitNewMaskBaseline();
-    state.maskDrawTarget = id;
     await selectToolCategory("gradient", "brush");
-    state.paintProtection = true;
+    const out = canvasModes.setMaskProtection(true, id);
+    if (!out.ok) { status(out.reason ?? "无法进入保护画笔"); return; }
+    state.selectedRegionId = null;
     renderMaskPanel();
+    drawOverlay();
     status("在画布涂画保护范围。使用画笔擦除可移除部分保护。");
   } catch (error) {
     fail(error?.message ?? String(error));
@@ -2147,10 +2421,8 @@ document.getElementById("mask-clear-protection")?.addEventListener("click", asyn
   }
 });
 maskPanelEl.draw?.addEventListener("click", async () => {
-  if (state.maskDrawTarget != null) {
-    state.maskDrawTarget = null;
-    state.refineMode = false;
-    state.paintProtection = false;
+  if (canvasModes.snapshot().maskDrawTarget != null) {
+    canvasModes.exitMaskDraw();
     state.selectedRegionId = null;
   } else {
     const id = maskPanel.state.selectedMaskId;
@@ -2170,18 +2442,20 @@ maskPanelEl.draw?.addEventListener("click", async () => {
       fail(error?.message || String(error));
       return;
     }
-    state.maskDrawTarget = id;
     state.selectedRegionId = null;
     // 进入蒙版绘制时确保切到局部工具，画布手势才接管。
     if (state.tool !== "gradient") {
       state.tool = "gradient";
       await invalidateContext();
     }
+    canvasModes.enterMaskDraw(id);
   }
   syncMaskDrawButton();
   renderMaskPanel();
   drawOverlay();
-  status(state.maskDrawTarget != null ? "蒙版绘制：画布绘制写入选中蒙版" : "已退出蒙版绘制，回到局部选区");
+  status(canvasModes.snapshot().maskDrawTarget != null
+    ? "蒙版绘制：画布绘制写入选中蒙版"
+    : "已退出蒙版绘制，回到局部选区");
 });
 for (const btn of document.querySelectorAll("[data-overlay]")) {
   btn.addEventListener("click", () => {
@@ -2190,101 +2464,708 @@ for (const btn of document.querySelectorAll("[data-overlay]")) {
     void refreshMaskOverlay();
   });
 }
+maskOverlayScopeEl?.addEventListener("change", () => {
+  state.overlayScope = maskOverlayScopeEl.value === "component" ? "component" : "mask";
+  syncOverlayNote();
+  void refreshMaskOverlay();
+});
 
-// V3-11：固定范围候选。取样点取显影底图中心（画布取色 AX 不稳定，按项目规则不自动化）；
-// 确认时由面板控制器把范围组件（缺则新建）挂到选中蒙版。
+// ---- V4-16/3–5：固定范围取色、规则校验、候选身份与事务化采用 ----
 
-async function requestRange(kind) {
-  const maskId = maskPanel.state.selectedMaskId;
-  if (maskId == null) {
-    status("请先选择或新建蒙版");
-    return;
-  }
-  const hueWidth = Number(maskPanelEl.hueWidth?.value) || 30;
-  const softness = Number(maskPanelEl.softness?.value) || 10;
-  const rule = kind === "luminance"
-    ? { kind: "luminance", low: 0.2, high: 0.8, soft_low: 0.1, soft_high: 0.1 }
-    : { kind: "color", sample_rgb: [0.5, 0.5, 0.5], hue_width: hueWidth, softness, chroma_gate: true };
-  state.rangeKind = kind;
-  const cand = await maskPanel.requestRange(rule);
-  if (maskPanelEl.rangeConfirm) maskPanelEl.rangeConfirm.disabled = !cand;
-  if (maskPanelEl.rangeCancel) maskPanelEl.rangeCancel.disabled = !cand;
-  if (maskPanelEl.recompute) maskPanelEl.recompute.disabled = !cand;
-  if (maskPanelEl.rangeHint) {
-    maskPanelEl.rangeHint.hidden = !cand;
-    maskPanelEl.rangeHint.textContent = cand
-      ? (cand.near_gray_sample ? "样本接近灰色：建议改用亮度范围或换取样点。" : `候选已生成（${cand.width}×${cand.height}），可应用或取消。`)
-      : "候选生成失败，请重试。";
-  }
-  // 取候选覆盖预览贴到画布，与「原覆盖」对照（权重由服务共享求值器生成）。
-  await refreshRangeCandidateOverlay();
+const RANGE_COLOR_ITEMS = [
+  { key: "hueWidth", label: "色相半宽", min: 0, max: 180, step: 1, default: 30, unit: "float" },
+  { key: "softness", label: "颜色软过渡", min: 0, max: 180, step: 1, default: 10, unit: "float" },
+];
+const RANGE_LUMA_ITEMS = [
+  { key: "low", label: "亮度下限", min: 0, max: 4, step: 0.01, default: 0.2, unit: "float" },
+  { key: "high", label: "亮度上限", min: 0, max: 4, step: 0.01, default: 0.8, unit: "float" },
+  { key: "softLow", label: "下限软过渡", min: 0, max: 2, step: 0.01, default: 0.1, unit: "float" },
+  { key: "softHigh", label: "上限软过渡", min: 0, max: 2, step: 0.01, default: 0.1, unit: "float" },
+];
+
+const rangeSampleSwatchEl = document.getElementById("range-sample-swatch");
+let rangeParamRows = new Map();
+let rangeSeq = 0;
+const rangeFlow = {
+  kind: null,
+  requestId: "",
+  candidate: null,
+  targetComponentId: null,
+  samplePoint: null,
+  sample: null,
+  busy: false,
+  error: "",
+  message: "",
+  adoptedHint: "",
+  pickSeq: 0,
+  remoteCanceled: new Set(),
+};
+
+function srgbEncodeByte(value) {
+  const v = Math.max(0, Math.min(1, Number(value) || 0));
+  const encoded = v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055;
+  return Math.max(0, Math.min(255, Math.round(encoded * 255)));
 }
 
-/** 取范围候选覆盖预览；rect 是源像素矩形，供画布按 S→设备映射。 */
-async function refreshRangeCandidateOverlay() {
+function buildRangeParams() {
+  if (!localRangeParamsEl || rangeParamRows.size) return;
+  for (const item of [...RANGE_COLOR_ITEMS, ...RANGE_LUMA_ITEMS]) {
+    const row = createParamRow(document, item, {
+      onInput: () => {
+        if (rangeFlow.busy) return;
+        invalidateRangeCandidate("规则已更改，请重新生成候选。");
+      },
+      onInvalid: (_key, message) => {
+        rangeFlow.error = message;
+        syncRangeUi();
+      },
+      onBind: (input) => {
+        const commit = () => {
+          if (rangeFlow.busy) return;
+          invalidateRangeCandidate("规则已更改，请重新生成候选。");
+        };
+        input.addEventListener("change", commit);
+        return () => input.removeEventListener("change", commit);
+      },
+    });
+    rangeParamRows.set(item.key, row);
+    localRangeParamsEl.append(row.row);
+  }
+}
+buildRangeParams();
+showRangeKind("color");
+
+function setRangeRow(key, value) {
+  const row = rangeParamRows.get(key);
+  if (row && Number.isFinite(Number(value))) row.setValue(Number(value));
+}
+
+function rangeRowValue(key) {
+  const row = rangeParamRows.get(key);
+  const value = Number(row?.input?.value);
+  return Number.isFinite(value) ? value : Number(row?.item?.default ?? 0);
+}
+
+function showRangeKind(kind) {
+  for (const item of RANGE_COLOR_ITEMS) {
+    const row = rangeParamRows.get(item.key);
+    if (row) row.row.hidden = kind !== "color";
+  }
+  for (const item of RANGE_LUMA_ITEMS) {
+    const row = rangeParamRows.get(item.key);
+    if (row) row.row.hidden = kind !== "luminance";
+  }
+}
+
+function rangeErrorText(error) {
+  const text = typeof error === "string" ? error : (error?.message ?? String(error ?? ""));
+  if (text.includes("budget")) return "系统资源不足，未生成候选；原范围保留，可稍后重试。";
+  if (text.includes("target_missing")) return "目标蒙版或组成区已不存在；请重新选择。";
+  if (text.includes("target_kind")) return "所选组成区类型与范围种类不符；请改选同类型组成区或新建。";
+  if (text.includes("component_limit")) return "此蒙版的组成区已达上限（16 项）。";
+  if (text.includes("sample_outside") || text.includes("sample_transparent")) return "该处透明或没有有效像素，无法取样；请重新取点。";
+  if (text.includes("sample_missing")) return "先在画面上点取颜色样本。";
+  if (text.includes("rule_range") || text.includes("rule_not_finite")) return "当前行数值无效（需有限数值、0 ≤ 下限 ≤ 上限、软过渡非负）；请修正后再生成。";
+  if (text.includes("stale") || text.includes("baseline") || text.includes("candidate")) {
+    return "候选已过期（基线、显影或目标已变化）；请重新生成候选。";
+  }
+  if (text.includes("frozen")) return "当前处于对照或离页冻结，不能改动；退出后再试。";
+  return text || "操作失败";
+}
+
+function selectedMaskSegment(maskId) {
+  const seg = state.manualMaskSegment ?? current()?.manual_masks;
+  const mask = (seg?.masks ?? []).find((m) => m.id === maskId) ?? null;
+  return mask;
+}
+
+function selectedRangeComponent(maskId, geometryKind) {
+  const mask = selectedMaskSegment(maskId);
+  if (!mask || state.selectedComponentId == null) return null;
+  const component = (mask.components ?? []).find((c) => c.id === state.selectedComponentId);
+  if (!component || component.geometry?.kind !== geometryKind) return null;
+  return component;
+}
+
+function prefillRangeFromComponent(component, kind) {
+  const recipe = component?.geometry?.recipe;
+  if (!recipe) return false;
+  if (kind === "color" && recipe.kind === "color") {
+    setRangeRow("hueWidth", recipe.hue_width);
+    setRangeRow("softness", recipe.softness);
+    if (Array.isArray(recipe.sample) && recipe.sample.length >= 2) {
+      rangeFlow.samplePoint = { x: Number(recipe.sample[0]), y: Number(recipe.sample[1]) };
+      const rgb = Array.isArray(recipe.sample_rgb) ? recipe.sample_rgb.map(Number) : null;
+      if (rgb && rgb.every(Number.isFinite)) {
+        rangeFlow.sample = {
+          x: Math.floor(rangeFlow.samplePoint.x),
+          y: Math.floor(rangeFlow.samplePoint.y),
+          sampleRgb: rgb,
+          displayRgb: rgb.map(srgbEncodeByte),
+          nearGray: false,
+        };
+      }
+    }
+    return true;
+  }
+  if (kind === "luminance" && recipe.kind === "luminance") {
+    setRangeRow("low", recipe.low);
+    setRangeRow("high", recipe.high);
+    setRangeRow("softLow", recipe.soft_low);
+    setRangeRow("softHigh", recipe.soft_high);
+    return true;
+  }
+  return false;
+}
+
+function buildRangeRule() {
+  if (rangeFlow.kind === "luminance") {
+    const low = rangeRowValue("low");
+    const high = rangeRowValue("high");
+    const softLow = rangeRowValue("softLow");
+    const softHigh = rangeRowValue("softHigh");
+    if (![low, high, softLow, softHigh].every(Number.isFinite)) {
+      return { ok: false, error: "请输入有效的亮度数值。" };
+    }
+    if (softLow < 0 || softHigh < 0) return { ok: false, error: "两端软过渡不能为负。" };
+    if (low < 0 || high < 0 || low > high) {
+      return { ok: false, error: "亮度范围需满足 0 ≤ 下限 ≤ 上限；请调整。" };
+    }
+    return { ok: true, rule: { kind: "luminance", low, high, soft_low: softLow, soft_high: softHigh } };
+  }
+  const hueWidth = rangeRowValue("hueWidth");
+  const softness = rangeRowValue("softness");
+  if (![hueWidth, softness].every(Number.isFinite)) {
+    return { ok: false, error: "请输入有效的色相半宽与软过渡。" };
+  }
+  if (hueWidth < 0 || hueWidth > 180 || softness < 0 || softness > 180) {
+    return { ok: false, error: "色相半宽与颜色软过渡需在 0–180 度之间。" };
+  }
+  if (!rangeFlow.sample) return { ok: false, error: "先在画面上点取颜色样本。" };
+  if (rangeFlow.sample.nearGray) {
+    return { ok: false, error: "样本接近灰色：请改点或改用亮度范围；该次不能采用为颜色范围。" };
+  }
+  return {
+    ok: true,
+    rule: {
+      kind: "color",
+      sample_rgb: rangeFlow.sample.sampleRgb,
+      hue_width: hueWidth,
+      softness,
+      chroma_gate: true,
+    },
+  };
+}
+
+function syncRangeUi() {
+  const modes = canvasModes.snapshot();
+  const locked = state.compare || state.serviceFrozen;
+  const kind = rangeFlow.kind ?? "color";
+  showRangeKind(kind);
+  const candidate = rangeFlow.candidate;
+  if (maskPanelEl.rangeColor) {
+    maskPanelEl.rangeColor.setAttribute("aria-pressed", String(modes.rangeColorPick));
+    maskPanelEl.rangeColor.textContent = modes.rangeColorPick ? "取消取点" : "颜色范围";
+  }
+  if (maskPanelEl.rangeLuma) {
+    maskPanelEl.rangeLuma.setAttribute("aria-pressed", String(rangeFlow.kind === "luminance"));
+  }
+  if (maskPanelEl.rangeConfirm) {
+    maskPanelEl.rangeConfirm.disabled = locked || rangeFlow.busy || !candidate || candidate.near_gray_sample;
+  }
+  if (maskPanelEl.rangeCancel) {
+    maskPanelEl.rangeCancel.disabled = !(candidate || rangeFlow.busy || modes.rangeColorPick);
+  }
+  if (maskPanelEl.recompute) {
+    maskPanelEl.recompute.disabled = locked || rangeFlow.busy || maskPanel.state.selectedMaskId == null;
+    maskPanelEl.recompute.textContent = candidate ? "重算" : "生成候选";
+  }
+  if (rangeSampleSwatchEl) {
+    const sample = rangeFlow.sample;
+    rangeSampleSwatchEl.hidden = !sample;
+    if (sample?.displayRgb) {
+      rangeSampleSwatchEl.style.background = `rgb(${sample.displayRgb[0]}, ${sample.displayRgb[1]}, ${sample.displayRgb[2]})`;
+    }
+  }
+  if (rangeSampleBasisEl) {
+    const sample = rangeFlow.sample;
+    if (sample) {
+      rangeSampleBasisEl.hidden = false;
+      const linear = sample.sampleRgb.map((v) => Number(v).toFixed(3)).join(", ");
+      rangeSampleBasisEl.textContent = `按显影底图取样 · 源(${sample.x},${sample.y}) · 线性 [${linear}]${sample.nearGray ? " · 接近灰色" : ""}`;
+    } else {
+      rangeSampleBasisEl.hidden = true;
+      rangeSampleBasisEl.textContent = "";
+    }
+  }
+  if (maskPanelEl.rangeHint) {
+    const text = rangeFlow.error || rangeFlow.message || rangeFlow.adoptedHint || "";
+    maskPanelEl.rangeHint.hidden = !text;
+    maskPanelEl.rangeHint.textContent = text;
+    maskPanelEl.rangeHint.dataset.state = rangeFlow.error ? "error" : (candidate ? "candidate" : "");
+  }
+  syncOverlayNote();
+  syncLocalContextBar();
+}
+
+function cancelRangeCandidateRemote(requestId) {
+  if (!requestId || rangeFlow.remoteCanceled.has(requestId)) return;
+  rangeFlow.remoteCanceled.add(requestId);
+  void invoke("prod_cancel_range_candidate", { requestId, activation: state.activationId }).catch(() => {});
+}
+
+function invalidateRangeCandidate(message = "") {
+  if (rangeFlow.requestId) cancelRangeCandidateRemote(rangeFlow.requestId);
+  rangeFlow.requestId = "";
+  rangeFlow.candidate = null;
+  rangeFlow.targetComponentId = null;
+  state.rangeCandidateOverlay = null;
+  maskPanel.cancelRange?.();
+  if (message) {
+    rangeFlow.message = message;
+    rangeFlow.error = "";
+  }
+  syncRangeUi();
+  drawOverlay();
+}
+
+function clearRangeSample() {
+  rangeFlow.sample = null;
+  rangeFlow.samplePoint = null;
+  state.colorSampleMark = null;
+}
+
+function resetRangeFlow({ clearSample = false } = {}) {
+  if (rangeFlow.requestId) cancelRangeCandidateRemote(rangeFlow.requestId);
+  rangeFlow.requestId = "";
+  rangeFlow.candidate = null;
+  rangeFlow.targetComponentId = null;
+  rangeFlow.busy = false;
+  rangeFlow.error = "";
+  rangeFlow.message = "";
+  rangeFlow.adoptedHint = "";
+  if (clearSample) clearRangeSample();
+  state.rangeCandidateOverlay = null;
+  maskPanel.cancelRange?.();
+  syncRangeUi();
+  drawOverlay();
+}
+
+function cancelColorRangePick() {
+  canvasModes.exitColorRangePick();
+  rangeFlow.message = "已取消颜色取点，原覆盖保留。";
+  syncRangeUi();
+  syncCanvasCursor();
+  drawOverlay();
+}
+
+async function ensureRangeBaseline() {
+  await commitNewMaskBaseline();
+}
+
+async function startColorRangePick() {
+  const maskId = maskPanel.state.selectedMaskId;
+  if (maskId == null) {
+    rangeFlow.error = "";
+    rangeFlow.message = "请先选择或新建蒙版，再取颜色范围。";
+    syncRangeUi();
+    return;
+  }
+  if (state.compare || state.serviceFrozen) return;
+  if (canvasModes.snapshot().rangeColorPick) {
+    cancelColorRangePick();
+    return;
+  }
   try {
-    const out = await invoke("prod_range_candidate_preview");
+    await ensureRangeBaseline();
+  } catch (error) {
+    fail(error?.message || String(error));
+    return;
+  }
+  rangeFlow.kind = "color";
+  state.rangeKind = "color";
+  rangeFlow.error = "";
+  rangeFlow.adoptedHint = "";
+  const target = selectedRangeComponent(maskId, "color_range");
+  if (target && target.geometry?.recipe) prefillRangeFromComponent(target, "color");
+  else clearRangeSample();
+  invalidateRangeCandidate(target
+    ? "颜色范围：点击画面重新取样，或直接点「生成候选」用记录位置按当前显影重新取样。"
+    : "颜色范围：点击画面上的目标颜色取样（按显影底图取样）。");
+  const out = canvasModes.enterColorRangePick();
+  if (!out.ok) {
+    rangeFlow.message = out.reason ?? "无法进入取点";
+    syncRangeUi();
+    return;
+  }
+  syncRangeUi();
+  syncCanvasCursor();
+  drawOverlay();
+}
+
+async function startLumaRange() {
+  const maskId = maskPanel.state.selectedMaskId;
+  if (maskId == null) {
+    rangeFlow.message = "请先选择或新建蒙版，再设置亮度范围。";
+    rangeFlow.error = "";
+    syncRangeUi();
+    return;
+  }
+  if (state.compare || state.serviceFrozen) return;
+  if (canvasModes.snapshot().rangeColorPick) canvasModes.exitColorRangePick();
+  try {
+    await ensureRangeBaseline();
+  } catch (error) {
+    fail(error?.message || String(error));
+    return;
+  }
+  rangeFlow.kind = "luminance";
+  state.rangeKind = "luminance";
+  rangeFlow.error = "";
+  rangeFlow.adoptedHint = "";
+  const target = selectedRangeComponent(maskId, "luminance_range");
+  const filled = target ? prefillRangeFromComponent(target, "luminance") : false;
+  invalidateRangeCandidate(filled
+    ? "亮度范围：调整上下限与软过渡后点「生成候选」。"
+    : (target
+      ? "所选亮度范围只有旧覆盖引用；修改规则将生成新候选并补录规则。"
+      : "亮度范围：设置下限、上限与两端软过渡后点「生成候选」。"));
+  syncRangeUi();
+  syncCanvasCursor();
+  drawOverlay();
+}
+
+async function refreshRangeCandidateOverlay(requestId) {
+  const spec = currentFrameViewSpec();
+  if (!requestId || !spec) {
+    state.rangeCandidateOverlay = null;
+    drawOverlay();
+    return;
+  }
+  try {
+    const out = await invoke("prod_range_candidate_view_overlay", {
+      requestId,
+      spec: { ...spec, mode: "color", maskId: null, componentId: null },
+    });
+    if (rangeFlow.requestId !== requestId) return;
+    if (out?.requestId && out.requestId !== requestId) return;
     state.rangeCandidateOverlay = out && out.width ? out : null;
     drawOverlay();
   } catch {
-    state.rangeCandidateOverlay = null;
+    if (rangeFlow.requestId === requestId) {
+      state.rangeCandidateOverlay = null;
+      drawOverlay();
+    }
+  }
+}
+
+async function generateRangeCandidate() {
+  if (rangeFlow.busy) return;
+  const maskId = maskPanel.state.selectedMaskId;
+  if (maskId == null) {
+    rangeFlow.error = "请先选择或新建蒙版。";
+    syncRangeUi();
+    return;
+  }
+  const kind = rangeFlow.kind ?? "color";
+  if (kind === "color" && !rangeFlow.samplePoint) {
+    rangeFlow.error = "先在画面上点取颜色样本。";
+    syncRangeUi();
+    return;
+  }
+  try {
+    await ensureRangeBaseline();
+  } catch (error) {
+    fail(error?.message || String(error));
+    return;
+  }
+  const activation = state.activationId;
+  if (kind === "color") {
+    const point = rangeFlow.samplePoint;
+    try {
+      // 主动生成/重算时沿用源位置并以当前显影重新取样。
+      const fresh = await invoke("prod_sample_range_color", {
+        x: Math.floor(point.x),
+        y: Math.floor(point.y),
+        activation,
+      });
+      if (activation !== state.activationId) return;
+      rangeFlow.sample = {
+        x: fresh.x,
+        y: fresh.y,
+        sampleRgb: fresh.sample_rgb,
+        displayRgb: fresh.display_rgb,
+        nearGray: fresh.near_gray,
+      };
+      rangeFlow.samplePoint = { x: fresh.x + 0.5, y: fresh.y + 0.5 };
+    } catch {
+      if (activation !== state.activationId) return;
+      rangeFlow.error = "该处透明或没有有效像素，无法取样；请重新取点（当前样本与覆盖未变）。";
+      syncRangeUi();
+      return;
+    }
+  }
+  const built = buildRangeRule();
+  if (!built.ok) {
+    rangeFlow.error = built.error;
+    syncRangeUi();
+    return;
+  }
+  const target = sameKindTarget(maskId, kind);
+  if (rangeFlow.requestId) cancelRangeCandidateRemote(rangeFlow.requestId);
+  rangeSeq += 1;
+  const requestId = `range-${activation}-${rangeSeq}`;
+  rangeFlow.requestId = requestId;
+  rangeFlow.candidate = null;
+  rangeFlow.targetComponentId = target?.id ?? null;
+  rangeFlow.busy = true;
+  rangeFlow.error = "";
+  rangeFlow.adoptedHint = "";
+  rangeFlow.message = "正在生成候选…";
+  state.rangeCandidateOverlay = null;
+  syncRangeUi();
+  drawOverlay();
+  try {
+    const candidate = await invoke("prod_request_range_candidate", {
+      req: {
+        ruleJson: JSON.stringify(built.rule),
+        requestId,
+        activation,
+        revision: state.revision,
+        maskId,
+        componentId: target?.id ?? null,
+        sample: kind === "color" ? [rangeFlow.samplePoint.x, rangeFlow.samplePoint.y] : null,
+      },
+    });
+    if (requestId !== rangeFlow.requestId || activation !== state.activationId) return;
+    rangeFlow.busy = false;
+    rangeFlow.candidate = candidate;
+    rangeFlow.targetComponentId = candidate.component_id ?? null;
+    if (candidate.near_gray_sample) {
+      rangeFlow.message = "样本接近灰色：请改点或改用亮度范围；该次不能采用为颜色范围，原覆盖保留。";
+    } else {
+      const precision = candidate.reduced
+        ? "按源比例缩为可存上限覆盖格，覆盖精度随格采样"
+        : "全源像素格";
+      const destination = candidate.component_id != null
+        ? `组成区 #${candidate.component_id}`
+        : "新组成区";
+      rangeFlow.message = `候选已生成（${candidate.width}×${candidate.height}，${precision}）；采用后写入${destination}。`;
+    }
+    syncRangeUi();
+    await refreshRangeCandidateOverlay(requestId);
+  } catch (error) {
+    if (requestId !== rangeFlow.requestId) return;
+    if (activation !== state.activationId) return;
+    rangeFlow.busy = false;
+    rangeFlow.candidate = null;
+    rangeFlow.message = "";
+    rangeFlow.error = rangeErrorText(error);
+    syncRangeUi();
     drawOverlay();
   }
 }
 
-maskPanelEl.rangeColor?.addEventListener("click", () => { void requestRange("color"); });
-maskPanelEl.rangeLuma?.addEventListener("click", () => { void requestRange("luminance"); });
-// 改阈值先作废当前候选（不应用），再由「重算」用新阈值生成。
-for (const el of [maskPanelEl.hueWidth, maskPanelEl.softness]) {
-  el?.addEventListener("input", () => {
-    maskPanel.cancelRange();
-    state.rangeCandidateOverlay = null;
-    if (maskPanelEl.rangeConfirm) maskPanelEl.rangeConfirm.disabled = true;
-    if (maskPanelEl.rangeCancel) maskPanelEl.rangeCancel.disabled = true;
-    if (maskPanelEl.recompute) maskPanelEl.recompute.disabled = true;
-    if (maskPanelEl.rangeHint) { maskPanelEl.rangeHint.hidden = true; }
-    drawOverlay();
-  });
+function sameKindTarget(maskId, kind) {
+  return selectedRangeComponent(maskId, kind === "luminance" ? "luminance_range" : "color_range");
 }
-maskPanelEl.recompute?.addEventListener("click", () => {
-  if (state.rangeKind) void requestRange(state.rangeKind);
-});
-maskPanelEl.rangeConfirm?.addEventListener("click", () => {
+
+async function confirmRangeCandidate() {
+  const candidate = rangeFlow.candidate;
+  if (!candidate || rangeFlow.busy || state.compare || state.serviceFrozen) return;
+  if (candidate.near_gray_sample) return;
   const maskId = maskPanel.state.selectedMaskId;
-  if (maskId == null) return;
-  void maskPanel.confirmRange(maskId).then(async (id) => {
-    if (maskPanelEl.rangeConfirm) maskPanelEl.rangeConfirm.disabled = true;
-    if (maskPanelEl.rangeCancel) maskPanelEl.rangeCancel.disabled = true;
-    if (maskPanelEl.recompute) maskPanelEl.recompute.disabled = true;
-    if (maskPanelEl.rangeHint) maskPanelEl.rangeHint.hidden = true;
-    state.rangeCandidateOverlay = null;
-    // 「应用候选」是离散编辑：段替换落在草稿后提交成确认基线，落档存档。
-    if (id) {
-      try {
-        const out = await invoke("prod_commit_draft");
-        if (out?.document) {
-          state.doc = out.document;
-          state.draft = null;
-          state.revision = out.revision ?? state.revision;
-          state.manualMaskSegment = out.document.manual_masks
-            ? structuredClone(out.document.manual_masks) : state.manualMaskSegment;
-        }
-      } catch { /* 提交失败由状态栏呈现，段仍在草稿 */ }
+  if (maskId == null || maskId !== candidate.mask_id) {
+    rangeFlow.error = "目标蒙版已改变；请重新生成候选。";
+    syncRangeUi();
+    return;
+  }
+  const activation = state.activationId;
+  const requestId = rangeFlow.requestId;
+  const kind = rangeFlow.kind;
+  rangeFlow.busy = true;
+  rangeFlow.error = "";
+  rangeFlow.message = "正在应用候选…";
+  syncRangeUi();
+  try {
+    let wire;
+    try {
+      wire = await invoke("prod_confirm_range_candidate", {
+        req: {
+          requestId,
+          activation,
+          revision: candidate.revision,
+          maskId: candidate.mask_id,
+          componentId: candidate.component_id ?? null,
+        },
+      });
+    } catch (error) {
+      // 确认回执丢失：按原意图核对已接纳修订，再决定是否重试。
+      const queried = await invoke("prod_query_range_adopt", { requestId, activation }).catch(() => null);
+      if (!queried) throw error;
+      wire = queried;
     }
-    if (id) status(`范围已应用：${id}`);
-    drawOverlay();
+    if (activation !== state.activationId) return;
+    rangeFlow.busy = false;
+    rangeFlow.requestId = "";
+    rangeFlow.candidate = null;
+    rangeFlow.targetComponentId = wire.component_id ?? null;
+    state.rangeCandidateOverlay = null;
+    state.colorSampleMark = null;
+    state.revision = wire.revision ?? state.revision;
+    state.doc = (await invoke("prod_document").catch(() => null)) ?? state.doc;
+    state.draft = null;
+    state.manualMaskSegment = state.doc?.manual_masks ? structuredClone(state.doc.manual_masks) : null;
+    state.selectedComponentId = wire.component_id ?? state.selectedComponentId;
+    rangeFlow.adoptedHint = `已应用：${kind === "luminance" ? "亮度范围" : "颜色范围"}组件 #${wire.component_id}（修订 r${wire.revision}）。`;
+    rangeFlow.message = "";
+    rangeFlow.error = "";
+    await refreshVariantIdentity();
+    saveStatus.invalidate("confirmation");
+    await refreshStatus();
+    syncControlsFrom(state.doc);
     renderMaskPanel();
-  });
-});
+    void refreshMaskOverlay();
+    drawOverlay();
+    status(rangeFlow.adoptedHint);
+    void requestPreview().catch((error) => fail(error?.message || String(error)));
+  } catch (error) {
+    if (activation !== state.activationId) return;
+    rangeFlow.busy = false;
+    rangeFlow.error = `应用失败（当前覆盖保持不变）：${rangeErrorText(error)}`;
+    syncRangeUi();
+  }
+}
+
+async function pickColorRangeAt(event) {
+  const seq = ++rangeFlow.pickSeq;
+  const frame = state.paintedEdit;
+  const frameCurrent = Boolean(frame && frame.drawn && frame.observe === "after"
+    && frame.frameActivation === state.activationId
+    && frame.frameRevision === state.revision
+    && frame.generation === state.editGeneration
+    && frame.view === state.viewGeneration
+    && !state.compare && !comparison.comparing && !state.serviceFrozen
+    && !state.gesture && !state.draft && state.tool === "gradient");
+  if (!frameCurrent || !frame.composition || !frame.mapping || !state.size?.width) {
+    rangeFlow.message = "当前画面尚未更新到最新几何，请稍候再取点。";
+    rangeFlow.error = "";
+    syncRangeUi();
+    return;
+  }
+  const rect = canvas.getBoundingClientRect();
+  const composed = pointerToComposed(frame.mapping, rect, event.clientX, event.clientY);
+  const lx = composed.x - frame.origin.x;
+  const ly = composed.y - frame.origin.y;
+  if (!(lx >= 0 && ly >= 0 && lx < frame.grid.width && ly < frame.grid.height)) {
+    rangeFlow.message = "点在留白，无法取样；请点在照片内容上重新取点（当前样本与覆盖未变）。";
+    rangeFlow.error = "";
+    syncRangeUi();
+    return;
+  }
+  let source = visibleToSource(frame.composition, composed, frame.mode);
+  if (!Number.isFinite(source.x) || !Number.isFinite(source.y)) {
+    rangeFlow.message = "点在留白或画面外，无法取样；请重新取点。";
+    syncRangeUi();
+    return;
+  }
+  if (warpActive(current()?.warp)) {
+    const projected = await warpProjector.project(
+      [source],
+      "toSource",
+      { activation: frame.frameActivation, revision: frame.frameRevision },
+      warpActive(current()?.warp),
+    );
+    if (seq !== rangeFlow.pickSeq) return;
+    if (!projected?.[0]) {
+      rangeFlow.message = "形变映射尚未就绪，请稍候再取点。";
+      syncRangeUi();
+      return;
+    }
+    source = projected[0];
+  }
+  if (!(source.x >= 0 && source.y >= 0 && source.x < state.size.width && source.y < state.size.height)) {
+    rangeFlow.message = "点在留白或画面外，无法取样；请重新取点（当前样本与覆盖未变）。";
+    rangeFlow.error = "";
+    syncRangeUi();
+    return;
+  }
+  if (state.paintedEdit !== frame || state.activationId !== frame.frameActivation
+    || state.revision !== frame.frameRevision || state.viewGeneration !== frame.view) {
+    rangeFlow.message = "画面已更新，请重新取点。";
+    syncRangeUi();
+    return;
+  }
+  const x = Math.floor(source.x);
+  const y = Math.floor(source.y);
+  const activation = state.activationId;
+  let sample;
+  try {
+    sample = await invoke("prod_sample_range_color", { x, y, activation });
+  } catch {
+    if (seq !== rangeFlow.pickSeq) return;
+    rangeFlow.message = "该处透明或没有有效像素，无法取样；请重新取点（当前样本与覆盖未变）。";
+    rangeFlow.error = "";
+    syncRangeUi();
+    return;
+  }
+  if (seq !== rangeFlow.pickSeq || activation !== state.activationId) return;
+  rangeFlow.sample = {
+    x: sample.x,
+    y: sample.y,
+    sampleRgb: sample.sample_rgb,
+    displayRgb: sample.display_rgb,
+    nearGray: sample.near_gray,
+  };
+  rangeFlow.samplePoint = { x: sample.x + 0.5, y: sample.y + 0.5 };
+  const rectNow = canvas.getBoundingClientRect();
+  const device = {
+    x: (event.clientX - rectNow.left) * (canvas.width / (rectNow.width || 1)),
+    y: (event.clientY - rectNow.top) * (canvas.height / (rectNow.height || 1)),
+  };
+  state.colorSampleMark = {
+    device,
+    source: { x: sample.x + 0.5, y: sample.y + 0.5 },
+    key: `${frame.frameActivation}|${frame.frameRevision}|${frame.view}|${frame.generation}`,
+    displayRgb: sample.display_rgb,
+  };
+  canvasModes.exitColorRangePick();
+  rangeFlow.adoptedHint = "";
+  if (sample.near_gray) {
+    invalidateRangeCandidate("样本接近灰色：请改点或改用亮度范围；该次不能采用为颜色范围，原覆盖保留。");
+    rangeFlow.message = "样本接近灰色：请改点或改用亮度范围；该次不能采用为颜色范围，原覆盖保留。";
+    rangeFlow.error = "";
+    syncRangeUi();
+    drawOverlay();
+    return;
+  }
+  rangeFlow.error = "";
+  rangeFlow.message = "已取样；正在生成候选…";
+  syncRangeUi();
+  drawOverlay();
+  await generateRangeCandidate();
+}
+
+maskPanelEl.rangeColor?.addEventListener("click", () => { void startColorRangePick(); });
+maskPanelEl.rangeLuma?.addEventListener("click", () => { void startLumaRange(); });
+maskPanelEl.recompute?.addEventListener("click", () => { void generateRangeCandidate(); });
+maskPanelEl.rangeConfirm?.addEventListener("click", () => { void confirmRangeCandidate(); });
 maskPanelEl.rangeCancel?.addEventListener("click", () => {
-  maskPanel.cancelRange();
-  if (maskPanelEl.rangeConfirm) maskPanelEl.rangeConfirm.disabled = true;
-  if (maskPanelEl.rangeCancel) maskPanelEl.rangeCancel.disabled = true;
-  if (maskPanelEl.recompute) maskPanelEl.recompute.disabled = true;
-  if (maskPanelEl.rangeHint) maskPanelEl.rangeHint.hidden = true;
-  state.rangeCandidateOverlay = null;
+  if (canvasModes.snapshot().rangeColorPick) {
+    cancelColorRangePick();
+    return;
+  }
+  if (!rangeFlow.candidate && !rangeFlow.busy) return;
+  if (rangeFlow.busy) {
+    if (rangeFlow.requestId) cancelRangeCandidateRemote(rangeFlow.requestId);
+    rangeFlow.busy = false;
+  }
+  invalidateRangeCandidate("已取消候选，原覆盖保留。");
+  rangeFlow.message = "已取消候选，原覆盖保留。";
+  syncRangeUi();
   drawOverlay();
 });
+syncRangeUi();
 
 // V3-11：蒙版笔刷预设与半径快捷键。预设存本机，不进照片历史。
 function syncBrushUI() {
@@ -2668,10 +3549,33 @@ async function anchorClock() {
   }
 }
 
+const drawAlignedOverlay = (ctx, overlay, mode) => {
+  if (!state.mapping || !overlay?.width || !overlay?.viewKey) return false;
+  const spec = currentFrameViewSpec();
+  if (!spec || overlay.viewKey !== spec.viewKey) return false;
+  const scratch = document.createElement("canvas");
+  scratch.width = overlay.width;
+  scratch.height = overlay.height;
+  const sctx = scratch.getContext("2d");
+  const image = sctx.createImageData(overlay.width, overlay.height);
+  image.data.set(overlay.rgba);
+  sctx.putImageData(image, 0, 0);
+  const a = composedToDevice(state.mapping, { x: overlay.originX, y: overlay.originY });
+  const b = composedToDevice(state.mapping, {
+    x: overlay.originX + overlay.regionWidth,
+    y: overlay.originY + overlay.regionHeight,
+  });
+  ctx.save();
+  ctx.globalAlpha = mode === "color" ? 0.55 : 0.85;
+  ctx.drawImage(scratch, 0, 0, overlay.width, overlay.height, a.x, a.y, b.x - a.x, b.y - a.y);
+  ctx.restore();
+  return true;
+};
 const overlayRenderer = createOverlayRenderer({
   canvas: overlay,
   ctx: octx,
   drawMaskOverlay: (ctx, overlay, mode) => {
+    if (overlay?.viewKey) return drawAlignedOverlay(ctx, overlay, mode);
     // 权重网格是源图的等比缩略网格；先把网格像素坐标放大回源像素 S，
     // 再用与手柄一致的 S→可见→设备映射贴到画布。
     if (!state.mapping || !state.size?.width || !state.size?.height) return false;
@@ -2686,6 +3590,7 @@ const overlayRenderer = createOverlayRenderer({
     return drawMaskOverlay(ctx, overlay, mapPoint, mode);
   },
   drawRangeCandidateOverlay: (ctx, overlay) => {
+    if (overlay?.viewKey) return drawAlignedOverlay(ctx, overlay, "color");
     if (!state.mapping || !overlay.width) return false;
     // 候选网格覆盖源矩形 rect：网格 (0,0)→(x0,y0)，(w,h)→(x1,y1)。
     const mapPoint = (p) => {
@@ -3306,10 +4211,11 @@ function localRegions(doc) {
  * 没有目标蒙版时返回 null，调用方继续走既有 local_regions。
  */
 function maskDrawRegions(doc) {
-  if (state.maskDrawTarget == null) return null;
+  const target = canvasModes.snapshot().maskDrawTarget;
+  if (target == null) return null;
   // 优先用前端权威镜像（服务隐式草稿可能被切工具取消）；文档投影仅作兜底。
   const seg = state.manualMaskSegment ?? (doc ?? current())?.manual_masks;
-  const mask = (seg?.masks ?? []).find((m) => m.id === state.maskDrawTarget);
+  const mask = (seg?.masks ?? []).find((m) => m.id === target);
   if (!mask) return null;
   return (mask.components ?? []).map(regionViewFromComponent).filter(Boolean);
 }
@@ -3331,9 +4237,10 @@ function selectedRegion(doc) {
  * 否则原样返回 localRegion 补丁（旧链不变）。
  */
 function commitRegionPatch(region) {
-  if (state.maskDrawTarget == null) return regionPatch(region);
+  const target = canvasModes.snapshot().maskDrawTarget;
+  if (target == null) return regionPatch(region);
   const base = state.manualMaskSegment ?? current()?.manual_masks ?? { version: 1, masks: [] };
-  const applied = applyRegionToSegment(base, state.maskDrawTarget, region, region.id);
+  const applied = applyRegionToSegment(base, target, region, region.id);
   if (!applied) return null;
   // 每次提交同步镜像：后续 pointermove 基于最新组件追加/更新，松手整段一致。
   state.manualMaskSegment = applied.segment;
@@ -3343,9 +4250,10 @@ function commitRegionPatch(region) {
 
 /** 为当前绘制目标分配组件/选区 ID：蒙版目标用段内组件 ID，否则用旧局部区 ID。 */
 function drawRegionId(doc) {
-  if (state.maskDrawTarget != null) {
+  const target = canvasModes.snapshot().maskDrawTarget;
+  if (target != null) {
     const seg = state.manualMaskSegment ?? doc?.manual_masks;
-    const mask = (seg?.masks ?? []).find((m) => m.id === state.maskDrawTarget);
+    const mask = (seg?.masks ?? []).find((m) => m.id === target);
     const id = (mask?.components ?? []).reduce((max, c) => Math.max(max, c.id), 0) + 1;
     return id;
   }
@@ -3441,16 +4349,15 @@ async function setTool(tool) {
   const previous = state.tool;
   const active = document.activeElement;
   if (styleController.isOpen) await styleController.closeStyleBrowser();
-  // V4-14/1：离开局部绘制进入风格等工具时，退出蒙版绘制、清理旧底栏提示与画布指针捕获。
-  if (state.maskDrawTarget != null && tool !== "gradient") {
-    state.maskDrawTarget = null;
-    state.refineMode = false;
-    state.paintProtection = false;
+  // V4-14/1 / V4-16/2：离开局部或修复面板进入风格等工具时，退出所有画布模式与捕获。
+  canvasModes.setTool(tool);
+  if (previous === "gradient" || previous === "repair") {
     state.selectedRegionId = null;
-    syncMaskDrawButton();
-    renderMaskPanel();
-    drawOverlay();
-    status("已退出蒙版绘制，回到整张照片");
+    if (previous !== tool) {
+      syncMaskDrawButton();
+      renderMaskPanel();
+      drawOverlay();
+    }
   }
   if (state.canvasPointerId != null) {
     try { canvas.releasePointerCapture?.(state.canvasPointerId); } catch { /* 已释放/无捕获 */ }
@@ -4730,6 +5637,24 @@ async function invalidateContext() {
     if (state.cropDraft) return;
   }
   state.paintedEdit = null;
+  // V4-16/2：上下文推进先解除局部/修复的旧画布意图与捕获，再换提示与指针。
+  canvasModes.resetTransient();
+  syncCanvasCursor();
+  if (rangeFlow.requestId || rangeFlow.candidate || rangeFlow.sample || rangeFlow.busy) {
+    resetRangeFlow({ clearSample: true });
+  }
+  // V4-16/8–11：上下文推进取消未采用的修复候选与保护画笔；已确认修复保留。
+  state.repairProtectPaint = null;
+  if (state.sampledRepair.pendingCandidate) {
+    state.sampledRepair.pendingCandidate = null;
+    state.sampledRepair.candidateBusy = false;
+    canvasModes.setStatus("idle");
+  }
+  state.sampledRepair.relocateRequest = null;
+  if (state.canvasPointerId != null) {
+    try { canvas.releasePointerCapture?.(state.canvasPointerId); } catch { /* 已释放/无捕获 */ }
+    state.canvasPointerId = null;
+  }
   state.blurCandidateActive = false;
   state.blurCanvasOp = null;
   state.blurPaint = null;
@@ -4877,6 +5802,8 @@ function syncLocalPanel(doc) {
     }
   }
   syncSliderVisuals();
+  syncLocalContextBar();
+  syncCanvasCursor();
 }
 
 // ---- C14 人物候选：检测、点选与确认只走服务，不上传蒙版样点 ----
@@ -5061,7 +5988,7 @@ async function buildPersonMask() {
     await commitNewMaskBaseline();
     if (!stillSelected()) return;
     maskPanel.selectMask(attached.maskId);
-    state.maskDrawTarget = attached.maskId;
+    canvasModes.enterMaskDraw(attached.maskId);
     renderMaskPanel();
     status(`已为人物 ${index + 1} 建立「${part}」蒙版。`);
     refreshMaskOverlay();
@@ -5126,17 +6053,25 @@ function depthMaskTarget() {
   const mask = segment?.masks.find((item) => item.id === targetMaskId);
   if (!mask) return null;
   if (action !== "replace") return { action, targetMaskId, blend: action };
-  const components = mask.components.filter((item) => item.geometry?.selection === "depth");
-  return components.length === 1 ? { action, targetMaskId, replaceComponentId: components[0].id } : null;
+  // V4-16/7：重算按稳定组成区 ID 定位（仅用户明确选中的深度组成区）。
+  const chosen = state.selectedComponentId != null
+    ? mask.components.find((item) => item.id === state.selectedComponentId && item.geometry?.selection === "depth")
+    : null;
+  return chosen ? { action, targetMaskId, replaceComponentId: chosen.id } : null;
 }
 
 function storedDepthRule() {
   const segment = state.manualMaskSegment ?? current()?.manual_masks;
   const mask = segment?.masks.find((item) => item.id === maskPanel.state.selectedMaskId);
-  const depths = mask?.components.filter((item) => item.geometry?.selection === "depth");
-  if (depths?.length !== 1) return null;
+  if (!mask) return null;
+  const chosen = state.selectedComponentId != null
+    ? mask.components.find((item) => item.id === state.selectedComponentId && item.geometry?.selection === "depth")
+    : null;
+  const fallback = mask.components.filter((item) => item.geometry?.selection === "depth");
+  const depth = chosen ?? (fallback.length === 1 ? fallback[0] : null);
+  if (!depth) return null;
   try {
-    const rule = JSON.parse(depths[0].geometry.rule);
+    const rule = JSON.parse(depth.geometry.rule);
     return depthBandUsable(rule) ? rule : null;
   } catch {
     return null;
@@ -5202,9 +6137,12 @@ depthBandApplyEl?.addEventListener("click", async () => {
       activation: ctx.activationId,
     });
     state.manualMaskSegment = attached.segment;
+    const depthMask = attached.segment.masks.find((maskEntry) => maskEntry.id === attached.maskId);
+    const depthComponent = options.replaceComponentId ?? depthMask?.components.at(-1)?.id ?? null;
+    if (depthComponent != null) state.selectedComponentId = depthComponent;
     await commitNewMaskBaseline();
     maskPanel.selectMask(attached.maskId);
-    state.maskDrawTarget = attached.maskId;
+    canvasModes.enterMaskDraw(attached.maskId);
     renderMaskPanel();
     refreshMaskOverlay();
     requestPreview();
@@ -5342,6 +6280,18 @@ async function applyAuto(replace) {
   requestPreview();
 }
 
+/** V4-16/7：只认用户明确点选的同类自动组成区；不再猜「唯一同类项」。 */
+function selectedAutoComponent(selection, segment = null) {
+  const maskId = maskPanel.state.selectedMaskId;
+  const seg = segment ?? state.manualMaskSegment ?? current()?.manual_masks;
+  const mask = (seg?.masks ?? []).find((m) => m.id === maskId);
+  if (!mask || state.selectedComponentId == null) return null;
+  const component = (mask.components ?? []).find((c) => c.id === state.selectedComponentId);
+  if (!component || component.geometry?.kind !== "automatic") return null;
+  if (component.geometry.selection !== selection) return null;
+  return component;
+}
+
 async function applyNamedAuto() {
   const selection = state.localTool;
   const activation = state.activationId;
@@ -5355,18 +6305,21 @@ async function applyNamedAuto() {
   const segment = baseline ?? { version: 1, masks: [] };
   const target = segment.masks.find((mask) => mask.id === targetMaskId);
   if (action !== "new" && !target) throw new Error("请先选中一张蒙版");
-  const matching = target?.components.filter((component) => component.geometry?.selection === selection) ?? [];
-  if (action === "replace" && matching.length !== 1) throw new Error("所选蒙版需有一个同类组成区才能重算");
+  const targetComponent = action === "replace" ? selectedAutoComponent(selection, segment) : null;
+  if (action === "replace" && !targetComponent) {
+    throw new Error("先在蒙版列表点选要重算的同类自动组成区（无选中项时不猜默认项）");
+  }
   const options = {
     name: ({ subject: "主体", background: "背景", sky: "天空" })[selection],
     selection, targetMaskId, blend: action === "subtract" || action === "intersect" ? action : "add",
-    replaceComponentId: action === "replace" ? matching[0].id : undefined,
+    replaceComponentId: targetComponent?.id,
   };
   const stillCurrent = () => activation === state.activationId && revision === state.revision
     && state.tool === "gradient" && selection === state.localTool && baseline === currentSegment()
     && autoController.candidate() === candidate
     && action === document.getElementById("auto-mask-action").value
-    && (targetMaskId == null || targetMaskId === maskPanel.state.selectedMaskId);
+    && (targetMaskId == null || targetMaskId === maskPanel.state.selectedMaskId)
+    && (action !== "replace" || selectedAutoComponent(selection, currentSegment())?.id === targetComponent.id);
   const preview = attachAutoMask(segment, { object_id: "preview-auto-range" }, options);
   if (!preview) throw new Error("无法生成候选覆盖");
   const mask = preview.segment.masks.find((item) => item.id === preview.maskId);
@@ -5383,13 +6336,21 @@ async function applyNamedAuto() {
   await invoke("prod_set_manual_masks", { segmentJson: JSON.stringify(attached.segment), activation });
   if (activation !== state.activationId) return;
   state.manualMaskSegment = attached.segment;
+  const attachedMask = attached.segment.masks.find((mask) => mask.id === attached.maskId);
+  const adoptedComponent = options.replaceComponentId != null
+    ? options.replaceComponentId
+    : attachedMask?.components.at(-1)?.id ?? null;
+  if (adoptedComponent != null) state.selectedComponentId = adoptedComponent;
   await commitNewMaskBaseline();
   maskPanel.selectMask(attached.maskId);
-  state.maskDrawTarget = attached.maskId;
+  canvasModes.enterMaskDraw(attached.maskId);
   await autoController.cancel();
   syncLocalPanel(current());
   refreshMaskOverlay();
-  requestPreview();
+  void requestPreview().catch((error) => fail(error?.message || String(error)));
+  status(options.replaceComponentId != null
+    ? `已重算组成区 #${options.replaceComponentId}；保留原修正、保护与局部参数（可一步撤销）。`
+    : `已加入自动选区到蒙版 #${attached.maskId}（可一步撤销）。`);
 }
 
 function syncAutoPanel() {
@@ -5403,7 +6364,10 @@ function syncAutoPanel() {
   const locked = state.compare || state.serviceFrozen;
   autoDetectEl.disabled = locked;
   autoDetectEl.textContent = state.localTool === "background" ? "识别背景" : kind === "subject" ? "识别主体" : "识别天空";
-  autoApplyEl.disabled = locked || !candidate || autoController.state.busy;
+  const action = document.getElementById("auto-mask-action")?.value ?? "new";
+  const replaceReady = action !== "replace" || Boolean(selectedAutoComponent(state.localTool));
+  autoApplyEl.disabled = locked || !candidate || autoController.state.busy || !replaceReady;
+  autoApplyEl.title = replaceReady ? "" : "先在蒙版列表点选要重算的同类自动组成区";
   autoReplaceEl.hidden = state.localTool === "background" || !existing;
   autoReplaceEl.disabled = locked || !candidate || !existing;
   autoCancelEl.disabled = locked || !candidate;
@@ -5415,6 +6379,7 @@ function syncAutoPanel() {
   void refreshAutoStatus(kind);
 }
 
+document.getElementById("auto-mask-action")?.addEventListener("change", () => syncAutoPanel());
 autoDetectEl.addEventListener("click", () => detectAuto().catch((error) => fail(error?.message || String(error))));
 autoApplyEl.addEventListener("click", async () => {
   autoApplyEl.disabled = true;
@@ -5449,9 +6414,12 @@ async function buildObjectMask() {
   const ctx = readEditorContext();
   await invoke("prod_set_manual_masks", { segmentJson: JSON.stringify(attached.segment), activation: ctx.activationId });
   state.manualMaskSegment = attached.segment;
+  const objectMask = attached.segment.masks.find((mask) => mask.id === attached.maskId);
+  const objectComponent = objectMask?.components.at(-1)?.id ?? null;
+  if (objectComponent != null) state.selectedComponentId = objectComponent;
   await commitNewMaskBaseline();
   maskPanel.selectMask(attached.maskId);
-  state.maskDrawTarget = attached.maskId;
+  canvasModes.enterMaskDraw(attached.maskId);
   renderMaskPanel();
   status("已为点选物体建立命名蒙版。");
   refreshMaskOverlay();
@@ -5482,10 +6450,56 @@ function selectedSpot(doc) {
 
 /** 选中一个修补点；只改界面状态，不产生修订。 */
 function selectSpot(id) {
+  // V4-16：选中旧圆点即把「指定取样／重新查找」目标切到该项。
   state.repair.selectedId = id;
+  state.sampledRepair.pickTarget = id;
+  state.sampledRepair.selectedId = null;
+  if (state.sampledRepair.pendingCandidate) void cancelRepairCandidate(false);
   syncRepairPanel(current());
+  syncRepairCandidateUi();
   drawOverlay();
 }
+
+// ---- V4-16/1：修复面板共用参数行（半径、强度） ----
+let repairParamRows = new Map();
+
+const REPAIR_PARAM_ITEMS = [
+  { key: "radius", label: "半径", min: 3, max: 64, step: 1, default: 12, unit: "raw" },
+  { key: "strength", label: "强度", min: 0, max: 1000, step: 10, default: 1000, unit: "percent" },
+];
+
+function buildRepairParams() {
+  if (!repairParamsEl || repairParamRows.size) return;
+  for (const item of REPAIR_PARAM_ITEMS) {
+    const row = createParamRow(document, item, {
+      onInput: (key, value) => {
+        if (key === "radius") state.sampledRepair.radius = clampBrushRadius(value);
+        else if (key === "strength") state.sampledRepair.strength = clampStrength(value / 1000);
+        syncRepairContextBar();
+      },
+      onInvalid: (_key, message) => {
+        if (repairHintEl) repairHintEl.textContent = message;
+      },
+      onBind: (input) => {
+        const commit = () => {
+          const key = input.dataset.param;
+          const value = Number(input.value);
+          if (key === "radius") {
+            state.sampledRepair.radius = clampBrushRadius(value);
+            void applyRepairRadius(value).catch((error) => fail(error?.message || String(error)));
+          } else if (key === "strength") {
+            void applySampledStrength(value / 10).catch((error) => fail(error?.message || String(error)));
+          }
+        };
+        input.addEventListener("change", commit);
+        return () => input.removeEventListener("change", commit);
+      },
+    });
+    repairParamRows.set(item.key, row);
+    repairParamsEl.append(row.row);
+  }
+}
+buildRepairParams();
 
 /**
  * 修补工具的面板同步：列表、选中、半径与删除。
@@ -5510,12 +6524,18 @@ function syncRepairPanel(doc) {
   );
   const spot = selectedSpot(target);
   const locked = state.compare || state.serviceFrozen;
-  const radius = spot ? clampRadius(spot.radius) : state.repair.radius;
-  if (document.activeElement !== repairRadiusEl) {
-    repairRadiusEl.value = String(radius);
+  const sampled = selectedSampledItem(target);
+  const radius = spot
+    ? clampRadius(spot.radius)
+    : (sampled && sampled.entry !== "legacy" ? clampBrushRadius(state.sampledRepair.radius) : state.repair.radius);
+  const radiusRow = repairParamRows.get("radius");
+  if (radiusRow) {
+    if (document.activeElement !== radiusRow.input && document.activeElement !== radiusRow.number) {
+      radiusRow.setValue(radius);
+    }
+    radiusRow.setDisabled(locked);
+    radiusRow.input.title = spot ? `修改 #${spot.id} 的半径` : "下一笔修复的半径";
   }
-  repairRadiusOut.textContent = String(radius);
-  repairRadiusEl.disabled = locked;
   repairDeleteBtn.disabled = locked || !spot;
   repairHintEl.textContent = spot
     ? `已选 #${spot.id}：拖动标记可移点，右侧改半径，删除按钮移除该点。`
@@ -5528,6 +6548,7 @@ function syncRepairPanel(doc) {
 async function applyRepairRadius(value) {
   const radius = clampRadius(value);
   state.repair.radius = radius;
+  state.sampledRepair.radius = clampBrushRadius(value);
   const spot = selectedSpot();
   if (!spot) {
     syncRepairPanel(current());
@@ -5544,16 +6565,6 @@ async function deleteSelectedSpot() {
   state.repair.selectedId = null;
 }
 
-repairRadiusEl.addEventListener("input", () => {
-  repairRadiusOut.textContent = String(clampRadius(Number(repairRadiusEl.value)));
-});
-repairRadiusEl.addEventListener("change", async () => {
-  try {
-    await applyRepairRadius(Number(repairRadiusEl.value));
-  } catch (error) {
-    fail(error?.message || String(error));
-  }
-});
 repairDeleteBtn.addEventListener("click", async () => {
   try {
     await deleteSelectedSpot();
@@ -5584,6 +6595,13 @@ function syncSampledRepairPanel(doc) {
   if (!items.some((item) => Number(item.id) === Number(sr.selectedId))) {
     sr.selectedId = items.length ? Number(items[0].id) : null;
   }
+  // 改选后到达的候选或未采用换源不再适用：先取消旧候选动作。
+  if (sr.pendingCandidate && Number(sr.pendingCandidate.targetId) !== Number(sr.selectedId)
+    && !sr.candidateBusy) {
+    void cancelRepairCandidate(false);
+  }
+  // V4-16/2：选中项变化立即反映到画布模式，等待中的取源在改选后作废。
+  canvasModes.setRepairSelection(sr.selectedId ?? null);
   // V3-14/3.4：借用按钮仅在选中修复项且有选中蒙版时可用。
   if (sampledBorrowBtn) {
     sampledBorrowBtn.disabled = !sr.selectedId || maskPanel.state.selectedMaskId == null
@@ -5603,44 +6621,85 @@ function syncSampledRepairPanel(doc) {
         button.dataset.active = Number(item.id) === Number(sr.selectedId) ? "1" : "0";
         button.addEventListener("click", () => {
           sr.selectedId = Number(item.id);
+          sr.pickTarget = Number(item.id);
+          state.repair.selectedId = null;
           syncRepairPanel(current());
+          syncCanvasCursor();
+          syncRepairCandidateUi();
+          drawOverlay();
         });
         return button;
       }),
     );
   }
   const selected = selectedSampledItem(doc ?? current());
-  const editable = Boolean(selected && selected.entry !== "legacy" && !state.compare && !state.serviceFrozen);
-  if (sampledStrengthEl && document.activeElement !== sampledStrengthEl) {
-    sampledStrengthEl.value = String(Math.round(clampStrength(selected?.strength ?? sr.strength) * 100));
-  }
-  if (sampledStrengthOut) {
-    sampledStrengthOut.textContent = `${Math.round(clampStrength(selected?.strength ?? sr.strength) * 100)}%`;
+  const locked = state.compare || state.serviceFrozen;
+  const editable = Boolean(selected && selected.entry !== "legacy" && !locked);
+  const strength = clampStrength(selected && selected.entry !== "legacy" ? selected.strength : sr.strength);
+  const strengthRow = repairParamRows.get("strength");
+  if (strengthRow) {
+    if (document.activeElement !== strengthRow.input && document.activeElement !== strengthRow.number) {
+      strengthRow.setValue(Math.round(strength * 1000));
+    }
+    strengthRow.setDisabled(!selected || selected.entry === "legacy" || locked);
+    strengthRow.input.title = selected && selected.entry !== "legacy" ? `修改 #${selected.id} 的强度` : "下一处修复的强度";
   }
   if (sampledToggleBtn) sampledToggleBtn.disabled = !editable;
   if (sampledDeleteBtn) sampledDeleteBtn.disabled = !editable;
-  if (sampledStrengthEl) sampledStrengthEl.disabled = !editable;
+  const modes = canvasModes.snapshot();
+  const pickTarget = repairPickTargetItem(doc ?? current());
+  const pickLabel = pickTarget
+    ? (pickTarget.item ? repairLabel(pickTarget.item, 0) : (pickTarget.spot ? spotLabel(pickTarget.spot, 0) : `#${pickTarget.id}`))
+    : null;
+  if (sampledSourceBtn) {
+    sampledSourceBtn.disabled = locked;
+    sampledSourceBtn.setAttribute("aria-pressed", modes.repairSourcePick != null ? "true" : "false");
+    sampledSourceBtn.textContent = modes.repairSourcePick != null ? "取消取源" : "指定取样";
+    sampledSourceBtn.title = pickLabel
+      ? `为 ${pickLabel} 指定/更换取样来源`
+      : "为下一处修复指定取样（也可按住 Option 在画面点取）";
+  }
+  const canRelocate = Boolean(pickTarget && !locked);
+  if (sampledRelocateBtn) {
+    sampledRelocateBtn.disabled = !canRelocate;
+    sampledRelocateBtn.title = canRelocate
+      ? `为 ${pickLabel} 重新查找来源`
+      : "先选中一处修复（含旧圆点）再重新查找";
+  }
+  if (sampledProtectBtn) {
+    const canProtect = Boolean(selected && selected.entry !== "legacy" && pickTarget && pickTarget.id === Number(selected.id) && !locked);
+    sampledProtectBtn.disabled = !canProtect;
+    sampledProtectBtn.setAttribute("aria-pressed", String(modes.repairProtection));
+    sampledProtectBtn.textContent = modes.repairProtection ? "退出保护画笔" : "绘制保护";
+    sampledProtectBtn.title = canProtect
+      ? "在画面上补画或擦除所选修复的保护范围"
+      : "先选中一处可编辑的取样修复（旧圆点需先换源）";
+  }
+  syncRepairCandidateUi();
+  syncRepairContextBar();
 }
 
-/** 选中工具：只改界面状态，不修改照片；更新提示语。 */
+/** 选中工具：只改界面状态，不修改照片；从「下一处」开始并清掉旧取源/候选。 */
 function selectRepairTool(kind) {
   if (!TOOL_KINDS[kind]) return;
-  state.sampledRepair.tool = kind;
+  const sr = state.sampledRepair;
+  if (sr.pendingCandidate) void cancelRepairCandidate(false);
+  canvasModes.setRepairTool(kind);
+  sr.tool = kind;
+  sr.pickTarget = "next";
+  sr.pendingSource = null;
+  sr.cloneSource = null;
+  sr.cloneOffset = null;
   const hints = {
-    point: "在瑕疵上点一下：默认就近选源，可先指定来源。",
-    brush: "沿杂线绘制：一笔共用一个取样偏移，松手确认。",
-    clone: "先指定取样点（或按住 Option 点取），再绘制；下一笔沿用偏移。",
-    area: "套索圈选或从「局部」借蒙版，拖动副轮廓取样后应用。",
+    point: "在瑕疵上点一下：默认就近选源，也可先「指定取样」。",
+    brush: "沿杂线绘制：一笔共用一个偏移，松手确认。",
+    clone: "先「指定取样」（或按住 Option 点取），再在目标处落笔；后续笔沿用偏移。",
+    area: "在画面圈选区域，松手后自动找源；可再换源或重新查找。",
   };
   if (repairHintEl) repairHintEl.textContent = hints[kind];
   syncRepairPanel(current());
-}
-
-if (repairToolsEl) {
-  repairToolsEl.addEventListener("click", (event) => {
-    const btn = event.target.closest("[data-repair-tool]");
-    if (btn) selectRepairTool(btn.dataset.repairTool);
-  });
+  syncCanvasCursor();
+  drawOverlay();
 }
 
 /** 强度改动：选中项改该项强度，否则改下一处的默认值。 */
@@ -5683,18 +6742,6 @@ async function deleteSelectedSampled() {
   await commitSampledSegment(items.length ? makeSegment(items) : null);
 }
 
-if (sampledStrengthEl) {
-  sampledStrengthEl.addEventListener("input", () => {
-    if (sampledStrengthOut) sampledStrengthOut.textContent = `${sampledStrengthEl.value}%`;
-  });
-  sampledStrengthEl.addEventListener("change", async () => {
-    try {
-      await applySampledStrength(Number(sampledStrengthEl.value));
-    } catch (error) {
-      fail(error?.message || String(error));
-    }
-  });
-}
 if (sampledToggleBtn) {
   sampledToggleBtn.addEventListener("click", async () => {
     try {
@@ -5756,6 +6803,878 @@ if (sampledDeleteBtn) {
       fail(error?.message || String(error));
     }
   });
+}
+
+// ---------- V4-16/8–11：修复来源、候选预览、保护画笔与按序队列 ----------
+
+const MAX_PENDING_REPAIR_STROKES = 8;
+
+function stripRepairEntry(item) {
+  const { entry, ...rest } = item ?? {};
+  return rest;
+}
+
+function legacySpotFromEntry(item) {
+  return { id: Number(item.id), center: { x: item.center.x, y: item.center.y }, radius: item.radius };
+}
+
+function legacyTemplateItem(spot) {
+  const center = { x: spot.center.x, y: spot.center.y };
+  return {
+    id: Number(spot.id),
+    kind: "point",
+    enabled: true,
+    strength: 1,
+    algorithm_version: 1,
+    target: { kind: "circle", center: { ...center }, radius: Math.max(1, Number(spot.radius) || 12), feather: 0.4 },
+    target_refine: { edge: { inset: 0, smooth: 0, feather: 0 }, strokes: [] },
+    protection: null,
+    target_anchor: { ...center },
+    source_anchor: { ...center },
+    source_mode: "manual",
+    range_refs: [],
+  };
+}
+
+/** 当前「指定取样／重新查找」目标：下一处或既有项（含旧圆点）。 */
+function repairPickTargetItem(doc = current()) {
+  const target = state.sampledRepair.pickTarget ?? "next";
+  if (target === "next") return null;
+  const item = segmentItems(doc).find((entry) => Number(entry.id) === Number(target));
+  if (item) {
+    return { kind: item.entry === "legacy" ? "legacy-entry" : "sampled", id: Number(item.id), item };
+  }
+  const spot = repairSpots(doc).find((entry) => Number(entry.id) === Number(target));
+  if (spot) return { kind: "legacy-array", id: Number(spot.id), spot };
+  return null;
+}
+
+function matchesRepairSource(entry, expectedAnchor) {
+  if (!entry?.source_anchor || !expectedAnchor) return false;
+  return Math.abs(Number(entry.source_anchor.x) - Number(expectedAnchor.x)) < 0.75
+    && Math.abs(Number(entry.source_anchor.y) - Number(expectedAnchor.y)) < 0.75;
+}
+
+/** 同步候选/失败队首/保护画笔行（只读投影）。 */
+function syncRepairCandidateUi() {
+  const sr = state.sampledRepair;
+  const pending = sr.pendingCandidate;
+  const failed = sr.failedHead;
+  const locked = state.compare || state.serviceFrozen;
+  if (repairCandidateRowEl) {
+    if (pending) {
+      repairCandidateRowEl.hidden = false;
+      repairCandidateTextEl.textContent = pending.text;
+      repairCandidateAdoptEl.hidden = false;
+      repairCandidateAdoptEl.textContent = sr.candidateBusy ? "采用中…" : "采用";
+      repairCandidateAdoptEl.disabled = locked || sr.candidateBusy;
+      repairCandidateCancelEl.hidden = false;
+      repairCandidateCancelEl.textContent = "取消";
+      repairCandidateCancelEl.disabled = locked || sr.candidateBusy;
+    } else if (failed) {
+      repairCandidateRowEl.hidden = false;
+      repairCandidateTextEl.textContent = failed.error === "confirm_unknown"
+        ? `确认状态未明：#${failed.id} 未写入；请核对后重试或放弃。`
+        : `首笔 #${failed.id} 未找到可靠来源：请指定取样重试，或放弃后继续下一笔。`;
+      repairCandidateAdoptEl.hidden = false;
+      repairCandidateAdoptEl.textContent = failed.error === "confirm_unknown" ? "重试" : "指定取样";
+      repairCandidateAdoptEl.disabled = locked || sr.queueBusy;
+      repairCandidateCancelEl.hidden = false;
+      repairCandidateCancelEl.textContent = "放弃";
+      repairCandidateCancelEl.disabled = locked || sr.queueBusy;
+    } else {
+      repairCandidateRowEl.hidden = true;
+      repairCandidateTextEl.textContent = "";
+    }
+  }
+  const modes = canvasModes.snapshot();
+  if (repairProtectToolsEl) {
+    repairProtectToolsEl.hidden = !modes.repairProtection;
+    for (const btn of repairProtectToolsEl.querySelectorAll("[data-protect-brush]")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.protectBrush === sr.protectBrush));
+    }
+  }
+}
+
+async function bakeItemProtection(bare, activation, revision) {
+  const cover = await invoke("prod_repair_bake_protection", {
+    req: { item: bare, activation, revision },
+  });
+  if (!cover?.object_id) throw new Error("repair.bake_protection");
+  return {
+    ...bare,
+    algorithm_version: 2,
+    protection: null,
+    protection_cover: { object_id: cover.object_id, develop_prefix: cover.develop_prefix ?? "" },
+  };
+}
+
+/** 把旧解释修复项迁到 v2：旧双层保护先冻结有效权重为底，再迁入单层解释。 */
+async function prepareRepairItemV2(bare, activation, revision) {
+  const version = Number(bare.algorithm_version ?? 1);
+  const shape = bare.protection?.shape;
+  if (version < 2 && bare.protection && bare.protection_cover) {
+    return bakeItemProtection({ ...bare, algorithm_version: 1 }, activation, revision);
+  }
+  if (shape && shape.kind !== "brush") {
+    return bakeItemProtection({ ...bare, algorithm_version: version < 2 ? 1 : 2 }, activation, revision);
+  }
+  return { ...bare, algorithm_version: 2 };
+}
+
+function syncRepairQueueView() {
+  syncRepairCandidateUi();
+  syncRepairContextBar();
+}
+
+async function previewRepairCandidate({ kind, targetId, item, partial = false, anchor = null }) {
+  const sr = state.sampledRepair;
+  if (state.compare || state.serviceFrozen) return;
+  if (sr.pendingCandidate) await cancelRepairCandidate(false);
+  const activation = state.activationId;
+  const items = currentSampledItems().map((entry) => structuredClone(entry));
+  const index = items.findIndex((entry) => Number(entry.id) === Number(targetId));
+  if (index < 0) {
+    status("修复项已不存在，无法预览候选");
+    return;
+  }
+  const wrapped = { entry: "sampled", ...item };
+  items[index] = wrapped;
+  const sourceAnchor = anchor ?? item.source_anchor ?? null;
+  sr.pendingCandidate = {
+    kind,
+    targetId: Number(targetId),
+    activation,
+    revision: state.revision,
+    sourceAnchor: sourceAnchor ? [sourceAnchor.x, sourceAnchor.y] : null,
+    expectedAnchor: item.source_anchor ? { ...item.source_anchor } : null,
+    item,
+    partial,
+    text: kind === "relocate"
+      ? `查找结果：来源 (${Math.round(sourceAnchor?.x ?? 0)}, ${Math.round(sourceAnchor?.y ?? 0)})${partial ? "（部分供体无效，该处保留目标像素）" : ""}。查看效果后采用或取消。`
+      : `换源候选：来源 (${Math.round(sourceAnchor?.x ?? 0)}, ${Math.round(sourceAnchor?.y ?? 0)})。确认后只更新 #${targetId}。`,
+  };
+  canvasModes.setStatus("candidate");
+  try {
+    await applyPatches([segmentPatch(makeSegment(items))]);
+  } catch (error) {
+    sr.pendingCandidate = null;
+    canvasModes.setStatus("failed");
+    syncRepairPanel(current());
+    fail(error?.message || String(error));
+    return;
+  }
+  if (activation !== state.activationId) return;
+  syncRepairPanel(current());
+  drawOverlay();
+  status(sr.pendingCandidate?.text ?? "候选已生成");
+}
+
+async function cancelRepairCandidate(notify = true) {
+  const sr = state.sampledRepair;
+  const pending = sr.pendingCandidate;
+  if (!pending) return;
+  sr.pendingCandidate = null;
+  sr.candidateBusy = false;
+  await cancelGesture().catch(() => {});
+  canvasModes.setStatus("idle");
+  syncRepairPanel(current());
+  drawOverlay();
+  if (notify) status("已取消候选，保留原修复与历史。");
+}
+
+async function adoptRepairCandidate() {
+  const sr = state.sampledRepair;
+  const pending = sr.pendingCandidate;
+  if (!pending || sr.candidateBusy) return;
+  if (pending.activation !== state.activationId) {
+    await cancelRepairCandidate(false);
+    return;
+  }
+  sr.candidateBusy = true;
+  syncRepairCandidateUi();
+  try {
+    let result;
+    try {
+      result = await gestureController.finish();
+    } catch {
+      // 回执异常：按原意图核对当前文档是否已写入所采用的来源。
+      await refreshStatus().catch(() => {});
+      const doc = await invoke("prod_document").catch(() => null);
+      if (doc) state.doc = doc;
+      const written = Boolean(doc && segmentItems(doc).some((entry) => Number(entry.id) === pending.targetId
+        && entry.entry === "sampled" && matchesRepairSource(entry, pending.expectedAnchor)));
+      if (!written) {
+        sr.candidateBusy = false;
+        sr.pendingCandidate = null;
+        canvasModes.setStatus("failed");
+        await cancelGesture().catch(() => {});
+        syncRepairPanel(current());
+        drawOverlay();
+        fail("确认状态未明：已按原意图核对，未写入新来源；可重试。");
+        return;
+      }
+      result = { status: "confirmed" };
+    }
+    sr.candidateBusy = false;
+    if (result?.status === "confirmed" || result?.status === "unchanged") {
+      sr.pendingCandidate = null;
+      sr.selectedId = pending.targetId;
+      canvasModes.setStatus("idle");
+      syncRepairPanel(current());
+      drawOverlay();
+      status(pending.kind === "relocate" ? `已采用重新查找到的来源：#${pending.targetId}` : `已更新 #${pending.targetId} 的来源`);
+      void requestPreview().catch((error) => fail(error?.message || String(error)));
+    } else if (result?.status === "unknown" || result?.status === "unsettled") {
+      sr.pendingCandidate = null;
+      canvasModes.setStatus("failed");
+      syncRepairPanel(current());
+      drawOverlay();
+      fail("末值确认状态未明；请核对当前修复来源后再继续。");
+    } else {
+      sr.pendingCandidate = null;
+      canvasModes.setStatus("idle");
+      syncRepairPanel(current());
+      drawOverlay();
+    }
+  } catch (error) {
+    sr.candidateBusy = false;
+    syncRepairPanel(current());
+    fail(error?.message || String(error));
+  }
+}
+
+async function convertLegacyRepairSource(spot, anchor) {
+  const sr = state.sampledRepair;
+  const activation = state.activationId;
+  const revision = state.revision;
+  try {
+    const wire = await invoke("prod_repair_convert_legacy_source", {
+      req: { spotId: Number(spot.id), sourceAnchor: [anchor.x, anchor.y], activation, revision },
+    });
+    if (activation !== state.activationId) return;
+    state.revision = wire.revision ?? state.revision;
+    state.doc = (await invoke("prod_document").catch(() => null)) ?? state.doc;
+    state.draft = null;
+    sr.selectedId = Number(wire.repair_id ?? spot.id);
+    sr.pickTarget = sr.selectedId;
+    state.repair.selectedId = null;
+    await refreshVariantIdentity();
+    saveStatus.invalidate("confirmation");
+    await refreshStatus();
+    syncControlsFrom(state.doc);
+    syncRepairPanel(current());
+    drawOverlay();
+    status(`旧圆点 #${sr.selectedId} 已原位转换为取样修复并固定来源（可一步撤销）。`);
+    void requestPreview().catch((error) => fail(error?.message || String(error)));
+  } catch (error) {
+    status(`旧圆点换源失败，保留原项：${rangeErrorText(error)}`);
+    syncRepairPanel(current());
+  }
+}
+
+async function pickRepairSourceAt(event) {
+  const sr = state.sampledRepair;
+  const modes = canvasModes.snapshot();
+  const target = modes.repairSourcePick ?? (event.altKey ? (sr.pickTarget ?? "next") : null);
+  if (target == null) return;
+  const point = await toolSource(event);
+  if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)
+    || point.x < 0 || point.y < 0 || point.x >= state.size.width || point.y >= state.size.height) {
+    status("取源点需落在照片内，请重新取点（当前来源未变）。");
+    return;
+  }
+  const anchor = anchorCenter(point);
+  canvasModes.endRepairSourcePick();
+  if (target === "next") {
+    if (sr.failedHead) {
+      const head = sr.failedHead;
+      head.manualSource = anchor;
+      head.item = { ...head.item, source_anchor: { ...anchor } };
+      head.state = "pending";
+      head.error = "";
+      sr.failedHead = null;
+      syncRepairPanel(current());
+      drawOverlay();
+      status(`已为首笔 #${head.id} 指定来源；重试中…`);
+      void pumpRepairQueue();
+      return;
+    }
+    sr.pendingSource = anchor;
+    if (sr.tool === TOOL_KINDS.clone) {
+      sr.cloneSource = anchor;
+      sr.cloneOffset = null;
+    }
+    syncRepairPanel(current());
+    syncCanvasCursor();
+    drawOverlay();
+    status(sr.tool === TOOL_KINDS.clone
+      ? `已指定仿制来源 (${Math.round(anchor.x)}, ${Math.round(anchor.y)})；在目标处落笔建立偏移。`
+      : `已指定来源 (${Math.round(anchor.x)}, ${Math.round(anchor.y)})；下一处修复将使用该来源。`);
+    return;
+  }
+  if (sr.queueBusy || sr.queue.length) {
+    status("等待当前修复笔迹完成后再换源。");
+    syncRepairPanel(current());
+    return;
+  }
+  const resolved = repairPickTargetItem();
+  if (!resolved) {
+    status("所选修复项已不存在");
+    syncRepairPanel(current());
+    return;
+  }
+  await commitNewMaskBaseline().catch(() => {});
+  const activation = state.activationId;
+  const revision = state.revision;
+  try {
+    if (resolved.kind !== "sampled") {
+      const spot = resolved.spot ?? legacySpotFromEntry(resolved.item);
+      await convertLegacyRepairSource(spot, anchor);
+      return;
+    }
+    let bare = await prepareRepairItemV2(stripRepairEntry(resolved.item), activation, revision);
+    if (activation !== state.activationId) return;
+    const candidate = { ...bare, source_anchor: anchor, source_mode: "manual", algorithm_version: 2 };
+    await previewRepairCandidate({ kind: "resource", targetId: resolved.id, item: candidate, anchor });
+  } catch (error) {
+    canvasModes.setStatus("failed");
+    status(`换源预览失败，保留原项：${rangeErrorText(error)}`);
+    syncRepairPanel(current());
+  }
+}
+
+function cancelRepairSourcePick() {
+  canvasModes.endRepairSourcePick();
+  syncRepairPanel(current());
+  syncCanvasCursor();
+  drawOverlay();
+  status("已取消取源");
+}
+
+async function relocateSelectedRepair() {
+  const sr = state.sampledRepair;
+  if (state.compare || state.serviceFrozen) return;
+  if (sr.pendingCandidate) await cancelRepairCandidate(false);
+  if (sr.queueBusy || sr.queue.length) {
+    status("等待当前修复笔迹完成后再重新查找。");
+    return;
+  }
+  const resolved = repairPickTargetItem();
+  if (!resolved) {
+    status("先选中一处修复再重新查找");
+    return;
+  }
+  await commitNewMaskBaseline().catch(() => {});
+  const activation = state.activationId;
+  const revision = state.revision;
+  sr.relocateSeq += 1;
+  const requestId = `relocate-${activation}-${sr.relocateSeq}`;
+  sr.relocateRequest = { requestId, targetId: resolved.id, activation, revision };
+  const template = resolved.kind === "sampled"
+    ? stripRepairEntry(resolved.item)
+    : legacyTemplateItem(resolved.spot ?? legacySpotFromEntry(resolved.item));
+  try {
+    const suggestion = await invoke("prod_repair_find_source", {
+      req: { item: template, activation, revision, requestId },
+    });
+    if (sr.relocateRequest?.requestId !== requestId
+      || activation !== state.activationId || revision !== state.revision) return;
+    if (suggestion.same_as_current) {
+      status("找到的来源与当前相同（未变），保留原项。");
+      syncRepairPanel(current());
+      return;
+    }
+    const anchor = anchorCenter({ x: suggestion.source_anchor[0], y: suggestion.source_anchor[1] });
+    if (resolved.kind !== "sampled") {
+      await convertLegacyRepairSource(resolved.spot ?? legacySpotFromEntry(resolved.item), anchor);
+      return;
+    }
+    let bare = await prepareRepairItemV2(template, activation, revision);
+    if (activation !== state.activationId) return;
+    const candidate = { ...bare, source_anchor: anchor, source_mode: "auto", algorithm_version: 2 };
+    await previewRepairCandidate({
+      kind: "relocate",
+      targetId: resolved.id,
+      item: candidate,
+      partial: Boolean(suggestion.partial),
+      anchor,
+    });
+  } catch (error) {
+    if (sr.relocateRequest?.requestId !== requestId) return;
+    const text = String(error?.message ?? error ?? "");
+    status(text.includes("no_source")
+      ? "没有找到可靠来源：可手动「指定取样」或缩小目标范围后重试；原项保留。"
+      : `重新查找失败，原项保留：${rangeErrorText(error)}`);
+    syncRepairPanel(current());
+  }
+}
+
+async function commitRepairProtectionStroke(stroke) {
+  const sr = state.sampledRepair;
+  const id = sr.selectedId;
+  if (id == null) return;
+  const item = segmentItems(current()).find((entry) => Number(entry.id) === Number(id));
+  if (!item || item.entry === "legacy") {
+    status("先选中一处可编辑的取样修复");
+    return;
+  }
+  await commitNewMaskBaseline().catch(() => {});
+  const activation = state.activationId;
+  const revision = state.revision;
+  try {
+    let bare = await prepareRepairItemV2(stripRepairEntry(item), activation, revision);
+    if (activation !== state.activationId) return;
+    const existingStrokes = bare.protection?.shape?.kind === "brush"
+      ? bare.protection.shape.strokes ?? [] : [];
+    const protection = {
+      shape: { kind: "brush", strokes: [...existingStrokes, stroke] },
+      refine: bare.protection?.refine ?? { edge: { inset: 0, smooth: 0, feather: 0 }, strokes: [] },
+    };
+    const nextBare = { ...bare, algorithm_version: 2, protection };
+    const items = currentSampledItems().map((entry) => structuredClone(entry));
+    const index = items.findIndex((entry) => Number(entry.id) === Number(id));
+    if (index < 0) return;
+    items[index] = { entry: "sampled", ...nextBare };
+    await applyPatches([segmentPatch(makeSegment(items))], { commit: true });
+    if (activation !== state.activationId) return;
+    sr.selectedId = Number(id);
+    syncRepairPanel(current());
+    drawOverlay();
+    status(`已更新 #${id} 的保护范围（${stroke.erase ? "擦除" : "补画"}，可一步撤销）。`);
+  } catch (error) {
+    status(`保护笔迹提交失败，保留原保护：${rangeErrorText(error)}`);
+    syncRepairPanel(current());
+    drawOverlay();
+  }
+}
+
+/** 为新笔迹预留稳定 ID（含队列中与旧圆点）。 */
+function reserveRepairId() {
+  const sr = state.sampledRepair;
+  let max = Number(state.nextSpotId) || 0;
+  for (const entry of currentSampledItems()) max = Math.max(max, Number(entry?.id ?? 0));
+  for (const spot of repairSpots(current())) max = Math.max(max, Number(spot?.id ?? 0));
+  for (const queued of sr.queue) max = Math.max(max, Number(queued.id ?? 0));
+  for (const spot of repairSpots(state.doc)) max = Math.max(max, Number(spot?.id ?? 0));
+  state.nextSpotId = max + 1;
+  return state.nextSpotId;
+}
+
+function enqueueRepairStroke(spec) {
+  const sr = state.sampledRepair;
+  const pending = sr.queue.length + (sr.queueBusy ? 1 : 0);
+  if (pending >= MAX_PENDING_REPAIR_STROKES) {
+    status("待处理修复笔迹已达上限，请等待当前修复完成。");
+    return false;
+  }
+  const id = reserveRepairId();
+  const bare = {
+    id,
+    kind: spec.tool,
+    enabled: true,
+    strength: clampStrength(spec.strength ?? sr.strength),
+    algorithm_version: 2,
+    target: spec.shape,
+    target_refine: { edge: { inset: 0, smooth: 0, feather: 0 }, strokes: [] },
+    protection: null,
+    target_anchor: spec.targetAnchor,
+    source_anchor: spec.sourceAnchor ?? spec.targetAnchor,
+    source_mode: spec.manual ? "manual" : "auto",
+    range_refs: [],
+  };
+  sr.queue.push({
+    id,
+    item: bare,
+    manual: Boolean(spec.manual),
+    manualSource: spec.manual && spec.sourceAnchor ? { ...spec.sourceAnchor } : null,
+    state: "pending",
+    error: "",
+    activation: state.activationId,
+  });
+  syncRepairQueueView();
+  void pumpRepairQueue();
+  return true;
+}
+
+async function pumpRepairQueue() {
+  const sr = state.sampledRepair;
+  if (sr.queueBusy) return;
+  sr.queueBusy = true;
+  try {
+    for (;;) {
+      const head = sr.queue[0];
+      if (!head || head.state !== "pending") break;
+      const activation = state.activationId;
+      if (head.activation !== activation) {
+        sr.queue.length = 0;
+        sr.failedHead = null;
+        break;
+      }
+      await commitNewMaskBaseline().catch(() => {});
+      let bare = { ...head.item, id: head.id };
+      if (head.manualSource) {
+        bare = {
+          ...bare,
+          source_anchor: { x: head.manualSource.x, y: head.manualSource.y },
+          source_mode: "manual",
+          algorithm_version: 2,
+        };
+      } else if (!head.manual) {
+        try {
+          const suggestion = await invoke("prod_repair_find_source", {
+            req: {
+              item: bare,
+              activation: state.activationId,
+              revision: state.revision,
+              requestId: `queue-${head.id}`,
+            },
+          });
+          if (activation !== state.activationId) { sr.queue.length = 0; break; }
+          const anchor = anchorCenter({ x: suggestion.source_anchor[0], y: suggestion.source_anchor[1] });
+          bare = { ...bare, source_anchor: anchor, source_mode: "auto", algorithm_version: 2 };
+        } catch (error) {
+          if (activation !== state.activationId) { sr.queue.length = 0; break; }
+          head.state = "failed";
+          head.error = String(error?.message ?? error ?? "no_source");
+          sr.failedHead = head;
+          canvasModes.setStatus("failed");
+          syncRepairPanel(current());
+          drawOverlay();
+          break;
+        }
+      } else {
+        bare = { ...bare, source_mode: "manual", algorithm_version: 2 };
+      }
+      const items = currentSampledItems().map((entry) => structuredClone(entry));
+      items.push({ entry: "sampled", ...bare });
+      try {
+        await applyPatches([segmentPatch(makeSegment(items))], { commit: true });
+      } catch {
+        if (activation !== state.activationId) { sr.queue.length = 0; break; }
+        await refreshStatus().catch(() => {});
+        const doc = await invoke("prod_document").catch(() => null);
+        if (doc) state.doc = doc;
+        const written = Boolean(doc && segmentItems(doc).some((entry) => Number(entry.id) === Number(bare.id)
+          && entry.entry === "sampled"));
+        if (!written) {
+          head.state = "failed";
+          head.error = "confirm_unknown";
+          sr.failedHead = head;
+          canvasModes.setStatus("failed");
+          syncRepairPanel(current());
+          drawOverlay();
+          break;
+        }
+      }
+      sr.queue.shift();
+      sr.failedHead = null;
+      sr.selectedId = Number(bare.id);
+      sr.pickTarget = Number(bare.id);
+      state.repair.selectedId = null;
+      sr.lastSource = { x: bare.source_anchor.x, y: bare.source_anchor.y };
+      canvasModes.setStatus("idle");
+      await refreshVariantIdentity();
+      saveStatus.invalidate("confirmation");
+      await refreshStatus();
+      syncRepairPanel(current());
+      drawOverlay();
+      status(`已加入 #${bare.id} ${repairToolName(bare.kind)}修复（可逐笔撤销）。`);
+      void requestPreview().catch((error) => fail(error?.message || String(error)));
+    }
+  } finally {
+    sr.queueBusy = false;
+    syncRepairQueueView();
+    if (sr.queue[0]?.state === "pending") void pumpRepairQueue();
+  }
+}
+
+async function abandonRepairHead() {
+  const sr = state.sampledRepair;
+  const head = sr.queue[0];
+  if (!head || head.state !== "failed") return;
+  sr.queue.shift();
+  sr.failedHead = null;
+  canvasModes.setStatus("idle");
+  syncRepairPanel(current());
+  drawOverlay();
+  status(`已放弃首笔 #${head.id}，继续后续笔迹。`);
+  void pumpRepairQueue();
+}
+
+async function retryRepairHead() {
+  const sr = state.sampledRepair;
+  const head = sr.failedHead;
+  if (!head) return;
+  if (head.error === "confirm_unknown") {
+    // 回执丢失核对：已写入则视为完成，否则按原笔迹重试一次。
+    await refreshStatus().catch(() => {});
+    const doc = await invoke("prod_document").catch(() => null);
+    if (doc) state.doc = doc;
+    const written = Boolean(doc && segmentItems(doc).some((entry) => Number(entry.id) === Number(head.id)
+      && entry.entry === "sampled"));
+    if (written) {
+      sr.queue.shift();
+      sr.failedHead = null;
+      sr.selectedId = Number(head.id);
+      canvasModes.setStatus("idle");
+      syncRepairPanel(current());
+      drawOverlay();
+      status(`已核对：#${head.id} 已写入。`);
+      void pumpRepairQueue();
+      return;
+    }
+  }
+  if (head.manualSource || head.manual) {
+    head.state = "pending";
+    head.error = "";
+    sr.failedHead = null;
+    syncRepairPanel(current());
+    void pumpRepairQueue();
+    return;
+  }
+  // 找源失败：进入画布取源（原位改源重试）
+  canvasModes.endRepairSourcePick();
+  const out = canvasModes.beginRepairSourcePick("next");
+  if (!out.ok) { status(out.reason ?? "无法进入取源"); return; }
+  syncRepairPanel(current());
+  syncCanvasCursor();
+  status(`点击画面为 #${head.id} 指定来源（取源后自动重试本笔）。`);
+}
+
+// 取源 / 重新查找 / 绘制保护 / 候选采用取消 按钮接线（V4-16/8–11）。
+sampledSourceBtn?.addEventListener("click", async () => {
+  if (state.compare || state.serviceFrozen) return;
+  const sr = state.sampledRepair;
+  const modes = canvasModes.snapshot();
+  if (modes.repairSourcePick != null) {
+    cancelRepairSourcePick();
+    return;
+  }
+  if (sr.pendingCandidate) await cancelRepairCandidate(false);
+  if (sr.queueBusy) {
+    status("等待当前修复笔迹完成后再取源。");
+    return;
+  }
+  await commitNewMaskBaseline().catch(() => {});
+  let target = sr.pickTarget ?? "next";
+  if (target !== "next" && !repairPickTargetItem()) {
+    target = "next";
+    sr.pickTarget = "next";
+  }
+  const out = canvasModes.beginRepairSourcePick(target);
+  if (!out.ok) {
+    status(out.reason ?? "无法进入取源");
+    return;
+  }
+  syncRepairPanel(current());
+  syncCanvasCursor();
+  drawOverlay();
+  const info = target === "next" ? null : repairPickTargetItem();
+  const label = info?.item ? repairLabel(info.item, 0) : (info?.spot ? spotLabel(info.spot, 0) : `#${target}`);
+  status(target === "next"
+    ? (sr.tool === TOOL_KINDS.clone
+      ? "取源：点击画面指定仿制来源（按住 Option 或点取；取源不写历史）"
+      : "取源：点击画面指定下一处修复的来源（取源不写历史）")
+    : `取源：点击画面为 ${label} 换源；预览后可采用或取消`);
+});
+
+sampledRelocateBtn?.addEventListener("click", () => { void relocateSelectedRepair(); });
+
+sampledProtectBtn?.addEventListener("click", async () => {
+  if (state.compare || state.serviceFrozen) return;
+  const sr = state.sampledRepair;
+  const modes = canvasModes.snapshot();
+  if (modes.repairProtection) {
+    canvasModes.setRepairProtection(false);
+    state.repairProtectPaint = null;
+    syncRepairPanel(current());
+    syncCanvasCursor();
+    drawOverlay();
+    status("已退出保护画笔，保护范围保持不变。");
+    return;
+  }
+  const resolved = repairPickTargetItem();
+  if (!resolved || resolved.kind !== "sampled" || Number(resolved.id) !== Number(sr.selectedId)) {
+    status("先选中一处可编辑的取样修复再绘制保护");
+    return;
+  }
+  if (sr.pendingCandidate) await cancelRepairCandidate(false);
+  if (sr.queueBusy || sr.queue.length) {
+    status("等待当前修复笔迹完成后再绘制保护。");
+    return;
+  }
+  await commitNewMaskBaseline().catch(() => {});
+  const out = canvasModes.setRepairProtection(true);
+  if (!out.ok) { status(out.reason ?? "无法进入保护画笔"); return; }
+  syncRepairPanel(current());
+  syncCanvasCursor();
+  drawOverlay();
+  status("保护画笔：在画面补画保护或切换擦除；全保护处保留该项之前像素。");
+});
+
+sampledProtectBtn && repairProtectToolsEl?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-protect-brush]");
+  if (!btn) return;
+  state.sampledRepair.protectBrush = btn.dataset.protectBrush === "erase" ? "erase" : "paint";
+  syncRepairCandidateUi();
+  status(state.sampledRepair.protectBrush === "erase" ? "保护画笔：擦除模式" : "保护画笔：补画模式");
+});
+
+repairCandidateAdoptEl?.addEventListener("click", () => {
+  void (async () => {
+    const sr = state.sampledRepair;
+    if (sr.pendingCandidate) await adoptRepairCandidate();
+    else if (sr.failedHead) {
+      if (sr.failedHead.error === "confirm_unknown") await retryRepairHead();
+      else {
+        const out = canvasModes.beginRepairSourcePick("next");
+        if (!out.ok) { status(out.reason ?? "无法进入取源"); return; }
+        syncRepairPanel(current());
+        syncCanvasCursor();
+        status(`点击画面为 #${sr.failedHead.id} 指定来源（取源后自动重试）。`);
+      }
+    }
+  })();
+});
+
+repairCandidateCancelEl?.addEventListener("click", () => {
+  void (async () => {
+    const sr = state.sampledRepair;
+    if (sr.pendingCandidate) await cancelRepairCandidate();
+    else if (sr.failedHead) await abandonRepairHead();
+  })();
+});
+
+/** 光标点/画笔/仿制/区域套索的按下：收齐落点与断点后再入队。 */
+async function repairDown(event) {
+  const point = await toolSource(event);
+  if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+    status("修补换算失败：画面映射未就绪或形变映射失配");
+    return null;
+  }
+  const tool = state.sampledRepair.tool;
+  if (!TOOL_KINDS[tool]) return null;
+  if (!(point.x >= 0 && point.y >= 0 && point.x < state.size.width && point.y < state.size.height)) {
+    status("落点需在照片内；留白不会写入修复。");
+    return null;
+  }
+  const sr = state.sampledRepair;
+  if (sr.pendingCandidate) await cancelRepairCandidate(false);
+  if (tool === TOOL_KINDS.clone && !sr.cloneSource && sr.cloneOffset == null) {
+    status("仿制图章需先指定取样：点「指定取样」或在画面按住 Option 点取，再落笔。");
+    return null;
+  }
+  const pending = sr.queue.length + (sr.queueBusy ? 1 : 0);
+  if (pending >= MAX_PENDING_REPAIR_STROKES) {
+    status("待处理修复笔迹已达上限，请等待当前修复完成。");
+    return null;
+  }
+  const anchored = anchorCenter(point);
+  return {
+    mode: "repairStroke",
+    tool,
+    pointerId: event.pointerId,
+    paths: [[anchored]],
+    radius: clampBrushRadius(sr.radius),
+    outside: false,
+    overflow: false,
+    activation: state.activationId,
+  };
+}
+
+async function repairStrokeMove(event, drag) {
+  const sr = state.sampledRepair;
+  if (drag.pointerId != null && event.pointerId !== drag.pointerId) return;
+  if (drag.tool === TOOL_KINDS.point) return;
+  const raw = await toolSource(event);
+  const inside = raw && Number.isFinite(raw.x) && Number.isFinite(raw.y)
+    && raw.x >= 0 && raw.y >= 0 && raw.x < state.size.width && raw.y < state.size.height;
+  if (!inside) {
+    if (drag.tool !== TOOL_KINDS.area) drag.outside = true;
+    scheduleOverlay();
+    return;
+  }
+  const anchored = anchorCenter(raw);
+  const total = drag.paths.reduce((sum, path) => sum + path.length, 0);
+  if (total >= MAX_STROKE_POINTS) {
+    drag.overflow = true;
+    status("单笔已达 512 点上限：请缩短笔迹（本笔松手后不提交）");
+    return;
+  }
+  if (drag.outside) {
+    drag.paths.push([anchored]);
+    drag.outside = false;
+  } else {
+    const last = drag.paths.at(-1)?.at(-1);
+    if (last && Math.hypot(anchored.x - last.x, anchored.y - last.y) < 0.5) return;
+    drag.paths.at(-1).push(anchored);
+  }
+  scheduleOverlay();
+}
+
+async function finishRepairStroke(drag) {
+  const sr = state.sampledRepair;
+  if (drag.overflow) {
+    status("单笔笔迹过长，已取消本笔；请缩短后再画。");
+    scheduleOverlay();
+    return;
+  }
+  const paths = drag.paths.filter((path) => path.length > 0);
+  if (!paths.length) return;
+  const start = paths[0][0];
+  const targetAnchor = { x: start.x, y: start.y };
+  let shape;
+  if (drag.tool === TOOL_KINDS.point) {
+    shape = { kind: "circle", center: { ...targetAnchor }, radius: drag.radius, feather: 0.4 };
+  } else if (drag.tool === TOOL_KINDS.area) {
+    const polygon = paths.flat();
+    if (polygon.length >= 3) {
+      shape = lassoShape(polygon, 0.25, 1);
+    } else {
+      const r = drag.radius;
+      shape = lassoShape([
+        { x: targetAnchor.x - r, y: targetAnchor.y - r },
+        { x: targetAnchor.x + r, y: targetAnchor.y - r },
+        { x: targetAnchor.x, y: targetAnchor.y + r },
+      ], 0.25, 1);
+    }
+  } else {
+    shape = {
+      kind: "brush",
+      strokes: [{ erase: false, radius: drag.radius, feather: 0.5, paths }],
+    };
+  }
+  let sourceAnchor = null;
+  let manual = false;
+  if (drag.tool === TOOL_KINDS.clone) {
+    if (sr.cloneOffset == null) {
+      if (!sr.cloneSource) {
+        status("仿制图章需先指定取样，再落笔。");
+        scheduleOverlay();
+        return;
+      }
+      sr.cloneOffset = { x: sr.cloneSource.x - targetAnchor.x, y: sr.cloneSource.y - targetAnchor.y };
+    }
+    sourceAnchor = { x: targetAnchor.x + sr.cloneOffset.x, y: targetAnchor.y + sr.cloneOffset.y };
+    manual = true;
+  } else if (sr.pendingSource) {
+    sourceAnchor = { ...sr.pendingSource };
+    manual = true;
+    sr.pendingSource = null;
+  }
+  const queued = enqueueRepairStroke({
+    tool: drag.tool,
+    shape,
+    targetAnchor,
+    sourceAnchor,
+    manual,
+    strength: sr.strength,
+  });
+  if (queued && drag.tool === TOOL_KINDS.point && sr.cloneSource && drag.tool !== TOOL_KINDS.clone) {
+    // 非仿制工具的待用来源只消费一次；仿制偏移保持到重新取源。
+  }
+  scheduleOverlay();
 }
 
 let localParamControls = null;
@@ -5895,7 +7814,7 @@ maskSharedEl?.addEventListener("change", () => syncMaskParams());
 async function selectLocalTool(tool) {
   if (state.localTool === tool) return;
   state.localTool = tool;
-  if (tool !== "brush") state.paintProtection = false;
+  canvasModes.setLocalTool(tool);
   await invalidateContext();
   syncLocalPanel(current());
   drawOverlay();
@@ -5909,6 +7828,7 @@ async function selectLocalTool(tool) {
   if (tool !== "depth" && (depthBandController.state.candidate || depthBandController.state.busy)) {
     void depthBandController.cancel();
   }
+  syncLocalContextBar();
   void requestPreview().catch((error) => fail(error?.message || String(error)));
 }
 for (const btn of document.querySelectorAll("[data-local-tool]")) {
@@ -6646,6 +8566,37 @@ function drawBlurToolOverlay(ctx) {
   }
 }
 
+function repairPendingSourceMark() {
+  const sr = state.sampledRepair;
+  if (sr.tool === TOOL_KINDS.clone) {
+    return sr.cloneSource && sr.cloneOffset == null ? sr.cloneSource : null;
+  }
+  return sr.pendingSource ?? null;
+}
+
+function repairStrokePreview() {
+  const drag = state.pendingPointer;
+  if (!drag || drag.mode !== "repairStroke") return null;
+  const sr = state.sampledRepair;
+  const start = drag.paths?.[0]?.[0] ?? null;
+  let sourceAnchor = null;
+  if (drag.tool === TOOL_KINDS.clone && start) {
+    if (sr.cloneOffset) sourceAnchor = { x: start.x + sr.cloneOffset.x, y: start.y + sr.cloneOffset.y };
+    else if (sr.cloneSource) sourceAnchor = sr.cloneSource;
+  } else if (sr.pendingSource) {
+    sourceAnchor = sr.pendingSource;
+  }
+  return { tool: drag.tool, paths: drag.paths, radius: drag.radius, sourceAnchor };
+}
+
+function colorSampleMarkCurrent() {
+  const mark = state.colorSampleMark;
+  const frame = state.paintedEdit;
+  if (!mark || !frame) return null;
+  const key = `${frame.frameActivation}|${frame.frameRevision}|${frame.view}|${frame.generation}`;
+  return key === mark.key ? mark : null;
+}
+
 function drawOverlay() {
   overlayRenderer.render({
     mapping: state.mapping,
@@ -6659,6 +8610,9 @@ function drawOverlay() {
     sampledRepairs: segmentItems(current()),
     sampledSelectedId: state.sampledRepair.selectedId,
     markersHidden: state.sampledRepair.markersHidden ?? false,
+    pendingRepairSource: state.tool === "repair" && !state.compare ? repairPendingSourceMark() : null,
+    repairStroke: state.tool === "repair" && !state.compare ? repairStrokePreview() : null,
+    repairProtectPaint: state.tool === "repair" && !state.compare ? state.repairProtectPaint : null,
     person: state.person,
     liquifyHover: state.liquifyHover,
     refinePart: refineController.selectedPart(),
@@ -6666,10 +8620,12 @@ function drawOverlay() {
     fix02Pending: fix02OverlayPending,
     fix02LastInputT,
     doc: current(),
-    maskOverlay: ["refineLiquify", "bodyShape"].includes(state.localTool)
+    maskOverlay: state.tool !== "gradient" || state.compare
+      || ["refineLiquify", "bodyShape"].includes(state.localTool)
       ? null : objectCoverageOnCanvas() ?? state.maskOverlay,
     maskOverlayMode: objectCoverageOnCanvas() ? "color" : maskPanel.state.overlay,
-    rangeCandidateOverlay: state.rangeCandidateOverlay,
+    rangeCandidateOverlay: state.tool === "gradient" && !state.compare ? state.rangeCandidateOverlay : null,
+    colorSampleMark: state.tool === "gradient" && !state.compare ? colorSampleMarkCurrent() : null,
     sampleMark: state.sampleMark,
     makeupOverlay: makeupController.overlay(),
     skinSpots: skinController.spots(),
@@ -7173,11 +9129,12 @@ function brushDown(event, point, region) {
     state.selectedRegionId = drag.regionId;
     drag.stroke.erase = false;
   }
-  if ((state.paintProtection || state.refineMode) && state.maskDrawTarget != null) {
+  const modes = canvasModes.snapshot();
+  if ((modes.paintMaskProtection || modes.refineMode) && modes.maskDrawTarget != null) {
     drag.stroke.erase = state.brush.erase;
   }
-  if (state.paintProtection && state.maskDrawTarget != null) {
-    drag.protection = { id: state.maskDrawTarget, activation: state.activationId, context: state.editContext };
+  if (modes.paintMaskProtection && modes.maskDrawTarget != null) {
+    drag.protection = { id: modes.maskDrawTarget, activation: state.activationId, context: state.editContext };
   }
   return drag;
 }
@@ -7185,9 +9142,10 @@ function brushDown(event, point, region) {
 function brushPatch(drag) {
   // V3-14/3.3：补擦模式——画布笔画写选中蒙版的 refine（蒙版级人工补擦），
   // 与组件几何分开；走 maskPatch 手势账本，一笔一撤销。
-  if (state.refineMode && state.maskDrawTarget != null) {
+  const modes = canvasModes.snapshot();
+  if (modes.refineMode && modes.maskDrawTarget != null) {
     const base = state.manualMaskSegment ?? current()?.manual_masks ?? { version: 1, masks: [] };
-    const next = addRefineStroke(base, state.maskDrawTarget, drag.stroke);
+    const next = addRefineStroke(base, modes.maskDrawTarget, drag.stroke);
     state.manualMaskSegment = next;
     void refreshMaskOverlay();
     return maskPatch(next);
@@ -7218,68 +9176,6 @@ function repairHitTolerance() {
   const m = state.mapping;
   const scale = (m?.scale || 1) * (m?.backing || 1);
   return scale > 0 ? 14 / scale : 0;
-}
-
-/** 修补工具的按下：命中标记则选中（拖动才产生修订），否则在有效像素上新增。 */
-async function repairDown(event) {
-  const point = await toolSource(event);
-  if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
-    status("修补换算失败：画面映射未就绪或形变映射失配");
-    return null;
-  }
-  // V3-12：选中取样修复工具时，落点新建一处取样修复（与旧圆点互斥的表示）。
-  const tool = state.sampledRepair.tool;
-  if (tool && TOOL_KINDS[tool]) {
-    const items = segmentItems(current());
-    const id = allocateRepairId(items, state.nextSpotId);
-    state.nextSpotId = id;
-    const center = anchorCenter(point);
-    const radius = clampBrushRadius(state.sampledRepair.radius);
-    // 形状必须与工具类型匹配（否则服务严格校验拒绝）。
-    let shape;
-    if (tool === TOOL_KINDS.brush || tool === TOOL_KINDS.clone) {
-      shape = { kind: "brush", strokes: [singlePointStroke(center, radius)] };
-    } else if (tool === TOOL_KINDS.area) {
-      // 区域套索在收齐路径后补写；这里先放一个三点最小套索作草稿。
-      shape = lassoShape([
-        { x: center.x - radius, y: center.y - radius },
-        { x: center.x + radius, y: center.y - radius },
-        { x: center.x, y: center.y + radius },
-      ]);
-    } else {
-      shape = circleShape(center, radius);
-    }
-    // 默认来源：从目标平移一段距离（自动找源会在服务求值器里进一步择优）。
-    const source = { x: center.x + 24, y: center.y };
-    const repair = newRepair({
-      id,
-      kind: tool,
-      target: shape,
-      targetAnchor: center,
-      sourceAnchor: source,
-      auto: tool !== TOOL_KINDS.clone,
-      strength: state.sampledRepair.strength,
-    });
-    state.sampledRepair.selectedId = id;
-    return { mode: "sampledNew", repair, sent: false };
-  }
-  const spots = repairSpots(current());
-  const hit = hitSpot(spots, point, repairHitTolerance());
-  if (hit) {
-    state.repair.selectedId = hit.id;
-    syncRepairPanel(current());
-    drawOverlay();
-    return { mode: "repairMove", id: hit.id, sent: false };
-  }
-  if (!insideSourcePixel(point, state.size)) {
-    status("修补落点要落在图像内的像素上");
-    return null;
-  }
-  const id = allocateSpotId(spots, state.nextSpotId);
-  state.nextSpotId = id;
-  const spot = { id, center: spotCenter(point), radius: clampRadius(state.repair.radius) };
-  state.repair.selectedId = id;
-  return { mode: "repairNew", spot, sent: false };
 }
 
 /** 拖动已有标记：只改中心，半径不动。 */
@@ -7661,6 +9557,12 @@ canvas.addEventListener("pointerdown", async (event) => {
     handleCanvasSample(event);
     return;
   }
+  // V4-16/3：局部颜色范围取点（以实际呈现帧几何逆映射回源坐标）。
+  if (state.tool === "gradient" && canvasModes.snapshot().rangeColorPick) {
+    event.preventDefault();
+    void pickColorRangeAt(event);
+    return;
+  }
   const doc = current();
   // C21：候选点焦态下，画布点击是选焦点（首版 O→深度栅格等比映射），不触发其他工具；
   // 同候选内可反复改点，应用前允许逐点检查。
@@ -7823,25 +9725,38 @@ canvas.addEventListener("pointerdown", async (event) => {
         await applyPatches([brushPatch(drag)]);
       }
     } else if (state.tool === "repair") {
-      canvas.setPointerCapture(event.pointerId);
+      const modes = canvasModes.snapshot();
+      if (modes.repairSourcePick != null || event.altKey) {
+        event.preventDefault();
+        await pickRepairSourceAt(event);
+        return;
+      }
+      if (modes.repairProtection) {
+        event.preventDefault();
+        const point = await toolSource(event);
+        if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)
+          || point.x < 0 || point.y < 0 || point.x >= state.size.width || point.y >= state.size.height) {
+          status("保护笔迹需落在照片内");
+          return;
+        }
+        const anchored = anchorCenter(point);
+        state.repairProtectPaint = {
+          pointerId: event.pointerId,
+          erase: state.sampledRepair.protectBrush === "erase",
+          radius: clampBrushRadius(state.sampledRepair.radius),
+          feather: 0.5,
+          paths: [[anchored]],
+          outside: false,
+        };
+        canvas.setPointerCapture(event.pointerId);
+        scheduleOverlay();
+        return;
+      }
       const drag = await repairDown(event);
       if (!drag) return;
+      canvas.setPointerCapture(event.pointerId);
       state.pendingPointer = drag;
-      if (drag.mode === "repairNew") {
-        // 点按即成点：先发候选，松手时确认一次修订
-        await ensureGesture();
-        drag.sent = true;
-        await applyPatches([spotPatch(drag.spot)]);
-      } else if (drag.mode === "sampledNew") {
-        // V3-12：取样修复按整段提交，松手时确认一次修订。
-        await ensureGesture();
-        drag.sent = true;
-        const items = currentSampledItems();
-        items.push({ entry: "sampled", ...drag.repair });
-        await applyPatches([segmentPatch(makeSegment(items))], { commit: true });
-        state.sampledRepair.selectedId = drag.repair.id;
-        syncRepairPanel(current());
-      }
+      scheduleOverlay();
     }
   } catch (error) {
     fail(error?.message || String(error));
@@ -7871,6 +9786,32 @@ canvas.addEventListener("pointermove", async (event) => {
     state.levelLine.end = pointerPoint(event);
     scheduleOverlay();
     return;
+  }
+  if (state.repairProtectPaint) {
+    const paint = state.repairProtectPaint;
+    if (paint.pointerId === event.pointerId) {
+      const raw = await toolSource(event);
+      const inside = raw && Number.isFinite(raw.x) && Number.isFinite(raw.y)
+        && raw.x >= 0 && raw.y >= 0 && raw.x < state.size.width && raw.y < state.size.height;
+      if (!inside) { paint.outside = true; scheduleOverlay(); return; }
+      const anchored = anchorCenter(raw);
+      const total = paint.paths.reduce((sum, path) => sum + path.length, 0);
+      if (total >= MAX_STROKE_POINTS) {
+        status("保护笔迹已达 512 点上限：松手后再画下一笔");
+        return;
+      }
+      if (paint.outside) {
+        paint.paths.push([anchored]);
+        paint.outside = false;
+      } else {
+        const last = paint.paths.at(-1)?.at(-1);
+        if (!last || Math.hypot(anchored.x - last.x, anchored.y - last.y) >= 0.5) {
+          paint.paths.at(-1).push(anchored);
+        }
+      }
+      scheduleOverlay();
+      return;
+    }
   }
   if (state.localTool === "skin" && state.tool === "gradient") {
     const source = await toolSource(event);
@@ -7944,6 +9885,10 @@ canvas.addEventListener("pointermove", async (event) => {
     scheduleOverlay();
   }
   const onError = (error) => fail(error?.message || String(error));
+  if (drag.mode === "repairStroke") {
+    void repairStrokeMove(event, drag).catch(onError);
+    return;
+  }
   if (drag.kind === "crop") {
     drag.end = point;
     // 松手时只认最后一次有效候选；中途合法、末态退化必须先记 null。
@@ -7968,12 +9913,34 @@ canvas.addEventListener("pointermove", async (event) => {
   }
 });
 
+async function finishRepairProtectPointer(event) {
+  const paint = state.repairProtectPaint;
+  if (!paint || paint.pointerId !== event.pointerId) return false;
+  state.repairProtectPaint = null;
+  try { canvas.releasePointerCapture?.(event.pointerId); } catch { /* 无捕获 */ }
+  const paths = paint.paths.filter((path) => path.length > 0);
+  scheduleOverlay();
+  if (!paths.length) return true;
+  await commitRepairProtectionStroke({
+    erase: paint.erase,
+    radius: paint.radius,
+    feather: paint.feather,
+    paths,
+  });
+  return true;
+}
+
 async function endPointerDrag() {
   const drag = state.pendingPointer;
   state.pendingPointer = null;
+  if (drag?.mode === "repairStroke") {
+    await finishRepairStroke(drag);
+    return;
+  }
   if (drag?.protection) {
     const { id, activation, context } = drag.protection;
-    const live = () => state.activationId === activation && state.editContext === context && state.maskDrawTarget === id;
+    const live = () => state.activationId === activation && state.editContext === context
+      && canvasModes.snapshot().maskDrawTarget === id;
     try {
       const cover = await invoke("prod_paint_mask_protection", { maskId: id, activation, stroke: drag.stroke });
       if (!live()) return;
@@ -8014,6 +9981,7 @@ async function endPointerDrag() {
 
 canvas.addEventListener("pointerup", async (event) => {
   if (await finishBlurPointer(event)) return;
+  if (await finishRepairProtectPointer(event)) return;
   if (state.warpStroke) {
     const stroke = state.warpStroke;
     if (stroke.pointerId !== event.pointerId) return;
@@ -8086,6 +10054,17 @@ canvas.addEventListener("pointerleave", () => {
 });
 canvas.addEventListener("pointercancel", async () => {
   if (state.blurCenterDrag || state.blurPaint) cancelBlurPointer();
+  if (state.repairProtectPaint) {
+    state.repairProtectPaint = null;
+    scheduleOverlay();
+  }
+  // V4-16/2：指针取消只释放未结算的取点/取源候选，不结束已确认的编辑。
+  if (canvasModes.releaseUnsettled()) {
+    syncLocalContextBar();
+    syncRepairContextBar();
+    syncCanvasCursor();
+    drawOverlay();
+  }
   // 捕获丢失＝未完成的手势整笔作废并推进上下文，迟到回执不再呈现
   const had = state.pendingPointer || state.warpStroke || state.refineStroke;
   state.pendingPointer = null;
@@ -8122,6 +10101,24 @@ window.addEventListener("keydown", async (event) => {
     event.preventDefault();
     return;
   }
+  // V4-16/2：局部/修复的取点、取源与保护画笔优先由 Esc 退出当前未结算操作。
+  if (escapeTag !== "INPUT" && escapeTag !== "TEXTAREA" && escapeTag !== "SELECT") {
+    const modeEsc = canvasModes.escape();
+    if (modeEsc.handled) {
+      if (modeEsc.action === "rangePick") cancelColorRangePick();
+      if (modeEsc.action === "repairSourcePick") cancelRepairSourcePick();
+      syncMaskDrawButton();
+      renderMaskPanel();
+      syncRepairPanel(current());
+      syncLocalContextBar();
+      syncRepairContextBar();
+      syncCanvasCursor();
+      drawOverlay();
+      status(modeEsc.message);
+      event.preventDefault();
+      return;
+    }
+  }
   if (state.refineMarking) {
     state.refineMarking = null;
     status("已取消部位标定");
@@ -8135,7 +10132,7 @@ window.addEventListener("keydown", async (event) => {
 });
 
 // V4-08/2.2：画布平移（普通查看直接拖动 + 可见临时抓手/空格），统一限位与取消语义。
-let spaceHeld = false;
+// V4-16/2：spaceHeld 声明随画布模式控制器提前，指针形状同步见 syncCanvasCursor。
 
 function tempHandActive() {
   return spaceHeld || state.tempHand;
@@ -8198,6 +10195,7 @@ function syncPanUi() {
     }
     hintEl.textContent = text;
   }
+  syncCanvasCursor();
 }
 
 function endPanDrag(cancelled) {
@@ -8264,8 +10262,17 @@ window.addEventListener("keyup", (event) => {
 });
 window.addEventListener("blur", () => {
   spaceHeld = false;
+  // V4-16/2：窗口失焦只释放未结算的取点/取源候选与在途拖动，不结束已确认编辑。
+  if (canvasModes.releaseUnsettled()) {
+    if (typeof cancelColorRangePick === "function") cancelColorRangePick();
+    if (typeof cancelRepairSourcePick === "function") cancelRepairSourcePick();
+    syncLocalContextBar();
+    syncRepairContextBar();
+    drawOverlay();
+  }
   if (state.panDrag) endPanDrag(true);
   else syncPanUi();
+  syncCanvasCursor();
 });
 
 // 捕获阶段先于工具处理：决定这次按下是平移还是交给工具。
@@ -9145,6 +11152,7 @@ document.getElementById("compare").addEventListener("click", async () => {
     if (!state.compare) {
       await invalidateContext();
       gestureController.resetLocal();
+      state.selectedComponentId = null;
       exitLevelMode();
       // 对比切换会推进服务侧渲染代次；不回填的话首帧必被帧闸判成 stale_edit。
       const out = await invoke("prod_compare_enter");
@@ -9604,12 +11612,29 @@ async function adoptOpenInfo(info, path) {
     state.doc = info.document ?? { global: {}, crop: null, local_regions: [], repair_spots: [] };
     // V3-11：打开新照片时以已确认文档重置蒙版段镜像与绘制目标。
     state.manualMaskSegment = state.doc.manual_masks ? structuredClone(state.doc.manual_masks) : null;
-    state.maskDrawTarget = null;
+    // V4-16/2：换片解除全部画布意图与捕获。
+    canvasModes.resetAll();
+    state.selectedComponentId = null;
+    resetRangeFlow({ clearSample: true });
+    {
+      const sr = state.sampledRepair;
+      sr.pickTarget = "next";
+      sr.pendingSource = null;
+      sr.cloneSource = null;
+      sr.cloneOffset = null;
+      sr.pendingCandidate = null;
+      sr.candidateBusy = false;
+      sr.queue = [];
+      sr.queueBusy = false;
+      sr.failedHead = null;
+      sr.relocateRequest = null;
+      state.repairProtectPaint = null;
+    }
     // V3-14/3.1：换图清空蒙版选中，避免旧蒙版 ID 落到新照片的参数写入。
     maskPanel.selectMask(null);
     linkedMaskIds.clear();
-    state.paintProtection = false;
     syncMaskParams();
+    syncCanvasCursor();
     state.selectedRegionId = null;
     state.nextRegionId = allocateRegionId(localRegions(state.doc), 0);
     state.localDrag = null;

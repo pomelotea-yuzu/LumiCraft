@@ -51,6 +51,7 @@ fn component(id: u32, blend: BlendOp, object_id: &str) -> MaskComponent {
         geometry: ComponentGeometry::ColorRange {
             object_id: object_id.to_string(),
             develop_prefix: "dev".to_string(),
+            recipe: None,
         },
     }
 }

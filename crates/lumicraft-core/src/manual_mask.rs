@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::analysis::CoverageMap;
 use crate::document::GradientEnd;
 use crate::local::{BrushStroke, MAX_LOCAL_POINTS, MAX_LOCAL_STROKES};
-use crate::manual_mask_range::AutoSelectKind;
+use crate::manual_mask_range::{AutoSelectKind, RangeRecipe};
 use crate::param::{ParamSet, SourceKind, spec_for_str};
 
 /// V3-11 写出的存档 schema：带合法 `manual_masks` 段时写 v17。
@@ -103,6 +103,8 @@ pub enum ManualMaskError {
     AutoRuleVersion,
     /// 边界／保护引用为空对象 ID。
     EmptyAutoCover,
+    /// 固定范围随附规则非法或与组件种类不符。
+    RangeRecipe,
 }
 
 impl core::fmt::Display for ManualMaskError {
@@ -130,6 +132,7 @@ impl core::fmt::Display for ManualMaskError {
             Self::MissingPersonId => "manual_mask.missing_person_id",
             Self::AutoRuleVersion => "manual_mask.auto_rule_version",
             Self::EmptyAutoCover => "manual_mask.empty_auto_cover",
+            Self::RangeRecipe => "manual_mask.range_recipe",
         };
         f.write_str(code)
     }
@@ -182,11 +185,17 @@ pub enum ComponentGeometry {
     ColorRange {
         object_id: String,
         develop_prefix: String,
+        /// V4-16：随组成区保存的规则、取样位置与样本（旧文档缺省 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipe: Option<RangeRecipe>,
     },
     /// 固定亮度范围。
     LuminanceRange {
         object_id: String,
         develop_prefix: String,
+        /// V4-16：随组成区保存的规则（旧文档缺省 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipe: Option<RangeRecipe>,
     },
     /// V3-14 自动选区组成区：主体／背景／天空／点选／深度／人物及部位。
     /// 覆盖本体是档库固定范围对象；这里只存稳定 ID、选择种类、必要的规则摘要、
@@ -432,16 +441,23 @@ impl ManualMask {
                 ComponentGeometry::ColorRange {
                     object_id,
                     develop_prefix,
+                    recipe,
                 }
                 | ComponentGeometry::LuminanceRange {
                     object_id,
                     develop_prefix,
+                    recipe,
                 } => {
                     if object_id.is_empty() {
                         return Err(ManualMaskError::RangeObjectId);
                     }
                     if develop_prefix.is_empty() {
                         return Err(ManualMaskError::DevelopPrefix);
+                    }
+                    if let Some(recipe) = recipe
+                        && recipe.validate().is_err()
+                    {
+                        return Err(ManualMaskError::RangeRecipe);
                     }
                 }
                 ComponentGeometry::Automatic {
@@ -771,12 +787,17 @@ fn canonical_geometry(out: &mut Vec<String>, geometry: &ComponentGeometry) {
         ComponentGeometry::ColorRange {
             object_id,
             develop_prefix,
+            recipe,
         }
         | ComponentGeometry::LuminanceRange {
             object_id,
             develop_prefix,
+            recipe,
         } => {
             out.push(format!("g:range:{object_id}:{develop_prefix}"));
+            if let Some(recipe) = recipe {
+                out.push(format!("g:recipe:{}", recipe.canonical()));
+            }
         }
         ComponentGeometry::Automatic {
             object_id,
@@ -819,7 +840,7 @@ fn escape(text: &str) -> String {
     text.replace(':', "%3A").replace('|', "%7C")
 }
 
-fn canonical_f32(v: f32) -> u32 {
+pub(crate) fn canonical_f32(v: f32) -> u32 {
     // 与 local.rs 同一口径：负零并正零，非有限归零。
     if !v.is_finite() {
         return 0;
@@ -887,6 +908,7 @@ pub struct CompiledMask {
 
 #[derive(Debug, Clone)]
 struct CompiledComponent {
+    id: ComponentId,
     blend: BlendOp,
     inverted: bool,
     geometry: CompiledComponentGeometry,
@@ -994,6 +1016,36 @@ impl CompiledMasks {
         self.masks
             .get(index)
             .map_or(0.0, |mask| mask.weight_at(x, y, &self.ranges))
+    }
+
+    /// V4-16：单个组成区在 S 浮点坐标上的自身覆盖权重（含该组件反选；
+    /// 不含与其他组件的组合、蒙版边缘、补擦、整蒙版反选与保护）。
+    #[must_use]
+    pub fn component_weight_at(
+        &self,
+        mask_index: usize,
+        component_id: ComponentId,
+        x: f32,
+        y: f32,
+    ) -> f32 {
+        let Some(mask) = self.masks.get(mask_index) else {
+            return 0.0;
+        };
+        if mask.broken {
+            return 0.0;
+        }
+        let Some(component) = mask
+            .components
+            .iter()
+            .find(|component| component.id == component_id)
+        else {
+            return 0.0;
+        };
+        let mut w = component.geometry.weight(x, y, &self.ranges);
+        if component.inverted {
+            w = 1.0 - w;
+        }
+        w.clamp(0.0, 1.0)
     }
 
     /// 累计所有有效蒙版在第 `index` 个 S 像素上的指数贡献（明暗三项）与颜色增益，
@@ -1253,6 +1305,7 @@ fn compile_mask(mask: &ManualMask, ranges: &[RangeBinding]) -> CompiledMask {
             }
         };
         components.push(CompiledComponent {
+            id: component.id,
             blend: component.blend,
             inverted: component.inverted,
             geometry,
@@ -1487,6 +1540,7 @@ mod tests {
             geometry: ComponentGeometry::ColorRange {
                 object_id: "missing".to_string(),
                 develop_prefix: "p1".to_string(),
+                recipe: None,
             },
         };
         let seg = ManualMaskSegment::new(vec![mask(1, vec![component])]);

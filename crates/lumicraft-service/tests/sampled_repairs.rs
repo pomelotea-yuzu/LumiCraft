@@ -95,9 +95,10 @@ fn sampled_repairs_survive_commit_snapshot_and_archive_roundtrip() {
         assert_eq!(snap.revision, before.revision + 1, "建段应产生一次修订");
         assert_ne!(snap.imaging_id(), before_id, "修复应进入成像身份");
         let doc = service.document().unwrap();
+        // V4-16：v2 修复项（固定来源/单层保护解释）写 schema v32。
         assert_eq!(
             doc.schema,
-            lumicraft_core::SAMPLED_REPAIR_DOCUMENT_SCHEMA_VERSION
+            lumicraft_core::LOCAL_REPAIR_DOCUMENT_SCHEMA_VERSION
         );
         let imaging = snap.imaging_id();
 

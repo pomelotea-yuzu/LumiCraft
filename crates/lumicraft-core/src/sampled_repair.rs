@@ -16,7 +16,10 @@ use serde::{Deserialize, Serialize};
 
 pub mod eval;
 
-pub use eval::{RangeLookup, SampledRepairResolver};
+pub use eval::{
+    RangeLookup, SampledRepairResolver, SourceSuggestion, repair_protection_weight,
+    search_sampled_source,
+};
 
 use crate::document::{DocumentError, GradientEnd};
 use crate::local::BrushStroke;
@@ -31,7 +34,10 @@ pub const SAMPLED_REPAIR_ENGINE_VERSION: &str = "0.19.0";
 /// 段版本：未知版本按存档保护流程拒绝，不猜测。
 pub const SAMPLED_REPAIR_SEGMENT_VERSION: u32 = 1;
 /// 算子语义版本：融合／取样规则变化时递增，随段一起进身份。
-pub const SAMPLED_REPAIR_OPERATOR_VERSION: u32 = 1;
+/// V4-16：v2 固定来源锚点、单层保护扣权（借用权重为底 + 笔迹混合）。
+pub const SAMPLED_REPAIR_OPERATOR_VERSION: u32 = 2;
+/// 旧解释版本：Auto 动态找源、手绘与借用保护分别扣权。
+pub const SAMPLED_REPAIR_OPERATOR_V1: u32 = 1;
 
 /// 修复项稳定 ID：版本内唯一且非零，撤销后不复用。
 pub type SampledRepairId = u32;
@@ -227,7 +233,8 @@ impl RepairEntry {
         match self {
             Self::Sampled(repair) => {
                 repair.enabled
-                    && repair.algorithm_version == SAMPLED_REPAIR_OPERATOR_VERSION
+                    && (SAMPLED_REPAIR_OPERATOR_V1..=SAMPLED_REPAIR_OPERATOR_VERSION)
+                        .contains(&repair.algorithm_version)
                     && repair.strength > 0.0
                     && repair.target.is_effective()
             }

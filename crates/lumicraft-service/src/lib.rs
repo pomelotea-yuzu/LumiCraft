@@ -155,6 +155,7 @@ mod project_flow;
 pub mod publish_flow;
 pub mod refine;
 pub mod refine_candidates;
+pub mod sampled_repair;
 pub mod save;
 /// C32 · 三类任务统一准入与生命周期。
 pub mod scheduler;
@@ -961,6 +962,11 @@ pub struct EditorService {
     object_slot: Mutex<object_select::ObjectSlot>,
     /// V3-11 当前代次的固定范围候选；确认提交后才转成档库中的不可变对象。
     range_slot: Mutex<Option<manual_mask_range::RangeCandidate>>,
+    /// V4-16：范围采用结算记录（原请求身份），供确认回执丢失后核对。
+    range_adopt_log: Mutex<Vec<manual_mask_range::RangeAdoptSettlement>>,
+    /// V4-16：当前范围候选计算的请求代次与活跃请求（取消/新请求可中止后台求值）。
+    range_generation: AtomicU64,
+    range_active: Mutex<Option<String>>,
     /// C18 隔离测试接线：产品路径只使用系统 Vision 与随包模型。
     auto_provider: Mutex<Option<Arc<dyn auto_mask::AutoProvider>>>,
     /// C21 当前代次的深度候选；确认提交后才转成档库中的不可变对象。
@@ -1189,6 +1195,9 @@ impl EditorService {
             auto_slot: Mutex::new(auto_mask::AutoSlot::default()),
             object_slot: Mutex::new(object_select::ObjectSlot::default()),
             range_slot: Mutex::new(None),
+            range_adopt_log: Mutex::new(Vec::new()),
+            range_generation: AtomicU64::new(0),
+            range_active: Mutex::new(None),
             auto_provider: Mutex::new(None),
             depth_slot: Mutex::new(depth::DepthSlot::default()),
             depth_provider: Mutex::new(None),
@@ -7617,7 +7626,9 @@ pub struct ExportResult {
 /// 旧冻结票与旧队列行保留当初保存的旧引擎标签，继续按接纳时的执行解释出片，
 /// 无需转换；新票据即使来自历史版本（v1 段）也按所见解释执行。
 pub(crate) fn stamp_blur_interpretation(snapshot: &mut lumicraft_core::ImagingSnapshot) {
-    snapshot.versions.engine = lumicraft_core::PHOTO_BLUR_V2_ENGINE_VERSION.to_string();
+    if snapshot.versions.engine != lumicraft_core::LOCAL_REPAIR_ENGINE_VERSION {
+        snapshot.versions.engine = lumicraft_core::PHOTO_BLUR_V2_ENGINE_VERSION.to_string();
+    }
 }
 
 /// 换图前排空在途写入的等待上限。

@@ -140,6 +140,7 @@ impl ImageVersions {
                 | crate::GENERATIVE_ENGINE_VERSION
                 | crate::SMOOTH_CURVE_ENGINE_VERSION
                 | crate::LUT_STACK_ENGINE_VERSION
+                | crate::LOCAL_REPAIR_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && (!self.source_interpretation.contains(":hdr-")
                 || self.engine == crate::HDR_ENGINE_VERSION
@@ -150,7 +151,8 @@ impl ImageVersions {
                 || self.engine == crate::LAYER_COMPOSITION_ENGINE_VERSION
                 || self.engine == crate::GENERATIVE_ENGINE_VERSION
                 || self.engine == crate::SMOOTH_CURVE_ENGINE_VERSION
-                || self.engine == crate::LUT_STACK_ENGINE_VERSION)
+                || self.engine == crate::LUT_STACK_ENGINE_VERSION
+                || self.engine == crate::LOCAL_REPAIR_ENGINE_VERSION)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
     }
@@ -255,6 +257,9 @@ impl ImageVersions {
             crate::LUT_STACK_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::LUT_STACK_ENGINE_VERSION
             }
+            crate::LOCAL_REPAIR_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::LOCAL_REPAIR_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -266,7 +271,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document
+            if document.has_local_repair_v2() {
+                crate::LOCAL_REPAIR_ENGINE_VERSION.to_string()
+            } else if document
                 .photo_blur
                 .as_ref()
                 .is_some_and(|seg| seg.version >= crate::PHOTO_BLUR_V2_SEGMENT_VERSION)
@@ -1134,6 +1141,7 @@ impl ImagingSnapshot {
                 | crate::GENERATIVE_ENGINE_VERSION
                 | crate::SMOOTH_CURVE_ENGINE_VERSION
                 | crate::LUT_STACK_ENGINE_VERSION
+                | crate::LOCAL_REPAIR_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
