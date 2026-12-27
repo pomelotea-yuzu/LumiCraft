@@ -196,16 +196,22 @@ fn project_selected(
         patch.entries = entries;
         patch.local_lut = local_lut;
         patch.film = film;
+        crate::patch::set_capture_version(&mut patch);
         return Ok(patch);
     }
-    // 无类型化分支时保持旧信封，避免把纯标量选择误标成 v3。
+    // 无类型化分支时保持旧信封，避免把纯标量选择误标成 v3；
+    // V4-13：全图 LUT 序列需升到 v7 信封。
     if film.is_none() {
-        return Ok(match local_lut {
+        let mut patch = match local_lut {
             Some(lut) => AdjustmentPatch::v2(entries, Some(lut)),
             None => AdjustmentPatch::v1(entries),
-        });
+        };
+        crate::patch::set_capture_version(&mut patch);
+        return Ok(patch);
     }
-    Ok(AdjustmentPatch::v3(entries, local_lut, film))
+    let mut patch = AdjustmentPatch::v3(entries, local_lut, film);
+    crate::patch::set_capture_version(&mut patch);
+    Ok(patch)
 }
 
 impl EditorService {
@@ -452,6 +458,50 @@ impl EditorService {
         reason = "应用边界必须同时核对六个契约令牌"
     )]
     pub fn trial_apply(
+        &self,
+        intent: u64,
+        token: u64,
+        activation: Option<u64>,
+        edit_context: Option<u64>,
+        base_revision: Option<u64>,
+    ) -> Result<CommitOutcome, ServiceError> {
+        let activation_id = activation.unwrap_or_else(|| self.activation_id());
+        let result = self.trial_apply_inner(intent, token, activation, edit_context, base_revision);
+        match &result {
+            Ok(outcome) => self.record_style_settlement(crate::StyleCandidateSettlement {
+                activation_id,
+                token,
+                intent,
+                candidate: 0,
+                outcome: crate::StyleCandidateOutcome::Applied {
+                    revision: outcome.revision(),
+                },
+            }),
+            Err(ServiceError::Stale(what))
+                if self
+                    .style_candidate_settlement(activation_id, token, intent, 0)
+                    .is_none() =>
+            {
+                self.record_style_settlement(crate::StyleCandidateSettlement {
+                    activation_id,
+                    token,
+                    intent,
+                    candidate: 0,
+                    outcome: crate::StyleCandidateOutcome::Rejected {
+                        reason: (*what).to_string(),
+                    },
+                });
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "应用边界必须同时核对六个契约令牌"
+    )]
+    fn trial_apply_inner(
         &self,
         intent: u64,
         token: u64,

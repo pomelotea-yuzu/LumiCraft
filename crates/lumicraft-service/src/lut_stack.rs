@@ -330,6 +330,43 @@ impl EditorService {
         self.draft_commit(token)
     }
 
+    /// V4-13：删除蒙版时一次性把受影响的 LUT 条目移除并更新蒙版段（同一草稿批，
+    /// 提交后一步撤销可同时恢复蒙版与 LUT 引用）。
+    ///
+    /// # Errors
+    ///
+    /// 无会话、段或栈非法或账本拒绝。
+    pub fn set_manual_masks_and_unbind_luts(
+        &self,
+        segment: Option<ManualMaskSegment>,
+        mask_id: u32,
+    ) -> Result<(), ServiceError> {
+        self.invalidate_trial();
+        let mut state = lock(&self.state)?;
+        let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+        let base = ledger.confirmed().clone();
+        let mut patches = vec![EditPatch::ManualMasks(segment)];
+        if let Some(stack) = base.lut_stack.clone() {
+            let mut next = stack;
+            next.entries.retain(|entry| entry.mask_id != Some(mask_id));
+            let segment = if next.entries.is_empty() {
+                None
+            } else {
+                Some(next)
+            };
+            patches.push(EditPatch::LutStack(segment));
+        } else if base
+            .local_lut
+            .as_ref()
+            .is_some_and(|reference| reference.mask_id == Some(mask_id))
+        {
+            patches.push(EditPatch::LocalLut(None));
+        }
+        let draft = ledger.apply_implicit(&patches)?;
+        state.draft = draft.global.clone();
+        Ok(())
+    }
+
     /// 开始一次 LUT 栈滑杆手势：拖动中只写草稿，松手确认末值一次。
     ///
     /// # Errors
@@ -500,6 +537,54 @@ impl EditorService {
     ///
     /// 令牌／候选／归属不符、草稿未收束或确认失败。
     pub fn lut_stack_trial_apply(
+        &self,
+        intent: u64,
+        token: u64,
+        candidate: u64,
+        activation: Option<u64>,
+        edit_context: Option<u64>,
+        base_revision: Option<u64>,
+    ) -> Result<CommitOutcome, ServiceError> {
+        let activation_id = activation.unwrap_or_else(|| self.activation_id());
+        let result = self.lut_stack_trial_apply_inner(
+            intent,
+            token,
+            candidate,
+            activation,
+            edit_context,
+            base_revision,
+        );
+        match &result {
+            Ok(outcome) => self.record_style_settlement(crate::StyleCandidateSettlement {
+                activation_id,
+                token,
+                intent,
+                candidate,
+                outcome: crate::StyleCandidateOutcome::Applied {
+                    revision: outcome.revision(),
+                },
+            }),
+            Err(ServiceError::Stale(what))
+                if self
+                    .style_candidate_settlement(activation_id, token, intent, candidate)
+                    .is_none() =>
+            {
+                self.record_style_settlement(crate::StyleCandidateSettlement {
+                    activation_id,
+                    token,
+                    intent,
+                    candidate,
+                    outcome: crate::StyleCandidateOutcome::Rejected {
+                        reason: (*what).to_string(),
+                    },
+                });
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    fn lut_stack_trial_apply_inner(
         &self,
         intent: u64,
         token: u64,

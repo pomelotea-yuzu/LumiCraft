@@ -210,6 +210,210 @@ pub fn prod_preset_save(
     }))
 }
 
+fn save_scalar_items(document: &lumicraft_core::EditDocument) -> Vec<serde_json::Value> {
+    use lumicraft_core::{C05_KEYS, ParamValue, spec_for_str};
+    let mut out = Vec::new();
+    for key in C05_KEYS {
+        let Some(spec) = spec_for_str(key) else {
+            continue;
+        };
+        let value = document
+            .global
+            .get(&spec.key)
+            .and_then(ParamValue::as_f32)
+            .unwrap_or(spec.default);
+        let modified = (value - spec.default).abs() > 1e-6;
+        let group = match key {
+            "exposure.ev" | "tone.brightness" | "tone.highlights" | "tone.shadows"
+            | "tone.whites" | "tone.blacks" | "tone.contrast" => "明暗",
+            "color.temperature" | "color.tint" | "color.vibrance" | "color.saturation" => "色彩",
+            _ => "质感与锐化",
+        };
+        out.push(json!({
+            "key": key, "label": label_of(key), "group": group, "kind": "scalar",
+            "value": value, "default": spec.default, "modified": modified,
+            "available": true, "reason": null, "enabled": null,
+            "defaultSelected": modified, "photoScoped": false, "combo": true,
+        }));
+    }
+    for (key, label) in [("detail.sharpen", "锐化"), ("detail.denoise", "降噪")] {
+        let Some(spec) = spec_for_str(key) else {
+            continue;
+        };
+        let value = document
+            .global
+            .get(&spec.key)
+            .and_then(ParamValue::as_f32)
+            .unwrap_or(spec.default);
+        let modified = (value - spec.default).abs() > 1e-6;
+        out.push(json!({
+            "key": key, "label": label, "group": "质感与锐化", "kind": "scalar",
+            "value": value, "default": spec.default, "modified": modified,
+            "available": true, "reason": null, "enabled": null,
+            "defaultSelected": modified, "photoScoped": false, "combo": true,
+        }));
+    }
+    out
+}
+
+/// V4-13：保存预设的候选项目（可复用项、已调整/默认区分与照片专属说明）。
+fn style_save_candidates_for(document: &lumicraft_core::EditDocument) -> serde_json::Value {
+    let mut items = save_scalar_items(document);
+    for (group, mut item) in light_sync_items(document) {
+        item["group"] = json!(match group {
+            "curves" => "曲线",
+            "tone" => "明暗",
+            "detail" => "质感与锐化",
+            _ => "色彩",
+        });
+        item["kind"] = json!("light");
+        item["defaultSelected"] =
+            json!(item["modified"] == json!(true) && item["available"] == json!(true));
+        items.push(item);
+    }
+    for mut item in style_sync_items(document, true) {
+        let key = item["key"].as_str().unwrap_or_default().to_string();
+        if key == lumicraft_service::patch::LUT_PATCH_KEY {
+            continue;
+        }
+        let kind = item["kind"].as_str().unwrap_or("").to_string();
+        item["group"] = json!(if kind == "film" {
+            "胶片效果"
+        } else {
+            "创意风格"
+        });
+        items.push(item);
+    }
+    // V4-13：全图 LUT 序列（含启停与次序）可作为预设保存；只有蒙版条目时说明跳过原因。
+    let (stack, _) = lumicraft_service::lut_stack::working_stack(document);
+    if !stack.entries.is_empty() {
+        let full: Vec<&lumicraft_core::LutStackEntry> = stack
+            .entries
+            .iter()
+            .filter(|entry| entry.mask_id.is_none())
+            .collect();
+        let masked_only = full.is_empty();
+        let label = if full.len() > 1 {
+            format!("全图 LUT 序列（{} 条）", full.len())
+        } else {
+            "全图 LUT".to_string()
+        };
+        items.push(json!({
+            "key": lumicraft_service::patch::LUT_PATCH_KEY,
+            "label": label,
+            "group": "风格",
+            "kind": "lut",
+            "value": full.first().map(|entry| entry.strength_percent),
+            "default": null,
+            "modified": !masked_only,
+            "available": !masked_only,
+            "reason": if masked_only { Some("style.lut_masked") } else { None },
+            "enabled": Some(full.iter().any(|entry| entry.enabled)),
+            "defaultSelected": !masked_only,
+            "photoScoped": false,
+            "combo": true,
+        }));
+    }
+    // 照片专属段单独说明不可复用，不静默丢弃。
+    let scoped: [(&str, &str, bool); 6] = [
+        (
+            "scope.manual_masks",
+            "局部蒙版与局部调整",
+            document.manual_masks.is_some(),
+        ),
+        ("scope.portrait", "人像精修", document.portrait.is_some()),
+        (
+            "scope.depth",
+            "虚化、景深与动态模糊",
+            document.photo_blur.is_some() || document.lens_blur.is_some(),
+        ),
+        (
+            "scope.layers",
+            "图层合成",
+            document.layer_composition.is_some() || document.composition.is_some(),
+        ),
+        (
+            "scope.generative",
+            "生成式处理",
+            document.generative.is_some(),
+        ),
+        (
+            "scope.geometry",
+            "构图与裁切",
+            !document.framing.is_neutral() || document.crop.is_some(),
+        ),
+    ];
+    for (key, label, present) in scoped {
+        if present {
+            items.push(json!({
+                "key": key, "label": label, "group": "本片专属（不可保存）", "kind": "photo",
+                "value": null, "default": null, "modified": true,
+                "available": false, "reason": "style.photo_scoped", "enabled": null,
+                "defaultSelected": false, "photoScoped": true, "combo": false,
+            }));
+        }
+    }
+    json!({ "formatVersion": 1, "items": items })
+}
+
+/// V4-13：读取当前确认版本的保存预设候选（标量/光色/胶片/创意与照片专属说明）。
+#[tauri::command]
+pub fn prod_style_save_candidates(
+    state: State<'_, ProdState>,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let document = state
+        .service
+        .document()
+        .ok_or_else(|| state.fail(ServiceError::NoSession))?;
+    Ok(style_save_candidates_for(&document))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleSettleReq {
+    pub activation: Option<u64>,
+    pub token: u64,
+    pub intent: u64,
+    #[serde(default)]
+    pub candidate: u64,
+}
+
+/// V4-13：按原身份核对风格候选确认是否接纳、实际修订与保存状态（回执丢失时用）。
+#[tauri::command]
+pub fn prod_style_candidate_settle(
+    state: State<'_, ProdState>,
+    req: StyleSettleReq,
+) -> serde_json::Value {
+    let activation_id = req
+        .activation
+        .unwrap_or_else(|| state.service.activation_id());
+    match state.service.style_candidate_settlement(
+        activation_id,
+        req.token,
+        req.intent,
+        req.candidate,
+    ) {
+        Some(settlement) => match settlement.outcome {
+            lumicraft_service::StyleCandidateOutcome::Applied { revision } => json!({
+                "state": "applied",
+                "revision": revision,
+                "renderGeneration": state.service.render_generation(),
+                "saveState": save_state_json(&state.service.save_state()),
+            }),
+            lumicraft_service::StyleCandidateOutcome::Rejected { reason } => json!({
+                "state": "rejected",
+                "reason": reason,
+                "saveState": save_state_json(&state.service.save_state()),
+            }),
+        },
+        None => json!({
+            "state": "unknown",
+            "saveState": save_state_json(&state.service.save_state()),
+        }),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StyleImportBatchReq {
@@ -552,15 +756,21 @@ pub fn prod_preset_apply(
             req.base_revision,
         )
         .map_err(|e| state.fail(e))?;
-    let (revision, changed) = match outcome {
+    let (revision, changed) = match &outcome {
         CommitOutcome::Committed {
             revision, changed, ..
-        } => (revision, changed),
-        CommitOutcome::Unchanged { revision, .. } => (revision, false),
+        } => (*revision, *changed),
+        CommitOutcome::Unchanged { revision, .. } => (*revision, false),
+    };
+    let document = match &outcome {
+        CommitOutcome::Committed { document, .. } | CommitOutcome::Unchanged { document, .. } => {
+            document
+        }
     };
     Ok(json!({
         "revision": revision,
         "changed": changed,
+        "document": document_json(document),
         "renderGeneration": state.service.render_generation(),
         "saveState": save_state_json(&state.service.save_state()),
     }))
@@ -950,15 +1160,7 @@ pub fn prod_sync_candidates(state: State<'_, ProdState>) -> Result<serde_json::V
 }
 
 fn source_lut_available(service: &EditorService, document: &lumicraft_core::EditDocument) -> bool {
-    let Some(lut) = document.local_lut.as_ref() else {
-        return true;
-    };
-    if lut.mask_id.is_some() || !lut.is_effective() {
-        return true;
-    }
-    service
-        .lut_library()
-        .is_some_and(|library| library.verify(lut).is_ok())
+    !service.document_has_missing_lut(document)
 }
 
 fn raw_sync_item(key: &str, label: &str, group: &str, kind: &str) -> serde_json::Value {
@@ -1236,22 +1438,34 @@ fn style_sync_items(
         FilmStyle,
     };
     let mut out = Vec::new();
-    let lut = document.local_lut.as_ref();
-    let present = lut.is_some();
-    let masked = lut.is_some_and(|reference| reference.mask_id.is_some());
-    let missing = lut.is_some_and(|reference| {
-        reference.mask_id.is_none() && reference.is_effective() && !lut_ok
-    });
+    // V4-13：全图 LUT 以有序栈投影（旧单槽为一条）；只携带全图条目，蒙版条目跳过并说明。
+    let (stack, _) = lumicraft_service::lut_stack::working_stack(document);
+    let present = !stack.entries.is_empty();
+    let full: Vec<&lumicraft_core::LutStackEntry> = stack
+        .entries
+        .iter()
+        .filter(|entry| entry.mask_id.is_none())
+        .collect();
+    let masked_only = present && full.is_empty();
+    let missing = !lut_ok
+        && full
+            .iter()
+            .any(|entry| entry.enabled && entry.strength_percent > 0);
+    let label = if full.len() > 1 {
+        format!("全图 LUT 序列（{} 条）", full.len())
+    } else {
+        "全图 LUT".to_string()
+    };
     let mut lut_item = raw_sync_item(
         lumicraft_service::patch::LUT_PATCH_KEY,
-        "全图 LUT",
+        &label,
         "style",
         "lut",
     );
-    lut_item["value"] = json!(lut.map(|reference| reference.strength_percent));
-    lut_item["enabled"] = json!(present && !masked);
-    lut_item["modified"] = json!(present);
-    let (available, reason) = if masked {
+    lut_item["value"] = json!(full.first().map(|entry| entry.strength_percent));
+    lut_item["enabled"] = json!(present && !masked_only && full.iter().any(|entry| entry.enabled));
+    lut_item["modified"] = json!(present && !masked_only);
+    let (available, reason) = if masked_only {
         (false, Some("style.lut_masked"))
     } else if missing {
         (false, Some("style.lut_missing"))
@@ -1260,7 +1474,7 @@ fn style_sync_items(
     };
     lut_item["available"] = json!(available);
     lut_item["reason"] = json!(reason);
-    lut_item["defaultSelected"] = json!(present && available);
+    lut_item["defaultSelected"] = json!(present && !masked_only && available);
     out.push(lut_item);
 
     let style = document.film_style.unwrap_or_else(FilmStyle::initial);

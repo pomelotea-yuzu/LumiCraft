@@ -422,9 +422,5 @@ pub fn prod_lut_stack_trial_apply(
             req.base_revision,
         )
         .map_err(|e| error(&state, e))?;
-    Ok(json!({
-        "revision": outcome.revision(),
-        "changed": outcome.changed(),
-        "renderGeneration": state.service.render_generation(),
-    }))
+    Ok(stack_edit_json(&state, &outcome))
 }

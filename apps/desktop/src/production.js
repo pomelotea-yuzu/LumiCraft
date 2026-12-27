@@ -148,7 +148,6 @@ import {
 } from "./culling/workspace_ui.js";
 import { createExportController } from "./export/export_controller.js";
 import { createEditorExportGuard } from "./export/export_entry.js";
-import { createLutPanel } from "./develop/lut_panel.js";
 import { createStyleController } from "./develop/style_controller.js";
 import { createSharedIntent } from "./shared/style_intent.js";
 import { createFilmController } from "./develop/film_controller.js";
@@ -596,7 +595,8 @@ function setBlank(on) {
   syncProjectSaveButton();
   for (const el of photoControls) el.disabled = on;
   for (const id of ["grid-open", "selected-clear", "sync-open", "preset-save", "preset-apply",
-    "style-browse-open", "style-trial-all", "style-apply"]) {
+    "style-browse-open", "style-current-open", "style-save-open", "style-import-files",
+  "style-import-dir", "style-import-preset"]) {
     const el = document.getElementById(id);
     if (el) el.disabled = on;
   }
@@ -1317,8 +1317,6 @@ const styleController = createStyleController({
   sharedIntent: styleSharedIntent,
   invoke,
   readContext: readEditorContext,
-  openItemDialog: (options) => openItemDialog(options),
-  c10Candidates: () => c10Candidates(),
   publishViewport: () => publishViewport(),
   requestPreview: () => requestPreview(),
   status: (text) => status(text),
@@ -1327,6 +1325,10 @@ const styleController = createStyleController({
   applyRevision: (out) => {
     state.revision = out.revision;
     state.editGeneration = out.renderGeneration;
+    if (out.document) {
+      state.doc = out.document;
+      syncControlsFrom(state.doc);
+    }
     void refreshVariantIdentity();
   },
   refreshStatus: () => refreshStatus(),
@@ -1344,7 +1346,7 @@ const filmController = createFilmController({
   document,
   invoke,
   readContext: readEditorContext,
-  isTrialActive: () => Boolean(styleController.trialToken) || lutPanel.trialActive,
+  isTrialActive: () => Boolean(styleController.trialActive) || Boolean(styleController.trialToken),
   status: (text) => status(text),
   fail: (message) => fail(message),
   applyRevision: (out) => {
@@ -1365,7 +1367,7 @@ const creativeStyleController = createCreativeStyleController({
   document,
   invoke,
   readContext: readEditorContext,
-  isTrialActive: () => Boolean(styleController.trialToken) || lutPanel.trialActive,
+  isTrialActive: () => Boolean(styleController.trialActive) || Boolean(styleController.trialToken),
   status: (text) => status(text),
   fail: (message) => fail(message),
   applyRevision: (out) => {
@@ -1496,7 +1498,7 @@ const lensController = createLensController({
   invoke,
   readContext: readEditorContext,
   // C21：与胶片相同的试用互斥；lutPanel 在下方定义，这里延迟读取。
-  isTrialActive: () => Boolean(styleController.trialToken) || Boolean(lutPanel?.trialActive),
+  isTrialActive: () => Boolean(styleController.trialActive) || Boolean(styleController.trialToken),
   status: (text) => status(text),
   fail: (message) => fail(message),
   applyRevision: (out) => {
@@ -1517,7 +1519,7 @@ const photoBlurController = createPhotoBlurController({
   document,
   invoke,
   activation: () => readEditorContext()?.activation,
-  isTrialActive: () => Boolean(styleController.trialToken) || Boolean(lutPanel?.trialActive),
+  isTrialActive: () => Boolean(styleController.trialActive) || Boolean(styleController.trialToken),
   fail: (message) => fail(message),
   applyRevision: (out) => {
     state.doc = out.document;
@@ -1719,6 +1721,43 @@ const maskPanel = createManualMaskPanel({
   storage: typeof localStorage !== "undefined" ? localStorage : null,
   invoke,
   readContext: readEditorContext,
+  // V4-13：删除蒙版前列出引用它的 LUT 条目；确认后与蒙版段同一草稿批移除（一步撤销恢复）。
+  lutDepsForMask: (maskId) => {
+    const doc = current();
+    const names = [];
+    if (doc?.lut_stack?.entries) {
+      for (const entry of doc.lut_stack.entries) {
+        if (entry.mask_id === maskId) {
+          const short = String(entry.content_sha256 ?? "").slice(0, 8);
+          names.push(`LUT ${short}${entry.enabled === false ? "（已停用）" : ""}`);
+        }
+      }
+    } else if (doc?.local_lut && doc.local_lut.mask_id === maskId) {
+      names.push(`LUT ${String(doc.local_lut.content_sha256 ?? "").slice(0, 8)}`);
+    }
+    return names;
+  },
+  unbindLutsForMask: async (maskId, nextSegment) => {
+    const ctx = readEditorContext();
+    try {
+      await invoke("prod_unbind_luts_for_mask", {
+        req: {
+          segmentJson: nextSegment && Object.keys(nextSegment).length ? JSON.stringify(nextSegment) : null,
+          maskId,
+          activation: ctx.activationId,
+        },
+      });
+      state.manualMaskSegment = nextSegment ? structuredClone(nextSegment) : null;
+      void refreshMaskOverlay();
+      const refreshed = await invoke("prod_draft_document").catch(() => null);
+      if (refreshed && ctx.activationId === state.activationId) state.draft = refreshed;
+      status("已移除引用该蒙版的 LUT 条目；确认后可一步撤销");
+      return true;
+    } catch (error) {
+      status(error?.message || String(error));
+      return false;
+    }
+  },
 });
 
 /**
@@ -2271,27 +2310,6 @@ function renderLayers() {
     layersEl.list.append(row);
   }
 }
-
-const lutPanel = createLutPanel({
-  document,
-  invoke,
-  sharedIntent: styleSharedIntent,
-  readContext: readEditorContext,
-  beforeTrial: () => Promise.all([
-    filmController.discardDraft(),
-    creativeStyleController.discardDraft(),
-  ]),
-  status: (text) => status(text),
-  clearError: () => clearError(),
-  fail: (message) => fail(message),
-  applyRevision: (out) => {
-    state.revision = out.revision;
-    state.editGeneration = out.renderGeneration;
-    void refreshVariantIdentity();
-  },
-  requestPreview: () => requestPreview(),
-  refreshStatus: () => refreshStatus(),
-});
 
 const skinController = createSkinController({
   document,
@@ -4522,7 +4540,6 @@ async function invalidateContext() {
   state.lightColorControls?.setSampleCandidate(null, false);
   // UI02：上下文推进前先按原身份取消试用；无 token 也发更高意图的取消。
   await styleController.notifyTrialInvalidated();
-  lutPanel.resetTrial();
   state.localDrag = null;
   state.pendingPointer = null;
   // V3-01 / R1：若刚松手、确认仍在途，先等末值落档再清理上下文。
@@ -8795,7 +8812,6 @@ async function adoptOpenInfo(info, path) {
     // 切图前按旧激活取消试用并退出全览，不把旧图视口／代次带到新图。
     if (styleController.isOpen) await styleController.closeStyleBrowser({ silent: true });
     styleController.clearTrialUi();
-    lutPanel.resetTrial();
     state.sourceId = info.sourceId;
     state.sourceSha256 = info.sourceSha256 ?? null;
     state.workspaceExportId = info.workspaceId || info.workspace?.workspaceId || "";
@@ -8815,7 +8831,7 @@ async function adoptOpenInfo(info, path) {
       }).catch(() => {});
     }
     // V3-09：切图后刷新 LUT 失联恢复标注（画布明确提示未应用 LUT）。
-    void lutPanel.refreshRecovery();
+    void styleController.refreshStack();
     state.editContext = info.editContext ?? 0;
     state.sourceDir = info.sourceDir || null;
   state.variant = info.variant ?? null;
@@ -9758,8 +9774,8 @@ window.addEventListener("resize", () => {
   scheduleViewportRefresh();
 });
 
-lutPanel.bind();
-lutPanel.refresh().catch(() => {});
+styleController.bindDragDrop();
+void styleController.refreshStack();
 styleController.bindTrialButtons();
 
 styleController.bindPanelButtons();

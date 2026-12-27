@@ -86,6 +86,16 @@ pub fn patch_fingerprint(patch: &AdjustmentPatch) -> String {
             feed(reference.interpretation.as_bytes());
             feed(&reference.strength_percent.to_le_bytes());
         }
+        Some(crate::patch::LutPatch::Sequence(sequence)) => {
+            feed(b"lut:sequence:");
+            feed(&sequence.skipped_masked.to_le_bytes());
+            for item in &sequence.items {
+                feed(item.content_sha256.as_bytes());
+                feed(item.interpretation.as_bytes());
+                feed(&item.strength_percent.to_le_bytes());
+                feed(&[u8::from(item.enabled)]);
+            }
+        }
     }
     // C20：胶片分支参与内容身份（三项开关与强度），不含种子／路径／档案身份。
     match &patch.film {

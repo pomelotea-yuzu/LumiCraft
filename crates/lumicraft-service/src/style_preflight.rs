@@ -142,6 +142,22 @@ pub fn merge_effective(
     kind: SourceKind,
     extent: (u32, u32),
 ) -> Result<PreflightOutcome, crate::error::ServiceError> {
+    merge_effective_lut(base, patch, source, kind, extent, false)
+}
+
+/// V4-13：同 [`merge_effective`]，另显式决定旧单条 LUT 补丁遇到多条目标时是否确认替换整组。
+///
+/// # Errors
+///
+/// 同 [`merge_effective`]；未确认且目标为多条 LUT 时返回 `service.patch.lut_confirm`。
+pub fn merge_effective_lut(
+    base: &EditDocument,
+    patch: &AdjustmentPatch,
+    source: &EditDocument,
+    kind: SourceKind,
+    extent: (u32, u32),
+    confirm_lut_replace: bool,
+) -> Result<PreflightOutcome, crate::error::ServiceError> {
     crate::patch::validate(patch)?;
     let mut out = base.clone();
     let mut effects = Vec::new();
@@ -171,26 +187,9 @@ pub fn merge_effective(
         });
     }
 
-    // 2) LUT / 胶片分支：沿用既有原子语义。
+    // 2) LUT / 胶片分支：沿用既有原子语义；V4-13 全图序列替换整组并保留旧单条确认规则。
     if let Some(lut) = &patch.local_lut {
-        match lut {
-            crate::patch::LutPatch::Set(reference) => {
-                reference
-                    .validate()
-                    .map_err(|_| crate::patch::PatchError::InvalidValue {
-                        key: crate::patch::LUT_PATCH_KEY.to_string(),
-                    })?;
-            }
-            crate::patch::LutPatch::Reset | crate::patch::LutPatch::Skip => {}
-        }
-        // V3-11/R4：Skip 保留目标原槽与范围（蒙版 LUT 跨照片不适用），其余按原子语义。
-        match lut {
-            crate::patch::LutPatch::Set(reference) => {
-                out = out.with_local_lut(Some(reference.clone().with_no_mask()));
-            }
-            crate::patch::LutPatch::Reset => out = out.with_local_lut(None),
-            crate::patch::LutPatch::Skip => {} // 保留 out.local_lut 原值。
-        }
+        out = crate::patch::merge_lut_patch(&out, lut, confirm_lut_replace)?;
         effects.push(EffectRow {
             key: crate::patch::LUT_PATCH_KEY.to_string(),
             kind: match lut {

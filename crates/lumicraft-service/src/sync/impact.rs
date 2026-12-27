@@ -56,6 +56,17 @@ impl SyncImpactItem {
     }
 }
 
+/// V4-13：LUT 影响比较同时覆盖旧单槽与有序栈（任意变化都算替换/新增/保持）。
+fn lut_value(document: &EditDocument) -> Value {
+    if document.local_lut.is_none() && document.lut_stack.is_none() {
+        return Value::Null;
+    }
+    serde_json::json!({
+        "legacy": document.local_lut,
+        "stack": document.lut_stack,
+    })
+}
+
 fn to_value<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
@@ -341,8 +352,8 @@ fn compare_impact(
     if key == LUT_PATCH_KEY {
         return Some(SyncImpactItem::from_compare(
             key,
-            &opt_value(before.local_lut.as_ref()),
-            &opt_value(after.local_lut.as_ref()),
+            &lut_value(before),
+            &lut_value(after),
             &Value::Null,
         ));
     }

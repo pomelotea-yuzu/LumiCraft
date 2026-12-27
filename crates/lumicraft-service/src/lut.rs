@@ -110,14 +110,37 @@ impl LutLibrary {
         let asset_id = new_asset_id();
         let canonical_len = u64::try_from(cube.canonical_len()).unwrap_or(u64::MAX);
         let digest = self.publish_object(&asset_id, &cube, canonical_len, 1)?;
-        // V4-13：规范表摘要命中已有条目时按重复返回并复用旧对象，不再留下新目录。
+        // V4-13：规范表摘要命中已有条目时按重复返回；若旧对象已失联或损坏，
+        // 把刚发布的新对象接回原条目（重连按内容核验恢复原引用、解释、强度、顺序与范围）。
         if let Some(existing) = self
             .archive
             .lut_asset_by_content(&digest, LOCAL_LUT_INTERPRETATION)?
         {
-            self.remove_object_dir(&asset_id);
+            if self.diagnose_asset(&existing).is_ok() {
+                self.remove_object_dir(&asset_id);
+                return Ok(LutImport {
+                    asset: existing,
+                    short_digest: short_digest(&digest),
+                    duplicate: true,
+                });
+            }
+            let location = format!("{}/{asset_id}/v1.lut", crate::archive::LUT_ASSET_DIR);
+            if let Err(error) = self.archive.rebind_lut_asset(
+                &existing.asset_id,
+                &existing.content_sha256,
+                &location,
+                canonical_len,
+            ) {
+                self.remove_object_dir(&asset_id);
+                return Err(error.into());
+            }
+            self.invalidate_prepared(&existing.content_sha256);
+            let updated = self
+                .archive
+                .lut_asset(&existing.asset_id)?
+                .ok_or(ArchiveError::Rejected)?;
             return Ok(LutImport {
-                asset: existing,
+                asset: updated,
                 short_digest: short_digest(&digest),
                 duplicate: true,
             });
@@ -571,17 +594,44 @@ impl EditorService {
         patch: &crate::patch::AdjustmentPatch,
     ) -> Result<(), ServiceError> {
         crate::patch::validate(patch)?;
-        let Some(crate::patch::LutPatch::Set(reference)) = patch.local_lut.as_ref() else {
-            return Ok(());
-        };
-        if !reference.is_effective() {
-            return Ok(());
+        match patch.local_lut.as_ref() {
+            None | Some(crate::patch::LutPatch::Reset | crate::patch::LutPatch::Skip) => Ok(()),
+            Some(crate::patch::LutPatch::Set(reference)) => {
+                if !reference.is_effective() {
+                    return Ok(());
+                }
+                let Some(library) = self.lut_library() else {
+                    return Err(ServiceError::External("lut_library_unavailable".into()));
+                };
+                library.verify(reference).map_err(ArchiveError::Lut)?;
+                Ok(())
+            }
+            Some(crate::patch::LutPatch::Sequence(sequence)) => {
+                let effective: Vec<lumicraft_core::LocalLutRef> = sequence
+                    .items
+                    .iter()
+                    .filter(|item| item.enabled && item.strength_percent > 0)
+                    .filter_map(|item| {
+                        lumicraft_core::LocalLutRef::new(
+                            item.content_sha256.clone(),
+                            item.interpretation.clone(),
+                            item.strength_percent,
+                        )
+                        .ok()
+                    })
+                    .collect();
+                if effective.is_empty() {
+                    return Ok(());
+                }
+                let Some(library) = self.lut_library() else {
+                    return Err(ServiceError::External("lut_library_unavailable".into()));
+                };
+                for reference in effective {
+                    library.verify(&reference).map_err(ArchiveError::Lut)?;
+                }
+                Ok(())
+            }
         }
-        let Some(library) = self.lut_library() else {
-            return Err(ServiceError::External("lut_library_unavailable".into()));
-        };
-        library.verify(reference).map_err(ArchiveError::Lut)?;
-        Ok(())
     }
 
     /// 直接把本地 LUT 槽作为一次确认写入：同一账本边界，产生撤销项与自动保存。
@@ -841,6 +891,37 @@ impl EditorService {
         }
         self.clear_lut_recovery();
         Ok(imported)
+    }
+
+    /// V4-13：文档任一「实际生效」LUT 依赖缺件或内容不符时返回 true；
+    /// 停用、零强度、空或停用蒙版条目不要求资源。
+    #[must_use]
+    pub fn document_has_missing_lut(&self, document: &lumicraft_core::EditDocument) -> bool {
+        let Some(library) = self.lut_library() else {
+            return false;
+        };
+        let (stack, _) = crate::lut_stack::working_stack(document);
+        let masks = document.manual_masks.as_ref();
+        for entry in &stack.entries {
+            if !entry.enabled || entry.strength_percent == 0 {
+                continue;
+            }
+            if let Some(mask_id) = entry.mask_id {
+                let active = masks.is_some_and(|segment| {
+                    segment
+                        .masks
+                        .iter()
+                        .any(|mask| mask.id == mask_id && mask.enabled && mask.has_source())
+                });
+                if !active {
+                    continue;
+                }
+            }
+            if library.verify(&entry.reference()).is_err() {
+                return true;
+            }
+        }
+        false
     }
 
     /// V3-09：本次激活是否以"无 LUT 临时配方"打开（原引用失联）。

@@ -773,6 +773,23 @@ fn gpu_preview_eligible(source: &SourceRef, hdr_headroom: Option<f32>) -> bool {
     pixels >= GPU_PREVIEW_MIN_PIXELS || (source.is_hdr() && hdr_headroom.is_some())
 }
 
+/// V4-13：一次风格候选确认的结算结论。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StyleCandidateOutcome {
+    Applied { revision: u64 },
+    Rejected { reason: String },
+}
+
+/// 风格候选确认结算记录；按原身份核对，不重复写历史。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyleCandidateSettlement {
+    pub activation_id: u64,
+    pub token: u64,
+    pub intent: u64,
+    pub candidate: u64,
+    pub outcome: StyleCandidateOutcome,
+}
+
 #[derive(Debug)]
 pub struct EditorService {
     budget: Arc<ResourceBudget>,
@@ -901,6 +918,8 @@ pub struct EditorService {
     /// V4-05：近期显式意图结算（原激活/会话/令牌/意图），有界保留，供回执丢失后的
     /// 按身份核对与安全重试；`unsettled` 可补齐发布但不重复入历史。
     settlements: Mutex<std::collections::VecDeque<IntentSettlement>>,
+    /// V4-13：风格候选确认结算记录（激活/令牌/意图/候选号），供丢回执后按原身份核对。
+    style_settlements: Mutex<std::collections::VecDeque<StyleCandidateSettlement>>,
     /// V4-05 测试专用：模拟「账本已推进、确认快照发布失败」的次数（产品默认 0）。
     settle_publish_failures: AtomicUsize,
     /// V3-25 · 生成式处理运行时：凭据接口、传输与待确认代次；启动与开图不触发它。
@@ -1133,6 +1152,7 @@ impl EditorService {
             frame_ledger: Mutex::new(frame_ledger::FrameAckLedger::new()),
             frame_quarantined: AtomicBool::new(false),
             settlements: Mutex::new(std::collections::VecDeque::new()),
+            style_settlements: Mutex::new(std::collections::VecDeque::new()),
             settle_publish_failures: AtomicUsize::new(0),
             generative: Arc::new(Mutex::new(generative::GenerativeRuntime::default())),
             lut: Mutex::new(None),
@@ -5391,6 +5411,37 @@ impl EditorService {
             identity: Some(identity),
             identity_matches: true,
         })
+    }
+
+    pub(crate) fn record_style_settlement(&self, settlement: StyleCandidateSettlement) {
+        if let Ok(mut queue) = self.style_settlements.lock() {
+            queue.push_back(settlement);
+            while queue.len() > 64 {
+                queue.pop_front();
+            }
+        }
+    }
+
+    /// V4-13：按原身份核对风格候选确认是否接纳、实际修订与保存状态。
+    #[must_use]
+    pub fn style_candidate_settlement(
+        &self,
+        activation_id: u64,
+        token: u64,
+        intent: u64,
+        candidate: u64,
+    ) -> Option<StyleCandidateSettlement> {
+        let queue = self.style_settlements.lock().ok()?;
+        queue
+            .iter()
+            .rev()
+            .find(|entry| {
+                entry.activation_id == activation_id
+                    && entry.token == token
+                    && entry.intent == intent
+                    && entry.candidate == candidate
+            })
+            .cloned()
     }
 
     /// 已接入的存档句柄（诊断与故障注入用）。

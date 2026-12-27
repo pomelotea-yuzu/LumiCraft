@@ -84,6 +84,10 @@ pub fn builtin_name(key: &str) -> Option<&'static str> {
 }
 
 /// 目录条目 wire。
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "目录条目是只读投影，布尔标记直接对应界面徽章"
+)]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StyleCatalogEntry {

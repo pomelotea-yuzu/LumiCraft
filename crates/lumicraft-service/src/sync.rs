@@ -1133,6 +1133,8 @@ impl EditorService {
             patch.format_version = crate::patch::PATCH_FORMAT_VERSION_V6;
             patch.creative_style = Some(creative);
         }
+        // V4-13：全图 LUT 序列升到 v7 信封。
+        crate::patch::set_capture_version(&mut patch);
         let segments = req.segments;
         // 选中非零引用时先验资源；失败不占用任何目标，也不部分应用。
         // V3-14/4.1：只选蒙版时 patch 为空（无 LUT/胶片/光色可调），
@@ -1870,12 +1872,7 @@ impl EditorService {
             }
         };
         // V4-10/6/15：目标基线引用的 LUT 已失联时无法生成真实前后图，按待恢复/排除处理。
-        if document.local_lut.as_ref().is_some_and(|reference| {
-            reference.is_effective()
-                && self
-                    .lut_library()
-                    .is_some_and(|library| library.verify(reference).is_err())
-        }) {
+        if self.document_has_missing_lut(&document) {
             return Ok(SyncPrepareOutcome::Skipped {
                 reason: "target.lut_missing",
             });
@@ -1899,12 +1896,15 @@ impl EditorService {
         // 蒙版变化由提交阶段的重新识别/套参数承担。
         let mut effect_rows = Vec::new();
         let mut merged = if job_patch_has_content {
-            let outcome = crate::style_preflight::merge_effective(
+            // V4-13：同步的冲突处理在下方按 row_action 决策；这里始终按已确认合成结果
+            // 计算影响（含旧单条 LUT 对多条目标的整组替换），缺省仍按冲突跳过。
+            let outcome = crate::style_preflight::merge_effective_lut(
                 &document,
                 &job.patch,
                 &job.source_confirmed,
                 kind,
                 extent,
+                true,
             )?;
             effect_rows = outcome.effects;
             outcome.document

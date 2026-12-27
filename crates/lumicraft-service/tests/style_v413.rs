@@ -1,5 +1,11 @@
 //! V4-13：风格目录、当前照片小图与有序 LUT 栈服务路径。
-#![allow(clippy::unwrap_used, clippy::float_cmp, clippy::too_many_lines)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::float_cmp,
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation
+)]
 
 use std::fmt::Write as _;
 use std::fs;
@@ -259,6 +265,29 @@ fn stack_trial_append_replace_and_confirmed_stack_edits() {
     service
         .lut_stack_trial_apply(3, ack.token, 1, None, None, None)
         .unwrap();
+    // 确认令牌消费后，可按原身份核对结算（回执丢失恢复路径）；重复应用不重复写历史。
+    let activation = service.activation_id();
+    let settled = service
+        .style_candidate_settlement(activation, ack.token, 3, 1)
+        .expect("应有结算记录");
+    assert!(matches!(
+        settled.outcome,
+        lumicraft_service::StyleCandidateOutcome::Applied { .. }
+    ));
+    let revision_before = service.revision().unwrap();
+    assert!(
+        service
+            .lut_stack_trial_apply(3, ack.token, 1, None, None, None)
+            .is_err()
+    );
+    assert_eq!(service.revision().unwrap(), revision_before);
+    let settled_again = service
+        .style_candidate_settlement(activation, ack.token, 3, 1)
+        .unwrap();
+    assert!(matches!(
+        settled_again.outcome,
+        lumicraft_service::StyleCandidateOutcome::Applied { .. }
+    ));
     let stack = service.document().unwrap().lut_stack.unwrap();
     assert_eq!(stack.entries.len(), 2);
     assert_eq!(stack.entries[0].id, first_id);
@@ -415,7 +444,7 @@ fn thumbnails_cache_reuse_lease_and_missing_not_cached() {
             ..StyleThumbRequest::default()
         })
         .unwrap_err();
-    assert!(!missing_err.stable_code().is_empty());
+    assert_ne!(missing_err.stable_code(), "");
     // 恢复对象（等价重连）：同一确认修订下重新生成小图。
     fs::rename(&backup, &object).unwrap();
     let restored = service
@@ -479,13 +508,14 @@ fn thumbnails_cache_reuse_lease_and_missing_not_cached() {
     assert_ne!(with_both.png_base64, first.png_base64);
     let _ = service.release_style_thumbnail(with_both.token);
     // 渲染目标未直接暴露：用库列表确认 LUT 导入状态。
-    assert!(
-        !service
+    assert_eq!(
+        service
             .lut_library()
             .unwrap()
             .list(&LutQuery::default())
             .unwrap()
-            .is_empty()
+            .len(),
+        2
     );
     let _ = RenderTarget::Full;
 }

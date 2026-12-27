@@ -261,21 +261,58 @@
           </div>
         </div>
       </div>
-      <!-- UI02：全览只临时借用当前画布旁的宽度，不新增常驻栏 -->
+      <!-- V4-13：风格目录全览（个人预设、LUT 与内置风格共用卡片与当前照片小图） -->
       <section id="style-browser" aria-label="风格浏览" hidden>
         <div class="style-head">
-          <strong>风格 · 浏览全部</strong>
-          <label>搜索 <input id="style-search" type="search" placeholder="按名称查找" aria-label="按名称搜索预设" /></label>
-          <div id="style-categories" role="group" aria-label="按调整类别筛选"></div>
+          <div class="style-head-row">
+            <strong>风格 · 浏览</strong>
+            <input id="style-search" type="search" placeholder="搜索名称" aria-label="搜索风格名称" />
+            <button id="style-favorites-toggle" type="button" aria-pressed="false">只看收藏</button>
+            <button id="style-import-browse" type="button">导入…</button>
+            <button id="style-back" type="button">返回</button>
+          </div>
+          <div id="style-categories" role="group" aria-label="按分类筛选"></div>
+          <p id="style-browser-status" class="tool-hint" hidden></p>
         </div>
-        <div id="style-grid" role="list" aria-label="风格列表"></div>
-        <div id="style-actions">
-          <span id="style-hint">小图是按预设补丁生成的示意；实际效果请在当前照片上试用。</span>
-          <button id="style-trial-all">试全部</button>
-          <button id="style-trial-switch">换项</button>
-          <button id="style-trial-cancel">取消</button>
-          <button id="style-apply">应用</button>
-          <button id="style-back">返回调整</button>
+        <div id="style-browser-body">
+          <div id="style-grid-wrap">
+            <div id="style-grid" role="list" aria-label="风格列表"></div>
+            <p id="style-grid-empty" class="style-empty" hidden>没有匹配的风格。</p>
+            <div id="style-grid-more">
+              <button id="style-load-more" type="button" hidden>加载更多</button>
+              <span id="style-page-count" class="tool-hint"></span>
+            </div>
+          </div>
+          <aside id="style-candidate" aria-label="候选效果" hidden>
+            <div class="cand-head">
+              <strong id="style-candidate-name"></strong>
+              <span id="style-candidate-kind" class="tool-hint"></span>
+            </div>
+            <p id="style-candidate-action" class="tool-hint"></p>
+            <div id="style-candidate-preset" hidden>
+              <p class="tool-hint">勾选要试套的项目；近似项需主动选用。</p>
+              <div id="style-candidate-items" role="group" aria-label="预设项目"></div>
+            </div>
+            <div id="style-candidate-lut" hidden>
+              <label>输入解释
+                <select id="style-candidate-interpretation" aria-label="LUT 输入色彩条件">
+                  <option value="style.lut.srgb.v1">sRGB 色域 · sRGB 曲线 · 0–1</option>
+                  <option value="style.lut.srgb_linear.v1">sRGB 色域 · 线性</option>
+                  <option value="style.lut.p3_srgb.v1">Display P3 色域 · sRGB 曲线</option>
+                </select>
+              </label>
+              <div class="tool-row">
+                <label>强度 <input id="style-candidate-strength" type="range" min="0" max="100" step="1" value="100" aria-label="候选 LUT 强度" /></label>
+                <output id="style-candidate-strength-out">100%</output>
+              </div>
+            </div>
+            <p id="style-candidate-note" class="tool-hint" hidden></p>
+            <div class="cand-actions">
+              <button id="style-candidate-compare" type="button" title="按住临时查看确认效果，松开返回候选">按住看确认</button>
+              <button id="style-candidate-cancel" type="button">取消</button>
+              <button id="style-candidate-apply" type="button">应用</button>
+            </div>
+          </aside>
         </div>
       </section>
       <section id="reference-pane" aria-label="参考图对照" hidden>
@@ -617,47 +654,69 @@
           </details>
         </div>
         <div id="panel-style" hidden>
-          <button id="reference-open" type="button">放入参考图…</button>
-          <input id="c10-name" placeholder="预设名称（1–64 字）" aria-label="预设名称" />
-          <div class="dlg-actions">
-            <button id="preset-save">按项命名保存…</button>
-          </div>
-          <p id="style-empty" hidden>还没有本机预设。保存一条后即可在这里试用。</p>
-          <div class="tool-row">
-            <button id="style-import-preset">导入显影预设…</button>
-            <button id="style-browse-open" hidden>浏览全部</button>
-          </div>
-          <p id="style-import-result" class="tool-hint" hidden></p>
-          <div id="preset-list"></div>
-          <fieldset id="local-lut-box" class="tool-group">
-            <legend>本地 LUT</legend>
-            <div class="tool-row">
-              <button id="lut-import">导入 .cube…</button>
-              <button id="lut-refresh">刷新</button>
+          <div id="style-home-view">
+            <div class="tool-row" id="style-entry-row">
+              <button id="style-browse-open" type="button">浏览风格</button>
+              <button id="style-current-open" type="button">当前 LUT</button>
+              <button id="style-save-open" type="button">保存预设</button>
             </div>
-            <label>按名称找选 <input id="lut-search" type="search" placeholder="本机 LUT 名称" aria-label="按名称查找本机 LUT" /></label>
-            <div id="lut-list" role="listbox" aria-label="本机 LUT 列表"></div>
-            <p id="lut-empty" hidden>还没有导入本机 LUT。</p>
-            <div class="tool-row">
-              <label>强度 <input id="lut-strength" type="range" min="0" max="100" step="1" value="100" /></label>
-              <span id="lut-strength-value">100%</span>
+            <div id="style-drop-zone" class="style-drop" tabindex="0" role="button" aria-label="拖入 LUT 文件、目录或显影预设">
+              <p>把 LUT 文件、LUT 目录或显影预设拖到这里</p>
+              <div class="tool-row">
+                <button id="style-import-files" type="button">选择文件…</button>
+                <button id="style-import-dir" type="button">选择 LUT 目录…</button>
+                <button id="style-import-preset" type="button">导入显影预设…</button>
+              </div>
             </div>
-            <label>输入解释
-              <select id="lut-interpretation" aria-label="LUT 输入色彩条件">
-                <option value="style.lut.srgb.v1">sRGB 色域 · sRGB 曲线 · 0–1</option>
-                <option value="style.lut.srgb_linear.v1">sRGB 色域 · 线性</option>
-                <option value="style.lut.p3_srgb.v1">Display P3 色域 · sRGB 曲线</option>
-              </select>
+            <div id="style-import-progress" hidden>
+              <div class="tool-row">
+                <span id="style-import-summary" class="tool-hint"></span>
+                <button id="style-import-stop" type="button">停止</button>
+              </div>
+              <div class="tool-row">
+                <button id="style-import-retry-failed" type="button" hidden>重试失败</button>
+                <button id="style-import-retry-warnings" type="button" hidden>重试未读目录</button>
+                <button id="style-import-retry-all" type="button" hidden>继续导入</button>
+              </div>
+              <div id="style-import-rows" role="list"></div>
+            </div>
+            <div class="tool-row" id="style-jump-row">
+              <button id="style-jump-reference" type="button">参考调色</button>
+              <button id="style-jump-creative" type="button">创意调色</button>
+              <button id="style-jump-blur" type="button">景深与模糊</button>
+            </div>
+            <p class="tool-hint" id="style-home-hint">先挑风格、看当前照片小图，再到大图比较确认；下方保留胶片、创意与模糊调整。</p>
+          </div>
+          <div id="style-current-view" hidden>
+            <div class="tool-row">
+              <button id="style-current-back" type="button">返回</button>
+              <strong>当前 LUT</strong>
+              <button id="style-current-add" type="button">添加 LUT…</button>
+              <button id="style-current-reconnect" type="button" hidden>重连缺失表…</button>
+            </div>
+            <p id="style-current-recovery" class="tool-hint" hidden>当前以缺件旁路预览：部分 LUT 未参与成像，正式导出前请重连或移除。</p>
+            <div id="style-current-list" role="list"></div>
+            <p id="style-current-empty" class="tool-hint" hidden>这个版本还没有 LUT。点「添加 LUT…」从目录挑选。</p>
+            <label id="style-current-anchor-row" hidden>整组位置
+              <select id="style-current-anchor" aria-label="LUT 整组在创意调色中的位置"></select>
             </label>
-            <p id="lut-recovery-banner" class="tool-hint" hidden>当前以无 LUT 临时配方预览：原引用的表失联。可重连相同表或移除后再出片。</p>
+            <p id="style-current-hint" class="tool-hint" hidden></p>
+          </div>
+          <div id="style-save-view" hidden>
             <div class="tool-row">
-              <button id="lut-cancel">取消</button>
-              <button id="lut-apply" aria-label="应用 LUT">应用</button>
-              <button id="lut-remove">移除</button>
-              <button id="lut-rebind" hidden>重绑…</button>
+              <button id="style-save-back" type="button">返回</button>
+              <strong>保存个人预设</strong>
             </div>
-            <p id="lut-hint" class="tool-hint" hidden></p>
-          </fieldset>
+            <label>名称 <input id="style-save-name" type="text" placeholder="1–64 字" maxlength="64" aria-label="预设名称" /></label>
+            <p id="style-save-name-error" class="tool-hint style-error" role="alert" hidden></p>
+            <p class="tool-hint">已改项默认勾选；仍为默认值的项目可按需勾选。停用组与照片专属项不可保存。</p>
+            <div id="style-save-items" role="group" aria-label="保存项目"></div>
+            <div class="tool-row">
+              <button id="style-save-confirm" type="button">保存预设</button>
+              <span id="style-save-status" class="tool-hint" hidden></span>
+            </div>
+          </div>
+          <button id="reference-open" type="button">放入参考图…</button>
           <fieldset id="film-box" class="tool-group">
             <legend>胶片效果</legend>
             <p id="film-trial-hint" class="tool-hint" hidden>试用 LUT／预设时先「应用」或「取消」，再调胶片效果。</p>
@@ -860,12 +919,6 @@
             </div>
             <p id="motion-status" class="tool-hint" hidden></p>
           </fieldset>
-          <div id="preset-trial-bar" hidden>
-            <span id="preset-trial-name">试用中</span>
-            <button id="preset-trial-switch">换项</button>
-            <button id="preset-trial-cancel">取消</button>
-            <button id="preset-apply">应用</button>
-          </div>
         </div>
       </div>
       <div id="panel-develop" hidden>

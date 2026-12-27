@@ -86,18 +86,19 @@ impl StyleThumbCache {
     fn insert(&mut self, key: String, png: Arc<Vec<u8>>, width: u32, height: u32) {
         self.next_seq += 1;
         let seq = self.next_seq;
+        let added = png.len();
         if let Some(old) = self.entries.insert(
             key.clone(),
             CachedImage {
                 seq,
-                png: Arc::clone(&png),
+                png,
                 width,
                 height,
             },
         ) {
             self.bytes = self.bytes.saturating_sub(old.png.len());
         }
-        self.bytes = self.bytes.saturating_add(png.len());
+        self.bytes = self.bytes.saturating_add(added);
         self.order.push_back((seq, key));
         self.evict();
     }
@@ -107,10 +108,10 @@ impl StyleThumbCache {
             let Some((seq, key)) = self.order.pop_front() else {
                 break;
             };
-            if self.entries.get(&key).is_some_and(|entry| entry.seq == seq) {
-                if let Some(removed) = self.entries.remove(&key) {
-                    self.bytes = self.bytes.saturating_sub(removed.png.len());
-                }
+            if self.entries.get(&key).is_some_and(|entry| entry.seq == seq)
+                && let Some(removed) = self.entries.remove(&key)
+            {
+                self.bytes = self.bytes.saturating_sub(removed.png.len());
             }
         }
     }
@@ -154,6 +155,10 @@ impl EditorService {
     /// # Errors
     ///
     /// 无会话、条目不存在、候选为空、资源不可用、预算不足或渲染失败。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "小图入口按解析候选、查缓存、同键合并与渲染编码顺序展开，集中便于核对身份"
+    )]
     pub fn style_thumbnail(&self, req: &StyleThumbRequest) -> Result<StyleThumbnail, ServiceError> {
         let edge = resolve_edge(req.size);
         let (session, base_doc, revision, activation_id, variant_id, archive_epoch) = {

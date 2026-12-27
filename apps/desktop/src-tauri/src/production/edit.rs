@@ -824,6 +824,39 @@ pub fn prod_set_manual_masks(
     Ok(json!({ "draft": "manual_masks" }))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnbindLutsForMaskReq {
+    #[serde(default)]
+    pub segment_json: Option<String>,
+    pub mask_id: u32,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V4-13：删除蒙版时原子移除引用该蒙版的 LUT 条目（同一草稿批，一次撤销恢复）。
+#[tauri::command]
+pub fn prod_unbind_luts_for_mask(
+    state: State<'_, ProdState>,
+    req: UnbindLutsForMaskReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let segment = match req.segment_json.as_deref() {
+        None | Some("") | Some("null") => None,
+        Some(text) => Some(
+            serde_json::from_str::<lumicraft_core::ManualMaskSegment>(text)
+                .map_err(|e| format!("manual_mask.json: {e}"))?,
+        ),
+    };
+    state
+        .service
+        .set_manual_masks_and_unbind_luts(segment, req.mask_id)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "draft": "manual_masks" }))
+}
+
 /// V3-11：从显影底图按规则生成颜色／亮度范围候选。只读，不写编辑、不进存档。
 #[tauri::command]
 pub fn prod_request_range_candidate(

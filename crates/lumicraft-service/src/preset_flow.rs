@@ -57,6 +57,7 @@ impl EditorService {
             outcome.format_version = crate::patch::PATCH_FORMAT_VERSION_V2;
             outcome.local_lut = local_lut;
         }
+        crate::patch::set_capture_version(&mut outcome);
         drop(state);
         self.verify_patch_resources(&outcome)?;
         Ok(outcome)
@@ -135,6 +136,8 @@ impl EditorService {
             outcome.format_version = crate::patch::PATCH_FORMAT_VERSION_V6;
             outcome.creative_style = Some(creative);
         }
+        // V4-13：全图 LUT 序列使用 v7 信封（可带其它分支）。
+        crate::patch::set_capture_version(&mut outcome);
         drop(state);
         self.verify_patch_resources(&outcome)?;
         Ok(outcome)

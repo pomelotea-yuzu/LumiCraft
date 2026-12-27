@@ -1,5 +1,10 @@
 //! V4-13 T9/T10：有序 LUT 栈的文档迁移、执行顺序与像素等价。
-#![allow(clippy::unwrap_used, clippy::float_cmp)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::float_cmp,
+    clippy::cast_precision_loss,
+    clippy::field_reassign_with_default
+)]
 
 use std::sync::Arc;
 

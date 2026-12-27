@@ -65,6 +65,8 @@ export function createManualMaskPanel({
   storage,
   invoke,
   readContext,
+  lutDepsForMask,
+  unbindLutsForMask,
 }) {
   const state = createPanelState();
   let presets = loadBrushPresets(storage);
@@ -123,9 +125,22 @@ export function createManualMaskPanel({
       return apply(duplicateMask(segment(), maskId));
     },
 
-    /** 删除蒙版；若删的是选中项则清空选中。 */
+    /** 删除蒙版；若删的是选中项则清空选中。V4-13：引用该蒙版的 LUT 先列出依赖并一次确认移除。 */
     async deleteMask(maskId) {
-      const ok = await apply(removeMask(segment(), maskId));
+      const next = removeMask(segment(), maskId);
+      const deps = typeof lutDepsForMask === "function" ? lutDepsForMask(maskId) ?? [] : [];
+      let ok;
+      if (deps.length && typeof unbindLutsForMask === "function") {
+        const message = `以下 LUT 正在使用这个蒙版：\n${deps.map((name) => `· ${name}`).join("\n")}\n\n删除蒙版将同时移除这些 LUT 条目（可一步撤销恢复）。继续？`;
+        if (!window.confirm(message)) return false;
+        ok = await unbindLutsForMask(maskId, next);
+        if (ok) requestPreview?.();
+      } else if (deps.length) {
+        window.alert?.("该蒙版仍被 LUT 使用；请先在「风格 · 当前 LUT」换绑或移除受影响条目。");
+        return false;
+      } else {
+        ok = await apply(next);
+      }
       if (ok && state.selectedMaskId === maskId) state.selectedMaskId = null;
       return ok;
     },

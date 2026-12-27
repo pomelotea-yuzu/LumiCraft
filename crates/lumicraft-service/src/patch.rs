@@ -25,6 +25,8 @@ pub const PATCH_FORMAT_VERSION_V4: u32 = 4;
 pub const PATCH_FORMAT_VERSION_V5: u32 = 5;
 /// V3-20：创意风格按项复用补丁版本；可与其它分支共存。
 pub const PATCH_FORMAT_VERSION_V6: u32 = 6;
+/// V4-13：全图 LUT 有序序列补丁版本（可含启停/强度/解释；不含蒙版范围）；可与其它分支共存。
+pub const PATCH_FORMAT_VERSION_V7: u32 = 7;
 /// 本地 LUT 原子补丁项的保留键；不走 C05 标量白名单。
 pub const LUT_PATCH_KEY: &str = "style.local_lut";
 
@@ -51,10 +53,48 @@ pub enum LutPatchSelection {
     Reset,
 }
 
+/// V4-13：全图 LUT 序列中的一条（不含蒙版范围：跨照片只携带全图条目）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LutSequenceItem {
+    pub content_sha256: String,
+    pub interpretation: String,
+    pub strength_percent: u8,
+    #[serde(default = "default_sequence_enabled")]
+    pub enabled: bool,
+}
+
+const fn default_sequence_enabled() -> bool {
+    true
+}
+
+impl LutSequenceItem {
+    fn reference(&self) -> lumicraft_core::LocalLutRef {
+        lumicraft_core::LocalLutRef {
+            content_sha256: self.content_sha256.clone(),
+            interpretation: self.interpretation.clone(),
+            strength_percent: self.strength_percent,
+            mask_id: None,
+        }
+    }
+}
+
+/// V4-13：全图 LUT 序列补丁。`items` 空表示明确清空目标 LUT 组；
+/// `skipped_masked` 记录源里因蒙版专属而跳过的条目数，供预检与界面说明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LutSequencePatch {
+    pub items: Vec<LutSequenceItem>,
+    #[serde(default)]
+    pub skipped_masked: u32,
+}
+
 /// 一个原子 LUT 补丁项：只存引用与强度，不复制表、路径或名称。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LutPatch {
+    /// V4-13：全图有序序列（v7）；替换目标的整组 LUT。
+    Sequence(LutSequencePatch),
     /// 设置确切引用与强度；零强度保留引用但不生效。作用范围固定为整图
     /// （跨照片同步/预设只携带全图 LUT，见审阅 R4）。
     Set(lumicraft_core::LocalLutRef),
@@ -228,6 +268,8 @@ pub enum PatchError {
     InvalidValue { key: String },
     /// 应用后的文档不合法。
     Document(DocumentError),
+    /// 旧单条 LUT 补丁遇到多条 LUT 目标：须显式确认替换整组，否则保留目标栈。
+    LutGroupConfirmRequired,
 }
 
 impl PatchError {
@@ -240,6 +282,7 @@ impl PatchError {
             Self::UnsupportedVersion(_) => "service.patch.unsupported_version",
             Self::InvalidValue { .. } => "service.patch.invalid_value",
             Self::Document(_) => "service.patch.document",
+            Self::LutGroupConfirmRequired => "service.patch.lut_confirm",
         }
     }
 }
@@ -436,19 +479,186 @@ pub fn select_film_keys(keys: &[String]) -> Result<Vec<&'static str>, PatchError
 }
 
 /// 按显式选择投影 LUT 分支：`Unselected` 不写；`FromSource` 取确认槽，源没有则
-/// 编码为 `Reset`；`Reset` 明确移除。零强度也保留引用，不在这里改强度。
+/// 编码为 `Reset`；`Reset` 明确移除。
 /// V3-11/R4：源的 LUT 绑定了蒙版时编码为 `Skip`——蒙版 LUT 不能跨照片复用，
 /// 保留目标原槽；全图 LUT 仍可同步（作用范围固定整图）。
+/// V4-13：有序栈源按全图条目（含启停与相对次序）编码为 `Sequence`；全部为蒙版条目时
+/// 编码为 `Skip` 保留目标组，混合时 `skipped_masked` 记录被跳过的蒙版条目数。
 #[must_use]
 pub fn capture_lut(confirmed: &EditDocument, selection: LutPatchSelection) -> Option<LutPatch> {
     match selection {
         LutPatchSelection::Unselected => None,
-        LutPatchSelection::FromSource => Some(match confirmed.local_lut.as_ref() {
-            None => LutPatch::Reset,
-            Some(reference) if reference.mask_id.is_some() => LutPatch::Skip,
-            Some(reference) => LutPatch::Set(reference.clone()),
-        }),
         LutPatchSelection::Reset => Some(LutPatch::Reset),
+        LutPatchSelection::FromSource => {
+            if let Some(stack) = confirmed.lut_stack.as_ref() {
+                if stack.entries.is_empty() {
+                    return Some(LutPatch::Reset);
+                }
+                let mut items = Vec::new();
+                let mut skipped_masked = 0u32;
+                for entry in &stack.entries {
+                    if entry.mask_id.is_some() {
+                        skipped_masked = skipped_masked.saturating_add(1);
+                        continue;
+                    }
+                    items.push(LutSequenceItem {
+                        content_sha256: entry.content_sha256.clone(),
+                        interpretation: entry.interpretation.clone(),
+                        strength_percent: entry.strength_percent,
+                        enabled: entry.enabled,
+                    });
+                }
+                if items.is_empty() {
+                    return Some(LutPatch::Skip);
+                }
+                return Some(LutPatch::Sequence(LutSequencePatch {
+                    items,
+                    skipped_masked,
+                }));
+            }
+            Some(match confirmed.local_lut.as_ref() {
+                None => LutPatch::Reset,
+                Some(reference) if reference.mask_id.is_some() => LutPatch::Skip,
+                Some(reference) => LutPatch::Set(reference.clone()),
+            })
+        }
+    }
+}
+
+/// V4-13：按分支把补丁信封版本升到所需最高版本（保留旧组合的原版本号）。
+pub fn set_capture_version(patch: &mut AdjustmentPatch) {
+    let version = if matches!(patch.local_lut, Some(LutPatch::Sequence(_))) {
+        PATCH_FORMAT_VERSION_V7
+    } else if patch.creative_style.is_some() {
+        PATCH_FORMAT_VERSION_V6
+    } else if patch.portrait.is_some() {
+        PATCH_FORMAT_VERSION_V5
+    } else if patch.light_color.is_some() {
+        PATCH_FORMAT_VERSION_V4
+    } else if patch.film.is_some() {
+        PATCH_FORMAT_VERSION_V3
+    } else if patch.local_lut.is_some() {
+        PATCH_FORMAT_VERSION_V2
+    } else {
+        PATCH_FORMAT_VERSION
+    };
+    patch.format_version = version;
+}
+
+/// 用全图序列替换目标 LUT 组：空序列=明确清空；首次写栈时把 LUT 键恢复到旧执行锚点
+/// （创意调色之前），已有栈保留目标现有的组位置与创意顺序。
+fn replace_lut_sequence(
+    document: &EditDocument,
+    sequence: &LutSequencePatch,
+) -> Result<EditDocument, PatchError> {
+    let mut out = document.clone();
+    if sequence.items.is_empty() {
+        if out.lut_stack.is_some() {
+            out = out.with_lut_stack(None);
+        }
+        if out.local_lut.is_some() {
+            out = out.with_local_lut(None);
+        }
+        return Ok(out);
+    }
+    let mut entries = Vec::with_capacity(sequence.items.len());
+    for (index, item) in sequence.items.iter().enumerate() {
+        let id = u32::try_from(index + 1).map_err(|_| PatchError::InvalidValue {
+            key: LUT_PATCH_KEY.to_string(),
+        })?;
+        let mut entry = lumicraft_core::LutStackEntry::new(
+            id,
+            item.content_sha256.clone(),
+            item.interpretation.clone(),
+            item.strength_percent,
+        )
+        .map_err(|_| PatchError::InvalidValue {
+            key: LUT_PATCH_KEY.to_string(),
+        })?;
+        entry.enabled = item.enabled;
+        entries.push(entry);
+    }
+    let segment = lumicraft_core::LutStackSegment {
+        version: lumicraft_core::LUT_STACK_SEGMENT_VERSION,
+        entries,
+    };
+    segment.validate().map_err(|_| PatchError::InvalidValue {
+        key: LUT_PATCH_KEY.to_string(),
+    })?;
+    if out.lut_stack.is_none()
+        && let Some(style) = out.creative_style.as_mut()
+        && style.color_order.first().map(String::as_str) != Some(lumicraft_core::COLOR_LUT_KEY)
+    {
+        let mut order = Vec::with_capacity(style.color_order.len());
+        order.push(lumicraft_core::COLOR_LUT_KEY.to_string());
+        order.extend(
+            style
+                .color_order
+                .iter()
+                .filter(|key| key.as_str() != lumicraft_core::COLOR_LUT_KEY)
+                .cloned(),
+        );
+        style.color_order = order;
+    }
+    Ok(out.with_lut_stack(Some(segment)))
+}
+
+/// 合并 LUT 分支（`apply` 与 `style_preflight` 共用唯一规则）。
+/// 旧单条 `Set`/`Reset` 遇到多条目标默认拒绝并要求显式确认（保留目标栈）。
+pub(crate) fn merge_lut_patch(
+    target: &EditDocument,
+    lut: &LutPatch,
+    confirm_lut_replace: bool,
+) -> Result<EditDocument, PatchError> {
+    let multi = target
+        .lut_stack
+        .as_ref()
+        .is_some_and(|stack| stack.entries.len() > 1);
+    let has_stack = target.lut_stack.is_some();
+    match lut {
+        LutPatch::Skip => Ok(target.clone()),
+        LutPatch::Set(reference) => {
+            reference.validate().map_err(|_| PatchError::InvalidValue {
+                key: LUT_PATCH_KEY.to_string(),
+            })?;
+            if multi && !confirm_lut_replace {
+                return Err(PatchError::LutGroupConfirmRequired);
+            }
+            let full = reference.clone().with_no_mask();
+            if has_stack {
+                replace_lut_sequence(
+                    target,
+                    &LutSequencePatch {
+                        items: vec![LutSequenceItem {
+                            content_sha256: full.content_sha256,
+                            interpretation: full.interpretation,
+                            strength_percent: full.strength_percent,
+                            enabled: true,
+                        }],
+                        skipped_masked: 0,
+                    },
+                )
+            } else {
+                Ok(target.clone().with_local_lut(Some(full)))
+            }
+        }
+        LutPatch::Reset => {
+            if multi && !confirm_lut_replace {
+                return Err(PatchError::LutGroupConfirmRequired);
+            }
+            if has_stack {
+                replace_lut_sequence(
+                    target,
+                    &LutSequencePatch {
+                        items: Vec::new(),
+                        skipped_masked: 0,
+                    },
+                )
+            } else {
+                Ok(target.clone().with_local_lut(None))
+            }
+        }
+        LutPatch::Sequence(sequence) => replace_lut_sequence(target, sequence),
     }
 }
 
@@ -493,6 +703,7 @@ pub fn is_supported_preset_version(format: i64) -> bool {
             || f == i64::from(PATCH_FORMAT_VERSION_V4)
             || f == i64::from(PATCH_FORMAT_VERSION_V5)
             || f == i64::from(PATCH_FORMAT_VERSION_V6)
+            || f == i64::from(PATCH_FORMAT_VERSION_V7)
     )
 }
 
@@ -503,6 +714,10 @@ pub fn is_supported_preset_version(format: i64) -> bool {
 /// # Errors
 ///
 /// 版本不支持、空集合、表外 key、非法值。
+#[allow(
+    clippy::too_many_lines,
+    reason = "信封版本与各分支规则集中在一处校验，避免调用方各自漏判"
+)]
 pub fn validate(patch: &AdjustmentPatch) -> Result<(), PatchError> {
     if patch.format_version != PATCH_FORMAT_VERSION
         && patch.format_version != PATCH_FORMAT_VERSION_V2
@@ -510,8 +725,24 @@ pub fn validate(patch: &AdjustmentPatch) -> Result<(), PatchError> {
         && patch.format_version != PATCH_FORMAT_VERSION_V4
         && patch.format_version != PATCH_FORMAT_VERSION_V5
         && patch.format_version != PATCH_FORMAT_VERSION_V6
+        && patch.format_version != PATCH_FORMAT_VERSION_V7
     {
         return Err(PatchError::UnsupportedVersion(patch.format_version));
+    }
+    let has_sequence = matches!(patch.local_lut, Some(LutPatch::Sequence(_)));
+    if (patch.format_version != PATCH_FORMAT_VERSION_V7 && has_sequence)
+        || (patch.format_version == PATCH_FORMAT_VERSION_V7 && !has_sequence)
+    {
+        return Err(PatchError::UnsupportedVersion(patch.format_version));
+    }
+    if let Some(LutPatch::Sequence(sequence)) = patch.local_lut.as_ref() {
+        for item in &sequence.items {
+            item.reference()
+                .validate()
+                .map_err(|_| PatchError::InvalidValue {
+                    key: LUT_PATCH_KEY.to_string(),
+                })?;
+        }
     }
     // 版本与分支必须严格配对：v1 无分支、v2 只有 LUT、v3 胶片必有且可带 LUT、
     // v4 光色必有且可与其它分支共存（光色按项要与标量/LUT/胶片混选）。
@@ -609,22 +840,30 @@ pub fn apply(
     kind: SourceKind,
     extent: (u32, u32),
 ) -> Result<ApplyOutcome, PatchError> {
+    apply_with_lut_confirm(target, patch, kind, extent, false)
+}
+
+/// 同 [`apply`]，另显式决定旧单条 LUT 补丁遇到多条目标时是否确认替换整组。
+///
+/// # Errors
+///
+/// 同 [`apply`]；未确认而目标为多条 LUT 时返回 [`PatchError::LutGroupConfirmRequired`]。
+#[allow(
+    clippy::too_many_lines,
+    reason = "应用入口按既有字段顺序逐项展开，集中保持单一顺序"
+)]
+pub fn apply_with_lut_confirm(
+    target: &EditDocument,
+    patch: &AdjustmentPatch,
+    kind: SourceKind,
+    extent: (u32, u32),
+    confirm_lut_replace: bool,
+) -> Result<ApplyOutcome, PatchError> {
     validate(patch)?;
     let before = target.clone().normalized(extent);
     let mut after = target.clone();
     if let Some(lut) = &patch.local_lut {
-        match lut {
-            LutPatch::Set(reference) => {
-                reference.validate().map_err(|_| PatchError::InvalidValue {
-                    key: LUT_PATCH_KEY.to_string(),
-                })?;
-                // R4：跨照片同步/预设只携带全图 LUT，强制清掉范围引用。
-                let full = reference.clone().with_no_mask();
-                after = after.with_local_lut(Some(full));
-            }
-            LutPatch::Reset => after = after.with_local_lut(None),
-            LutPatch::Skip => {} // 不适用：保留目标原槽与范围。
-        }
+        after = merge_lut_patch(&after, lut, confirm_lut_replace)?;
     }
     if let Some(film) = &patch.film {
         // 逐分量合并：未选项保留目标原值；只写选中项的开关与强度。

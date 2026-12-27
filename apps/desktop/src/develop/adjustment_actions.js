@@ -2166,7 +2166,7 @@ export function createAdjustmentActions({
       .catch((error) => fail(error?.message || String(error)));
   });
 
-  document.getElementById("preset-save").addEventListener("click", () => {
+  document.getElementById("preset-save")?.addEventListener("click", () => {
     const name = presetNameEl.value.trim();
     if (!name) {
       fail("请填写预设名称（1–64 字）");
