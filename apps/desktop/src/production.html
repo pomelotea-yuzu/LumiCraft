@@ -1472,6 +1472,72 @@
             </div>
           </div>
         </fieldset>
+          <!-- V4-17：正式「人像」八类入口：肤质、肤色、祛瑕、五官、头发、妆容、脸形、身形。
+               人物、范围状态与下一步常驻上下文栏；蒙版精细设置按需展开。 -->
+          <fieldset id="portrait-workspace" class="tool-group" hidden>
+            <legend>人像精修</legend>
+            <div id="pw-context" class="tool-context" role="status" aria-live="polite">
+              <div class="context-line">
+                <strong id="pw-context-tool">人像 · 肤质</strong>
+                <span id="pw-context-badge" class="context-badge">待确认范围</span>
+              </div>
+              <p id="pw-context-target" class="context-target"></p>
+              <p id="pw-context-action" class="context-step"></p>
+              <p id="pw-context-exit" class="context-exit"></p>
+            </div>
+            <div id="pw-categories" class="tool-row portrait-categories" role="tablist" aria-label="人像精修类别">
+              <button type="button" data-portrait-category="texture" role="tab" aria-selected="true" aria-pressed="true" data-active="1" id="pw-category-texture">肤质</button>
+              <button type="button" data-portrait-category="tone" role="tab" aria-selected="false" id="pw-category-tone">肤色</button>
+              <button type="button" data-portrait-category="blemish" role="tab" aria-selected="false" id="pw-category-blemish">祛瑕</button>
+              <button type="button" data-portrait-category="facial" role="tab" aria-selected="false" id="pw-category-facial">五官</button>
+              <button type="button" data-portrait-category="hair" role="tab" aria-selected="false" id="pw-category-hair">头发</button>
+              <button type="button" data-portrait-category="makeup" role="tab" aria-selected="false" id="pw-category-makeup">妆容</button>
+              <button type="button" data-portrait-category="faceShape" role="tab" aria-selected="false" id="pw-category-faceShape">脸形</button>
+              <button type="button" data-portrait-category="bodyShape" role="tab" aria-selected="false" id="pw-category-bodyShape">身形</button>
+            </div>
+            <div id="pw-people" role="listbox" aria-label="当前照片的人物"></div>
+            <div class="tool-row" id="pw-people-row">
+              <button id="pw-people-multi" type="button" aria-pressed="false" disabled>多选</button>
+              <span id="pw-people-count" class="tool-hint"></span>
+            </div>
+            <p class="tool-hint" id="pw-people-status"></p>
+            <div id="pw-range" class="portrait-range">
+              <div class="tool-row">
+                <span id="pw-range-status" class="context-badge" data-status="idle">待确认范围</span>
+                <span id="pw-range-detail" class="tool-hint"></span>
+                <button id="pw-range-detect" type="button">识别当前人</button>
+                <button id="pw-range-adopt" type="button" disabled>采用范围</button>
+                <button id="pw-range-retry" type="button" hidden>重试</button>
+              </div>
+              <details id="pw-range-advanced" class="fold" hidden>
+                <summary>范围与蒙版设置</summary>
+                <p class="tool-hint">自动识别只在本机运行；核对覆盖后可补擦、保护或手绘，确认后写入当前版本，可撤销。</p>
+                <div class="tool-row" id="pw-coverage-row" role="group" aria-label="覆盖检查与重算">
+                  <button id="pw-coverage-view" type="button" aria-pressed="false">查看有效覆盖</button>
+                  <button id="pw-range-erase" type="button" aria-pressed="false">补擦/擦除</button>
+                  <button id="pw-range-protect-paint" type="button" aria-pressed="false">画保护</button>
+                  <button id="pw-range-recompute" type="button">重算范围</button>
+                </div>
+              </details>
+            </div>
+            <div id="pw-manual-row" class="tool-row" role="group" aria-label="手工建人">
+              <span>手工建人</span>
+              <button id="pw-manual-person" type="button" aria-pressed="false">画人物边界</button>
+              <button id="pw-manual-part" type="button" aria-pressed="false">画首个部位</button>
+              <button id="pw-manual-protection" type="button" aria-pressed="false">画保护</button>
+              <button id="pw-manual-stop" type="button" hidden>停止绘制</button>
+              <button id="pw-manual-cancel" type="button">取消手工</button>
+            </div>
+            <div id="pw-params" class="tool-params"></div>
+            <div class="tool-row" id="pw-compare-row">
+              <span>临时对照</span>
+              <button id="pw-compare-item" type="button" aria-pressed="false">对照单项</button>
+              <button id="pw-compare-person" type="button" aria-pressed="false">对照当前人</button>
+              <button id="pw-compare-all" type="button" aria-pressed="false">对照整图</button>
+              <button id="pw-view-100" type="button">原尺寸检查</button>
+            </div>
+            <p class="tool-hint" id="pw-status"></p>
+          </fieldset>
           <div id="repair-controls" class="tool-group" hidden>
             <legend>修复</legend>
             <div id="repair-context" class="tool-context" role="status" aria-live="polite">

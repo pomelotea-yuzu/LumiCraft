@@ -796,7 +796,7 @@ fn apply_portrait_stage(
             for col in 0..width {
                 let x = rect.x + col as u32;
                 let y = rect.y + row as u32;
-                let weight = bound.weight_at_pixel(x, y);
+                let weight = bound.texture_weight_at_pixel(x, y);
                 let px = buffer.get(x, y);
                 let value = if px[3] > 0.0 {
                     f64::from(luma(px)) * f64::from(weight)
@@ -837,7 +837,7 @@ fn apply_portrait_stage(
         };
         for y in core.y..core.y + core.height {
             for x in core.x..core.x + core.width {
-                let weight = bound.weight_at_pixel(x, y);
+                let weight = bound.texture_weight_at_pixel(x, y);
                 if weight <= 0.0 {
                     continue;
                 }

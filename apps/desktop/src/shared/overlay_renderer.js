@@ -26,6 +26,8 @@ function drawOverlay() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   // V3-11：蒙版权重覆盖（服务求值；在特定工具下由页面提供回调），画在手柄之下。
   if (view.maskOverlay && drawMaskOverlay) drawMaskOverlay(ctx, view.maskOverlay, view.maskOverlayMode);
+  // V4-17/5：人物/部位有效覆盖（按当前呈现帧对齐；只读查看）。
+  if (view.portraitOverlay && drawMaskOverlay) drawMaskOverlay(ctx, view.portraitOverlay, "color");
   // V3-11：范围候选覆盖预览（对照用），画在蒙版覆盖之上、手柄之下。
   if (view.rangeCandidateOverlay && drawRangeCandidateOverlay) {
     drawRangeCandidateOverlay(ctx, view.rangeCandidateOverlay);
@@ -133,6 +135,7 @@ function drawOverlay() {
   else if (view.tool === "gradient" && view.localTool === "makeup") drawMakeupOverlay();
   else if (view.tool === "gradient" && view.localTool === "skin") drawSkinSpots();
   else if (view.tool === "gradient") drawRegionOverlay(doc);
+  if (view.tool === "portrait") drawPortraitPaintOverlay();
   if (view.tool === "repair") {
     drawRepairOverlay(doc);
     drawSampledRepairOverlay();
@@ -403,6 +406,40 @@ function drawRepairProtectOverlay() {
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
   ctx.strokeStyle = paint.erase ? "rgba(235,120,120,0.8)" : "rgba(106,214,140,0.85)";
+  ctx.lineWidth = Math.max(1.5, paint.radius * 2 * scale);
+  for (const path of paint.paths ?? []) {
+    if (!path.length) continue;
+    ctx.beginPath();
+    path.forEach((point, index) => {
+      const p = composedToDevice(m, overlayPoint(warpMarkPoint(point)));
+      if (index === 0) ctx.moveTo(p.x, p.y);
+      else ctx.lineTo(p.x, p.y);
+    });
+    if (path.length === 1) {
+      const p = composedToDevice(m, overlayPoint(warpMarkPoint(path[0])));
+      ctx.lineTo(p.x + 0.01, p.y);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/** V4-17/4：人像手工建人正在绘制的笔迹（青=人物/部位，绿=保护）。 */
+function drawPortraitPaintOverlay() {
+  const paint = view.portraitPaint;
+  const m = view.mapping;
+  if (!paint || !m || view.compare) return;
+  const scale = (m.scale || 1) * (m.backing || 1);
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = String(paint.role).includes("protect")
+    ? "rgba(106,214,140,0.85)"
+    : paint.role === "erase"
+      ? "rgba(235,120,120,0.85)"
+      : paint.role === "restore"
+        ? "rgba(242,193,78,0.85)"
+        : "rgba(122,215,255,0.85)";
   ctx.lineWidth = Math.max(1.5, paint.radius * 2 * scale);
   for (const path of paint.paths ?? []) {
     if (!path.length) continue;

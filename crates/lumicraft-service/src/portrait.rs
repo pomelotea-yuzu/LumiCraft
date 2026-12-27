@@ -255,7 +255,9 @@ impl EditorService {
     }
 
     /// 当前草稿文档与源身份（hex + 尺寸），供范围绑定核对。
-    fn portrait_doc_and_source(&self) -> Result<(EditDocument, String, (u32, u32)), ServiceError> {
+    pub(crate) fn portrait_doc_and_source(
+        &self,
+    ) -> Result<(EditDocument, String, (u32, u32)), ServiceError> {
         let state = crate::lock(&self.state)?;
         let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
         let doc = state

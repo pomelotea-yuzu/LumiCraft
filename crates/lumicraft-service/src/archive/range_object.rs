@@ -249,8 +249,44 @@ impl Archive {
         object: &StoredRangeObject,
         history: Option<(&[HistoryStepRecord], &HistoryPosition)>,
     ) -> Result<super::VariantSave, ArchiveError> {
+        self.save_range_adopt_confirmation_many(
+            binding,
+            variant_id,
+            expected,
+            revision,
+            document,
+            versions,
+            std::slice::from_ref(object),
+            history,
+        )
+    }
+
+    /// V4-17：与 [`Self::save_range_adopt_confirmation`] 同一事务口径，但可一次写入多个
+    /// 新增对象（本人边界、部位、保护等）；任一对象、方案头或历史写入失败整批回滚。
+    ///
+    /// # Errors
+    ///
+    /// 封档、对象为空、版本不配对、任一对象超限或坏对象、方案头已被更新或历史写入失败。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "确认写必须一次冻结源、修订、文档、版本、多对象与历史"
+    )]
+    pub fn save_range_adopt_confirmation_many(
+        &self,
+        binding: &SourceBinding,
+        variant_id: Option<&str>,
+        expected: Option<u64>,
+        revision: u64,
+        document: &EditDocument,
+        versions: &ImageVersions,
+        objects: &[StoredRangeObject],
+        history: Option<(&[HistoryStepRecord], &HistoryPosition)>,
+    ) -> Result<super::VariantSave, ArchiveError> {
         if self.is_sealed() {
             return Err(ArchiveError::Sealed);
+        }
+        if objects.is_empty() {
+            return Err(ArchiveError::Write("range_object_empty"));
         }
         if revision == 0 || !versions.accepts_document_schema(document.schema) {
             return Err(ArchiveError::Write("range_document_version"));
@@ -261,7 +297,9 @@ impl Archive {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| ArchiveError::Write("range_begin"))?;
         let result = (|| {
-            Self::insert_range_object_in(&tx, object)?;
+            for object in objects {
+                Self::insert_range_object_in(&tx, object)?;
+            }
             let saved = save_exact_variant_in(
                 &tx, binding, variant_id, expected, revision, document, versions,
             )?;

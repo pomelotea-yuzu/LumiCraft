@@ -2290,6 +2290,30 @@ body[data-panning="1"] #view-canvas { cursor: grabbing !important; }
 .range-swatch[hidden] { display: none !important; }
 #range-hint[data-state="error"] { color: var(--danger, #d33); }
 #range-hint[data-state="candidate"] { color: var(--text-2); }
+
+/* ---- V4-17：人像八类入口、人物列表与范围行 ---- */
+#portrait-workspace { display: flex; flex-direction: column; gap: 4px; }
+#portrait-workspace[hidden] { display: none !important; }
+#pw-categories { gap: 4px; }
+#pw-categories button { padding: 3px 8px; border-radius: 5px; border: 1px solid var(--line); background: var(--surface); color: var(--text); font-size: 12px; }
+#pw-categories button[data-active="1"] { border-color: var(--accent); background: var(--accent-soft); color: var(--gold-text); font-weight: 600; }
+#pw-categories button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#pw-people { display: flex; flex-wrap: wrap; gap: 4px; margin: 2px 0; }
+#pw-people button {
+  padding: 4px 8px; border-radius: 5px; border: 1px solid var(--line);
+  background: var(--surface); color: var(--text); font-size: 12px; text-align: left;
+}
+#pw-people button[data-active="1"] { border-color: var(--accent); background: var(--accent-soft); color: var(--gold-text); }
+#pw-people button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#pw-people button { display: inline-flex; align-items: center; gap: 5px; }
+.pw-person-thumb { width: 36px; height: 36px; border-radius: 3px; object-fit: cover; background: var(--inset); flex: none; }
+#pw-people-multi[data-active="1"] { border-color: var(--accent); background: var(--accent-soft); color: var(--gold-text); }
+#pw-range-status { margin-left: 0; }
+#pw-range-status[data-status="adopted"] { border-color: var(--accent); color: var(--gold-text); }
+#pw-range-advanced { margin: 2px 0 4px; }
+.portrait-subpanel { display: flex; flex-direction: column; gap: 4px; }
+.portrait-subpanel .tool-row { margin-bottom: 2px; }
+.portrait-subpanel button[data-active="1"] { border-color: var(--accent); background: var(--accent-soft); color: var(--gold-text); }
 .mask-component-select {
   padding: 0 4px; height: 20px; font-size: 11px; border: 1px solid transparent;
   background: transparent; color: var(--text); text-align: left; cursor: pointer;

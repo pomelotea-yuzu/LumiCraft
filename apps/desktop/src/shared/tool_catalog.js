@@ -93,6 +93,15 @@ export const STYLE_EFFECT_ENTRIES = [
 export function toolEntries() {
   return [
     { key: "tool.crop", label: "裁剪", aliases: ["裁切", "旋转", "构图"], scope: "global", kind: "tool", tool: "crop" },
+    // V4-17/1：正式「人像」八类入口，查找只定位到对应类别，不应用效果。
+    { key: "portrait.texture", label: "肤质", aliases: ["柔肤", "皮肤", "磨皮", "纹理", "保纹理"], scope: "global", kind: "tool", tool: "portrait", localTool: "texture" },
+    { key: "portrait.tone", label: "肤色", aliases: ["均匀", "减红", "冷暖", "脸颈", "眼下", "油光", "光影"], scope: "global", kind: "tool", tool: "portrait", localTool: "tone" },
+    { key: "portrait.blemish", label: "祛瑕", aliases: ["瑕疵", "痘", "斑点", "点修"], scope: "global", kind: "tool", tool: "portrait", localTool: "blemish" },
+    { key: "portrait.facial", label: "五官", aliases: ["眼睛", "眼白", "虹膜", "眼神光", "嘴唇", "牙齿"], scope: "global", kind: "tool", tool: "portrait", localTool: "facial" },
+    { key: "portrait.hair", label: "头发", aliases: ["发色", "光泽", "发丝"], scope: "global", kind: "tool", tool: "portrait", localTool: "hair" },
+    { key: "portrait.makeup", label: "妆容", aliases: ["美妆", "唇妆", "腮红", "眼影", "眉色"], scope: "global", kind: "tool", tool: "portrait", localTool: "makeup" },
+    { key: "portrait.faceShape", label: "脸形", aliases: ["脸形", "瘦脸", "下颌", "轮廓"], scope: "global", kind: "tool", tool: "portrait", localTool: "faceShape" },
+    { key: "portrait.bodyShape", label: "身形", aliases: ["身形", "瘦身", "腰身", "肩线", "四肢"], scope: "global", kind: "tool", tool: "portrait", localTool: "bodyShape" },
     // V3-17：自由液化在构图下，脸形与身形在人像下；两组分属不同分类，查找各定位到对应控件。
     { key: "tool.liquify", label: "自由液化", aliases: ["液化", "推移", "膨胀", "收缩", "冻结", "恢复笔"], scope: "global", kind: "tool", tool: "crop", localTool: "refineLiquify" },
     { key: "tool.bodyShape", label: "脸形与身形", aliases: ["脸形", "身形", "瘦脸", "肩线", "腰身", "四肢", "五官微调"], scope: "global", kind: "tool", tool: "portrait", localTool: "bodyShape" },

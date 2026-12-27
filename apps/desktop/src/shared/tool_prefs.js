@@ -67,8 +67,43 @@ export function adjustedKeys(document, isDefault) {
   if (refine?.liquify?.strokes?.length || refine?.liquify?.freeze?.length) {
     out.push({ key: "tool.liquify", disabled: !refine.liquify.enabled });
   }
-  if (refine?.shaping?.entries?.some((entry) => entry.parts.length)) {
-    out.push({ key: "tool.bodyShape", disabled: !refine.shaping.enabled });
+  // V4-17/1：逐人条目按八类入口定位到已调整项；停用组标明停用。
+  const entries = document?.portrait?.entries ?? [];
+  const anyEntry = (predicate) => entries.some((entry) => entry?.enabled !== false && predicate(entry));
+  if (anyEntry((e) => (e.texture_enabled !== false && (e.texture?.smooth ?? 0) !== 0)
+    || (e.restore_strokes?.length ?? 0) > 0)) {
+    out.push({ key: "portrait.texture", disabled: false });
+  }
+  if (anyEntry((e) => (e.tone_enabled !== false && (
+    (e.tone?.even ?? 0) !== 0 || (e.tone?.reduce_red ?? 0) !== 0
+    || (e.tone?.cool_warm ?? 0) !== 0 || (e.tone?.neck ?? 0) !== 0))
+    || (e.light_enabled !== false && (
+      (e.light?.under_eye ?? 0) !== 0 || (e.light?.shine ?? 0) !== 0
+      || (e.light?.fine_light ?? 0) !== 0)))) {
+    out.push({ key: "portrait.tone", disabled: false });
+  }
+  if (entries.some((e) => (e.blemish_repair_ids?.length ?? 0) > 0)) {
+    out.push({ key: "portrait.blemish", disabled: false });
+  }
+  if (entries.some((e) => e.features?.facial && Object.keys(e.features.facial).length)) {
+    out.push({ key: "portrait.facial", disabled: entries.every((e) => e.features?.facial_enabled === false) });
+  }
+  if (entries.some((e) => e.features?.hair && Object.keys(e.features.hair).length)) {
+    out.push({ key: "portrait.hair", disabled: entries.every((e) => e.features?.hair_enabled === false) });
+  }
+  if (entries.some((e) => e.features?.cosmetic && Object.keys(e.features.cosmetic).length)) {
+    out.push({ key: "portrait.makeup", disabled: entries.every((e) => e.features?.cosmetic_enabled === false) });
+  }
+  const faceParts = new Set([
+    "face_left", "face_right", "jaw", "eye_left", "eye_right",
+    "brow_left", "brow_right", "nose", "mouth",
+  ]);
+  const shapingEntries = refine?.shaping?.entries ?? [];
+  if (shapingEntries.some((entry) => (entry.parts ?? []).some((part) => faceParts.has(part.part_id)))) {
+    out.push({ key: "portrait.faceShape", disabled: refine?.shaping?.enabled === false });
+  }
+  if (shapingEntries.some((entry) => (entry.parts ?? []).some((part) => !faceParts.has(part.part_id)))) {
+    out.push({ key: "portrait.bodyShape", disabled: refine?.shaping?.enabled === false });
   }
   return out;
 }

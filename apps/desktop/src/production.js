@@ -273,6 +273,7 @@ import { createPortraitFeaturesController } from "./develop/portrait_features_co
 import { createMakeupController } from "./develop/makeup_controller.js";
 import { createWarpController } from "./develop/warp_controller.js";
 import { createRefineController } from "./develop/refine_controller.js";
+import { createPortraitWorkspace } from "./develop/portrait_workspace.js";
 import { createWarpProjector, warpActive } from "./develop/warp_projection.js";
 
 // C16-02 · 当帧形变投影器：落点经 toSource 锚到 S，标记经 toWarp 投回画面 W。
@@ -496,6 +497,7 @@ for (const item of CROP_PARAM_ITEMS) {
   if (slot) slot.appendChild(row.row);
 }
 const localControlsEl = document.getElementById("local-controls");
+const portraitControlsEl = document.getElementById("portrait-workspace");
 const adjustSlot = document.getElementById("adjust-slot");
 const curveSlot = document.getElementById("curve-slot");
 const mixSlot = document.getElementById("mix-slot");
@@ -527,6 +529,8 @@ const gridEl = document.getElementById("grid-view");
 const gridSlotEl = document.getElementById("grid-slot");
 const selectedCountEl = document.getElementById("selected-count");
 const gridCountEl = document.getElementById("grid-count");
+// V4-17：正式「人像」工作区控制器（严格 TS）；在工具导航之前声明，供子类别路由引用。
+let portraitWorkspace = null;
 const toolNavigation = createToolNavigation({
   document,
   readLocalTool: () => state.localTool,
@@ -537,7 +541,10 @@ const toolNavigation = createToolNavigation({
     applyLayout();
   },
   setTool: (tool) => setTool(tool),
-  setLocalTool: (tool) => selectLocalTool(tool),
+  // V4-17/1：正式「人像」页的子选择是八类入口，其余工具仍走局部子工具。
+  setLocalTool: (tool) => (state.tool === "portrait" && portraitWorkspace
+    ? portraitWorkspace.setCategory(tool)
+    : selectLocalTool(tool)),
   setPanelMode: (mode) => styleController.setPanelMode(mode),
   fail: (error) => fail(error?.message || String(error)),
   openFold: (foldId) => {
@@ -795,6 +802,8 @@ const state = {
   // 只是送显观察配方，不改档库、不进历史；切工具/离面板时清空。
   portraitCompare: "",
   featureCompare: "",
+  // V4-17/2：本人覆盖对象 → 覆盖内容身份，用于同覆盖异 ID 的人物配对。
+  personCoverage: {},
   // V4-15/10：景深/动态模糊「按住看调整前」的只读对照（空、dof、motion），不写编辑。
   blurCompare: null,
   // V4-15/4：候选景深预览开关；为真时预览用服务端候选段 + 临时深度附件。
@@ -841,6 +850,11 @@ const state = {
     queue: [], queueBusy: false, failedHead: null, protectBrush: "paint",
   },
   repairProtectPaint: null,
+  // V4-17/4：人像手工建人当前笔迹（松手后提交到服务暂存）。
+  portraitPaint: null,
+  // V4-17/5：人物/部位有效覆盖视图与当前目标（按呈现帧对齐）。
+  portraitOverlay: null,
+  portraitOverlayTarget: null,
   nextSpotId: 1,
   localDrag: null,
   editContext: 0,
@@ -1172,6 +1186,9 @@ const {
       if (state.tool === "gradient" && maskPanel.state.overlay !== "hidden") {
         void refreshMaskOverlay({ contentChanged: false });
       }
+      if (state.tool === "portrait" && state.portraitOverlayTarget) {
+        void refreshPortraitOverlay();
+      }
       if (rangeFlow.requestId && rangeFlow.candidate) {
         void refreshRangeCandidateOverlay(rangeFlow.requestId);
       }
@@ -1261,7 +1278,10 @@ const readEditorContext = () => ({
   // 用 state 直接取值，避免构造期调用 current() 触碰其 TDZ。
   skinSlot: (state.draft ?? state.doc)?.skin ?? null,
   portraitSegment: (state.draft ?? state.doc)?.portrait ?? null,
+  refineSegment: (state.draft ?? state.doc)?.refine ?? null,
   makeupSlot: (state.draft ?? state.doc)?.makeup ?? null,
+  compare: state.compare,
+  personCoverage: state.personCoverage,
   filmStyle: (state.draft ?? state.doc)?.film_style ?? null,
   creativeStyle: (state.draft ?? state.doc)?.creative_style ?? null,
   developInfo: state.developInfo ?? null,
@@ -2179,6 +2199,49 @@ async function refreshMaskOverlay({ contentChanged = true } = {}) {
       maskOverlayDirty = false;
       void refreshMaskOverlay({ contentChanged: false });
     }
+  }
+}
+
+let portraitOverlaySeq = 0;
+let portraitOverlayBusy = false;
+
+/** V4-17/5：按当前呈现帧刷新人物/部位有效覆盖视图（过期映射不贴新帧）。 */
+async function refreshPortraitOverlay() {
+  const target = state.portraitOverlayTarget;
+  if (!target || state.tool !== "portrait" || state.compare) {
+    state.portraitOverlay = null;
+    drawOverlay();
+    return;
+  }
+  if (portraitOverlayBusy) return;
+  const spec = currentFrameViewSpec();
+  if (!spec) {
+    state.portraitOverlay = null;
+    drawOverlay();
+    return;
+  }
+  portraitOverlayBusy = true;
+  const seq = ++portraitOverlaySeq;
+  const activation = state.activationId;
+  try {
+    const out = await invoke("prod_portrait_overlay_view", {
+      req: {
+        entryId: target.entryId,
+        part: target.part,
+        spec: { ...spec, mode: "color", maxSide: 512 },
+      },
+    });
+    if (seq !== portraitOverlaySeq || activation !== state.activationId) return;
+    if (state.tool !== "portrait" || !state.portraitOverlayTarget) return;
+    state.portraitOverlay = out && out.width ? { ...out, key: `${spec.viewKey}|${target.entryId}|${target.part}` } : null;
+    drawOverlay();
+  } catch {
+    if (seq === portraitOverlaySeq) {
+      state.portraitOverlay = null;
+      drawOverlay();
+    }
+  } finally {
+    portraitOverlayBusy = false;
   }
 }
 
@@ -3530,6 +3593,99 @@ const refineController = createRefineController({
   selectedCandidate: () => state.refinePerson?.activation === state.activationId ? state.refinePerson : null,
 });
 
+// V4-17/1：正式「人像」页控制器（严格 TS）：八类入口、人物/范围/参数行与只读对照。
+portraitWorkspace = createPortraitWorkspace({
+  document,
+  invoke,
+  readContext: readEditorContext,
+  status: (text) => status(text),
+  clearError: () => clearError(),
+  fail: (message) => fail(message),
+  applyRevision: (out, activation) => {
+    if (state.activationId !== activation || out.revision < state.revision) return false;
+    state.revision = out.revision;
+    state.editGeneration = out.renderGeneration;
+    state.doc = out.document;
+    state.draft = null;
+    void refreshVariantIdentity();
+    syncControlsFrom(state.doc);
+    return true;
+  },
+  requestPreview: () => requestPreview(),
+  refreshStatus: () => refreshStatus(),
+  drawOverlay: () => scheduleOverlay(),
+  applyPatches: (patches, options) => applyPatches(patches, options),
+  readSampledItems: () => segmentItems(current()),
+  setObserve: (observe) => {
+    state.portraitCompare = "";
+    state.featureCompare = "";
+    state.refineCompare = "";
+    if (observe.startsWith("portrait:")) state.portraitCompare = observe.slice("portrait:".length);
+    else if (observe.startsWith("features:")) state.featureCompare = observe.slice("features:".length);
+    else if (observe.startsWith("refine:")) state.refineCompare = observe.slice("refine:".length);
+    void requestPreview();
+  },
+  readObserve: () => {
+    if (state.compare) return "before";
+    if (state.portraitCompare) return `portrait:${state.portraitCompare}`;
+    if (state.featureCompare) return `features:${state.featureCompare}`;
+    if (state.refineCompare) return `refine:${state.refineCompare}`;
+    return "";
+  },
+  setWholeCompare: async () => {
+    const button = document.getElementById("compare");
+    button?.click?.();
+  },
+  setFull100: () => { void setView("full100"); },
+  // V4-17/2：从当前呈现帧裁出人物框缩略图；映射不可用时退回文字标签。
+  drawPersonThumb: (thumb, box) => {
+    if (!state.mapping || !state.composition || !canvas || !thumb?.getContext) return false;
+    const a = composedToDevice(state.mapping, overlayPoint({ x: box.x0, y: box.y0 }));
+    const b = composedToDevice(state.mapping, overlayPoint({ x: box.x1, y: box.y1 }));
+    const dx = Math.min(a.x, b.x);
+    const dy = Math.min(a.y, b.y);
+    const dw = Math.abs(b.x - a.x);
+    const dh = Math.abs(b.y - a.y);
+    if (!(dw > 1 && dh > 1)) return false;
+    const ctx = thumb.getContext("2d");
+    if (!ctx) return false;
+    try {
+      ctx.drawImage(canvas, dx, dy, dw, dh, 0, 0, thumb.width, thumb.height);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  noteCoverage: (personObjectId, contentId) => {
+    if (!personObjectId || !contentId) return;
+    state.personCoverage = { ...(state.personCoverage ?? {}), [personObjectId]: contentId };
+  },
+  // V4-17/3：缺自动结果时切到手工范围/标定入口（沿用已有局部子工具，不新增控制器）。
+  manualFallback: (category) => {
+    const localTool = {
+      texture: "portrait",
+      tone: "portrait",
+      blemish: "portrait",
+      facial: "portrait",
+      hair: "portrait",
+      makeup: "makeup",
+      faceShape: "bodyShape",
+      bodyShape: "bodyShape",
+    }[category] ?? "portrait";
+    selectToolCategory("gradient", localTool).catch((error) => fail(error?.message || String(error)));
+  },
+  // V4-17/5：有效覆盖视图与重算/补擦刷新（按当前呈现帧对齐）。
+  setCoverageOverlay: (target) => {
+    state.portraitOverlayTarget = target;
+    state.portraitOverlay = null;
+    if (target) void refreshPortraitOverlay();
+    else drawOverlay();
+  },
+  refreshCoverageOverlay: () => {
+    if (state.portraitOverlayTarget) void refreshPortraitOverlay();
+  },
+});
+
 // ---- FIX02 只观测探针：与成像共用一个单调时钟，fire-and-forget，不串行阻塞调度 ----
 // detail 只写身份、序号与计数，不写像素、路径；像素是否变化由下面的固定区摘要表达。
 let fix02LastInputT = 0;
@@ -4419,6 +4575,7 @@ async function setTool(tool) {
   toolPane.hidden = !inTool;
   cropControlsEl.hidden = tool !== "crop";
   localControlsEl.hidden = tool !== "gradient";
+  portraitControlsEl.hidden = tool !== "portrait";
   repairControlsEl.hidden = tool !== "repair";
   panelBody.scrollTop = !inTool ? state.panelScrollTop : 0;
   // 焦点：已有可见导航焦点不抢；被隐藏的「返回调整」交还给顶栏「调整」。
@@ -5184,6 +5341,14 @@ async function locateTool(loc) {
       if (await selectToolCategory("develop")) document.getElementById("tool-develop").focus();
     } else {
       if (await selectToolCategory(loc.tool, loc.localTool)) {
+        if (loc.tool === "portrait") {
+          // V4-17/1：人像八类入口定位到对应类别按钮，不应用任何效果。
+          const category = loc.localTool ?? "texture";
+          const target = document.querySelector(`[data-portrait-category="${category}"]`);
+          target?.scrollIntoView({ block: "nearest" });
+          target?.focus({ preventScroll: true });
+          return;
+        }
         if (loc.tool === "style" && loc.control) {
           // V4-14/1：稳定效果键只定位到对应控件，不启用、不改写任何参数。
           const key = loc.control.startsWith("effect:") ? loc.control.slice(7) : loc.control;
@@ -5665,6 +5830,9 @@ async function invalidateContext() {
   }
   // V4-16/8–11：上下文推进取消未采用的修复候选与保护画笔；已确认修复保留。
   state.repairProtectPaint = null;
+  state.portraitPaint = null;
+  state.portraitOverlay = null;
+  state.portraitOverlayTarget = null;
   if (state.sampledRepair.pendingCandidate) {
     state.sampledRepair.pendingCandidate = null;
     state.sampledRepair.candidateBusy = false;
@@ -5772,6 +5940,8 @@ function syncLocalPanel(doc) {
   }
   syncAutoPanel();
   skinController.setVisible(state.tool === "gradient" && state.localTool === "skin");
+  // V4-17/1：正式「人像」页与旧局部子工具并存；进入正式页时同步当前人物、类别与参数。
+  portraitWorkspace?.setVisible(state.tool === "portrait");
   portraitController.setVisible(state.tool === "gradient" && state.localTool === "portrait");
   portraitFeaturesController.setVisible(state.tool === "gradient" && state.localTool === "portrait");
   makeupController.setVisible(state.tool === "gradient" && state.localTool === "makeup");
@@ -8649,6 +8819,8 @@ function drawOverlay() {
     pendingRepairSource: state.tool === "repair" && !state.compare ? repairPendingSourceMark() : null,
     repairStroke: state.tool === "repair" && !state.compare ? repairStrokePreview() : null,
     repairProtectPaint: state.tool === "repair" && !state.compare ? state.repairProtectPaint : null,
+    portraitPaint: state.tool === "portrait" && !state.compare ? state.portraitPaint : null,
+    portraitOverlay: state.tool === "portrait" && !state.compare ? state.portraitOverlay : null,
     person: state.person,
     liquifyHover: state.liquifyHover,
     refinePart: refineController.selectedPart(),
@@ -9740,6 +9912,30 @@ canvas.addEventListener("pointerdown", async (event) => {
       return;
     } else if (state.tool === "gradient" && state.localTool === "warp") {
       return; // 自动工具只在右栏编辑，不落通用局部选区。
+    } else if (state.tool === "portrait") {
+      // V4-17/4：手工建人时在画面涂抹范围；松手后暂存到服务，不写当前修订。
+      const paintRole = portraitWorkspace?.paintRole?.() ?? "";
+      if (paintRole) {
+        event.preventDefault();
+        const point = await toolSource(event);
+        if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+        canvas.setPointerCapture(event.pointerId);
+        const edge = Math.min(state.size?.width ?? 64, state.size?.height ?? 64);
+        state.portraitPaint = {
+          pointerId: event.pointerId,
+          role: paintRole,
+          paths: [[{ x: point.x, y: point.y }]],
+          radius: Math.max(2, Math.round(edge * 0.08)),
+          feather: 0.35,
+        };
+        scheduleOverlay();
+        return;
+      }
+      // V4-17/2：画布点击只选择明确人物，不写编辑；重叠处提示从人物列表选。
+      event.preventDefault();
+      const source = await toolSource(event);
+      if (source && state.tool === "portrait") portraitWorkspace?.pickAtSource(source);
+      drawOverlay();
     } else if (state.tool === "gradient") {
       canvas.setPointerCapture(event.pointerId);
       const point = await toolSource(event);
@@ -9815,6 +10011,20 @@ function scheduleOverlay() {
 }
 
 canvas.addEventListener("pointermove", async (event) => {
+  if (state.portraitPaint) {
+    const paint = state.portraitPaint;
+    if (paint.pointerId === event.pointerId) {
+      const point = await toolSource(event);
+      if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
+        const last = paint.paths.at(-1)?.at(-1);
+        if (!last || Math.hypot(point.x - last.x, point.y - last.y) >= 0.5) {
+          paint.paths.at(-1).push({ x: point.x, y: point.y });
+          scheduleOverlay();
+        }
+      }
+    }
+    return;
+  }
   if (stylePanelActive() && (state.blurCenterDrag || state.blurPaint)) {
     if (await handleBlurPointerMove(event)) return;
   }
@@ -10016,6 +10226,26 @@ async function endPointerDrag() {
 }
 
 canvas.addEventListener("pointerup", async (event) => {
+  if (state.portraitPaint) {
+    const paint = state.portraitPaint;
+    if (paint.pointerId !== event.pointerId) return;
+    state.portraitPaint = null;
+    const point = await toolSource(event);
+    if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
+      const last = paint.paths.at(-1)?.at(-1);
+      if (!last || Math.hypot(point.x - last.x, point.y - last.y) >= 0.5) {
+        paint.paths.at(-1).push({ x: point.x, y: point.y });
+      }
+    }
+    scheduleOverlay();
+    await portraitWorkspace?.commitPaintStroke?.({
+      erase: false,
+      radius: paint.radius,
+      feather: paint.feather,
+      paths: paint.paths,
+    });
+    return;
+  }
   if (await finishBlurPointer(event)) return;
   if (await finishRepairProtectPointer(event)) return;
   if (state.warpStroke) {
@@ -10089,6 +10319,10 @@ canvas.addEventListener("pointerleave", () => {
   scheduleOverlay();
 });
 canvas.addEventListener("pointercancel", async () => {
+  if (state.portraitPaint) {
+    state.portraitPaint = null;
+    scheduleOverlay();
+  }
   if (state.blurCenterDrag || state.blurPaint) cancelBlurPointer();
   if (state.repairProtectPaint) {
     state.repairProtectPaint = null;
@@ -10101,6 +10335,8 @@ canvas.addEventListener("pointercancel", async () => {
     syncCanvasCursor();
     drawOverlay();
   }
+  // V4-17/2：人像页指针取消退出命中提示与未采用候选。
+  if (state.tool === "portrait") portraitWorkspace?.resetInteraction();
   // 捕获丢失＝未完成的手势整笔作废并推进上下文，迟到回执不再呈现
   const had = state.pendingPointer || state.warpStroke || state.refineStroke;
   state.pendingPointer = null;
@@ -10158,6 +10394,17 @@ window.addEventListener("keydown", async (event) => {
   if (state.refineMarking) {
     state.refineMarking = null;
     status("已取消部位标定");
+    event.preventDefault();
+    return;
+  }
+  // V4-17/2：人像页 Esc 退出画布命中提示与未采用候选（已确认编辑保持）。
+  if (state.tool === "portrait" && portraitWorkspace?.handleEscape()) {
+    state.portraitPaint = null;
+    if (state.canvasPointerId != null) {
+      try { canvas.releasePointerCapture?.(state.canvasPointerId); } catch { /* 已释放/无捕获 */ }
+      state.canvasPointerId = null;
+    }
+    drawOverlay();
     event.preventDefault();
     return;
   }
@@ -10306,6 +10553,8 @@ window.addEventListener("blur", () => {
     syncRepairContextBar();
     drawOverlay();
   }
+  // V4-17/2：窗口失焦退出人像画布命中提示与未采用候选，不结束已确认编辑。
+  if (state.tool === "portrait") portraitWorkspace?.resetInteraction();
   if (state.panDrag) endPanDrag(true);
   else syncPanUi();
   syncCanvasCursor();
@@ -11188,6 +11437,8 @@ document.getElementById("compare").addEventListener("click", async () => {
     if (!state.compare) {
       await invalidateContext();
       gestureController.resetLocal();
+      // V4-17/2：进入对照时退出人像画布命中提示与未采用候选，已确认编辑保持。
+      portraitWorkspace?.resetInteraction();
       state.selectedComponentId = null;
       exitLevelMode();
       // 对比切换会推进服务侧渲染代次；不回填的话首帧必被帧闸判成 stale_edit。

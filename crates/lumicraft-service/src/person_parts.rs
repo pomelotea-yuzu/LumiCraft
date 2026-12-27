@@ -27,7 +27,85 @@ use crate::archive::StoredRangeObject;
 use crate::budget::BudgetKind;
 use crate::manual_mask_range::RangeConfirmWire;
 use crate::person::ProxyImage;
-use crate::skin::{observe_all_faces, skin_face_for_person};
+use crate::skin::{LandmarkPart, observe_all_faces, skin_face_for_person};
+
+/// V4-17/3：人物部位观测缓存容量（有界，不随切人/切图无限增长）。
+pub(crate) const PART_OBSERVATION_CAPACITY: usize = 24;
+
+#[derive(Debug, Clone)]
+pub(crate) struct PartObservation {
+    pub(crate) key: String,
+    pub(crate) wire: RangeConfirmWire,
+}
+
+/// 按原片、显影源网格、供应者版本、本人覆盖内容与部位复用有效观测。
+#[derive(Debug, Default)]
+pub(crate) struct PartObservationCache {
+    entries: VecDeque<PartObservation>,
+}
+
+impl PartObservationCache {
+    pub(crate) fn get(&self, key: &str) -> Option<RangeConfirmWire> {
+        self.entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.wire.clone())
+    }
+
+    pub(crate) fn insert(&mut self, key: String, wire: RangeConfirmWire) {
+        self.entries.retain(|entry| entry.key != key);
+        self.entries.push_back(PartObservation { key, wire });
+        while self.entries.len() > PART_OBSERVATION_CAPACITY {
+            self.entries.pop_front();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// 部位观测键：同一照片版本、同一显影前缀、同一供应者与同一本人覆盖才命中。
+pub(crate) fn part_observation_key(
+    source_hex: &str,
+    develop_key: &str,
+    person_content: &str,
+    part: AutoSelectKind,
+) -> String {
+    format!(
+        "{source_hex}|{develop_key}|{}|{person_content}|{}",
+        crate::skin::vision_version(),
+        part.as_str()
+    )
+}
+
+/// 一个部位的可用性读数：只提示能否自动派生与原因，不写编辑。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PartAvailabilityWire {
+    pub label: String,
+    pub available: bool,
+    pub reliability: f32,
+    pub reason: String,
+}
+
+/// V4-17/3：人物观测摘要。绑定人物对象、源、修订与激活；切人/切图后前端丢弃迟到结果。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PortraitObservationWire {
+    pub person_object_id: String,
+    pub source_hex: String,
+    pub revision: u64,
+    pub activation: u64,
+    /// 本机观测到的人脸数。
+    pub faces: u32,
+    /// `unique` / `ambiguous` / `unresolved` / `none`。
+    pub face_attribution: String,
+    pub pose_available: bool,
+    pub pose_points: u32,
+    pub parts: Vec<PartAvailabilityWire>,
+}
 
 /// 代理图上一个有界像素的颜色（归一化 r/b 与亮度）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -361,6 +439,17 @@ impl crate::EditorService {
             .ok_or(ServiceError::Fault("person_part.no_person"))?;
         let source_size = person.request().source_size;
 
+        // V4-17/3：同一人切回同一部位时复用有效观测（不重算代理、不重复写对象）。
+        let cache_key = part_observation_key(
+            &person.request().source_hex,
+            &person.request().develop_key,
+            person.content_id(),
+            part,
+        );
+        if let Some(wire) = crate::lock(&self.part_observations)?.get(&cache_key) {
+            return Ok(wire);
+        }
+
         // 2) 重建显影代理（与主体/天空/物体同一显影输入，不读屏幕）。
         let (proxy, develop_prefix, _lease) = {
             let (session, snapshot) = {
@@ -448,10 +537,358 @@ impl crate::EditorService {
         archive
             .put_range_object(&stored)
             .map_err(|_| ServiceError::Fault("person_part.persist"))?;
-        Ok(RangeConfirmWire {
+        let wire = RangeConfirmWire {
             object_id: reference.object_id,
             develop_prefix,
             content_id: reference.content_id,
+        };
+        crate::lock(&self.part_observations)?.insert(cache_key, wire.clone());
+        Ok(wire)
+    }
+
+    /// V4-17/4：按当前候选派生部位覆盖，只构建内存对象不写档库；
+    /// 用户显式采用时才与条目、版本头和历史同一事务落定。
+    ///
+    /// # Errors
+    ///
+    /// 部位不受支持、无候选人物、显影变化、预算不足或覆盖非法。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "与确认路径共用同一份代理与覆盖派生顺序"
+    )]
+    pub(crate) fn compute_person_part_stored(
+        &self,
+        part: AutoSelectKind,
+        person_index: usize,
+        seen: Option<&str>,
+        object_id: String,
+    ) -> Result<(StoredRangeObject, String), ServiceError> {
+        if !matches!(
+            part,
+            AutoSelectKind::Hair | AutoSelectKind::Body | AutoSelectKind::Face
+        ) {
+            return Err(ServiceError::Fault("person_part.unsupported"));
+        }
+        let person = self
+            .current_person_coverages(seen)
+            .get(person_index)
+            .cloned()
+            .ok_or(ServiceError::Fault("person_part.no_person"))?;
+        let source_size = person.request().source_size;
+        let (proxy, develop_prefix, _lease) = {
+            let (session, snapshot) = {
+                let state = crate::lock(&self.state)?;
+                let session = state
+                    .session
+                    .as_ref()
+                    .ok_or(ServiceError::NoSession)?
+                    .clone();
+                let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+                let snapshot = lumicraft_io::snapshot_with_document(
+                    &session.source,
+                    ledger.confirmed(),
+                    ledger.revision(),
+                );
+                (session, snapshot)
+            };
+            let plan = RenderPlan::compile(&snapshot.upstream_only(), RenderTarget::Full)?;
+            if plan.develop_key() != person.request().develop_key {
+                return Err(ServiceError::Stale("person_part.develop"));
+            }
+            let bytes = session.verified()?;
+            let working = self.working_for(&session.source, &bytes, &plan)?;
+            let srgb = lumicraft_io::to_srgb8(
+                &working.image,
+                lumicraft_io::AlphaHandling::FlattenOnLinearWhite,
+            );
+            let proxy = crate::person::downscale(&srgb);
+            let proxy_bytes = u64::from(proxy.width)
+                .checked_mul(u64::from(proxy.height))
+                .and_then(|n| n.checked_mul(4))
+                .ok_or(ServiceError::Budget("person_part_proxy_overflow"))?;
+            let lease = Arc::new(self.budget.try_acquire(BudgetKind::External, proxy_bytes)?);
+            (proxy, snapshot.develop_key(), lease)
+        };
+        let (samples, sample_rect, sample_w, sample_h) =
+            person_part_coverage(&proxy, &person, part)?;
+        let result_bytes = (samples.len() as u64)
+            .checked_mul(std::mem::size_of::<f32>() as u64)
+            .ok_or(ServiceError::Budget("person_part_result_overflow"))?;
+        let _result_lease = Arc::new(
+            self.budget
+                .try_acquire(BudgetKind::External, result_bytes)?,
+        );
+        let mut reference = RangeObjectRef {
+            object_id,
+            kind: RangeKind::Auto(part),
+            schema: RANGE_OBJECT_SCHEMA_VERSION,
+            source_hex: person.request().source_hex.clone(),
+            source_size,
+            rect: sample_rect,
+            width: sample_w,
+            height: sample_h,
+            content_id: String::new(),
+            geometry_interpretation: RANGE_GEOMETRY_VERSION,
+            object_version: AUTO_REGION_RULE_VERSION,
+        };
+        let built = lumicraft_core::build_range_coverage(
+            &reference,
+            sample_w,
+            sample_h,
+            samples.clone().into(),
+        )
+        .map_err(|_| ServiceError::Fault("person_part.coverage"))?;
+        reference.content_id = built.content_id().to_string();
+        let stored = StoredRangeObject {
+            reference,
+            samples: samples.into(),
+        };
+        Ok((stored, develop_prefix))
+    }
+
+    /// V4-17/3：按人物对象返回本机可核验的人脸归属、姿态锚点与部位可用性（只读）。
+    ///
+    /// 绑定人物对象、源、修订与激活；切人/切图/改显影后前端据此丢弃迟到结果。
+    ///
+    /// # Errors
+    /// 无会话、人物覆盖缺失/来源不符、供应者不可用、预算不足或解码失败。
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cast_precision_loss,
+        reason = "按固定顺序汇总人脸、姿态与各部位可用性，拆开反而丢失同一份观测的身份"
+    )]
+    pub fn observe_portrait_person(
+        &self,
+        person_object_id: &str,
+    ) -> Result<PortraitObservationWire, ServiceError> {
+        let (doc, source_hex, source_size) = self.portrait_doc_and_source()?;
+        let (revision, activation) = {
+            let state = crate::lock(&self.state)?;
+            (
+                state
+                    .ledger
+                    .as_ref()
+                    .map_or(0, crate::gesture::EditLedger::revision),
+                state.activation_id,
+            )
+        };
+        let session = {
+            let state = crate::lock(&self.state)?;
+            Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?)
+        };
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        // 本人覆盖：优先 auto_person 范围对象，其次已确认人物蒙版。
+        let coverage = if let Some(stored) = archive.load_range_object(person_object_id)? {
+            let bound = stored
+                .binding()
+                .map_err(|_| ServiceError::Fault("person_part.person_binding"))?;
+            let reference = bound.reference();
+            if reference.source_hex != source_hex || reference.source_size != source_size {
+                return Err(ServiceError::Fault("person_part.person_source"));
+            }
+            bound.coverage().clone()
+        } else if let Some(stored) = archive.load_person_mask(person_object_id)? {
+            let key = lumicraft_core::AnalysisRequestKey {
+                source_hex: stored.reference.source_hex.clone(),
+                develop_key: stored.reference.develop_key.clone(),
+                source_size: stored.reference.source_size,
+                result_type: lumicraft_core::PERSON_COVERAGE_RESULT_TYPE.to_string(),
+                provider_version: stored.reference.provider_version.clone(),
+                spec_version: lumicraft_core::ANALYSIS_SPEC_VERSION,
+            };
+            lumicraft_core::CoverageMap::new(
+                key,
+                stored.reference.width,
+                stored.reference.height,
+                stored.reference.rect,
+                stored.samples.clone(),
+            )
+            .map_err(|_| ServiceError::Fault("person_part.person_binding"))?
+        } else {
+            return Err(ServiceError::Fault("person_part.no_person"));
+        };
+        if coverage.request().source_hex != source_hex
+            || coverage.request().source_size != source_size
+        {
+            return Err(ServiceError::Fault("person_part.person_source"));
+        }
+
+        let snapshot = lumicraft_io::snapshot_with_document(&session.source, &doc, revision);
+        let plan = RenderPlan::compile(
+            &snapshot.upstream_only(),
+            lumicraft_core::RenderTarget::Full,
+        )?;
+        let bytes = session.verified()?;
+        let working = self.working_for(&session.source, &bytes, &plan)?;
+        let srgb = lumicraft_io::to_srgb8(
+            &working.image,
+            lumicraft_io::AlphaHandling::FlattenOnLinearWhite,
+        );
+        let proxy = crate::person::downscale(&srgb);
+
+        // 人脸归属：只看落在此人覆盖内的脸；多张脸落入不猜。
+        let faces = observe_all_faces(&proxy).ok();
+        let face_count = faces.as_ref().map_or(0, |all| all.faces.len() as u32);
+        let (attribution, face) = match faces.as_ref() {
+            None => ("none".to_string(), None),
+            Some(all) if all.faces.is_empty() => ("none".to_string(), None),
+            Some(all) => {
+                let sw = source_size.0.max(1) as f32;
+                let sh = source_size.1.max(1) as f32;
+                let weight = |x: f32, y: f32| -> f32 { coverage.weight_at(x * sw, y * sh) };
+                let inside = all
+                    .faces
+                    .iter()
+                    .filter(|face| {
+                        weight(
+                            face.rect.x + face.rect.width * 0.5,
+                            face.rect.y + face.rect.height * 0.5,
+                        ) >= 0.5
+                    })
+                    .count();
+                if inside == 1 {
+                    (
+                        "unique".to_string(),
+                        skin_face_for_person(&all.faces, weight).cloned(),
+                    )
+                } else if inside > 1 || all.overflow {
+                    ("ambiguous".to_string(), None)
+                } else {
+                    ("unresolved".to_string(), None)
+                }
+            }
+        };
+
+        // 姿态观测：Vision 人脸五点 + 肩髋四点；只统计置信度足够者。
+        let pose = {
+            use crate::warp_analysis::WarpProvider;
+            match crate::warp_analysis::VisionWarpProvider.observe(&proxy) {
+                Ok(points) => {
+                    let confident: Vec<_> = points
+                        .iter()
+                        .filter(|point| point.confidence >= 0.3)
+                        .collect();
+                    let body = confident.iter().filter(|p| p.part >= 5).count();
+                    (
+                        true,
+                        u32::try_from(confident.len()).unwrap_or(u32::MAX),
+                        body,
+                    )
+                }
+                Err(_) => (false, 0, 0),
+            }
+        };
+
+        let mut parts = Vec::new();
+        let mut push = |label: &str, available: bool, reliability: f32, reason: &str| {
+            parts.push(PartAvailabilityWire {
+                label: label.to_string(),
+                available,
+                reliability,
+                reason: reason.to_string(),
+            });
+        };
+        // 头发/身体/面部范围：与部位派生共用同一纯函数，失败时给出原因码。
+        for (label, kind) in [
+            ("hair", AutoSelectKind::Hair),
+            ("body", AutoSelectKind::Body),
+            ("face", AutoSelectKind::Face),
+        ] {
+            match person_part_coverage(&proxy, &coverage, kind) {
+                Ok(_) => push(label, true, 0.9, ""),
+                Err(error) => push(label, false, 0.0, &error.stable_code()),
+            }
+        }
+        // 五官/妆容：按归属脸的关键点数量判定。
+        let landmark_count = |part: LandmarkPart| -> usize {
+            face.as_ref()
+                .map_or(0, |f| f.points.iter().filter(|p| p.part == part).count())
+        };
+        let eye_ok = landmark_count(LandmarkPart::LeftEye) >= 2
+            || landmark_count(LandmarkPart::RightEye) >= 2;
+        let lips_ok = landmark_count(LandmarkPart::OuterLips) >= 2
+            || landmark_count(LandmarkPart::InnerLips) >= 2;
+        let brow_ok = landmark_count(LandmarkPart::LeftEyebrow) >= 2
+            || landmark_count(LandmarkPart::RightEyebrow) >= 2;
+        let face_reason = if face.is_some() {
+            ""
+        } else {
+            "归属不明或未检出人脸，需手绘"
+        };
+        push(
+            "left_eye",
+            landmark_count(LandmarkPart::LeftEye) >= 2,
+            0.9,
+            face_reason,
+        );
+        push(
+            "right_eye",
+            landmark_count(LandmarkPart::RightEye) >= 2,
+            0.9,
+            face_reason,
+        );
+        push("lips", lips_ok, 0.9, face_reason);
+        push("teeth", false, 0.0, "牙齿无自动观测，需手绘");
+        push("brow", brow_ok, 0.9, face_reason);
+        push("eyeshadow", eye_ok, 0.8, face_reason);
+        push("blush", false, 0.0, "腮红无自动观测，需手绘");
+        push("lipstick", lips_ok, 0.8, face_reason);
+        // 脸形与身形：脸形复用人脸关键点；姿态只给肩部，其余需手工标定。
+        let face_landmarks = [
+            ("face_left", LandmarkPart::FaceContour),
+            ("jaw", LandmarkPart::OuterLips),
+            ("eye_left", LandmarkPart::LeftEye),
+            ("eye_right", LandmarkPart::RightEye),
+            ("brow_left", LandmarkPart::LeftEyebrow),
+            ("brow_right", LandmarkPart::RightEyebrow),
+            ("nose", LandmarkPart::Nose),
+            ("mouth", LandmarkPart::OuterLips),
+        ];
+        for (label, landmark) in face_landmarks {
+            push(label, landmark_count(landmark) >= 2, 0.9, face_reason);
+        }
+        push(
+            "face_right",
+            landmark_count(LandmarkPart::FaceContour) >= 2,
+            0.9,
+            face_reason,
+        );
+        let shoulder = pose.0 && pose.2 >= 2;
+        for label in ["shoulder_left", "shoulder_right"] {
+            push(
+                label,
+                shoulder,
+                0.7,
+                if shoulder {
+                    ""
+                } else {
+                    "缺少可靠姿态观测，需手工标定"
+                },
+            );
+        }
+        for label in [
+            "neck",
+            "waist",
+            "arm_left",
+            "arm_right",
+            "leg_left",
+            "leg_right",
+        ] {
+            push(label, false, 0.0, "缺少可靠关节观测，需手工标定");
+        }
+
+        Ok(PortraitObservationWire {
+            person_object_id: person_object_id.to_string(),
+            source_hex,
+            revision,
+            activation,
+            faces: face_count,
+            face_attribution: attribution,
+            pose_available: pose.0,
+            pose_points: pose.1,
+            parts,
         })
     }
 }
@@ -520,5 +957,37 @@ mod tests {
         let half = body_below_neck(&p, left, (0.25, 0.25, 0.5, 0.4), 0.5);
         assert!(half[15 * 16 + 2] > 0.0);
         assert_eq!(half[15 * 16 + 12], 0.0);
+    }
+
+    #[test]
+    fn observation_cache_is_bounded_and_keyed_by_identity() {
+        let wire = |id: &str| RangeConfirmWire {
+            object_id: id.to_string(),
+            develop_prefix: "d".to_string(),
+            content_id: "c".to_string(),
+        };
+        let mut cache = PartObservationCache::default();
+        for index in 0..(PART_OBSERVATION_CAPACITY + 5) {
+            cache.insert(format!("k{index}"), wire(&format!("obj-{index}")));
+        }
+        assert_eq!(cache.len(), PART_OBSERVATION_CAPACITY);
+        assert!(cache.get("k0").is_none(), "最旧条目已淘汰");
+        assert_eq!(
+            cache
+                .get(&format!("k{}", PART_OBSERVATION_CAPACITY + 4))
+                .unwrap()
+                .object_id,
+            format!("obj-{}", PART_OBSERVATION_CAPACITY + 4)
+        );
+        // 同键覆盖不增长；不同源/显影/覆盖/部位的键不同。
+        cache.insert("k5".to_string(), wire("replaced"));
+        assert_eq!(cache.get("k5").unwrap().object_id, "replaced");
+        let a = part_observation_key("aa", "dev1", "cov1", AutoSelectKind::Hair);
+        let b = part_observation_key("aa", "dev1", "cov1", AutoSelectKind::Body);
+        let c = part_observation_key("aa", "dev2", "cov1", AutoSelectKind::Hair);
+        let d = part_observation_key("bb", "dev1", "cov1", AutoSelectKind::Hair);
+        assert_ne!(a, b, "不同部位不共用观测");
+        assert_ne!(a, c, "显影变化不复用");
+        assert_ne!(a, d, "换源不复用");
     }
 }

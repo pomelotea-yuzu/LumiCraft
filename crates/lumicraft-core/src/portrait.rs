@@ -556,6 +556,50 @@ impl BoundPortraitEntry {
             .map_or(0.0, |map| map.weight_at_pixel(x, y).clamp(0.0, 1.0));
         skin * (1.0 - protection)
     }
+
+    /// 肤质有效权重：在有效权重上再应用局部恢复笔（只影响保纹理柔肤，不改肤色/光影）。
+    #[must_use]
+    pub fn texture_weight_at_pixel(&self, x: u32, y: u32) -> f32 {
+        let base = self.weight_at_pixel(x, y);
+        if base <= 0.0 || self.entry.restore_strokes.is_empty() {
+            return base;
+        }
+        base * (1.0 - restore_factor(&self.entry.restore_strokes, x, y).clamp(0.0, 1.0))
+    }
+}
+
+/// 恢复笔在某像素上的局部权重：普通笔累加恢复、擦除笔收回恢复；线性衰减。
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "源像素坐标与笔刷半径受上限约束，转 f32 足够"
+)]
+fn restore_factor(strokes: &[crate::SkinStroke], x: u32, y: u32) -> f32 {
+    let px = x as f32 + 0.5;
+    let py = y as f32 + 0.5;
+    let mut restore = 0.0_f32;
+    for stroke in strokes {
+        if !stroke.radius.is_finite() || stroke.radius <= 0.0 || stroke.points.is_empty() {
+            continue;
+        }
+        let radius = stroke.radius.max(1.0);
+        for &(sx, sy) in &stroke.points {
+            if !sx.is_finite() || !sy.is_finite() {
+                continue;
+            }
+            let distance = (px - sx).hypot(py - sy);
+            if distance >= radius {
+                continue;
+            }
+            let alpha = (1.0 - distance / radius).clamp(0.0, 1.0);
+            if stroke.erase {
+                restore *= 1.0 - alpha;
+            } else {
+                restore += (1.0 - restore) * alpha;
+            }
+        }
+    }
+    restore.clamp(0.0, 1.0)
 }
 
 /// 已核对的逐人精修输入集合；按条目稳定 ID 顺序，与文档顺序一致。

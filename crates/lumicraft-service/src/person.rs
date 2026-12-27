@@ -66,10 +66,10 @@ unsafe extern "C" {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PersonCandidate {
-    instance: u32,
-    coverage: CoverageMap,
-    rect: CoverageRect,
-    fraction: f32,
+    pub(crate) instance: u32,
+    pub(crate) coverage: CoverageMap,
+    pub(crate) rect: CoverageRect,
+    pub(crate) fraction: f32,
 }
 
 #[derive(Debug, Clone)]

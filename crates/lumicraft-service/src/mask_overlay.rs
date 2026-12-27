@@ -89,7 +89,7 @@ pub struct MaskOverlayView {
     clippy::cast_sign_loss,
     reason = "可见网格与源尺寸受上限约束，格点与权重钳制后转 u8 安全"
 )]
-fn render_view_overlay(
+pub(crate) fn render_view_overlay(
     geometry: &FrameGeometry,
     deform: Option<&DeformField<'_>>,
     source_size: (u32, u32),
@@ -735,7 +735,7 @@ pub(crate) fn transparent_overlay() -> MaskOverlay {
 }
 
 /// 从文档的构图／裁框／扩展段编译帧几何（形状与成像共用同一口径）。
-fn frame_geometry_of(
+pub(crate) fn frame_geometry_of(
     doc: &lumicraft_core::EditDocument,
     source_size: (u32, u32),
 ) -> Result<FrameGeometry, ServiceError> {

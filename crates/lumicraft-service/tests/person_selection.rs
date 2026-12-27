@@ -975,3 +975,57 @@ fn real_person_part_ranges() {
         face.object_id, hair.object_id, body.object_id
     );
 }
+
+/// V4-17/3 本机样片：人物归属、人脸/姿态候选、部位可用性与重复派生复用。
+#[test]
+#[ignore = "requires LUMICRAFT_PERSON_OBSERVE_SAMPLES (colon-separated local photos)"]
+fn real_portrait_observation_and_part_reuse() {
+    let list = std::env::var("LUMICRAFT_PERSON_OBSERVE_SAMPLES")
+        .expect("set LUMICRAFT_PERSON_OBSERVE_SAMPLES");
+    for (index, sample) in list.split(':').filter(|s| !s.is_empty()).enumerate() {
+        let root = dir(&format!("observe-{index}"));
+        let service = EditorService::new();
+        service.attach_archive(&root.join("workspace")).unwrap();
+        service.open_group(&[PathBuf::from(sample)]).unwrap();
+        match service.request_person_candidates() {
+            Ok(detection) => {
+                let first = &detection.candidates[0];
+                let person = service.confirm_person_range(&first.handle).unwrap();
+                let face_a =
+                    service.confirm_person_part_range(lumicraft_core::AutoSelectKind::Face, 0);
+                let face_note = match &face_a {
+                    Ok(first_face) => {
+                        let again = service
+                            .confirm_person_part_range(lumicraft_core::AutoSelectKind::Face, 0)
+                            .unwrap();
+                        assert_eq!(
+                            first_face.object_id, again.object_id,
+                            "同人同部位复用有效观测"
+                        );
+                        format!("face={}", first_face.object_id)
+                    }
+                    Err(error) => format!("face_error={error:?}"),
+                };
+                let observed = service.observe_portrait_person(&person.object_id).unwrap();
+                let available: Vec<&str> = observed
+                    .parts
+                    .iter()
+                    .filter(|part| part.available)
+                    .map(|part| part.label.as_str())
+                    .collect();
+                println!(
+                    "sample={sample} candidates={} faces={} attribution={} pose={}/{} {face_note} available={:?}",
+                    detection.candidates.len(),
+                    observed.faces,
+                    observed.face_attribution,
+                    observed.pose_available,
+                    observed.pose_points,
+                    available
+                );
+            }
+            Err(error) => {
+                println!("sample={sample} detection_error={error:?}");
+            }
+        }
+    }
+}

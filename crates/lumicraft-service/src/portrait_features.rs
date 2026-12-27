@@ -713,7 +713,7 @@ impl EditorService {
 }
 
 /// 建条目时创建首部位项（中性参数、启用），写入范围引用。
-fn create_item(
+pub(crate) fn create_item(
     entry: &mut PortraitEntry,
     label: &str,
     object_id: &str,
@@ -834,7 +834,11 @@ fn pick_range<'a>(
     }
 }
 
-fn item_range<'a>(entry: &'a PortraitEntry, label: &str, protection: bool) -> Option<&'a str> {
+pub(crate) fn item_range<'a>(
+    entry: &'a PortraitEntry,
+    label: &str,
+    protection: bool,
+) -> Option<&'a str> {
     use lumicraft_core::CosmeticPart;
     let features = entry.features.as_ref()?;
     match label {

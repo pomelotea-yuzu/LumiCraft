@@ -243,6 +243,475 @@ pub fn prod_portrait_blemish_suggest(
     serde_json::to_value(wire).map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortraitObserveReq {
+    pub person_object_id: String,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V4-17/3：人物观测摘要（人脸归属、姿态锚点与部位可用性，只读）。
+#[tauri::command]
+pub async fn prod_portrait_observe(
+    state: State<'_, ProdState>,
+    req: PortraitObserveReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let service = Arc::clone(&state.service);
+    let wire = tauri::async_runtime::spawn_blocking(move || {
+        service.observe_portrait_person(&req.person_object_id)
+    })
+    .await
+    .map_err(|_| state.fail(ServiceError::Fault("portrait.observe_worker")))?
+    .map_err(|e| state.fail(e))?;
+    serde_json::to_value(wire).map_err(|e| e.to_string())
+}
+
+// ---------- V4-17/4 · 人像临时范围、显式采用与手工建人 ----------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortraitStagePersonReq {
+    pub request_id: String,
+    pub activation: u64,
+    pub revision: u64,
+    #[serde(default)]
+    pub entry_id: String,
+    pub handle: String,
+    #[serde(default)]
+    pub seen: Option<String>,
+}
+
+/// V4-17/4：把本机人物候选暂存为本人边界（只进内存，不改照片）。
+#[tauri::command]
+pub fn prod_portrait_stage_person(
+    state: State<'_, ProdState>,
+    req: PortraitStagePersonReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(Some(req.activation))
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .stage_portrait_person_candidate(
+            &req.request_id,
+            req.activation,
+            req.revision,
+            &req.entry_id,
+            &req.handle,
+            req.seen.as_deref(),
+        )
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(wire).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortraitStagePartReq {
+    pub request_id: String,
+    pub activation: u64,
+    pub revision: u64,
+    #[serde(default)]
+    pub entry_id: String,
+    #[serde(default)]
+    pub person_object_id: String,
+    pub part: String,
+    #[serde(default)]
+    pub person_index: usize,
+    #[serde(default)]
+    pub seen: Option<String>,
+}
+
+/// V4-17/4：按人物候选派生头发/身体/面部覆盖并暂存（不改照片）。
+#[tauri::command]
+pub fn prod_portrait_stage_part(
+    state: State<'_, ProdState>,
+    req: PortraitStagePartReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(Some(req.activation))
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .stage_portrait_part_candidate(
+            &req.request_id,
+            req.activation,
+            req.revision,
+            &req.entry_id,
+            &req.person_object_id,
+            &req.part,
+            req.person_index,
+            req.seen.as_deref(),
+        )
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(wire).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortraitStageSkinReq {
+    pub request_id: String,
+    pub activation: u64,
+    pub revision: u64,
+    #[serde(default)]
+    pub entry_id: String,
+    pub person_object_id: String,
+    #[serde(default)]
+    pub seen: Option<String>,
+}
+
+/// V4-17/4：把当前皮肤候选暂存为条目皮肤范围（不改照片）。
+#[tauri::command]
+pub fn prod_portrait_stage_skin(
+    state: State<'_, ProdState>,
+    req: PortraitStageSkinReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(Some(req.activation))
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .stage_portrait_skin_candidate(
+            &req.request_id,
+            req.activation,
+            req.revision,
+            &req.entry_id,
+            &req.person_object_id,
+            req.seen.as_deref(),
+        )
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(wire).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortraitStagePaintReq {
+    pub request_id: String,
+    pub activation: u64,
+    pub revision: u64,
+    #[serde(default)]
+    pub entry_id: String,
+    #[serde(default)]
+    pub person_object_id: String,
+    pub part: String,
+    pub strokes: Vec<BrushStroke>,
+}
+
+/// V4-17/4：把笔迹覆盖暂存为本人边界、皮肤/部位或保护（不改照片）。
+#[tauri::command]
+pub fn prod_portrait_stage_paint(
+    state: State<'_, ProdState>,
+    req: PortraitStagePaintReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(Some(req.activation))
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .stage_portrait_painted(
+            &req.request_id,
+            req.activation,
+            req.revision,
+            &req.entry_id,
+            &req.person_object_id,
+            &req.part,
+            &req.strokes,
+        )
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(wire).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortraitAdoptReq {
+    pub request_id: String,
+    pub activation: u64,
+    pub revision: u64,
+}
+
+/// V4-17/4：显式采用暂存范围：新增对象、条目、版本头与历史一次落定。
+#[tauri::command]
+pub fn prod_portrait_adopt_range(
+    state: State<'_, ProdState>,
+    req: PortraitAdoptReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(Some(req.activation))
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .adopt_portrait_stage(&req.request_id, req.activation, req.revision)
+        .map_err(|e| state.fail(e))?;
+    let document = state
+        .service
+        .document()
+        .ok_or_else(|| state.fail(ServiceError::NoSession))?;
+    Ok(json!({
+        "entryId": wire.entry_id,
+        "personObjectId": wire.person_object_id,
+        "part": wire.part,
+        "objectIds": wire.object_ids,
+        "createdEntry": wire.created_entry,
+        "revision": wire.revision,
+        "changed": true,
+        "document": document_json(&document),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortraitAdoptQueryReq {
+    pub request_id: String,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V4-17/4：按原请求身份查回已接纳的人像范围采用结算。
+#[tauri::command]
+pub fn prod_portrait_adopt_query(
+    state: State<'_, ProdState>,
+    req: PortraitAdoptQueryReq,
+) -> Result<serde_json::Value, String> {
+    let settled = state
+        .service
+        .query_portrait_adopt(&req.request_id, req.activation);
+    Ok(match settled {
+        Some(wire) => serde_json::to_value(wire).map_err(|e| e.to_string())?,
+        None => serde_json::Value::Null,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortraitStageCancelReq {
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V4-17/4：取消未采用的暂存候选；不写历史。
+#[tauri::command]
+pub fn prod_portrait_stage_cancel(
+    state: State<'_, ProdState>,
+    req: PortraitStageCancelReq,
+) -> Result<serde_json::Value, String> {
+    let cancelled = state
+        .service
+        .cancel_portrait_stage(req.request_id.as_deref(), req.activation)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "cancelled": cancelled }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortraitStageOverlayReq {
+    pub request_id: String,
+    pub activation: u64,
+    #[serde(default)]
+    pub mode: String,
+}
+
+/// V4-17/4：查看暂存候选的有效覆盖（不改照片）。
+#[tauri::command]
+pub fn prod_portrait_stage_overlay(
+    state: State<'_, ProdState>,
+    req: PortraitStageOverlayReq,
+) -> Result<serde_json::Value, String> {
+    let overlay = state
+        .service
+        .portrait_stage_overlay(&req.request_id, req.activation, &req.mode)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(overlay).map_err(|e| e.to_string())
+}
+
+// ---------- V4-17/5 · 覆盖检查、补擦、保护与重算 ----------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortraitEffectiveOverlayReq {
+    pub entry_id: String,
+    pub part: String,
+    #[serde(default)]
+    pub mode: String,
+}
+
+/// V4-17/5：生成人物/部位有效覆盖检查图（源网格，只读）。
+#[tauri::command]
+pub fn prod_portrait_effective_overlay(
+    state: State<'_, ProdState>,
+    req: PortraitEffectiveOverlayReq,
+) -> Result<serde_json::Value, String> {
+    let overlay = state
+        .service
+        .portrait_effective_overlay(&req.entry_id, &req.part, &req.mode)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(overlay).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortraitOverlayViewReq {
+    pub entry_id: String,
+    pub part: String,
+    pub spec: lumicraft_service::mask_overlay::MaskOverlayViewSpec,
+}
+
+/// V4-17/5：按呈现帧可见网格与几何/形变逆映射渲染有效覆盖视图。
+#[tauri::command]
+pub fn prod_portrait_overlay_view(
+    state: State<'_, ProdState>,
+    req: PortraitOverlayViewReq,
+) -> Result<serde_json::Value, String> {
+    let view = state
+        .service
+        .portrait_overlay_view(&req.entry_id, &req.part, &req.spec)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(view).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortraitPaintRangeReq {
+    pub entry_id: String,
+    pub part: String,
+    #[serde(default)]
+    pub protection: bool,
+    pub strokes: Vec<BrushStroke>,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V4-17/5：在既有范围上补擦/保护，并绑定到条目（一次确认，可撤销）。
+#[tauri::command]
+pub fn prod_portrait_paint_range(
+    state: State<'_, ProdState>,
+    req: PortraitPaintRangeReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .paint_portrait_range(&req.entry_id, &req.part, req.protection, &req.strokes)
+        .map_err(|e| state.fail(e))?;
+    let part = req.part.strip_prefix("protection:").unwrap_or(&req.part);
+    let (entry_id, outcome) = if req.protection {
+        if part == "skin" || part == "protection" {
+            state
+                .service
+                .bind_portrait_range(&req.entry_id, "", &wire.object_id, true)
+                .map_err(|e| state.fail(e))?
+        } else {
+            let bound = state
+                .service
+                .bind_feature_range(&req.entry_id, "", part, &wire.object_id, true)
+                .map_err(|e| state.fail(e))?;
+            let document = state
+                .service
+                .document()
+                .ok_or_else(|| state.fail(ServiceError::NoSession))?;
+            return Ok(json!({
+                "entryId": bound.entry_id,
+                "objectId": wire.object_id,
+                "revision": bound.revision,
+                "changed": bound.changed,
+                "document": document_json(&document),
+            }));
+        }
+    } else if part == "skin" || part == "person" {
+        state
+            .service
+            .bind_portrait_range(&req.entry_id, "", &wire.object_id, false)
+            .map_err(|e| state.fail(e))?
+    } else {
+        let bound = state
+            .service
+            .bind_feature_range(&req.entry_id, "", part, &wire.object_id, false)
+            .map_err(|e| state.fail(e))?;
+        let document = state
+            .service
+            .document()
+            .ok_or_else(|| state.fail(ServiceError::NoSession))?;
+        return Ok(json!({
+            "entryId": bound.entry_id,
+            "objectId": wire.object_id,
+            "revision": bound.revision,
+            "changed": bound.changed,
+            "document": document_json(&document),
+        }));
+    };
+    let document = state
+        .service
+        .document()
+        .ok_or_else(|| state.fail(ServiceError::NoSession))?;
+    Ok(json!({
+        "entryId": entry_id,
+        "objectId": wire.object_id,
+        "revision": outcome.revision(),
+        "changed": outcome.changed(),
+        "document": document_json(&document),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortraitRecomputeStageReq {
+    pub request_id: String,
+    pub activation: u64,
+    pub revision: u64,
+    pub entry_id: String,
+    pub part: String,
+}
+
+/// V4-17/5：按暂存的新本人边界重算所选部位并列出受影响依赖（不写修订）。
+#[tauri::command]
+pub fn prod_portrait_recompute_stage(
+    state: State<'_, ProdState>,
+    req: PortraitRecomputeStageReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(Some(req.activation))
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .stage_portrait_recompute(
+            &req.request_id,
+            req.activation,
+            req.revision,
+            &req.entry_id,
+            &req.part,
+        )
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(wire).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortraitRecomputePreviewReq {
+    pub request_id: String,
+    pub activation: u64,
+}
+
+/// V4-17/5：读取当前重算候选的边界对照与受影响依赖。
+#[tauri::command]
+pub fn prod_portrait_recompute_preview(
+    state: State<'_, ProdState>,
+    req: PortraitRecomputePreviewReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(Some(req.activation))
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .portrait_recompute_preview(&req.request_id, req.activation)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(wire).map_err(|e| e.to_string())
+}
+
 // ---------- V3-16 · 五官细节、头发与妆容 ----------
 
 #[derive(Debug, Deserialize)]

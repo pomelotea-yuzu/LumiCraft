@@ -117,6 +117,23 @@ impl EditorService {
             drop(lease);
             return result;
         }
+        // V4-17/4：本人边界可先暂存在内存中（未采用）；皮肤候选按同一覆盖求值。
+        if let Some(stored) = crate::lock(&self.portrait_stage)?.find_person_object(person_id) {
+            let lease = self.budget.try_acquire(
+                BudgetKind::External,
+                (stored.samples.len() as u64).saturating_mul(4),
+            )?;
+            let binding = stored
+                .binding()
+                .map_err(|_| ServiceError::Fault("skin.person_missing"))?;
+            let result = self.request_skin_candidates_with(
+                person_id,
+                &stored.reference.content_id,
+                binding.coverage(),
+            );
+            drop(lease);
+            return result;
+        }
         let snapshot = {
             let state = lock(&self.state)?;
             let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;

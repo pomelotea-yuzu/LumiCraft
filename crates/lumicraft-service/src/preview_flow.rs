@@ -405,7 +405,17 @@ impl EditorService {
         gesture_intent: Option<u64>,
         blur_candidate: bool,
     ) -> Result<PreviewDecision, ServiceError> {
-        let (session, mut snapshot, view, edit, observed_warp, gesture, blur_preview, revision) = {
+        let (
+            session,
+            mut snapshot,
+            view,
+            edit,
+            observed_warp,
+            gesture,
+            blur_preview,
+            revision,
+            activation,
+        ) = {
             let state = lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
             if state.view_generation != published.generation
@@ -450,6 +460,7 @@ impl EditorService {
                 gesture,
                 blur_preview,
                 revision,
+                state.activation_id,
             )
         };
         let identity = PreviewIdentity {
@@ -499,20 +510,24 @@ impl EditorService {
         // C21：深度附件随确切方案从档库解析；与执行端共用同一份绑定编 plan_id。
         let lens = self.resolve_lens_attachment(&snapshot)?;
         // V3-11：固定范围对象随确切方案解析；坏对象 fail closed，与执行端同一份绑定编身份。
-        let range_objects = crate::manual_mask_range::resolve_range_attachments(
+        // V4-17/4：暂存的人像临时附件按当前激活/修订装入预览配方（未采用不改档）。
+        let staged_portrait = self.staged_portrait_objects(activation, revision);
+        let range_objects = crate::manual_mask_range::resolve_range_attachments_with(
             self,
             &snapshot,
             session.source.effective_size,
+            &staged_portrait,
         )?;
         let range_bindings: Vec<lumicraft_core::RangeBinding> = range_objects
             .iter()
             .map(lumicraft_core::range_binding)
             .collect();
         // V3-15：逐人精修绑定从观察文档的段解析；单项/整人对照在这里冻结旁路。
-        let portrait = self.resolve_portrait_binding(
+        let portrait = self.resolve_portrait_binding_with_staged(
             snapshot.portrait.as_ref(),
             &session.source.identity.as_hex(),
             session.source.effective_size,
+            &staged_portrait,
         )?;
         let plan = if portrait.is_some() {
             RenderPlan::compile_with_portrait(
@@ -769,7 +784,7 @@ impl EditorService {
         observation: Observation,
         gesture_intent: Option<u64>,
     ) -> Result<PreviewDecision, ServiceError> {
-        let (session, mut snapshot, view, edit, observed_warp, gesture) = {
+        let (session, mut snapshot, view, edit, observed_warp, gesture, revision, activation) = {
             let state = lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
@@ -788,6 +803,8 @@ impl EditorService {
                 ledger.render_generation(),
                 observed.warp,
                 gesture,
+                ledger.revision(),
+                state.activation_id,
             )
         };
         let identity = PreviewIdentity {
@@ -837,20 +854,24 @@ impl EditorService {
         // C21：深度附件随确切方案从档库解析；与执行端共用同一份绑定编 plan_id。
         let lens = self.resolve_lens_attachment(&snapshot)?;
         // V3-11：固定范围对象随确切方案解析；坏对象 fail closed，与执行端同一份绑定编身份。
-        let range_objects = crate::manual_mask_range::resolve_range_attachments(
+        // V4-17/4：暂存的人像临时附件按当前激活/修订装入预览配方（未采用不改档）。
+        let staged_portrait = self.staged_portrait_objects(activation, revision);
+        let range_objects = crate::manual_mask_range::resolve_range_attachments_with(
             self,
             &snapshot,
             session.source.effective_size,
+            &staged_portrait,
         )?;
         let range_bindings: Vec<lumicraft_core::RangeBinding> = range_objects
             .iter()
             .map(lumicraft_core::range_binding)
             .collect();
         // V3-15：逐人精修绑定从观察文档的段解析；单项/整人对照在这里冻结旁路。
-        let portrait = self.resolve_portrait_binding(
+        let portrait = self.resolve_portrait_binding_with_staged(
             snapshot.portrait.as_ref(),
             &session.source.identity.as_hex(),
             session.source.effective_size,
+            &staged_portrait,
         )?;
         let plan = if portrait.is_some() {
             RenderPlan::compile_with_portrait(

@@ -143,7 +143,9 @@ pub mod photo_layer;
 /// V4-05 · 交互适窗候选的全局逐像素链 Metal 执行后端。
 pub mod pointwise_metal;
 pub mod portrait;
+pub mod portrait_coverage;
 pub mod portrait_features;
+pub mod portrait_range;
 pub mod preset;
 pub mod preset_convert;
 mod preset_flow;
@@ -950,6 +952,10 @@ pub struct EditorService {
     analysis_provider: Mutex<Option<Arc<dyn AnalysisProvider>>>,
     /// C14 当前代次的人物候选集；确认提交成功后才转成存档对象。
     person_slot: Mutex<person::PersonSlot>,
+    /// V4-17/3：人物部位派生的有界观测缓存（源/显影/供应者/本人覆盖/部位为键）。
+    part_observations: Mutex<person_parts::PartObservationCache>,
+    /// V4-17/4：人像临时范围暂存槽与采用结算（显式采用前不写档库）。
+    portrait_stage: Mutex<portrait_range::PortraitStageState>,
     /// C14 隔离测试接线：合成人物供应者；产品构建没有安装入口。
     person_provider: Mutex<Option<Arc<dyn person::PersonProvider>>>,
     /// C15 当前代次的皮肤候选集；确认提交后才转成档库中的不可变对象。
@@ -1189,6 +1195,8 @@ impl EditorService {
             #[cfg(test)]
             analysis_provider: Mutex::new(None),
             person_slot: Mutex::new(person::PersonSlot::default()),
+            part_observations: Mutex::new(person_parts::PartObservationCache::default()),
+            portrait_stage: Mutex::new(portrait_range::PortraitStageState::default()),
             person_provider: Mutex::new(None),
             skin_slot: Mutex::new(skin::SkinSlotState::default()),
             skin_provider: Mutex::new(None),
