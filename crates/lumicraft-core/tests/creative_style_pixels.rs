@@ -155,6 +155,42 @@ fn creative_color_changes_pixels_through_the_pipeline() {
 }
 
 #[test]
+fn v414_non_commuting_color_order_and_lut_anchor_change_imaging() {
+    let mut a = gradient_style();
+    a.color.as_mut().unwrap().duotone = duotone_style().color.unwrap().duotone;
+    let mut b = a.clone();
+    let gi = b
+        .color_order
+        .iter()
+        .position(|k| k == "style.color.gradient")
+        .unwrap();
+    let di = b
+        .color_order
+        .iter()
+        .position(|k| k == "style.color.duotone")
+        .unwrap();
+    b.color_order.swap(gi, di);
+    assert_ne!(
+        execute(Some(a.clone())).as_slice(),
+        execute(Some(b.clone())).as_slice(),
+        "渐变映射与双色调不交换，换序必须改变实际像素"
+    );
+    assert_ne!(a.imaging_identity(), b.imaging_identity());
+
+    let mut c = a.clone();
+    let li = c
+        .color_order
+        .iter()
+        .position(|k| k == "style.color.lut")
+        .unwrap();
+    c.color_order.swap(li, li + 1);
+    assert_ne!(c.canonical(), a.canonical(), "LUT 组锚点改变编辑身份");
+    // 无生效 LUT 时只改锚点不改变成像身份；旧单槽与有序栈锚点的像素语义见 lut_stack_pixels。
+    assert_eq!(c.imaging_identity(), a.imaging_identity());
+    assert_eq!(c.color.as_ref(), a.color.as_ref(), "移动锚点不改写调色分项");
+}
+
+#[test]
 fn effect_stack_changes_pixels_through_the_pipeline() {
     let mut seg = CreativeStyleSegment::default();
     seg.effects = Some(EffectStack {
@@ -249,5 +285,5 @@ fn extended_channels_survive_color_ops() {
 
 #[test]
 fn effect_ops_none_when_all_off_and_deterministic_grain() {
-    assert!(EffectOps::from_stack(None, None, None, 0).is_none());
+    assert!(EffectOps::from_stack(None, None, None, 0, false).is_none());
 }

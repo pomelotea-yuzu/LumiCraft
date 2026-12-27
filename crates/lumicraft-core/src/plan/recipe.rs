@@ -440,16 +440,38 @@ impl ImageRecipe {
             snapshot.creative_style.as_ref().map_or((None, 0), |seg| {
                 crate::ColorOps::from_segment_with_anchor(seg, 0.0)
             });
+        let v2 = snapshot
+            .creative_style
+            .as_ref()
+            .is_some_and(|seg| seg.version >= crate::CREATIVE_STYLE_V2_SEGMENT_VERSION);
+        let creative_effects = snapshot
+            .creative_style
+            .as_ref()
+            .and_then(|seg| seg.effects.as_ref());
+        let mut film_ops = film_ops;
+        // V4-14/7：v2 扩展启用且非零时接管同类效果，基础档位只求值一次；停用/归零恢复基础。
+        if v2 && let Some(film) = film_ops.as_mut() {
+            if creative_effects
+                .and_then(|e| e.glow_ext.as_ref())
+                .is_some_and(|s| s.component.is_effective())
+            {
+                film.glow = None;
+            }
+            if creative_effects
+                .and_then(|e| e.grain_size.as_ref())
+                .is_some_and(|s| s.component.is_effective())
+            {
+                film.grain = None;
+            }
+        }
         let effect_ops = crate::EffectOps::from_stack(
-            snapshot
-                .creative_style
-                .as_ref()
-                .and_then(|seg| seg.effects.as_ref()),
+            creative_effects,
             film_ops.as_ref().and_then(|film| film.glow),
             film_ops
                 .as_ref()
                 .and_then(|film| film.grain.map(|(u, _)| u)),
             crate::grain_seed(snapshot.source.as_hex()),
+            v2,
         );
         if color_ops.is_some() {
             steps.push(PlanStep::CreativeColor);

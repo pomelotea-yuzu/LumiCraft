@@ -5,8 +5,78 @@
 //! 迟到回执按令牌隔离。这里只改文档设置，不烘焙像素、不读写任何资源。
 
 use lumicraft_core::CreativeStyleSegment;
+use serde::Serialize;
 
 use crate::{CommitOutcome, EditorService, GestureToken, ServiceError};
+
+/// V4-14/5：当前源已确认的固定范围对象，供调色/褪色/匹配选择作用范围与保护对象。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreativeRangeOption {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub usable: bool,
+    pub reason: Option<&'static str>,
+}
+
+impl EditorService {
+    /// 列出当前源的范围对象，逐条按固定附件核验；坏对象标明原因，不静默扩大到全图。
+    ///
+    /// # Errors
+    ///
+    /// 档库不可用或查询失败。
+    pub fn creative_range_options(&self) -> Result<Vec<CreativeRangeOption>, ServiceError> {
+        let Some(snapshot) = self.committed() else {
+            return Ok(Vec::new());
+        };
+        let Some(archive) = self.archive_handle() else {
+            return Err(ServiceError::Fault("archive.detached"));
+        };
+        let source_size = self.open_info().map_or((0, 0), |i| i.effective_size);
+        let ids = archive
+            .list_range_object_ids(snapshot.source.as_hex())
+            .map_err(|_| ServiceError::Fault("range_object.list"))?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let short = if id.len() > 16 {
+                &id[id.len() - 12..]
+            } else {
+                id.as_str()
+            };
+            let (kind, usable, reason) = match archive.load_range_object(&id) {
+                Ok(Some(stored)) => {
+                    let kind = stored.reference.kind.as_str();
+                    let size_ok =
+                        source_size == (0, 0) || stored.reference.source_size == source_size;
+                    if size_ok {
+                        match stored.binding() {
+                            Ok(_) => (kind, true, None),
+                            Err(_) => (kind, false, Some("range.mask_mismatch")),
+                        }
+                    } else {
+                        (kind, false, Some("range.mask_binding"))
+                    }
+                }
+                Ok(None) => ("", false, Some("range.mask_missing")),
+                Err(_) => ("", false, Some("range.mask_corrupt")),
+            };
+            let label = if kind.is_empty() {
+                format!("范围 {short}（不可用）")
+            } else {
+                format!("{kind} · {short}")
+            };
+            out.push(CreativeRangeOption {
+                id,
+                label,
+                kind: kind.to_string(),
+                usable,
+                reason,
+            });
+        }
+        Ok(out)
+    }
+}
 
 impl EditorService {
     /// 读取当前确认方案已提交的创意风格段；无段返回 `None`。

@@ -44,6 +44,22 @@ fn edit_json(state: &ProdState, outcome: &CommitOutcome) -> serde_json::Value {
     })
 }
 
+/// V4-14/5：当前源已确认的范围对象选项（逐条核验，坏对象标不可用）。
+#[tauri::command]
+pub fn prod_creative_range_options(
+    state: State<'_, ProdState>,
+) -> Result<serde_json::Value, String> {
+    let options = state
+        .service
+        .creative_range_options()
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(options).map_err(|_| {
+        state.fail(lumicraft_service::ServiceError::Fault(
+            "creativeRange.options",
+        ))
+    })
+}
+
 /// 当前方案已确认的创意风格段；无段时为 null。
 #[tauri::command]
 pub fn prod_creative_style_get(state: State<'_, ProdState>) -> serde_json::Value {

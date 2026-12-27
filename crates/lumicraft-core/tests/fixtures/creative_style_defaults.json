@@ -1,0 +1,180 @@
+{
+  "gradient": {
+    "component": {
+      "enabled": true,
+      "strength_percent": 35
+    },
+    "range": {
+      "mask_id": ""
+    },
+    "stops": [
+      {
+        "position": 0,
+        "color": [
+          28,
+          30,
+          72
+        ]
+      },
+      {
+        "position": 1000,
+        "color": [
+          244,
+          224,
+          190
+        ]
+      }
+    ]
+  },
+  "duotone": {
+    "component": {
+      "enabled": true,
+      "strength_percent": 35
+    },
+    "range": {
+      "mask_id": ""
+    },
+    "shadow": [
+      26,
+      32,
+      68
+    ],
+    "highlight": [
+      242,
+      214,
+      178
+    ],
+    "balance": 500,
+    "transition": 320
+  },
+  "selective": {
+    "component": {
+      "enabled": true,
+      "strength_percent": 35
+    },
+    "range": {
+      "mask_id": ""
+    },
+    "hue_center": 0,
+    "width": 140,
+    "feather": 120
+  },
+  "split_tone": {
+    "component": {
+      "enabled": true,
+      "strength_percent": 35
+    },
+    "range": {
+      "mask_id": ""
+    },
+    "shadow_hue": 215,
+    "shadow_sat": 38,
+    "highlight_hue": 38,
+    "highlight_sat": 32
+  },
+  "film_tone": {
+    "component": {
+      "enabled": true,
+      "strength_percent": 35
+    },
+    "range": {
+      "mask_id": ""
+    },
+    "shadow_hue": 200,
+    "shadow_sat": 30,
+    "highlight_hue": 42,
+    "highlight_sat": 24
+  },
+  "fade": {
+    "component": {
+      "enabled": true,
+      "strength_percent": 35
+    },
+    "range": {
+      "mask_id": ""
+    }
+  },
+  "vignette": {
+    "component": {
+      "enabled": true,
+      "strength_percent": 35
+    },
+    "inner": 380,
+    "outer": 950
+  },
+  "spot": {
+    "component": {
+      "enabled": true,
+      "strength_percent": 35
+    },
+    "color": [
+      255,
+      226,
+      180
+    ],
+    "shape": {
+      "center_x": 500,
+      "center_y": 440,
+      "radius_x": 340,
+      "radius_y": 240,
+      "feather": 260,
+      "rotation": 0
+    }
+  },
+  "leak": {
+    "component": {
+      "enabled": true,
+      "strength_percent": 35
+    },
+    "color": [
+      255,
+      196,
+      140
+    ],
+    "shape": {
+      "center_x": 80,
+      "center_y": 500,
+      "radius_x": 420,
+      "radius_y": 480,
+      "feather": 320,
+      "rotation": 0
+    }
+  },
+  "local_light": {
+    "component": {
+      "enabled": true,
+      "strength_percent": 35
+    },
+    "ev_tenths": 40,
+    "shape": {
+      "center_x": 500,
+      "center_y": 420,
+      "radius_x": 360,
+      "radius_y": 320,
+      "feather": 260,
+      "rotation": 0
+    }
+  },
+  "soft_focus": {
+    "component": {
+      "enabled": true,
+      "strength_percent": 35
+    },
+    "radius": 6
+  },
+  "glow_ext": {
+    "component": {
+      "enabled": true,
+      "strength_percent": 35
+    },
+    "threshold": 720,
+    "radius": 12
+  },
+  "grain_size": {
+    "component": {
+      "enabled": true,
+      "strength_percent": 35
+    },
+    "coarseness": 3
+  }
+}

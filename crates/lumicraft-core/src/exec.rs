@@ -1186,7 +1186,11 @@ fn execute_film_plan(
 /// C20 · 原尺寸分带施加胶片：按辉光半径向上下扩张读行，跨带 halo 补齐后再裁回目标带。
 ///
 /// 颗粒相位与辉光取样都按全局 O 坐标求值，块边不当图边；不物化整幅效果临时量。
-#[allow(clippy::too_many_arguments, reason = "与既有分带执行共用同源参数")]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "与既有分带执行共用同源参数；halo 扩张、点效果与共享邻域按同一顺序内联"
+)]
 fn execute_film_band(
     composition: &Composition,
     input: &WorkingImage,
@@ -1220,12 +1224,18 @@ fn execute_film_band(
         grain: None,
     };
     let film_ops = composition.film.as_ref().unwrap_or(&empty_film);
-    // 辉光需要上下 halo；扩张读行只多取 R 行，质感与颗粒不扩。
-    let halo = if film_ops.glow.is_some() {
+    // 辉光与共享邻域（柔焦+扩展辉光）按累积半径扩张读行，质感与颗粒不扩。
+    let film_halo = if film_ops.glow.is_some() {
         crate::glow_radius(frame.width, frame.height)
     } else {
         0
     };
+    let halo = film_halo.max(
+        composition
+            .effect_ops
+            .as_ref()
+            .map_or(0, crate::EffectOps::neighborhood_halo),
+    );
     let read_y0 = first_row.saturating_sub(halo);
     let read_y1 = first_row
         .checked_add(rows)
@@ -1270,6 +1280,30 @@ fn execute_film_band(
         read_y0,
     )
     .map_err(|_| ExecError::Film)?;
+    // V4-14/6：在带 halo 的扩张带上按全局 O 坐标施加点效果与共享邻域，
+    // 再裁回目标带；与整幅路径逐像素同源，带边不当图边。
+    if let Some(effects) = composition.effect_ops.as_ref() {
+        apply_effect_points(
+            band.as_slice_mut(),
+            frame.width,
+            read_rows,
+            effects,
+            0,
+            read_y0,
+            frame.width,
+            frame.height,
+        );
+        if effects.has_neighborhood() {
+            crate::creative_style::apply_creative_neighborhood(
+                band.as_slice_mut(),
+                frame.width,
+                read_rows,
+                read_y0,
+                frame.height,
+                effects,
+            );
+        }
+    }
     // 裁回目标带：丢弃上方 halo 之前与之后的额外行。按源 stride 逐行拷贝，
     // 使结果成为紧凑连续缓冲，与下游编码约定一致。
     let top = (first_row - read_y0) as usize;
@@ -1283,17 +1317,15 @@ fn execute_film_band(
     }
     let mut result = WorkingImage::from_samples(frame.width, rows, row_len, packed)
         .map_err(|_| ExecError::Film)?;
-    // V3-20：点效果按全局 O 坐标施加；first_row 为该带首行在完整 O 格的行号。
+    // 颗粒最后按全局 O 坐标施加，分带/缩放不改变颗粒位置。
     if let Some(effects) = composition.effect_ops.as_ref() {
-        apply_effect_points(
+        apply_effect_grain(
             result.as_slice_mut(),
             frame.width,
             rows,
             effects,
             0,
             first_row,
-            frame.width,
-            frame.height,
         );
     }
     Ok(result)
@@ -1367,7 +1399,7 @@ fn apply_effect_points(
                 frame[base + 2],
                 frame[base + 3],
             ];
-            effects.apply_pixel(
+            effects.apply_point_only(
                 &mut px,
                 origin_x + u32::try_from(x).unwrap_or(u32::MAX),
                 origin_y + u32::try_from(y).unwrap_or(u32::MAX),
@@ -1377,6 +1409,34 @@ fn apply_effect_points(
             frame[base] = px[0];
             frame[base + 1] = px[1];
             frame[base + 2] = px[2];
+        }
+    }
+}
+
+fn apply_effect_grain(
+    frame: &mut [f32],
+    width: u32,
+    height: u32,
+    effects: &crate::EffectOps,
+    origin_x: u32,
+    origin_y: u32,
+) {
+    let w = width as usize;
+    for y in 0..height as usize {
+        for x in 0..w {
+            let base = (y * w + x) * 4;
+            let mut px = [
+                frame[base],
+                frame[base + 1],
+                frame[base + 2],
+                frame[base + 3],
+            ];
+            effects.apply_grain(
+                &mut px,
+                origin_x + u32::try_from(x).unwrap_or(u32::MAX),
+                origin_y + u32::try_from(y).unwrap_or(u32::MAX),
+            );
+            frame[base..base + 3].copy_from_slice(&px[..3]);
         }
     }
 }
@@ -1393,11 +1453,21 @@ fn sample_o_to_target(
         let (ow, oh) = (o_frame.width(), o_frame.height());
         crate::apply_film(o_frame.as_slice_mut(), ow, oh, film).map_err(|_| ExecError::Film)?;
     }
-    // V3-20：构图后点效果在胶片之后施加（褪色/暗角/光斑/漏光/局部光照/颗粒）；
-    // 柔焦/辉光这类邻域效果由 halo 感知的单独路径处理，这里只施加逐像素分量。
+    // V4-14/6：胶片 → 点效果 → 共享邻域（柔焦 → 扩展辉光）→ 颗粒，整幅与分带同源。
     if let Some(effects) = effect_ops {
         let (ow, oh) = (o_frame.width(), o_frame.height());
         apply_effect_points(o_frame.as_slice_mut(), ow, oh, effects, 0, 0, ow, oh);
+        if effects.has_neighborhood() {
+            crate::creative_style::apply_creative_neighborhood(
+                o_frame.as_slice_mut(),
+                ow,
+                oh,
+                0,
+                oh,
+                effects,
+            );
+        }
+        apply_effect_grain(o_frame.as_slice_mut(), ow, oh, effects, 0, 0);
     }
     match *target {
         RenderTarget::Full => Ok(o_frame),

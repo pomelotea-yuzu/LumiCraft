@@ -36,10 +36,16 @@ use serde::{Deserialize, Serialize};
 pub const CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION: u32 = 24;
 /// V3-20 存档引擎标签。成像语义按基础计算，风格步骤由配方在下游追加算子版本。
 pub const CREATIVE_STYLE_ENGINE_VERSION: &str = "0.26.0";
-/// 段版本：未知版本在归一前先拒绝，不伪装成空段。
+/// 段版本：v1 为旧算子语义，v2 为共享邻域与扩展接管语义；未知版本拒绝。
 pub const CREATIVE_STYLE_SEGMENT_VERSION: u32 = 1;
-/// 调色／匹配／光效算子的持久版本，进成像身份。语义变化必须升此版本。
+pub const CREATIVE_STYLE_V2_SEGMENT_VERSION: u32 = 2;
+/// v1 调色／匹配／光效算子版本，进成像身份。
 pub const CREATIVE_STYLE_OPERATOR_VERSION: u32 = 1;
+/// V4-14/7：v2 共享邻域与扩展接管算子版本，进成像身份与缓存键。
+pub const CREATIVE_STYLE_V2_OPERATOR_VERSION: u32 = 2;
+/// V4-14/7：v2 创意段独立存档版本组，优先于有序 LUT／平滑曲线判定。
+pub const CREATIVE_STYLE_V2_DOCUMENT_SCHEMA_VERSION: u32 = 30;
+pub const CREATIVE_STYLE_V2_ENGINE_VERSION: &str = "0.34.0";
 
 /// 强度上限，统一用整数百分比 0…100。
 pub const STYLE_STRENGTH_MAX: u8 = 100;
@@ -539,7 +545,9 @@ impl CreativeStyleSegment {
         reason = "按固定分项顺序逐项校验，拆开反丢错误优先级"
     )]
     pub fn validate(&self) -> Result<(), CreativeStyleError> {
-        if self.version != CREATIVE_STYLE_SEGMENT_VERSION {
+        if !(CREATIVE_STYLE_SEGMENT_VERSION..=CREATIVE_STYLE_V2_SEGMENT_VERSION)
+            .contains(&self.version)
+        {
             return Err(CreativeStyleError::UnsupportedVersion(self.version));
         }
         validate_order(&self.color_order)?;
@@ -661,7 +669,8 @@ impl CreativeStyleSegment {
     pub fn normalized(self) -> Option<Self> {
         let empty_color = self.color.as_ref().is_none_or(ColorGrade::is_empty);
         let empty_effects = self.effects.as_ref().is_none_or(EffectStack::is_empty);
-        let neutral = self.version == CREATIVE_STYLE_SEGMENT_VERSION
+        let neutral = (CREATIVE_STYLE_SEGMENT_VERSION..=CREATIVE_STYLE_V2_SEGMENT_VERSION)
+            .contains(&self.version)
             && self
                 .color_order
                 .iter()
@@ -702,7 +711,14 @@ impl CreativeStyleSegment {
     pub fn imaging_canonical(&self) -> Vec<String> {
         let mut parts = vec![
             "creative_style".to_string(),
-            format!("operand:{}", CREATIVE_STYLE_OPERATOR_VERSION),
+            format!(
+                "operand:{}",
+                if self.version >= CREATIVE_STYLE_V2_SEGMENT_VERSION {
+                    CREATIVE_STYLE_V2_OPERATOR_VERSION
+                } else {
+                    CREATIVE_STYLE_OPERATOR_VERSION
+                }
+            ),
         ];
         // 只把有效分项在 color_order 中的相对次序计入：关闭项挪动不改观感。
         let effective_order: Vec<&str> = self
@@ -1986,6 +2002,7 @@ impl EffectOps {
         film_glow: Option<f32>,
         film_grain: Option<f32>,
         seed: u64,
+        v2: bool,
     ) -> Option<Self> {
         let default_stack = EffectStack::default();
         let effects = stack.unwrap_or(&default_stack);
@@ -2027,33 +2044,38 @@ impl EffectOps {
             .as_ref()
             .filter(|s| s.component.is_effective())
             .map(|s| (s.component.strength(), s.ev_tenths as f32 / 8.0, s.shape));
-        let soft_focus = effects
-            .soft_focus
-            .as_ref()
-            .filter(|s| s.component.is_effective())
-            .map(|s| (s.component.strength(), s.radius));
-        let glow = effects
+        let ext_glow = effects
             .glow_ext
             .as_ref()
-            .map(|s| {
-                (
-                    s.component.strength().max(film_glow.unwrap_or(0.0)),
-                    s.threshold,
-                    s.radius,
-                )
-            })
-            .or_else(|| film_glow.map(|u| (u, 600, 8)));
-        let grain = effects
+            .filter(|s| s.component.is_effective());
+        let ext_grain = effects
             .grain_size
             .as_ref()
-            .map(|s| {
-                (
-                    s.component.strength().max(film_grain.unwrap_or(0.0)),
-                    s.coarseness,
-                    seed,
-                )
-            })
-            .or_else(|| film_grain.map(|u| (u, 1, seed)));
+            .filter(|s| s.component.is_effective());
+        // V4-14/7：v1 保留旧算子与「较大值」语义，不执行共享邻域；
+        // v2 由启用且非零的扩展接管同类强度与细节，停用或归零恢复基础（基础在配方侧旁路）。
+        let (soft_focus, glow, grain) = if v2 {
+            let soft_focus = effects
+                .soft_focus
+                .as_ref()
+                .filter(|s| s.component.is_effective())
+                .map(|s| (s.component.strength(), s.radius));
+            let glow = ext_glow.map(|s| (s.component.strength(), s.threshold, s.radius));
+            let grain = ext_grain.map(|s| (s.component.strength(), s.coarseness, seed));
+            (soft_focus, glow, grain)
+        } else {
+            let grain = ext_grain
+                .map(|s| {
+                    (
+                        s.component.strength().max(film_grain.unwrap_or(0.0)),
+                        s.coarseness,
+                        seed,
+                    )
+                })
+                .or_else(|| film_grain.map(|u| (u, 1, seed)));
+            (None, None, grain)
+        };
+        let _ = film_glow;
         let ops = Self {
             fade,
             vignette,
@@ -2083,6 +2105,19 @@ impl EffectOps {
     /// 邻域类（柔焦/辉光）由执行侧的共享帧算子处理，这里只留下可用的点分量。
     /// `ox/oy` 为该像素在完整 O 格的坐标，`full_w/full_h` 为完整构图尺寸。
     pub fn apply_pixel(&self, rgba: &mut [f32; 4], ox: u32, oy: u32, full_w: u32, full_h: u32) {
+        self.apply_point_only(rgba, ox, oy, full_w, full_h);
+        self.apply_grain(rgba, ox, oy);
+    }
+
+    /// 邻域之前的点效果（褪色/暗角/光斑/漏光/局部光照），不含颗粒。
+    pub fn apply_point_only(
+        &self,
+        rgba: &mut [f32; 4],
+        ox: u32,
+        oy: u32,
+        full_w: u32,
+        full_h: u32,
+    ) {
         if rgba[3] <= 0.0 || self.is_empty() {
             return;
         }
@@ -2126,6 +2161,13 @@ impl EffectOps {
                 *channel *= gain;
             }
         }
+    }
+
+    /// 邻域之后施加的颗粒；只依赖全局 O 坐标与派生种子，构图/倍率/分带不改变图样。
+    pub fn apply_grain(&self, rgba: &mut [f32; 4], ox: u32, oy: u32) {
+        if rgba[3] <= 0.0 {
+            return;
+        }
         if let Some((u, coarseness, seed)) = self.grain {
             let step = coarseness as u32;
             let gx = ox / step.max(1);
@@ -2138,9 +2180,23 @@ impl EffectOps {
         }
     }
 
+    /// 共享构图后邻域需要的累积读行半径（柔焦半径 + 辉光半径）。
+    #[must_use]
+    pub const fn neighborhood_halo(&self) -> u32 {
+        let soft = match self.soft_focus {
+            Some((u, r)) if u > 0.0 => r as u32,
+            _ => 0,
+        };
+        let glow = match self.glow {
+            Some((u, _, r)) if u > 0.0 => r as u32,
+            _ => 0,
+        };
+        soft + glow
+    }
+
     #[must_use]
     pub const fn has_neighborhood(&self) -> bool {
-        self.soft_focus.is_some() || self.glow.is_some()
+        self.neighborhood_halo() > 0
     }
 
     /// GPU 收尾通道的逐像素分量（与 `apply_pixel` 同一份字段；柔焦/辉光按 CPU 口径不含）。
@@ -2173,6 +2229,181 @@ impl EffectOps {
     pub(crate) const fn chain_grain(&self) -> Option<(f32, u8, u64)> {
         self.grain
     }
+}
+
+/// V4-14/6 · 共享构图后邻域算子：先柔焦、再扩展辉光。
+/// 输入缓冲含 halo 行（`read_y0` 为首行在完整 O 格的行号），只回写目标带；
+/// 按有效 alpha 加权邻域，透明边缘不漏色，中心像素 alpha 原样保留。
+#[allow(
+    clippy::too_many_arguments,
+    clippy::collapsible_if,
+    reason = "整幅、ROI 与分带共用同一组全局坐标参数，两个邻域阶段条件顺序展开"
+)]
+pub fn apply_creative_neighborhood(
+    frame: &mut [f32],
+    width: u32,
+    read_rows: u32,
+    read_y0: u32,
+    full_h: u32,
+    effects: &EffectOps,
+) {
+    let w = width as usize;
+    let h = read_rows as usize;
+    if w == 0 || h == 0 || frame.len() < w * h * 4 {
+        return;
+    }
+    // 两个邻域阶段都在含 halo 的扩张缓冲上完整求值，避免柔焦结果未覆盖辉光邻域造成带边接缝；
+    // 目标带裁回由调用方完成。
+    if let Some((strength, radius)) = effects.soft_focus {
+        if strength > 0.0 && radius > 0 {
+            let blurred = alpha_box_blur(frame, w, h, read_y0, full_h, radius as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    if frame[i + 3] <= 0.0 {
+                        continue;
+                    }
+                    for c in 0..3 {
+                        frame[i + c] += (blurred[i + c] - frame[i + c]) * strength;
+                    }
+                }
+            }
+        }
+    }
+    if let Some((strength, threshold, radius)) = effects.glow {
+        if strength > 0.0 && radius > 0 {
+            let t = threshold as f32 / STYLE_TICKS as f32;
+            let mut source = vec![0.0f32; frame.len()];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    let a = frame[i + 3];
+                    if a <= 0.0 {
+                        continue;
+                    }
+                    let luma = 0.2126 * frame[i] + 0.7152 * frame[i + 1] + 0.0722 * frame[i + 2];
+                    let excess = (luma - t).max(0.0);
+                    if excess <= 0.0 {
+                        continue;
+                    }
+                    let scale = excess / luma.max(1e-4);
+                    source[i] = frame[i] * scale;
+                    source[i + 1] = frame[i + 1] * scale;
+                    source[i + 2] = frame[i + 2] * scale;
+                    source[i + 3] = a;
+                }
+            }
+            let spread = alpha_box_blur(&source, w, h, read_y0, full_h, radius as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    if frame[i + 3] <= 0.0 {
+                        continue;
+                    }
+                    for c in 0..3 {
+                        frame[i + c] += spread[i + c] * strength;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 有效 alpha 加权的可分离盒模糊（滑动窗口，O(W·H)）；alpha 通道保持原值。
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_memcpy,
+    reason = "滑动窗口的双向边界判定与逐通道回退，合并条件反而降低可读性"
+)]
+fn alpha_box_blur(
+    src: &[f32],
+    w: usize,
+    h: usize,
+    read_y0: u32,
+    full_h: u32,
+    radius: usize,
+) -> Vec<f32> {
+    let r = radius as isize;
+    let mut tmp = vec![0.0f32; src.len()];
+    let mut dst = vec![0.0f32; src.len()];
+    for y in 0..h {
+        let mut sum = [0.0f32; 3];
+        let mut weight = 0.0f32;
+        for x in 0..w {
+            let add = x as isize + r;
+            if add >= 0 && add < w as isize {
+                let i = (y * w + add as usize) * 4;
+                let a = src[i + 3];
+                for c in 0..3 {
+                    sum[c] += src[i + c] * a;
+                }
+                weight += a;
+            }
+            let remove = x as isize - r - 1;
+            if remove >= 0 && remove < w as isize {
+                let i = (y * w + remove as usize) * 4;
+                let a = src[i + 3];
+                for c in 0..3 {
+                    sum[c] -= src[i + c] * a;
+                }
+                weight -= a;
+            }
+            let o = (y * w + x) * 4;
+            if weight > 0.0 {
+                for c in 0..3 {
+                    tmp[o + c] = sum[c] / weight;
+                }
+            } else {
+                for c in 0..3 {
+                    tmp[o + c] = src[o + c];
+                }
+            }
+            tmp[o + 3] = src[o + 3];
+        }
+    }
+    for x in 0..w {
+        let mut sum = [0.0f32; 3];
+        let mut weight = 0.0f32;
+        for y in 0..h {
+            let gy = read_y0 as isize + y as isize;
+            let add_global = gy + r;
+            let add = add_global - read_y0 as isize;
+            if add >= 0 && add < h as isize && add_global >= 0 && add_global < full_h as isize {
+                let i = (add as usize * w + x) * 4;
+                let a = tmp[i + 3];
+                for c in 0..3 {
+                    sum[c] += tmp[i + c] * a;
+                }
+                weight += a;
+            }
+            let remove_global = gy - r - 1;
+            let remove = remove_global - read_y0 as isize;
+            if remove >= 0
+                && remove < h as isize
+                && remove_global >= 0
+                && remove_global < full_h as isize
+            {
+                let i = (remove as usize * w + x) * 4;
+                let a = tmp[i + 3];
+                for c in 0..3 {
+                    sum[c] -= tmp[i + c] * a;
+                }
+                weight -= a;
+            }
+            let o = (y * w + x) * 4;
+            if weight > 0.0 {
+                for c in 0..3 {
+                    dst[o + c] = sum[c] / weight;
+                }
+            } else {
+                for c in 0..3 {
+                    dst[o + c] = tmp[o + c];
+                }
+            }
+            dst[o + 3] = tmp[o + 3];
+        }
+    }
+    dst
 }
 
 /// 归一椭圆衰减（0…1），含羽化与转向。
@@ -2544,6 +2775,11 @@ pub fn sample_color(
     if w == 0 || h == 0 || x >= w || y >= h {
         return None;
     }
+    // 先判定点击点本身属于有效照片像素；透明点/留白不混合邻域，不给画布底色。
+    let center = (y as usize * w as usize + x as usize) * 4;
+    if center + 3 >= frame.len() || frame[center + 3] <= 0.0 || !frame[center + 3].is_finite() {
+        return None;
+    }
     let mut sum = [0.0f32; 3];
     let mut count = 0u32;
     let r = radius.max(1);
@@ -2610,6 +2846,9 @@ pub fn sample_color(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreativeStylePatch {
+    /// V4-14/7：新语义补丁携带段版本（2）；旧补丁为 `None`，合并不改变目标语义。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gradient: Option<GradientMap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2662,6 +2901,7 @@ impl CreativeStylePatch {
         let whole = |range: &StyleRange| range.is_whole();
 
         let mut patch = Self {
+            version: None,
             gradient: None,
             duotone: None,
             selective: None,
@@ -2748,17 +2988,23 @@ impl CreativeStylePatch {
         {
             patch.grain_size = Some(*grain);
         }
+        if !patch.is_empty() && segment.version >= CREATIVE_STYLE_V2_SEGMENT_VERSION {
+            patch.version = Some(CREATIVE_STYLE_V2_SEGMENT_VERSION);
+        }
         (!patch.is_empty()).then_some(patch)
     }
 
     /// 合并到目标段：只覆盖补丁携带的分项，其余（含不可复用的位置项与蒙版绑定）
-    /// 原样保留。目标顺序沿用自身顺序。
+    /// 原样保留。目标顺序沿用自身顺序；新语义补丁升级旧目标，旧补丁保留目标语义。
     #[must_use]
     pub fn merge(self, target: Option<CreativeStyleSegment>) -> Option<CreativeStyleSegment> {
         if self.is_empty() {
             return target;
         }
         let mut out = target.unwrap_or_default();
+        if let Some(v) = self.version {
+            out.version = out.version.max(v);
+        }
         let color = out.color.get_or_insert_with(ColorGrade::default);
         if let Some(gradient) = self.gradient {
             color.gradient = Some(gradient);
@@ -3063,7 +3309,7 @@ mod tests {
 
     #[test]
     fn effect_stack_none_when_all_off() {
-        let ops = EffectOps::from_stack(None, None, None, 0);
+        let ops = EffectOps::from_stack(None, None, None, 0, false);
         assert!(ops.is_none());
     }
 
@@ -3401,6 +3647,7 @@ mod tests {
                 transition: 600,
             }),
             ..CreativeStylePatch {
+                version: None,
                 gradient: None,
                 duotone: None,
                 selective: None,

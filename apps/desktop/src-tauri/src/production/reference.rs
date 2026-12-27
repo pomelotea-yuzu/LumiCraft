@@ -11,7 +11,10 @@ pub struct ReferenceOpenReq {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReferenceFrameReq {
+    #[serde(default)]
     pub session_id: u64,
+    #[serde(default)]
+    pub prepared_id: u64,
     /// "fit" 或 "full"；fit 用适窗目标，full 用原尺寸。
     #[serde(default = "default_mode")]
     pub mode: String,
@@ -37,6 +40,12 @@ pub struct ReferenceSampleReq {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ReferencePreparedReq {
+    pub prepared_id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReferenceIdReq {
     pub session_id: u64,
 }
@@ -56,6 +65,40 @@ pub fn prod_reference_open(
         .reference_open(std::path::Path::new(&req.path))
         .map_err(|e| state.fail(e))?;
     serde_json::to_value(info).map_err(|e| e.to_string())
+}
+
+/// V4-14/10：有界准备临时参考，不替换当前参考；首帧解码成功后才按代次接纳。
+#[tauri::command]
+pub fn prod_reference_prepare(
+    state: State<'_, ProdState>,
+    req: ReferenceOpenReq,
+) -> Result<serde_json::Value, String> {
+    let info = state
+        .service
+        .reference_prepare(std::path::Path::new(&req.path))
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(info).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn prod_reference_accept(
+    state: State<'_, ProdState>,
+    req: ReferencePreparedReq,
+) -> Result<serde_json::Value, String> {
+    let info = state
+        .service
+        .reference_accept(req.prepared_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(info).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn prod_reference_discard(
+    state: State<'_, ProdState>,
+    req: ReferencePreparedReq,
+) -> Result<bool, String> {
+    state.service.reference_discard(req.prepared_id);
+    Ok(true)
 }
 
 #[tauri::command]
@@ -89,10 +132,17 @@ pub fn prod_reference_frame(
         },
         _ => return Err("unknown reference view mode".to_string()),
     };
-    let bytes = state
-        .service
-        .reference_frame(req.session_id, target)
-        .map_err(|e| state.fail(e))?;
+    let bytes = if req.prepared_id > 0 {
+        state
+            .service
+            .reference_prepared_frame(req.prepared_id, target)
+            .map_err(|e| state.fail(e))?
+    } else {
+        state
+            .service
+            .reference_frame(req.session_id, target)
+            .map_err(|e| state.fail(e))?
+    };
     png_reply(bytes)
 }
 

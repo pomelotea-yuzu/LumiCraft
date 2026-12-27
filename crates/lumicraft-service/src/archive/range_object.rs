@@ -340,6 +340,29 @@ impl Archive {
         };
         Ok(Some(StoredRangeObject { reference, samples }))
     }
+
+    /// 列出指定源的范围对象 ID（最新在前）；坏记录由读取侧逐条 fail closed，不静默修复。
+    ///
+    /// # Errors
+    ///
+    /// 档库不可用或查询失败。
+    pub fn list_range_object_ids(&self, source_hex: &str) -> Result<Vec<String>, ArchiveError> {
+        let conn = self.connection()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT object_id FROM range_object WHERE source_hex = ?1
+                 ORDER BY created_at DESC, object_id DESC",
+            )
+            .map_err(|_| ArchiveError::Write("range_object.list"))?;
+        let rows = stmt
+            .query_map(params![source_hex], |row| row.get::<_, String>(0))
+            .map_err(|_| ArchiveError::Write("range_object.list"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|_| ArchiveError::Write("range_object.list"))?);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

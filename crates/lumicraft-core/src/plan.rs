@@ -133,6 +133,7 @@ impl ImageVersions {
                 | crate::PREVIOUS_REFINE_ENGINE_VERSION
                 | crate::HDR_ENGINE_VERSION
                 | crate::CREATIVE_STYLE_ENGINE_VERSION
+                | crate::CREATIVE_STYLE_V2_ENGINE_VERSION
                 | crate::PHOTO_BLUR_ENGINE_VERSION
                 | crate::LAYER_COMPOSITION_ENGINE_VERSION
                 | crate::GENERATIVE_ENGINE_VERSION
@@ -142,6 +143,7 @@ impl ImageVersions {
             && (!self.source_interpretation.contains(":hdr-")
                 || self.engine == crate::HDR_ENGINE_VERSION
                 || self.engine == crate::CREATIVE_STYLE_ENGINE_VERSION
+                || self.engine == crate::CREATIVE_STYLE_V2_ENGINE_VERSION
                 || self.engine == crate::PHOTO_BLUR_ENGINE_VERSION
                 || self.engine == crate::LAYER_COMPOSITION_ENGINE_VERSION
                 || self.engine == crate::GENERATIVE_ENGINE_VERSION
@@ -230,6 +232,9 @@ impl ImageVersions {
             crate::CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::CREATIVE_STYLE_ENGINE_VERSION
             }
+            crate::CREATIVE_STYLE_V2_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::CREATIVE_STYLE_V2_ENGINE_VERSION
+            }
             crate::PHOTO_BLUR_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::PHOTO_BLUR_ENGINE_VERSION
             }
@@ -256,7 +261,13 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.lut_stack.is_some() {
+            if document
+                .creative_style
+                .as_ref()
+                .is_some_and(|seg| seg.version >= crate::CREATIVE_STYLE_V2_SEGMENT_VERSION)
+            {
+                crate::CREATIVE_STYLE_V2_ENGINE_VERSION.to_string()
+            } else if document.lut_stack.is_some() {
                 crate::LUT_STACK_ENGINE_VERSION.to_string()
             } else if document.curves.has_smooth() {
                 crate::SMOOTH_CURVE_ENGINE_VERSION.to_string()
@@ -1105,10 +1116,12 @@ impl ImagingSnapshot {
                 | crate::PREVIOUS_REFINE_ENGINE_VERSION
                 | crate::HDR_ENGINE_VERSION
                 | crate::CREATIVE_STYLE_ENGINE_VERSION
+                | crate::CREATIVE_STYLE_V2_ENGINE_VERSION
                 | crate::PHOTO_BLUR_ENGINE_VERSION
                 | crate::LAYER_COMPOSITION_ENGINE_VERSION
                 | crate::GENERATIVE_ENGINE_VERSION
                 | crate::SMOOTH_CURVE_ENGINE_VERSION
+                | crate::LUT_STACK_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {

@@ -972,6 +972,8 @@ pub struct EditorService {
     compare: Mutex<Option<compare_flow::CompareState>>,
     /// V3-20 参考图会话：外部只读文件 + 基线快照 + 缓存线性帧；与编辑状态分离。
     reference: Mutex<Option<reference_flow::ReferenceState>>,
+    /// V4-14/10：有界单槽临时参考，首帧解码成功前不替换当前参考。
+    reference_pending: Mutex<Option<reference_flow::ReferenceState>>,
     /// V3-20 参考会话单调 id。
     reference_seq: AtomicU64,
     /// C28 辅助选片运行时：只读检查的状态门、意图水位与取消信号；与编辑状态分离。
@@ -1160,6 +1162,7 @@ impl EditorService {
             external_allocations: Arc::new(AtomicU64::new(0)),
             compare: Mutex::new(None),
             reference: Mutex::new(None),
+            reference_pending: Mutex::new(None),
             reference_seq: AtomicU64::new(1),
             culling: Mutex::new(culling::CullingRuntime::default()),
             model_runtime: Mutex::new(local_models_flow::ModelRuntime::default()),

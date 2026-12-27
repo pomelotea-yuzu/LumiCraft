@@ -69,6 +69,12 @@ pub const SMOOTH_CURVE_ENGINE_VERSION: &str = "0.32.0";
 pub const LUT_STACK_DOCUMENT_SCHEMA_VERSION: u32 = 29;
 /// V4-13：schema v29 配套存档引擎标签。
 pub const LUT_STACK_ENGINE_VERSION: &str = "0.33.0";
+/// V4-14/7：含 v2 创意风格段时写 schema v30（当前最高），优先于有序 LUT／平滑曲线判定。
+pub const CREATIVE_STYLE_V2_DOCUMENT_SCHEMA_VERSION: u32 =
+    crate::creative_style::CREATIVE_STYLE_V2_DOCUMENT_SCHEMA_VERSION;
+/// V4-14/7：schema v30 配套存档引擎标签。
+pub const CREATIVE_STYLE_V2_ENGINE_VERSION: &str =
+    crate::creative_style::CREATIVE_STYLE_V2_ENGINE_VERSION;
 
 /// C07 的文档 schema：多选区局部调整，无修补点。读档时按当时的规则校验。
 pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 3;
@@ -1413,8 +1419,15 @@ impl EditDocument {
     /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        // V4-13：含有序 LUT 栈段派生到 v29（当前最高），可携带其他成像段。
-        if self.lut_stack.is_some() {
+        // V4-14/7：v2 创意段优先于有序 LUT／平滑曲线判定，避免共存时降回旧语义。
+        if self
+            .creative_style
+            .as_ref()
+            .is_some_and(|seg| seg.version >= crate::CREATIVE_STYLE_V2_SEGMENT_VERSION)
+        {
+            CREATIVE_STYLE_V2_DOCUMENT_SCHEMA_VERSION
+        // V4-13：含有序 LUT 栈段派生到 v29，可携带其他成像段。
+        } else if self.lut_stack.is_some() {
             LUT_STACK_DOCUMENT_SCHEMA_VERSION
         // V4-08/3.5：含非中性平滑曲线派生到 v28，可携带其他成像段。
         } else if self.curves.has_smooth() {

@@ -113,3 +113,132 @@ fn match_analysis_uses_pre_match_target_and_reference() {
         "梯度色卡应给出明暗建议"
     );
 }
+
+#[test]
+fn reference_prepare_accept_discard_keeps_old_reference() {
+    let d = dir("prepared");
+    let first = d.join("first.png");
+    let second = d.join("second.png");
+    write_png(&first, 20);
+    write_png(&second, 60);
+    let service = EditorService::new();
+    let opened = service.reference_open(&first).unwrap();
+    let p = service.reference_prepare(&second).unwrap();
+    assert_ne!(p.prepared_id, opened.session_id);
+    assert!(
+        service.reference_active(opened.session_id),
+        "准备期间旧参考仍是当前参考"
+    );
+    let png = service
+        .reference_prepared_frame(p.prepared_id, RenderTarget::Full)
+        .unwrap();
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    let accepted = service.reference_accept(p.prepared_id).unwrap();
+    assert_eq!(accepted.session_id, p.prepared_id);
+    assert!(
+        !service.reference_active(opened.session_id),
+        "接纳后旧参考释放"
+    );
+
+    let pending = service.reference_prepare(&first).unwrap();
+    service.reference_discard(pending.prepared_id);
+    assert!(
+        service.reference_accept(pending.prepared_id).is_err(),
+        "放弃后不可接纳"
+    );
+    assert!(
+        service.reference_active(accepted.session_id),
+        "放弃临时参考不影响当前参考"
+    );
+}
+
+#[test]
+fn match_analysis_stops_before_match_slot() {
+    use lumicraft_core::{
+        ColorGrade, CreativeStyleSegment, DEFAULT_COLOR_ORDER, EffectStack, GradientMap,
+        STYLE_TICKS, SoftFocus, StyleComponent, StyleRange, StyleStop,
+    };
+    let d = dir("stop");
+    let target_path = d.join("target.png");
+    let reference_path = d.join("reference.png");
+    write_png(&target_path, 20);
+    write_png(&reference_path, 50);
+    let service = EditorService::new();
+    service.attach_archive(&d).unwrap();
+    service.open(&target_path).unwrap();
+    let opened = service.reference_open(&reference_path).unwrap();
+    service
+        .reference_frame(opened.session_id, RenderTarget::Full)
+        .unwrap();
+
+    let baseline = service.reference_match_analyze(opened.session_id).unwrap();
+    let gradient = GradientMap {
+        component: StyleComponent {
+            enabled: true,
+            strength_percent: 100,
+        },
+        range: StyleRange::whole_image(),
+        stops: vec![
+            StyleStop {
+                position: 0,
+                color: [10, 10, 10],
+            },
+            StyleStop {
+                position: STYLE_TICKS,
+                color: [250, 250, 250],
+            },
+        ],
+    };
+    let mut seg = CreativeStyleSegment {
+        version: 2,
+        color_order: DEFAULT_COLOR_ORDER
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        color: None,
+        effects: Some(EffectStack {
+            soft_focus: Some(SoftFocus {
+                component: StyleComponent {
+                    enabled: true,
+                    strength_percent: 100,
+                },
+                radius: 8,
+            }),
+            ..EffectStack::default()
+        }),
+    };
+    // 只改构图后柔焦不改变建议。
+    service.set_creative_style(Some(seg.clone())).unwrap();
+    assert_eq!(
+        service.reference_match_analyze(opened.session_id).unwrap(),
+        baseline
+    );
+
+    // 创意调色位于匹配之后不改变建议。
+    seg.effects = None;
+    seg.color = Some(ColorGrade {
+        gradient: Some(gradient.clone()),
+        ..ColorGrade::default()
+    });
+    service.set_creative_style(Some(seg.clone())).unwrap();
+    assert_eq!(
+        service.reference_match_analyze(opened.session_id).unwrap(),
+        baseline
+    );
+
+    // 同一调色移到匹配之前则改变建议。
+    seg.color_order = vec![
+        "style.color.lut".into(),
+        "style.color.gradient".into(),
+        "style.color.match".into(),
+        "style.color.duotone".into(),
+        "style.color.selective".into(),
+        "style.color.split_tone".into(),
+        "style.color.film_tone".into(),
+    ];
+    service.set_creative_style(Some(seg)).unwrap();
+    assert_ne!(
+        service.reference_match_analyze(opened.session_id).unwrap(),
+        baseline
+    );
+}
