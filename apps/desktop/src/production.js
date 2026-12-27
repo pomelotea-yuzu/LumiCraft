@@ -1884,6 +1884,7 @@ const layerTreePanel = createLayerTreePanel({
     maskPanelEl?.draw?.click?.();
     status(`已切换到蒙版补擦：图层 #${nodeId}；退出工具结束本次编辑。`);
   },
+  refreshStatus,
   candidateFrameInfo: () => ({
     gen: layerTreePanel.controller.state.candidateGen,
     normalMode: !state.compare && Boolean(state.doc?.layer_composition),

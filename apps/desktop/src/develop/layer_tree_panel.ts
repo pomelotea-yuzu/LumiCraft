@@ -53,6 +53,7 @@ export interface LayerTreePanelHost {
   onMaskPaint?: (nodeId: number) => void;
   candidateFrameInfo?: () => { gen: number; normalMode: boolean };
   setCandidatePreview?: (draft: unknown) => void;
+  refreshStatus?: () => Promise<void> | void;
 }
 
 export interface LayerTreePanel {
@@ -186,6 +187,7 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
       void host.refreshVariantIdentity();
       render();
       await host.requestPreview();
+      void host.refreshStatus?.();
       return true;
     },
     status: (text: string) => legacyStatus(text),
@@ -343,6 +345,7 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
       void host.refreshVariantIdentity();
       render();
       await host.requestPreview();
+      void host.refreshStatus?.();
       return true;
     },
     status: (text: string) => {
@@ -882,6 +885,7 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
       if (out?.nodeId != null) controller.select(out.nodeId, "content");
       render();
       await host.requestPreview();
+      void host.refreshStatus?.();
       panelStatus(message);
       return true;
     } catch (err) {
@@ -1421,6 +1425,8 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
         void host.refreshVariantIdentity();
         render();
         await host.requestPreview();
+        void host.refreshStatus?.();
+      void host.refreshStatus?.();
         panelStatus(allowReplace ? "已显式替换该层素材；画面变化可一步撤销。" : "已按同身份重连该层素材。");
       } catch (err) {
         showError(err);
