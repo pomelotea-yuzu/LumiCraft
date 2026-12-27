@@ -273,7 +273,7 @@
 
 **范围边界**　本项覆盖创意调色与光效。基于深度或方向的模糊单独在 15 验证。
 
-**相关规范与代码**　[效果字段](../../apps/desktop/src/creative_style_model.js#L130) · [手势处理](../../apps/desktop/src/creative_style_controller.js#L154) · [命令接收类型](../../apps/desktop/src-tauri/src/production/creative_style.rs) · [参考调色规范](../../openspec/specs/reference-color-matching/spec.md)
+**相关提案、规范与代码**　[活动提案](../../openspec/changes/2026-12-26-make-creative-styles-and-reference-color-work/proposal.md) · [效果字段](../../apps/desktop/src/develop/creative_style_model.js) · [手势处理](../../apps/desktop/src/develop/creative_style_controller.js) · [命令接收类型](../../apps/desktop/src-tauri/src/production/edit.rs) · [参考调色规范](../../openspec/specs/reference-color-matching/spec.md)
 
 ### V4-15 景深与动态模糊
 

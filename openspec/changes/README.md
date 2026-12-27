@@ -4,6 +4,8 @@
 
 ## 活动提案
 
+- [V4-14 · 创意风格与参考调色](2026-12-26-make-creative-styles-and-reference-color-work/proposal.md) · 13 项创意效果首用、末值确认与参考图赋色和逐项匹配。
+
 ## 已归档
 
 - [V4-13 · 个人预设和 LUT](archive/2026-12-26-browse-personal-styles-and-stack-luts/proposal.md) · 已交付：风格区批量选择/拖入 LUT 文件/目录与显影预设并逐文件报告可用/重复/部分兼容/失败，持久化转换值、默认选择与兼容报告；统一目录按稳定身份分类、搜索、收藏、重命名和分页，内置 3 个自研参数预设；当前照片只读候选小图按身份缓存、后台任务、有界租约与缺件/重连失效；按项试用/另存预设与统一候选结算（迟到回执、提交后丢回执按原身份核对）；有序 LUT 栈（schema 29 / engine 0.33.0，稳定条目 ID、解释/强度/启停/范围/换序、旧单槽与创意序列锚点迁移、一步撤销），接入蒙版范围与删除提示；全图序列进入预设/编辑副本/同步补丁 v7 与旧单条确认规则；冻结导出票按原序列与引擎版本出片。**实测修复**：GPU 颜色链支持 1–4 条整图 LUT（锚点后移/蒙版/>4 回退 CPU）、目录小图并发不抢占交互预览任务槽、LUT 栈强度拖动复用统一意图手势恢复实时预览、普通图适窗缓存底图清零栈引用（JPEG `missing_binding`）、导入区与卡片 AX 可达性/布局、重连请求契约。验证：隔离候选 `artifacts/v4-13-verification/builds/20261226-173346-53e7d9b4/app`（提交 `53e7d9b4`）正式入口走查 20/20（`artifacts/v4-13-verification/task16/walk/result.json`），真实 RAW/JPEG 性能、降级与成片回读见 `artifacts/v4-13-verification/task15/`；全量 `./scripts/check.sh` 通过（hygiene、cargo fmt --check、workspace clippy `-D warnings`、全部 Rust 测试、前端构建与 1037 项 node 测试 / 165 份文件均通过；日志 `artifacts/v4-13-verification/task17/check.log`）。规范增量已合入[个人预设与 LUT](../specs/personal-styles/spec.md) 与[批量同步调整](../specs/batch-adjustment-sync/spec.md)，移交与限制见[任务](archive/2026-12-26-browse-personal-styles-and-stack-luts/tasks.md)。限制：真实 Finder 拖入、窄窗焦点与悬停对照未单独 GUI 自动化；单一 M5 Pro/120Hz 设备；后台导出首秒及 100%/自定末值补清约 1s 慢段；目录小图仅 5 项可见卡片且未与画布拖动并发；未覆盖 HDR/广色域。
