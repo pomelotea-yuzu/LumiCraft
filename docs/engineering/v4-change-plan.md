@@ -315,7 +315,7 @@
 
 **范围边界**　若范围过大，按“选人与肤质”和“部位与形变”两次独立交付，沿用同一人物身份和测试样片。此处一键美化的默认强度和包含项目留到设计时讨论。
 
-**相关提案、规范与代码**　[活动提案](../../openspec/changes/2026-12-27-refine-people-and-shaping/proposal.md) · [肤质与光影](../../openspec/specs/portrait-skin-and-light/spec.md) · [五官与妆容](../../openspec/specs/portrait-features-hair-and-makeup/spec.md) · [形变与保护](../../openspec/specs/liquify-and-portrait-shaping/spec.md) · [人像控制器](../../apps/desktop/src/portrait_controller.js)
+**相关提案、规范与代码**　[提案](../../openspec/changes/archive/2026-12-27-refine-people-and-shaping/proposal.md) · [肤质与光影](../../openspec/specs/portrait-skin-and-light/spec.md) · [五官与妆容](../../openspec/specs/portrait-features-hair-and-makeup/spec.md) · [形变与保护](../../openspec/specs/liquify-and-portrait-shaping/spec.md) · [人像控制器](../../apps/desktop/src/portrait_controller.js)
 
 ### V4-18 图层与合成
 
