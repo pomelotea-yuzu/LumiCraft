@@ -4,6 +4,7 @@
 
 ## 活动提案
 
+- [V4-18 · 图层与合成](2026-12-27-refine-photo-layer-composition/proposal.md) · 从修图工作区添加照片、纯色和组，按层编辑内容与蒙版，明确调整目标，并核对换底、重连和出片。见[实施任务](2026-12-27-refine-photo-layer-composition/tasks.md)。
 
 ## 已归档
 
