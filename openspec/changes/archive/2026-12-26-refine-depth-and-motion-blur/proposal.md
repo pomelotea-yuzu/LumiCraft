@@ -13,4 +13,4 @@
 
 本次复用现有照片内的景深、拖影和范围模型。通用蒙版编辑归 V4-16，多帧摄影另行讨论。
 
-来源见 [V4-15 规划](../../../docs/engineering/v4-change-plan.md#v4-15-景深与动态模糊)、[随记 24](../../../docs/engineering/v4-issues-and-requirements.md#选片修图和排版)、[随记 43](../../../docs/engineering/v4-issues-and-requirements.md#v3-27-追加使用反馈)和[图 41 走查](../../../docs/product/v4-ui-walkthrough.md#五风格预设与图层)。
+来源见 [V4-15 规划](../../../../docs/engineering/v4-change-plan.md#v4-15-景深与动态模糊)、[随记 24](../../../../docs/engineering/v4-issues-and-requirements.md#选片修图和排版)、[随记 43](../../../../docs/engineering/v4-issues-and-requirements.md#v3-27-追加使用反馈)和[图 41 走查](../../../../docs/product/v4-ui-walkthrough.md#五风格预设与图层)。

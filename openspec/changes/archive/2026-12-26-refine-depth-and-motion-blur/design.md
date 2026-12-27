@@ -48,10 +48,10 @@
 
 松手后请求当前视口清晰帧。暂不能出新帧时保留当前照片最近的有效画面，显示更新或受限状态，并可取消、重试或回适窗。新执行路径可按同语义回退到可用后端。旧冻结票有固定后端约束时按原约束执行，后端不可用则保留可重试的任务状态。保存由编辑事务决定，导出依确认规格独立求值。失联的有效附件按 §2 和 §5 处理。
 
-在同一隔离安装版，用有代表性的真实 RAW／JPEG、有清晰边缘的静态基线与运动样片，在基础光色＋曲线基础上加 LUT 和创意效果，再分别加景深、动态模糊和两者。固定视口物理尺寸、刷新率、倍率和效果参数。60 fps 用持续改变参数的拖动测，点焦和按住对照单独测操作到相应画面的时间。适窗测完整负载矩阵，在 100%、自定倍率和后台出片下各选代表组合。对齐实际呈现的有效新帧和输入，记每秒帧数、慢段、首个对应帧、末值补清和内存。重复画面、仅控件读数和只到绘制的测量分别标明。按 [V4 叠加性能目标](../../../docs/engineering/v4-change-plan.md#叠加效果与响应速度)对照 60 fps，记录未达标时段、实际画质和平台条件。功能交付核对的是可继续操作、末值正确、清晰恢复和实际输出，保留性能缺口供精修版联测复测。
+在同一隔离安装版，用有代表性的真实 RAW／JPEG、有清晰边缘的静态基线与运动样片，在基础光色＋曲线基础上加 LUT 和创意效果，再分别加景深、动态模糊和两者。固定视口物理尺寸、刷新率、倍率和效果参数。60 fps 用持续改变参数的拖动测，点焦和按住对照单独测操作到相应画面的时间。适窗测完整负载矩阵，在 100%、自定倍率和后台出片下各选代表组合。对齐实际呈现的有效新帧和输入，记每秒帧数、慢段、首个对应帧、末值补清和内存。重复画面、仅控件读数和只到绘制的测量分别标明。按 [V4 叠加性能目标](../../../../docs/engineering/v4-change-plan.md#叠加效果与响应速度)对照 60 fps，记录未达标时段、实际画质和平台条件。功能交付核对的是可继续操作、末值正确、清晰恢复和实际输出，保留性能缺口供精修版联测复测。
 
 ## 当前代码入口
 
-- [正式页面](../../../apps/desktop/src/production.html)和[模糊控制器](../../../apps/desktop/src/develop/photo_blur_controller.js)负责工具与画布的接线。[统一创意手势](../../../apps/desktop/src/develop/creative_style_controller.ts)提供近期接入例子。
-- [桌面命令](../../../apps/desktop/src-tauri/src/production/photo_blur.rs)、[景深服务](../../../crates/lumicraft-service/src/photo_blur.rs)和[深度候选事务](../../../crates/lumicraft-service/src/depth.rs)是估计、段编辑和采用的服务边界。
-- [成像执行](../../../crates/lumicraft-core/src/exec.rs)、[新版模糊算子](../../../crates/lumicraft-core/src/photo_blur_ops.rs)、[旧 Metal 散景](../../../crates/lumicraft-service/src/lens_metal.rs)和[导出执行](../../../crates/lumicraft-service/src/export_exec.rs)用于确认分派、兼容与实测路径。
+- [正式页面](../../../../apps/desktop/src/production.html)和[模糊控制器](../../../../apps/desktop/src/develop/photo_blur_controller.js)负责工具与画布的接线。[统一创意手势](../../../../apps/desktop/src/develop/creative_style_controller.ts)提供近期接入例子。
+- [桌面命令](../../../../apps/desktop/src-tauri/src/production/photo_blur.rs)、[景深服务](../../../../crates/lumicraft-service/src/photo_blur.rs)和[深度候选事务](../../../../crates/lumicraft-service/src/depth.rs)是估计、段编辑和采用的服务边界。
+- [成像执行](../../../../crates/lumicraft-core/src/exec.rs)、[新版模糊算子](../../../../crates/lumicraft-core/src/photo_blur_ops.rs)、[旧 Metal 散景](../../../../crates/lumicraft-service/src/lens_metal.rs)和[导出执行](../../../../crates/lumicraft-service/src/export_exec.rs)用于确认分派、兼容与实测路径。

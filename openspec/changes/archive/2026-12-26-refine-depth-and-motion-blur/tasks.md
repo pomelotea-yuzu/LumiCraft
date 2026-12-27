@@ -1,12 +1,12 @@
 # V4-15 · 实施任务
 
-范围见 [V4-15 规划](../../../docs/engineering/v4-change-plan.md#v4-15-景深与动态模糊)。实施时将结果、受限项和复测办法记在对应任务，本机产物放在 `artifacts/v4-15-verification/`。
+范围见 [V4-15 规划](../../../../docs/engineering/v4-change-plan.md#v4-15-景深与动态模糊)。实施时将结果、受限项和复测办法记在对应任务，本机产物放在 `artifacts/v4-15-verification/`。
 
 | 规划记录 | 对应任务 |
 | --- | --- |
-| [随记 24](../../../docs/engineering/v4-issues-and-requirements.md#选片修图和排版) · 两处按钮禁用，旧对照会提交版本 | 10、15 |
-| [随记 43](../../../docs/engineering/v4-issues-and-requirements.md#v3-27-追加使用反馈) · 叠加后的有效新帧、交互延迟与慢段 | 9、13–15 |
-| [图 41](../../../docs/product/v4-ui-walkthrough.md#五风格预设与图层) · 风格入口、窄窗参数行、残留绘制提示与实际效果 | 1–10、15 |
+| [随记 24](../../../../docs/engineering/v4-issues-and-requirements.md#选片修图和排版) · 两处按钮禁用，旧对照会提交版本 | 10、15 |
+| [随记 43](../../../../docs/engineering/v4-issues-and-requirements.md#v3-27-追加使用反馈) · 叠加后的有效新帧、交互延迟与慢段 | 9、13–15 |
+| [图 41](../../../../docs/product/v4-ui-walkthrough.md#五风格预设与图层) · 风格入口、窄窗参数行、残留绘制提示与实际效果 | 1–10、15 |
 | V4-15 验收 · 逆光发丝、运动主体、旧镜头虚化、离线重开和成片回读 | 4–8、10–12、15 |
 
 ## 入口、景深和动态模糊
@@ -52,5 +52,5 @@
   - 结果：全部走查复用同一最终候选 `artifacts/v4-15-verification/builds/20261227-021803-50225ba2/app`（提交 `50225ba2`），每项隔离 HOME 启动正式入口（`LUMICRAFT_AUTOOPEN`，风格→景深与模糊）。① 人像 `1CR59352.jpg`（2075×3112 逆光天空）`task15/walk_portrait.py` 25/25：估计深度→候选点焦 (0.43,0.38)+远/近/前景/背景精确输入→采用（修订 1，深度引用+焦点+参数一并落盘）→已采用换焦到 (0.54,0.58)（修订 2，同一深度对象）→关闭/开启→按住对照旁路差 0.125、释放恢复差 0、修订与历史步数不变→成片导出→**断网沙盒重开**（自动景深已采用、焦点/参数保持，重开成片与重开前 meanAbs 0.0；离线换焦成功不重新估计）→切手工指定清空深度引用→背景笔刷+清晰发丝笔刷写两条有序修正（修订 7/8）→撤销/重做→手工成片导出→清除修正保留手工来源。② 运动主体 `artifacts/v4-15-verification/fixtures/motion-racecar.jpg`（1600×1067，由 `_DSC6640.JPG` 缩小派生夹具）`task15/walk_motion.py` 19/19：开启零长度提示并保持画面→长度 55% 非零可见→角度 90°/衰减 30 精确输入→按住对照旁路差 0.766、释放恢复（同效果重渲染差异 0.135、最大 5 码值）、修订/历史不变→方向成片导出→径向模式+画布拖动中心 (0.32,0.43)→撤销/重做→关闭/开启保留参数→径向成片导出（与自然/方向 meanAbs 37.5/19.4）→断网重开参数保持且成片一致 meanAbs 0.0。③ 旧版虚化与窄窗 `task15/walk_misc.py` 14/14：旧版估计→画布点焦→应用焦点（`lens_blur` 落盘）→面板显示“旧版镜头虚化正在生效”与“旧版”标记→旧版成片导出（与自然 meanAbs 0.64）；窗口缩窄至 960×760 后重新风格→景深与模糊可达，远/近/过渡/前景/背景/角度/长度/衰减标签、读数、复位与两处按住对照齐全，旧版入口与标示保留。日志与结果见 `task15/{walk_portrait,walk_motion,walk_misc}.{log,result.json}`、`task15/*/exports/`、截图 `gui/v415-*`。
   - 走查修复的真实缺陷（均已提交并重建候选复测）：`4cab899a` 模糊控制器初始化提前读取 `gestureController` 触发启动 TDZ；`ddabda55` 风格分类沿用查看工具导致画布点焦/中心/涂画与光效手柄判定失效；`dce55a77` 预览观察配方同样漏判风格面板，导致“按住看调整前”发送普通画面；`50225ba2` 旧版镜头确认后未刷新新版面板旧版标示。
   - 限制：人像/旧版/代表成片均用 6.4MP 真实 JPEG（17MP 原样人像导出受 Work 预算拒绝）；运动走查用缩小派生夹具以完成实际导出回读；按住对照释放差异按同一效果重渲染容差判定（最大 5 码值，远小于旁路差异）；未做逆光发丝/灯点半透明等安装版像素级邻域对照（由 core 测试覆盖），也未对旧版镜头与新景深共存的安装版交互逐项走查。
-- [ ] 16. 汇总定向检查与可复用的安装版结果，修复并复测交付缺口。实现整合后运行一次全量 `./scripts/check.sh`，合入能力规范增量，归档本 Change 并更新索引。（开发流程）
-  - 进展：能力规范增量已合入 `openspec/specs/depth-of-field-and-motion-blur/spec.md`；早先全量 `./scripts/check.sh` 通过（`artifacts/v4-15-verification/task16/check.log`）。此后新增任务 13 工作格/预租实现、任务 14–15 的 4 个前端修复提交（`4cab899a`、`ddabda55`、`dce55a77`、`50225ba2`）及安装版走查/测量结果，**尚未在最终代码上重跑全量 `./scripts/check.sh`，未归档本 Change、未更新归档索引**（本轮按用户指示先提交后暂停）；恢复后先跑全量门禁，通过后归档并更新索引。
+- [x] 16. 汇总定向检查与可复用的安装版结果，修复并复测交付缺口。实现整合后运行一次全量 `./scripts/check.sh`，合入能力规范增量，归档本 Change 并更新索引。（开发流程）
+  - 结果：能力规范增量已合入 `openspec/specs/depth-of-field-and-motion-blur/spec.md`。最终代码（提交 `68504f2f`，含任务 13 工作格/预租、任务 14–15 的 4 个前端修复与测试行数精简）上全量 `./scripts/check.sh` 通过：hygiene、`cargo fmt --all -- --check`、workspace clippy `-D warnings`、全部 Rust 测试、正式前端构建与 1083 项 node 测试 / 168 份文件全部通过（日志 `artifacts/v4-15-verification/task16/check.log`；首次运行因 `v415_work_grid_scaled_protection_and_large_crop` 101/100 行触发 clippy，精简为 99 行并定向复测后全量通过，首次日志 `task16/check-first-clippy-fail.log`）。本 Change 已移至 `openspec/changes/archive/2026-12-26-refine-depth-and-motion-blur/` 并更新 `openspec/changes/README.md` 与 `openspec/specs/README.md`。
