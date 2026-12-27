@@ -12,4 +12,4 @@
 
 复用 V4-08 的修图工作区、工具导航和编辑历史，接通本机风格浏览、预设保存与 LUT 组合。参考调色、创意调色与模糊保留各自的入口，参数与实际效果分别由 V4-14、V4-15 继续处理。跨档库资源分享归 V4-21，CLI 工作流归 V4-23。
 
-范围与案例见 [V4-13 计划](../../../docs/engineering/v4-change-plan.md#v4-13-个人预设和-lut)与[风格走查图 39–44](../../../docs/product/v4-ui-walkthrough.md#五风格预设与图层)。
+范围与案例见 [V4-13 计划](../../../../docs/engineering/v4-change-plan.md#v4-13-个人预设和-lut)与[风格走查图 39–44](../../../../docs/product/v4-ui-walkthrough.md#五风格预设与图层)。
