@@ -260,7 +260,7 @@ export function createCreativeStyleController(deps: CreativeStyleControllerDeps)
     }
     const match = segment.color?.reference_match as Record<string, any> | undefined;
     const matchActive = Boolean(match && ["luminance", "hue", "saturation"]
-      .some((k) => match[k]?.component?.enabled && match[k].component.strength_percent > 0));
+      .some((k) => match[k]?.spec?.component?.enabled && match[k].spec.component.strength_percent > 0));
     const lutSlot = slotNodes.get("style.color.lut");
     const matchSlot = slotNodes.get("style.color.match");
     const lutState = lutSlot?.querySelector?.(".creative-slot-state");

@@ -345,7 +345,21 @@ function normalizeComponent(item: Record<string, unknown>): Record<string, unkno
 
 function normalizeMatch(item: unknown): Record<string, unknown> | null {
   if (!item || typeof item !== "object") return null;
-  return normalizeComponent(item as Record<string, unknown>);
+  const record = item as Record<string, unknown>;
+  const spec = record.spec && typeof record.spec === "object"
+    ? (record.spec as Record<string, unknown>) : {};
+  const raw = spec.component && typeof spec.component === "object"
+    ? (spec.component as Record<string, unknown>) : {};
+  return {
+    ...record,
+    spec: {
+      ...spec,
+      component: {
+        enabled: Boolean(raw.enabled),
+        strength_percent: clampStrength(raw.strength_percent, 0),
+      },
+    },
+  };
 }
 
 // 从已确认段回填，完整保留分项参数（含显式 0、范围、色标与形状）；只规范化开关与强度。

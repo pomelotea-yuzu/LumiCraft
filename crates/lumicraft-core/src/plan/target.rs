@@ -746,6 +746,11 @@ impl RenderPlan {
             .unwrap_or_default();
         let film = recipe.film.as_ref();
         let effects = recipe.effect_ops.as_ref();
+        // V4-14：柔焦与扩展辉光属有限邻域，颜色链没有等义邻域内核；
+        // 回退完整同义求值，避免交互预览静默漏掉这两项。
+        if effects.is_some_and(crate::EffectOps::has_neighborhood) {
+            return None;
+        }
         let mut finish = super::ColorChainFinish {
             film_texture: film.and_then(|ops| ops.texture),
             film_glow: film.and_then(|ops| ops.glow),

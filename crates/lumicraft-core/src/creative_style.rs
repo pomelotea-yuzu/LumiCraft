@@ -2315,6 +2315,10 @@ pub fn apply_creative_neighborhood(
     clippy::manual_memcpy,
     reason = "滑动窗口的双向边界判定与逐通道回退，合并条件反而降低可读性"
 )]
+#[allow(
+    clippy::too_many_lines,
+    reason = "双向滑窗共用同一数组边界钳制口径，拆开会重复索引与除法逻辑"
+)]
 fn alpha_box_blur(
     src: &[f32],
     w: usize,
@@ -2326,28 +2330,21 @@ fn alpha_box_blur(
     let r = radius as isize;
     let mut tmp = vec![0.0f32; src.len()];
     let mut dst = vec![0.0f32; src.len()];
+    // 水平滑窗：起点预填 [0..=r]，之后每步只移入 x+r+1、移出 x-r，
+    // 边缘按有效像素钳制（不把窗口外的像素算进来，也不欠扣已滑出的像素）。
     for y in 0..h {
         let mut sum = [0.0f32; 3];
         let mut weight = 0.0f32;
+        let last = (r.min(w as isize - 1)).max(0) as usize;
+        for add in 0..=last {
+            let i = (y * w + add) * 4;
+            let a = src[i + 3];
+            for c in 0..3 {
+                sum[c] += src[i + c] * a;
+            }
+            weight += a;
+        }
         for x in 0..w {
-            let add = x as isize + r;
-            if add >= 0 && add < w as isize {
-                let i = (y * w + add as usize) * 4;
-                let a = src[i + 3];
-                for c in 0..3 {
-                    sum[c] += src[i + c] * a;
-                }
-                weight += a;
-            }
-            let remove = x as isize - r - 1;
-            if remove >= 0 && remove < w as isize {
-                let i = (y * w + remove as usize) * 4;
-                let a = src[i + 3];
-                for c in 0..3 {
-                    sum[c] -= src[i + c] * a;
-                }
-                weight -= a;
-            }
             let o = (y * w + x) * 4;
             if weight > 0.0 {
                 for c in 0..3 {
@@ -2359,37 +2356,43 @@ fn alpha_box_blur(
                 }
             }
             tmp[o + 3] = src[o + 3];
+            let add = x as isize + r + 1;
+            if add >= 0 && add < w as isize {
+                let i = (y * w + add as usize) * 4;
+                let a = src[i + 3];
+                for c in 0..3 {
+                    sum[c] += src[i + c] * a;
+                }
+                weight += a;
+            }
+            let remove = x as isize - r;
+            if remove >= 0 && remove < w as isize {
+                let i = (y * w + remove as usize) * 4;
+                let a = src[i + 3];
+                for c in 0..3 {
+                    sum[c] -= src[i + c] * a;
+                }
+                weight -= a;
+            }
         }
     }
+    // 垂直滑窗：以全局 O 行号钳制边界，带首行预填 [read_y0..=read_y0+r]。
     for x in 0..w {
         let mut sum = [0.0f32; 3];
         let mut weight = 0.0f32;
-        for y in 0..h {
-            let gy = read_y0 as isize + y as isize;
-            let add_global = gy + r;
-            let add = add_global - read_y0 as isize;
-            if add >= 0 && add < h as isize && add_global >= 0 && add_global < full_h as isize {
-                let i = (add as usize * w + x) * 4;
+        let first_end = r.min(h as isize - 1).max(0) as usize;
+        for add in 0..=first_end {
+            let gy = read_y0 as isize + add as isize;
+            if gy >= 0 && gy < full_h as isize {
+                let i = (add * w + x) * 4;
                 let a = tmp[i + 3];
                 for c in 0..3 {
                     sum[c] += tmp[i + c] * a;
                 }
                 weight += a;
             }
-            let remove_global = gy - r - 1;
-            let remove = remove_global - read_y0 as isize;
-            if remove >= 0
-                && remove < h as isize
-                && remove_global >= 0
-                && remove_global < full_h as isize
-            {
-                let i = (remove as usize * w + x) * 4;
-                let a = tmp[i + 3];
-                for c in 0..3 {
-                    sum[c] -= tmp[i + c] * a;
-                }
-                weight -= a;
-            }
+        }
+        for y in 0..h {
             let o = (y * w + x) * 4;
             if weight > 0.0 {
                 for c in 0..3 {
@@ -2401,6 +2404,30 @@ fn alpha_box_blur(
                 }
             }
             dst[o + 3] = tmp[o + 3];
+            let add = y as isize + r + 1;
+            if add >= 0 && add < h as isize {
+                let gy = read_y0 as isize + add;
+                if gy >= 0 && gy < full_h as isize {
+                    let i = (add as usize * w + x) * 4;
+                    let a = tmp[i + 3];
+                    for c in 0..3 {
+                        sum[c] += tmp[i + c] * a;
+                    }
+                    weight += a;
+                }
+            }
+            let remove = y as isize - r;
+            if remove >= 0 && remove < h as isize {
+                let gy = read_y0 as isize + remove;
+                if gy >= 0 && gy < full_h as isize {
+                    let i = (remove as usize * w + x) * 4;
+                    let a = tmp[i + 3];
+                    for c in 0..3 {
+                        sum[c] -= tmp[i + c] * a;
+                    }
+                    weight -= a;
+                }
+            }
         }
     }
     dst

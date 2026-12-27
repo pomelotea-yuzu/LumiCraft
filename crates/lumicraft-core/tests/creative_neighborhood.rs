@@ -214,6 +214,29 @@ fn full_bands_and_region_match_with_both_neighborhoods_and_grain() {
         max_diff(region.as_slice(), expected) < 1e-5,
         "ROI 与整幅对应区域必须逐像素一致"
     );
+    // 横向偏移的 ROI 也必须与整幅同一窗逐像素一致。
+    let (rx, rw, ry, rh) = (5u32, 20u32, 6u32, 14u32);
+    let offset_plan = RenderPlan::compile(
+        &snapshot(style_with(Some((70, 6)), Some((650, 10, 80)), Some(3))),
+        RenderTarget::Region(PixelRegion {
+            x: rx,
+            y: ry,
+            width: rw,
+            height: rh,
+        }),
+    )
+    .unwrap();
+    let offset = execute_plan(&offset_plan, &input, u64::MAX).unwrap();
+    let mut want = Vec::with_capacity((rw * rh * 4) as usize);
+    for y in ry..ry + rh {
+        let start = ((y * W + rx) * 4) as usize;
+        want.extend_from_slice(&full.as_slice()[start..start + rw as usize * 4]);
+    }
+    assert_eq!(
+        max_diff(offset.as_slice(), &want),
+        0.0,
+        "横纵向偏移的 ROI 必须与整幅对应窗口逐像素一致"
+    );
 }
 
 #[test]
@@ -223,4 +246,33 @@ fn creative_identity_distinguishes_soft_focus_and_glow_parameters() {
     let c = style_with(Some((70, 2)), Some((900, 4, 80)), None);
     assert_ne!(a.imaging_identity(), b.imaging_identity());
     assert_ne!(a.imaging_identity(), c.imaging_identity());
+}
+
+#[test]
+fn offset_roi_beyond_halo_matches_full_crop() {
+    // 区域首行不在图像顶端（read_y0 > 0）时，邻域滑窗必须与整幅同一窗口一致；
+    // 旧实现漏预填窗口会让首行结果依赖缓冲区起点。
+    let style = style_with(Some((70, 2)), Some((650, 4, 80)), None);
+    let full = run_full(style.clone());
+    let (rx, ry, rw, rh) = (36u32, 16u32, 16u32, 12u32);
+    let plan = RenderPlan::compile(
+        &snapshot(style),
+        RenderTarget::Region(PixelRegion {
+            x: rx,
+            y: ry,
+            width: rw,
+            height: rh,
+        }),
+    )
+    .unwrap();
+    let region = execute_plan(&plan, &fixture(), u64::MAX).unwrap();
+    let mut want = Vec::with_capacity((rw * rh * 4) as usize);
+    for y in ry..ry + rh {
+        let start = ((y * W + rx) * 4) as usize;
+        want.extend_from_slice(&full.as_slice()[start..start + rw as usize * 4]);
+    }
+    assert!(
+        max_diff(region.as_slice(), &want) < 1e-5,
+        "read_y0 > 0 的 ROI 滑窗必须与整幅对应窗口一致"
+    );
 }

@@ -3369,6 +3369,11 @@ impl EditorService {
             // Scaled 是子区域缩放取样，与 Fit 一样不走逐块缓存（避免缩放后块键错配）。
             RenderTarget::Scaled { .. } | RenderTarget::Fit { .. } => return Ok(None),
         };
+        // V4-14/6：胶片与共享邻域按带 halo 的整块区域求值一次，逐块重算会把每个
+        // 小块都变成整幅 O 格邻域；直接交给区域/分带路径。
+        if plan.film_ops().is_some() || plan.recipe().effect_ops().is_some() {
+            return Ok(None);
+        }
         let source = Extent::new(working.image.width(), working.image.height());
         let warp = plan.recipe().has_effective_warp();
         let output = plan.geometry(source)?.output();

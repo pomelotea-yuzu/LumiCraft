@@ -58,26 +58,28 @@ test("采用匹配只替换勾选分项，未选项与其他手调原样保留",
     color: {
       reference_match: {
         interpretation: 1,
-        luminance: { component: { enabled: true, strength_percent: 40 } },
-        hue: { component: { enabled: true, strength_percent: 70 } },
+        luminance: { spec: { component: { enabled: true, strength_percent: 40 }, range: { mask_id: "" }, protection: 1000 }, points: [] },
+        hue: { spec: { component: { enabled: true, strength_percent: 70 }, range: { mask_id: "" }, protection: 1000 }, shadow: {}, mid: {}, high: {} },
         saturation: null,
         protect_neutral: true,
         protect_skin_range_id: "skin-1",
       },
     },
   });
+  const spec = () => ({ component: { enabled: true, strength_percent: 100 }, range: { mask_id: "" }, protection: 1000 });
   const analysis = {
     interpretation: 2,
-    luminance: { component: { enabled: true, strength_percent: 100 } },
-    hue: { component: { enabled: true, strength_percent: 100 } },
-    saturation: { component: { enabled: true, strength_percent: 100 } },
+    luminance: { spec: spec(), points: [] },
+    hue: { spec: spec(), shadow: {}, mid: {}, high: {} },
+    saturation: { spec: spec(), gain: 1000 },
   };
   const out = adoptMatch(base, analysis, { luminance: true, hue: false, saturation: true });
   const match = out.color.reference_match;
   assert.equal(match.interpretation, 2);
-  assert.equal(match.luminance.component.strength_percent, 100);
-  assert.equal(match.hue.component.strength_percent, 70, "未勾选的色调保持原值");
-  assert.equal(match.saturation.component.strength_percent, 100);
+  assert.equal(match.luminance.spec.component.strength_percent, 100);
+  assert.equal(match.luminance.component, undefined, "分量只能位于 spec 下");
+  assert.equal(match.hue.spec.component.strength_percent, 70, "未勾选的色调保持原值");
+  assert.equal(match.saturation.spec.component.strength_percent, 100);
   assert.equal(match.protect_neutral, true);
   assert.equal(match.protect_skin_range_id, "skin-1");
 });

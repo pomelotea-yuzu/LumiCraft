@@ -253,3 +253,22 @@ fn version_derivation_prefers_v2_creative_segment_over_lut_stack() {
         CREATIVE_STYLE_V2_DOCUMENT_SCHEMA_VERSION
     );
 }
+
+#[test]
+fn neighborhood_effects_exit_gpu_color_chain() {
+    let soft =
+        RenderPlan::compile(&snapshot(style(2, 0, 0, 35), film(60)), RenderTarget::Full).unwrap();
+    assert!(
+        soft.color_chain().is_none(),
+        "柔焦邻域必须回退完整求值，GPU 颜色链不含等义邻域内核"
+    );
+    let glow =
+        RenderPlan::compile(&snapshot(style(2, 35, 0, 0), film(60)), RenderTarget::Full).unwrap();
+    assert!(glow.color_chain().is_none(), "辉光扩展邻域必须回退完整求值");
+    let grain =
+        RenderPlan::compile(&snapshot(style(2, 0, 35, 0), film(60)), RenderTarget::Full).unwrap();
+    assert!(
+        grain.color_chain().is_some(),
+        "不含邻域的颗粒扩展仍应保留 GPU 颜色链"
+    );
+}

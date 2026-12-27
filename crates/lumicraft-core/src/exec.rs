@@ -1158,6 +1158,58 @@ fn execute_film_plan(
     stages: Option<&SourceStages<'_>>,
     has_composition: bool,
 ) -> Result<WorkingImage, ExecError> {
+    // V4-14/6：ROI（100%/自定倍率）与分带共用同一份带 halo 的扩张求值，
+    // 再裁回实际请求区域，不再为单个预览区域物化整幅 O 格邻域临时量。
+    let frame = composition
+        .geometry((input.width(), input.height()))?
+        .output();
+    match plan.target {
+        RenderTarget::Region(region) => {
+            validate_region(region, (frame.width, frame.height))?;
+            let band = execute_film_band(
+                composition,
+                input,
+                region.y,
+                region.height,
+                SampleStage::of(plan.config()),
+                stages,
+            )?;
+            return crop_band_x(&band, region.x, region.width);
+        }
+        RenderTarget::Scaled {
+            region,
+            width,
+            height,
+        } => {
+            validate_region(region, (frame.width, frame.height))?;
+            if width == 0 || height == 0 {
+                return Err(ExecError::RegionOutside {
+                    region,
+                    bounds: (frame.width, frame.height),
+                });
+            }
+            let band = execute_film_band(
+                composition,
+                input,
+                region.y,
+                region.height,
+                SampleStage::of(plan.config()),
+                stages,
+            )?;
+            let cropped = crop_band_x(&band, region.x, region.width)?;
+            let base = (cropped.width(), cropped.height());
+            let local = LocalOps::compile_with_all(&[], base, &[], &[], None)
+                .map_err(ExecError::Analysis)?;
+            let window = PixelRegion {
+                x: 0,
+                y: 0,
+                width: region.width,
+                height: region.height,
+            };
+            return scale_window(&cropped, window, (width, height), &local, SampleStage::NONE);
+        }
+        RenderTarget::Full | RenderTarget::Fit { .. } => {}
+    }
     // 1) 完整 O 格照片帧（Full 目标、无目标缩放）。主体裁切仍在 S 阶段先乘 alpha。
     let cut_input = composition.subject_cut_input(input)?;
     let input = cut_input.as_ref();
@@ -1181,6 +1233,21 @@ fn execute_film_plan(
         composition.film.as_ref(),
         composition.effect_ops.as_ref(),
     )
+}
+
+/// 从整宽 O 带裁出 `[x, x + width)` 的紧凑浮点区域。
+fn crop_band_x(band: &WorkingImage, x: u32, width: u32) -> Result<WorkingImage, ExecError> {
+    let height = band.height();
+    let row = width as usize * 4;
+    let stride = band.stride();
+    let src = band.as_slice();
+    let start_col = x as usize * 4;
+    let mut out = Vec::with_capacity(row * height as usize);
+    for y in 0..height as usize {
+        let base = y * stride + start_col;
+        out.extend_from_slice(&src[base..base + row]);
+    }
+    WorkingImage::from_samples(width, height, row, out).map_err(|_| ExecError::Overflow)
 }
 
 /// C20 · 原尺寸分带施加胶片：按辉光半径向上下扩张读行，跨带 halo 补齐后再裁回目标带。

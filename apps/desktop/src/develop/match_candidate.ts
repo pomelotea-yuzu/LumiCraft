@@ -76,10 +76,10 @@ export function createMatchCandidate(deps: MatchCandidateDeps) {
     const match = (seg.color as Record<string, any> | null)?.reference_match;
     if (!match) return null;
     for (const key of KEYS) {
-      const item = match[key];
-      if (item?.component) {
-        item.component.strength_percent = Math.max(0, Math.min(100, Math.round(strengths[key])));
-        item.component.enabled = true;
+      const component = match[key]?.spec?.component;
+      if (component) {
+        component.strength_percent = Math.max(0, Math.min(100, Math.round(strengths[key])));
+        component.enabled = true;
       }
     }
     return cloneSegment(seg);

@@ -67,7 +67,7 @@ test("逐项勾选与强度调整，试用不写历史，采用保留未选项�
   assert.equal(await h.candidate.preview(), true);
   assert.equal(await h.candidate.adopt(), true);
   assert.deepEqual(h.calls, ["preview", "preview", "commit"]);
-  assert.equal(h.base.segment.color.reference_match.luminance.component.strength_percent, 0, "明确零写入");
+  assert.equal(h.base.segment.color.reference_match.luminance.spec.component.strength_percent, 0, "明确零写入");
   assert.equal(h.base.segment.color.reference_match.hue ?? null, null, "未选项保持不变");
 });
 

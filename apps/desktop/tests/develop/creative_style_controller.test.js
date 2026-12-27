@@ -294,12 +294,19 @@ test("V4-14/4 调色列表按实际 color_order 排列，渐变色标与双色�
 test("采用匹配合并勾选分项", async () => {
   const h = harness();
   await h.controller.adoptReferenceMatch(
-    { interpretation: 2, luminance: { component: { enabled: true, strength_percent: 100 } } },
+    {
+      interpretation: 2,
+      luminance: {
+        spec: { component: { enabled: true, strength_percent: 100 }, range: { mask_id: "" }, protection: 1000 },
+        points: [],
+      },
+    },
     { luminance: true, hue: false, saturation: false },
   );
   await h.flush();
   const match = h.getConfirmed().color.reference_match;
-  assert.equal(match.luminance.component.strength_percent, 100);
+  assert.equal(match.luminance.spec.component.strength_percent, 100);
+  assert.equal(match.luminance.component, undefined);
   assert.equal(match.hue ?? null, null);
 });
 
