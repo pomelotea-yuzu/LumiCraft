@@ -760,7 +760,12 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
       children: [],
     };
     parent.children!.push(node);
-    return commit(next, "已添加调整层。");
+    const previous = state.selected;
+    state.selected = node.id;
+    return Promise.resolve(commit(next, "已添加调整层。")).then((ok) => {
+      if (!ok) state.selected = previous;
+      return ok;
+    });
   }
 
   /** 修复层只属于一张照片：在选中照片下建修复行，笔迹本体由取样工具写入档库对象。 */
