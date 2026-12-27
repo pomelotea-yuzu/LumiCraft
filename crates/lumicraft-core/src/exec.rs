@@ -851,9 +851,15 @@ fn execute_plan_core(
         .lens
         .as_ref()
         .is_some_and(crate::LensOps::is_effective);
+    // V4-15/11：修正解释（段版本 2）下旧镜头虚化与景深/拖影共用一条成像顺序：
+    // 旧散景先于拖影，未采用的新景深保持待采用；历史段（v1）仍由旧虚化优先。
+    let corrected = composition
+        .photo_blur
+        .as_ref()
+        .is_some_and(|ops| ops.corrected);
     // C21（D3）：有生效镜头虚化时统一走完整 O 格生产者（任意目标共用同一语义），
     // 虚化在合成/胶片之前。分带级复用由 T06 的矩形生产者承担。
-    if has_lens {
+    if has_lens && !(corrected && composition.photo_blur.is_some()) {
         return execute_lens_plan(
             plan,
             input,
@@ -865,9 +871,20 @@ fn execute_plan_core(
         );
     }
     // V3-21：有生效景深或动态模糊时统一走完整 O 格生产者，两项在合成/胶片之前
-    // 顺序求值。新旧景深由文档校验互斥，这里 photo_blur 优先于旧 lens 分支之后。
+    // 顺序求值。修正解释下由该生产者先施加旧散景再施加拖影（见 execute_photo_blur_plan）。
     if composition.photo_blur.is_some() {
         return execute_photo_blur_plan(
+            plan,
+            input,
+            composition,
+            max_pixels,
+            stages,
+            has_composition,
+            cancel,
+        );
+    }
+    if has_lens {
+        return execute_lens_plan(
             plan,
             input,
             composition,
@@ -922,6 +939,75 @@ fn lens_grid_coord(
     )
 }
 
+/// C21/V4-15：在已产出的完整 O 格帧上施加旧镜头虚化（深度场采样 + 平台无关核）。
+///
+/// 旧镜头虚化单走与修正解释下「旧散景 → 拖影」共用本函数，保证同一求值语义。
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::too_many_arguments,
+    reason = "与旧镜头虚化生产者共用同源参数；O→深度格换算受有界尺寸钳制"
+)]
+fn apply_lens_core(
+    frame: &mut [f32],
+    ow: u32,
+    oh: u32,
+    lens: &crate::lens_blur::LensOps,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<(), ExecError> {
+    let stopped = || cancel.is_some_and(|f| f());
+    let pixels = ow as usize * oh as usize;
+    let mut depth_field = crate::work::storage::FloatSamples::filled(pixels, -1.0)
+        .map_err(|_| ExecError::Composition("lens_work_allocation"))?;
+    let guide_field = crate::work::storage::FloatSamples::filled(pixels, 0.5)
+        .map_err(|_| ExecError::Composition("lens_work_allocation"))?;
+    for y in 0..oh as usize {
+        if y.is_multiple_of(64) && stopped() {
+            return Err(ExecError::Cancelled);
+        }
+        for x in 0..ow as usize {
+            // 深度只在 rect 有效带内（等比缩放 + 铺边）：O 格比例先换到带内格坐标，
+            // 直接乘整格宽高会把竖图两侧对到铺边、整图按整格错位。
+            let (gx, gy) = lens_grid_coord(lens, x, y, ow, oh);
+            if let Some(d) = crate::sample_depth_grid(
+                &lens.raster,
+                lens.rect,
+                gx,
+                gy,
+                0.5, // 引导亮度门控在 P=O 首发版本用中性 Y_s，见版本 r1
+            ) {
+                depth_field[y * ow as usize + x] = d;
+            }
+        }
+    }
+    // 深度虚化（颜色线性域；合成前）。焦点是深度栅格归一化坐标，直接用于 O 格比例。
+    // C33：经平台无关窄接口执行；未安装后端时逐位等同叶算子 CPU 参照，安装后失败不静默回退。
+    crate::lens_metrics::core_evaluations();
+    crate::lens_metrics::add_uploaded_bytes((pixels as u64) * 4 * 4 + (pixels as u64) * 4 * 2);
+    crate::lens_exec::apply_with_cancel(
+        frame,
+        &depth_field,
+        &guide_field,
+        ow,
+        oh,
+        lens.focus_depth,
+        lens.strength_percent,
+        cancel,
+    )
+    .map_err(|error| match error {
+        // 暂态：命令/读回失败与预算争用可按原票重试；硬超限/设备不可用/形状不可重试。
+        crate::LensExecError::Cancelled => ExecError::Cancelled,
+        crate::LensExecError::Backend => ExecError::Composition("lens_backend_retryable"),
+        crate::LensExecError::Contended => ExecError::Composition("lens_contended"),
+        crate::LensExecError::OverLimit => ExecError::Composition("lens_over_limit"),
+        crate::LensExecError::Unavailable => ExecError::Composition("lens_unavailable"),
+        crate::LensExecError::Shape => ExecError::Composition("lens_shape"),
+    })?;
+    if stopped() {
+        return Err(ExecError::Cancelled);
+    }
+    Ok(())
+}
+
 /// C21 · 带镜头虚化的完整 O 格生产者：照片帧 → 深度虚化（P=O 语义）→ 合成 → 胶片 → 取样。
 ///
 /// 深度栅格是规范 518×392 相对逆深度；按 O 格坐标等比映射到深度格采样（首发 P=O，
@@ -963,64 +1049,15 @@ pub(crate) fn execute_lens_plan(
         )?
     };
     crate::lens_metrics::prefix_builds();
-    // 2) 深度场：把规范深度格采样到 O 格每点。
+    // 2-3) 深度场 + 深度虚化（颜色线性域；合成前）。
     let (ow, oh) = (o_frame.width(), o_frame.height());
     if ow == 0 || oh == 0 {
         return Err(ExecError::Composition("lens_frame"));
     }
-    let pixels = ow as usize * oh as usize;
-    let mut depth_field = crate::work::storage::FloatSamples::filled(pixels, -1.0)
-        .map_err(|_| ExecError::Composition("lens_work_allocation"))?;
-    let guide_field = crate::work::storage::FloatSamples::filled(pixels, 0.5)
-        .map_err(|_| ExecError::Composition("lens_work_allocation"))?;
-    for y in 0..oh as usize {
-        if y.is_multiple_of(64) && stopped() {
-            return Err(ExecError::Cancelled);
-        }
-        for x in 0..ow as usize {
-            // 深度只在 rect 有效带内（等比缩放 + 铺边）：O 格比例先换到带内格坐标，
-            // 直接乘整格宽高会把竖图两侧对到铺边、整图按整格错位。
-            let (gx, gy) = lens_grid_coord(lens, x, y, ow, oh);
-            if let Some(d) = crate::sample_depth_grid(
-                &lens.raster,
-                lens.rect,
-                gx,
-                gy,
-                0.5, // 引导亮度门控在 P=O 首发版本用中性 Y_s，见版本 r1
-            ) {
-                depth_field[y * ow as usize + x] = d;
-            }
-        }
-    }
-    // 3) 深度虚化（颜色线性域；合成前）。焦点是深度栅格归一化坐标，直接用于 O 格比例。
-    // C33：经平台无关窄接口执行；未安装后端时逐位等同叶算子 CPU 参照，安装后失败不静默回退。
-    // 见证：有效核心一次求值；上传/快照量按 src+depth+guide 的 f32 字节估计。
-    crate::lens_metrics::core_evaluations();
-    crate::lens_metrics::add_uploaded_bytes((pixels as u64) * 4 * 4 + (pixels as u64) * 4 * 2);
-    crate::lens_exec::apply_with_cancel(
-        o_frame.as_slice_mut(),
-        &depth_field,
-        &guide_field,
-        ow,
-        oh,
-        lens.focus_depth,
-        lens.strength_percent,
-        cancel,
-    )
-    .map_err(|error| match error {
-        // 暂态：命令/读回失败与预算争用可按原票重试；硬超限/设备不可用/形状不可重试。
-        crate::LensExecError::Cancelled => ExecError::Cancelled,
-        crate::LensExecError::Backend => ExecError::Composition("lens_backend_retryable"),
-        crate::LensExecError::Contended => ExecError::Composition("lens_contended"),
-        crate::LensExecError::OverLimit => ExecError::Composition("lens_over_limit"),
-        crate::LensExecError::Unavailable => ExecError::Composition("lens_unavailable"),
-        crate::LensExecError::Shape => ExecError::Composition("lens_shape"),
-    })?;
+    apply_lens_core(o_frame.as_slice_mut(), ow, oh, lens, cancel)?;
     if stopped() {
         return Err(ExecError::Cancelled);
     }
-    drop(depth_field);
-    drop(guide_field);
     // 4) O 格合成（可选）。
     if has_composition {
         composition.compose_on_o_grid(o_frame.as_slice_mut(), ow, oh)?;
@@ -1042,7 +1079,9 @@ pub(crate) fn execute_lens_plan(
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "与既有分派共用同源参数；两步求值+合成+尾部共用一个生产者，拆开反而破坏同源"
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "与既有分派共用同源参数；两步求值+合成+尾部共用一个生产者，拆开反而破坏同源；坐标换算受有界尺寸钳制"
 )]
 fn execute_photo_blur_plan(
     plan: &RenderPlan,
@@ -1061,6 +1100,17 @@ fn execute_photo_blur_plan(
         .photo_blur
         .as_ref()
         .ok_or(ExecError::Composition("photo_blur.ops"))?;
+    // V4-15/8：完整照片格 P(=O) 到源图 S 的同一映射（构图/翻转/透视/裁剪 + 形变反查）。
+    let bounds = (input.width(), input.height());
+    let geometry = composition.geometry(bounds)?;
+    let stage = SampleStage::of(plan.config());
+    let deform = crate::DeformField::with_ranges(stage.warp, stage.refine, stage.refine_ranges)
+        .map_err(|_| ExecError::Warp(crate::WarpError::NotInvertible))?;
+    let warp = if deform.is_effective() {
+        Some(&deform)
+    } else {
+        None
+    };
     // 1) 完整 O 格照片帧（与胶片/lens 路径同源，含主体裁切）。
     let mut o_frame = {
         let cut_input = composition.subject_cut_input(input)?;
@@ -1078,10 +1128,39 @@ fn execute_photo_blur_plan(
     if ow == 0 || oh == 0 {
         return Err(ExecError::Composition("photo_blur.frame"));
     }
+    // V4-15/11：修正解释下旧镜头虚化先于拖影；未采用的手工景深保持待采用（不参与）。
+    let lead_lens = ops.corrected
+        && composition
+            .lens
+            .as_ref()
+            .is_some_and(crate::LensOps::is_effective);
+    if lead_lens {
+        let lens = composition
+            .lens
+            .as_ref()
+            .ok_or(ExecError::Composition("lens_object"))?;
+        crate::lens_metrics::prefix_builds();
+        apply_lens_core(o_frame.as_slice_mut(), ow, oh, lens, cancel)?;
+        if stopped() {
+            return Err(ExecError::Cancelled);
+        }
+    }
     let pixels = ow as usize * oh as usize;
+    let source_at = |x: usize, y: usize| -> (f32, f32) {
+        let w = geometry.output_pixel_center_to_source(x as u32, y as u32);
+        let s = warp.map_or(w, |field| field.try_inverse(w).unwrap_or(w));
+        (s.x as f32, s.y as f32)
+    };
+    let field_source = crate::BlurFieldSource {
+        source_at: &source_at,
+        range_bindings: &composition.range_bindings,
+    };
 
-    // 2) 景深：自动来源时先把深度栅格采样到 O 格；手工来源用全 -1（保持清楚）。
-    if let Some(params) = ops.dof {
+    // 2) 景深：自动来源时按源图映射采样深度栅格；手工来源用全 -1（保持清楚）。
+    //    修正解释且旧镜头虚化生效时，景深子项保持待采用、不参与本帧。
+    if let Some(params) = ops.dof
+        && !lead_lens
+    {
         let mut depth = vec![-1.0f32; pixels];
         if ops.needs_depth() {
             let lens = composition
@@ -1091,12 +1170,28 @@ fn execute_photo_blur_plan(
             if !lens.is_effective() {
                 return Err(ExecError::Composition("photo_blur.depth_missing"));
             }
+            let rect_w = f32::from(u16::try_from(lens.rect.width()).unwrap_or(u16::MAX));
+            let rect_h = f32::from(u16::try_from(lens.rect.height()).unwrap_or(u16::MAX));
+            let src_w = f32::from(u16::try_from(bounds.0).unwrap_or(u16::MAX));
+            let src_h = f32::from(u16::try_from(bounds.1).unwrap_or(u16::MAX));
             for y in 0..oh as usize {
                 if y.is_multiple_of(64) && stopped() {
                     return Err(ExecError::Cancelled);
                 }
                 for x in 0..ow as usize {
-                    let (gx, gy) = lens_grid_coord(lens, x, y, ow, oh);
+                    let (sx, sy) = source_at(x, y);
+                    let nx = if src_w > 0.0 {
+                        (sx / src_w).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let ny = if src_h > 0.0 {
+                        (sy / src_h).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let gx = lens.rect.x0 as f32 + nx * rect_w;
+                    let gy = lens.rect.y0 as f32 + ny * rect_h;
                     if let Some(d) = crate::sample_depth_grid(&lens.raster, lens.rect, gx, gy, 0.5)
                     {
                         depth[y * ow as usize + x] = d;
@@ -1104,29 +1199,50 @@ fn execute_photo_blur_plan(
                 }
             }
         }
-        let (weights, depth, range, protection) = ops.build_dof_fields(ow, oh, &depth);
+        let (weights, depth, range, protection) =
+            ops.build_dof_fields(ow, oh, &depth, &field_source);
         let fields = crate::DofFields {
             weights: &weights,
             depth: &depth,
             range: &range,
             protection: &protection,
         };
-        crate::apply_depth_of_field(o_frame.as_slice_mut(), ow, oh, &fields, &params)
-            .map_err(|_| ExecError::Composition("photo_blur.dof"))?;
+        crate::apply_depth_of_field_with_cancel(
+            o_frame.as_slice_mut(),
+            ow,
+            oh,
+            &fields,
+            &params,
+            cancel,
+        )
+        .map_err(|error| match error {
+            crate::PhotoBlurError::Cancelled => ExecError::Cancelled,
+            _ => ExecError::Composition("photo_blur.dof"),
+        })?;
     }
     if stopped() {
         return Err(ExecError::Cancelled);
     }
 
-    // 3) 动态模糊：范围/保护场按段求值，作用在全图或局部画入处。
+    // 3) 动态模糊：范围/保护场按源图映射求值，作用在全图或局部画入处。
     if let Some(params) = ops.motion {
-        let (range, protection) = ops.build_motion_fields(ow, oh);
+        let (range, protection) = ops.build_motion_fields(ow, oh, &field_source);
         let fields = crate::MotionFields {
             range: &range,
             protection: &protection,
         };
-        crate::apply_motion_blur(o_frame.as_slice_mut(), ow, oh, &fields, &params)
-            .map_err(|_| ExecError::Composition("photo_blur.motion"))?;
+        crate::apply_motion_blur_with_cancel(
+            o_frame.as_slice_mut(),
+            ow,
+            oh,
+            &fields,
+            &params,
+            cancel,
+        )
+        .map_err(|error| match error {
+            crate::PhotoBlurError::Cancelled => ExecError::Cancelled,
+            _ => ExecError::Composition("photo_blur.motion"),
+        })?;
     }
     if stopped() {
         return Err(ExecError::Cancelled);

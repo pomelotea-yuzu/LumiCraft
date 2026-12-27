@@ -254,7 +254,8 @@ impl Archive {
         if lumicraft_core::digest_bytes(&raster) != reference.content_hex {
             return Err(ArchiveError::Write("depth_object_digest"));
         }
-        if version != DEPTH_OBJECT_VERSION {
+        // V4-15：v2 新解释深度对象与 v1 旧对象同表存储，按版本与解释字段区分。
+        if version != DEPTH_OBJECT_VERSION && version != lumicraft_core::DEPTH_OBJECT_VERSION_V2 {
             return Err(ArchiveError::Write("depth_object_version"));
         }
         Ok(Some(StoredDepthObject {

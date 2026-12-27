@@ -309,12 +309,14 @@ pub use photo_blur::{
     DEFAULT_BLUR_STRENGTH, DEPTH_INTERPRETATION_V2, DEPTH_OBJECT_VERSION_V2, DepthObjectRefV2,
     DepthOfFieldItem, DepthSource, DofCorrection, MAX_DOF_CORRECTIONS, MotionBlurItem, MotionMode,
     PHOTO_BLUR_DOCUMENT_SCHEMA_VERSION, PHOTO_BLUR_ENGINE_VERSION, PHOTO_BLUR_OPERATOR_VERSION,
-    PHOTO_BLUR_SEGMENT_VERSION, PhotoBlurError, PhotoBlurSegment, decode_depth_v2, encode_depth_v2,
-    in_unit,
+    PHOTO_BLUR_SEGMENT_VERSION, PHOTO_BLUR_V2_DOCUMENT_SCHEMA_VERSION,
+    PHOTO_BLUR_V2_ENGINE_VERSION, PHOTO_BLUR_V2_OPERATOR_VERSION, PHOTO_BLUR_V2_SEGMENT_VERSION,
+    PhotoBlurError, PhotoBlurSegment, decode_depth_v2, encode_depth_v2, in_unit,
 };
 pub use photo_blur_ops::{
-    DofFields, DofParams, MotionFields, MotionParams, PhotoBlurOps, apply_depth_of_field,
-    apply_motion_blur,
+    BlurFieldSource, DofFields, DofParams, MotionFields, MotionParams, PhotoBlurOps,
+    apply_depth_of_field, apply_depth_of_field_with_cancel, apply_motion_blur,
+    apply_motion_blur_with_cancel, coverage_weight_at, protection_weight_at,
 };
 pub use pipeline::{Effect, Pipeline, RenderCtx};
 pub use plan::{

@@ -109,12 +109,13 @@ impl EditorService {
             // UI03 R05：Current 正式接纳核对展示时固定的来源确认；兼容路径如旧。
             verify_current_identity(req, &group, &state)?;
             let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
-            let snapshot = lumicraft_io::snapshot_with_document(
+            let mut snapshot = lumicraft_io::snapshot_with_document(
                 &session.source,
                 ledger.confirmed(),
                 ledger.revision(),
             );
             snapshot.validate_params()?;
+            crate::stamp_blur_interpretation(&mut snapshot);
             (
                 group,
                 session.source.clone(),
@@ -565,12 +566,13 @@ impl EditorService {
             // UI03 R05：Current 正式接纳核对展示时固定的来源确认；兼容路径如旧。
             verify_current_identity(req, &group, &state)?;
             let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
-            let snapshot = lumicraft_io::snapshot_with_document(
+            let mut snapshot = lumicraft_io::snapshot_with_document(
                 &session.source,
                 ledger.confirmed(),
                 ledger.revision(),
             );
             snapshot.validate_params()?;
+            crate::stamp_blur_interpretation(&mut snapshot);
             let star_generation = group.star_generation;
             (
                 group,
@@ -1557,12 +1559,13 @@ impl EditorService {
     }
 
     fn snapshot_for(prepared: &PreparedItem) -> Result<ImagingSnapshot, ServiceError> {
-        let snapshot = lumicraft_io::snapshot_with_document(
+        let mut snapshot = lumicraft_io::snapshot_with_document(
             &prepared.source,
             &prepared.document,
             prepared.revision,
         );
         snapshot.validate_params()?;
+        crate::stamp_blur_interpretation(&mut snapshot);
         Ok(snapshot)
     }
 }

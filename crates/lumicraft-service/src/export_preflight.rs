@@ -952,8 +952,9 @@ impl EditorService {
             let (session, document, revision, binding, token) = self
                 .export_set_row(&set, &row.photo_id)
                 .map_err(|_| ServiceError::Stale("export.review_changed"))?;
-            let snapshot =
+            let mut snapshot =
                 lumicraft_io::snapshot_with_document(session.source(), &document, revision);
+            crate::stamp_blur_interpretation(&mut snapshot);
             let target = req.target_dir.join(&row.file_name);
             if target.symlink_metadata().is_ok()
                 || row.revision != Some(revision)

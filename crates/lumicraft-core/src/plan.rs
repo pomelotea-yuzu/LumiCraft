@@ -135,6 +135,7 @@ impl ImageVersions {
                 | crate::CREATIVE_STYLE_ENGINE_VERSION
                 | crate::CREATIVE_STYLE_V2_ENGINE_VERSION
                 | crate::PHOTO_BLUR_ENGINE_VERSION
+                | crate::PHOTO_BLUR_V2_ENGINE_VERSION
                 | crate::LAYER_COMPOSITION_ENGINE_VERSION
                 | crate::GENERATIVE_ENGINE_VERSION
                 | crate::SMOOTH_CURVE_ENGINE_VERSION
@@ -145,6 +146,7 @@ impl ImageVersions {
                 || self.engine == crate::CREATIVE_STYLE_ENGINE_VERSION
                 || self.engine == crate::CREATIVE_STYLE_V2_ENGINE_VERSION
                 || self.engine == crate::PHOTO_BLUR_ENGINE_VERSION
+                || self.engine == crate::PHOTO_BLUR_V2_ENGINE_VERSION
                 || self.engine == crate::LAYER_COMPOSITION_ENGINE_VERSION
                 || self.engine == crate::GENERATIVE_ENGINE_VERSION
                 || self.engine == crate::SMOOTH_CURVE_ENGINE_VERSION
@@ -238,6 +240,9 @@ impl ImageVersions {
             crate::PHOTO_BLUR_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::PHOTO_BLUR_ENGINE_VERSION
             }
+            crate::PHOTO_BLUR_V2_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::PHOTO_BLUR_V2_ENGINE_VERSION
+            }
             crate::LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::LAYER_COMPOSITION_ENGINE_VERSION
             }
@@ -262,6 +267,12 @@ impl ImageVersions {
         let mut versions = self.clone();
         versions.engine =
             if document
+                .photo_blur
+                .as_ref()
+                .is_some_and(|seg| seg.version >= crate::PHOTO_BLUR_V2_SEGMENT_VERSION)
+            {
+                crate::PHOTO_BLUR_V2_ENGINE_VERSION.to_string()
+            } else if document
                 .creative_style
                 .as_ref()
                 .is_some_and(|seg| seg.version >= crate::CREATIVE_STYLE_V2_SEGMENT_VERSION)
@@ -1118,6 +1129,7 @@ impl ImagingSnapshot {
                 | crate::CREATIVE_STYLE_ENGINE_VERSION
                 | crate::CREATIVE_STYLE_V2_ENGINE_VERSION
                 | crate::PHOTO_BLUR_ENGINE_VERSION
+                | crate::PHOTO_BLUR_V2_ENGINE_VERSION
                 | crate::LAYER_COMPOSITION_ENGINE_VERSION
                 | crate::GENERATIVE_ENGINE_VERSION
                 | crate::SMOOTH_CURVE_ENGINE_VERSION

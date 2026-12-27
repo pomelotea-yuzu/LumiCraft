@@ -58,6 +58,9 @@ pub enum Observation {
     FeatureHairBeforeId(String),
     FeatureCosmeticBeforeId(String),
     FeatureAllBeforeId(String),
+    /// V4-15 · 景深/动态模糊的按住看调整前：只旁路所选子效果，不写编辑、不进历史。
+    BlurDepthBefore,
+    BlurMotionBefore,
 }
 
 impl Observation {
@@ -91,6 +94,8 @@ impl Observation {
             Self::FeatureHairBefore | Self::FeatureHairBeforeId(_) => "features:hair",
             Self::FeatureCosmeticBefore | Self::FeatureCosmeticBeforeId(_) => "features:cosmetic",
             Self::FeatureAllBefore | Self::FeatureAllBeforeId(_) => "features:all",
+            Self::BlurDepthBefore => "blur:dof",
+            Self::BlurMotionBefore => "blur:motion",
         }
     }
 }
@@ -150,6 +155,8 @@ pub struct PreviewTask {
     pub portrait: Option<lumicraft_core::PortraitBinding>,
     /// C21：随票持有的确认深度附件；执行侧只认这里的附件。
     pub lens: Option<crate::lens::LensAttachment>,
+    /// V4-15/4：候选预览随票持有的临时景深附件（不写档库）；执行侧优先于按方案解析。
+    pub photo_blur_depth: Option<crate::lens::PhotoBlurDepthAttachment>,
     /// BR03：请求时冻结的规范蒙版；执行侧据此重建同一份带绑定计划。
     pub analysis_binding: Option<lumicraft_core::AnalysisBinding>,
     /// V3-03/3.4：发起时冻结的送显目标与显示环境代次。不进成像身份/缓存键，
@@ -197,6 +204,7 @@ impl PartialEq for PreviewTask {
             && self.target == other.target
             && self.snapshot == other.snapshot
             && self.inputs == other.inputs
+            && self.photo_blur_depth == other.photo_blur_depth
             && self.analysis.as_ref().map(|(g, _)| *g) == other.analysis.as_ref().map(|(g, _)| *g)
             && self.diagnostics == other.diagnostics
     }
@@ -520,6 +528,7 @@ impl PreviewGate {
             ranges: Vec::new(),
             portrait: None,
             lens: None,
+            photo_blur_depth: None,
             display_target: crate::frame::DisplayTarget::Srgb,
             display_generation: 0,
             native_color_space: None,
@@ -591,6 +600,22 @@ impl PreviewGate {
         }
         if let Some(task) = self.pending.as_mut() {
             attach(task);
+        }
+    }
+
+    /// V4-15/4：给刚入队的预览票挂上候选临时景深附件。只按序号匹配，不改其他冻结字段。
+    pub fn bind_photo_blur_depth(
+        &mut self,
+        seq: u64,
+        depth: Option<&crate::lens::PhotoBlurDepthAttachment>,
+    ) {
+        for task in [self.in_flight.as_mut(), self.pending.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            if task.seq == seq {
+                task.photo_blur_depth.clone_from(&depth.cloned());
+            }
         }
     }
 

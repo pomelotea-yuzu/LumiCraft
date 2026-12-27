@@ -609,6 +609,21 @@ pub(super) fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
             };
             EditPatch::CreativeStyle(segment)
         }
+        "photoBlur" => {
+            // V4-15/9：景深与动态模糊段整体替换；clear/缺省 → 移除整段。严格校验在账本应用时做。
+            let segment = if clear {
+                None
+            } else {
+                let text = req
+                    .segment_json
+                    .ok_or("photoBlur patch needs segmentJson")?;
+                Some(Box::new(
+                    serde_json::from_str::<lumicraft_core::PhotoBlurSegment>(&text)
+                        .map_err(|_| "photoBlur bad segment")?,
+                ))
+            };
+            EditPatch::PhotoBlur(segment)
+        }
         "hdr" => {
             // V3-19：只接受高光意图；冻结的输入解释由服务层从已确认段继承。
             if clear {

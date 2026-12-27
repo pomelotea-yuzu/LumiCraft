@@ -75,6 +75,11 @@ pub const CREATIVE_STYLE_V2_DOCUMENT_SCHEMA_VERSION: u32 =
 /// V4-14/7：schema v30 配套存档引擎标签。
 pub const CREATIVE_STYLE_V2_ENGINE_VERSION: &str =
     crate::creative_style::CREATIVE_STYLE_V2_ENGINE_VERSION;
+/// V4-15：含修正解释（段版本 2）的景深与动态模糊段时写 schema v31（当前最高）。
+pub const PHOTO_BLUR_V2_DOCUMENT_SCHEMA_VERSION: u32 =
+    crate::photo_blur::PHOTO_BLUR_V2_DOCUMENT_SCHEMA_VERSION;
+/// V4-15：schema v31 配套存档引擎标签。
+pub const PHOTO_BLUR_V2_ENGINE_VERSION: &str = crate::photo_blur::PHOTO_BLUR_V2_ENGINE_VERSION;
 
 /// C07 的文档 schema：多选区局部调整，无修补点。读档时按当时的规则校验。
 pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 3;
@@ -1419,8 +1424,15 @@ impl EditDocument {
     /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        // V4-14/7：v2 创意段优先于有序 LUT／平滑曲线判定，避免共存时降回旧语义。
+        // V4-15：修正解释的景深与动态模糊段（段版本 2）优先于其他判定。
         if self
+            .photo_blur
+            .as_ref()
+            .is_some_and(|seg| seg.version >= crate::PHOTO_BLUR_V2_SEGMENT_VERSION)
+        {
+            PHOTO_BLUR_V2_DOCUMENT_SCHEMA_VERSION
+        // V4-14/7：v2 创意段优先于有序 LUT／平滑曲线判定，避免共存时降回旧语义。
+        } else if self
             .creative_style
             .as_ref()
             .is_some_and(|seg| seg.version >= crate::CREATIVE_STYLE_V2_SEGMENT_VERSION)

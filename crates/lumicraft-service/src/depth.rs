@@ -361,8 +361,23 @@ pub enum DepthPurpose {
     DepthBand,
 }
 
+impl DepthPurpose {
+    const fn index(self) -> usize {
+        match self {
+            Self::LensBlur => 0,
+            Self::DepthOfField => 1,
+            Self::DepthBand => 2,
+        }
+    }
+}
+
 /// 确认深度对象 ID 的进程内单调序号（与时间戳拼接，避免同纳秒重名）。
 static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// V4-15/4：取下一个深度对象序号（候选采用与旧确认共用同一序号源）。
+pub(crate) fn next_object_seq() -> u64 {
+    OBJECT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
 
 /// 一次深度估计的候选票：只活在当前代次槽里，确认成功后才转成档库对象。
 #[derive(Debug, Clone)]
@@ -370,6 +385,8 @@ pub(crate) struct DepthCandidate {
     pub(crate) purpose: DepthPurpose,
     pub(crate) ticket: SlotTicket,
     pub(crate) key: AnalysisRequestKey,
+    /// V4-15/3：本次请求代次；取消与采用按用途与代次核对，迟到回执不混入新代次。
+    pub(crate) request_id: u64,
     pub(crate) raw: RawDepth,
     pub(crate) provider_version: String,
     /// 适配后的 518×392 SDR RGBA，确认时据此取 SDR 线性亮度引导（D2）。
@@ -381,6 +398,9 @@ pub(crate) struct DepthCandidate {
 #[derive(Debug, Default)]
 pub(crate) struct DepthSlot {
     pub(crate) candidate: Option<DepthCandidate>,
+    /// V4-15/3：单调请求代次与各用途最近代次；取消只作废发起代次。
+    next_request: u64,
+    latest: [u64; 3],
 }
 
 impl EditorService {
@@ -413,6 +433,10 @@ impl EditorService {
     ///
     /// # Errors
     /// 同 [`Self::request_depth`]；用途不匹配时复用就绪候选会报陈旧。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "请求代次/复用/发布/错误屏蔽在同一准入边界集中核对"
+    )]
     pub fn request_depth_for(&self, purpose: DepthPurpose) -> Result<DepthRequest, ServiceError> {
         let (key, decision, session, provider_version) = {
             let version = self
@@ -446,7 +470,11 @@ impl EditorService {
         let ticket = match decision {
             AnalysisDecision::Ready(ticket) => {
                 let slot = lock(&self.depth_slot)?;
-                if let Some(candidate) = slot.candidate.as_ref().filter(|c| c.ticket == ticket) {
+                if let Some(candidate) = slot
+                    .candidate
+                    .as_ref()
+                    .filter(|c| c.ticket == ticket && c.purpose == purpose)
+                {
                     return Ok(DepthRequest::from_candidate(candidate));
                 }
                 return Err(ServiceError::Stale("depth.candidates"));
@@ -455,6 +483,14 @@ impl EditorService {
                 return Err(ServiceError::Busy("depth.analysis"));
             }
             AnalysisDecision::Start(ticket) => ticket,
+        };
+        // V4-15/3：登记本次请求代次；只有仍是该用途最新代次的请求才能发布候选或回报错误。
+        let request_id = {
+            let mut slot = lock(&self.depth_slot)?;
+            slot.next_request += 1;
+            let id = slot.next_request;
+            slot.latest[purpose.index()] = id;
+            id
         };
         let admit_key = format!("depth:{}", key.identity());
         let _permit = match self.admit_task(
@@ -472,28 +508,64 @@ impl EditorService {
                 return Err(error);
             }
         };
-        let outcome = self.prepare_depth(&session, &ticket, &key, &provider_version, purpose);
+        let outcome = self.prepare_depth(
+            &session,
+            &ticket,
+            &key,
+            &provider_version,
+            purpose,
+            request_id,
+        );
         match outcome {
             Ok(candidate) => {
-                let accepted = {
+                let (accepted, is_latest) = {
                     let mut state = lock(&self.state)?;
                     let accepted = state.analysis.finish(&ticket, Ok(()));
+                    let mut is_latest = false;
                     if accepted {
-                        lock(&self.depth_slot)?.candidate = Some(candidate.clone());
+                        let mut slot = lock(&self.depth_slot)?;
+                        // 在途被取消或被更新请求取代：不发布候选。
+                        is_latest = slot.latest[purpose.index()] == request_id;
+                        if is_latest {
+                            slot.candidate = Some(candidate.clone());
+                        }
                     }
-                    accepted
+                    (accepted, is_latest)
                 };
                 if !accepted {
-                    return Err(ServiceError::Stale("depth.generation"));
+                    return Ok(DepthRequest::stale(&key, &provider_version, request_id));
+                }
+                if !is_latest {
+                    return Ok(DepthRequest::cancelled(&key, &provider_version, request_id));
                 }
                 Ok(DepthRequest::from_candidate(&candidate))
             }
             Err(error) => {
                 let stable = error.stable_code();
-                let _ = lock(&self.state)?
-                    .analysis
-                    .finish(&ticket, Err(stable.clone()));
-                Ok(DepthRequest::failure(&key, &provider_version, &stable))
+                let (still_current, is_latest) = {
+                    let mut state = lock(&self.state)?;
+                    let still_current = state.analysis.in_flight.as_ref() == Some(&ticket)
+                        && state.analysis.key.as_ref() == Some(&key)
+                        && state.analysis.generation == ticket.generation
+                        && state.activation_id == ticket.activation;
+                    let _ = state.analysis.finish(&ticket, Err(stable.clone()));
+                    let slot = lock(&self.depth_slot)?;
+                    let is_latest = slot.latest[purpose.index()] == request_id;
+                    (still_current, is_latest)
+                };
+                // 取消、换片或改版后旧结果与旧错误都不出现。
+                if !still_current {
+                    return Ok(DepthRequest::stale(&key, &provider_version, request_id));
+                }
+                if !is_latest {
+                    return Ok(DepthRequest::cancelled(&key, &provider_version, request_id));
+                }
+                Ok(DepthRequest::failure(
+                    &key,
+                    &provider_version,
+                    &stable,
+                    request_id,
+                ))
             }
         }
     }
@@ -505,6 +577,7 @@ impl EditorService {
         key: &AnalysisRequestKey,
         provider_version: &str,
         purpose: DepthPurpose,
+        request_id: u64,
     ) -> Result<DepthCandidate, ServiceError> {
         let snapshot = self.snapshot_of_confirmed()?;
         let plan = RenderPlan::compile(&snapshot.upstream_only(), RenderTarget::Full)?;
@@ -544,6 +617,7 @@ impl EditorService {
             purpose,
             ticket: ticket.clone(),
             key: key.clone(),
+            request_id,
             raw,
             provider_version: provider_version.to_string(),
             proxy_rgba,
@@ -595,7 +669,8 @@ impl EditorService {
                 .candidate
                 .as_ref()
                 .filter(|c| {
-                    c.ticket.activation == state.activation_id
+                    c.purpose == DepthPurpose::LensBlur
+                        && c.ticket.activation == state.activation_id
                         && c.ticket.generation == state.analysis.generation
                         && state.analysis.key.as_ref() == Some(&c.key)
                 })
@@ -715,7 +790,10 @@ impl EditorService {
                 || state.binding.as_ref() != Some(&binding)
                 || state.variant.as_ref().map_or("", |v| v.variant_id.as_str()) != variant_id
                 || !depth_slot.candidate.as_ref().is_some_and(|active| {
-                    active.ticket == candidate.ticket && active.key == candidate.key
+                    active.purpose == DepthPurpose::LensBlur
+                        && active.ticket == candidate.ticket
+                        && active.key == candidate.key
+                        && active.request_id == candidate.request_id
                 })
                 || state.analysis.key.as_ref() != Some(&live)
             {
@@ -775,6 +853,7 @@ impl EditorService {
             object_id,
             revision: saved.revision,
             focus_depth,
+            request_id: candidate.request_id,
         })
     }
 
@@ -957,6 +1036,7 @@ impl EditorService {
                     active.purpose == DepthPurpose::DepthOfField
                         && active.ticket == candidate.ticket
                         && active.key == candidate.key
+                        && active.request_id == candidate.request_id
                 })
                 || state.analysis.key.as_ref() != Some(&live)
             {
@@ -1017,6 +1097,7 @@ impl EditorService {
             object_id,
             revision: saved.revision,
             focus_depth,
+            request_id: candidate.request_id,
         })
     }
 
@@ -1116,7 +1197,8 @@ impl EditorService {
             slot.candidate
                 .as_ref()
                 .filter(|c| {
-                    c.ticket.activation == state.activation_id
+                    c.purpose == DepthPurpose::DepthBand
+                        && c.ticket.activation == state.activation_id
                         && c.ticket.generation == state.analysis.generation
                         && state.analysis.key.as_ref() == Some(&c.key)
                         && c.key == *live
@@ -1168,7 +1250,10 @@ impl EditorService {
     /// # Errors
     /// 候选槽锁不可用时返回错误。
     pub fn cancel_depth_candidate(&self) -> Result<(), ServiceError> {
-        lock(&self.depth_slot)?.candidate = None;
+        let mut slot = lock(&self.depth_slot)?;
+        slot.candidate = None;
+        // 同时作废该用途在途代次，避免迟到结果在取消后发布。
+        slot.latest[DepthPurpose::LensBlur.index()] = 0;
         Ok(())
     }
 
@@ -1178,15 +1263,46 @@ impl EditorService {
     /// # Errors
     /// 候选槽锁不可用时返回错误。
     pub fn cancel_depth_candidate_for(&self, purpose: DepthPurpose) -> Result<bool, ServiceError> {
+        self.cancel_depth_request(purpose, None)
+    }
+
+    /// V4-15/3：按用途与请求代次取消。只作废发起代次及其待显示候选；
+    /// 迟到取消只结算原代次，不清除更新的候选，也不影响其他用途。
+    ///
+    /// # Errors
+    /// 候选槽锁不可用时返回错误。
+    pub fn cancel_depth_request(
+        &self,
+        purpose: DepthPurpose,
+        request_id: Option<u64>,
+    ) -> Result<bool, ServiceError> {
         let mut slot = lock(&self.depth_slot)?;
-        let matched = slot
+        let idx = purpose.index();
+        let Some(target) = request_id.or(Some(slot.latest[idx]).filter(|id| *id != 0)) else {
+            // 没有可取消的代次：仅清掉该用途游离的旧候选。
+            let matched = slot
+                .candidate
+                .as_ref()
+                .is_some_and(|c| c.purpose == purpose);
+            if matched {
+                slot.candidate = None;
+            }
+            return Ok(matched);
+        };
+        if slot.latest[idx] != target {
+            // 迟到取消：该代次已被更新的请求取代，不动新候选。
+            return Ok(false);
+        }
+        // 作废该代次：在途返回后因代次不匹配而不发布、不回报错误。
+        slot.latest[idx] = 0;
+        if slot
             .candidate
             .as_ref()
-            .is_some_and(|c| c.purpose == purpose);
-        if matched {
+            .is_some_and(|c| c.purpose == purpose && c.request_id == target)
+        {
             slot.candidate = None;
         }
-        Ok(matched)
+        Ok(true)
     }
 
     /// V3-14/2.4：从当前所见深度候选在归一化坐标处采样相对逆深度，供远近取点。
@@ -1206,7 +1322,8 @@ impl EditorService {
             slot.candidate
                 .as_ref()
                 .filter(|c| {
-                    c.ticket.activation == state.activation_id
+                    c.purpose == DepthPurpose::DepthBand
+                        && c.ticket.activation == state.activation_id
                         && c.ticket.generation == state.analysis.generation
                         && state.analysis.key.as_ref() == Some(&c.key)
                         && c.key.identity() == seen
@@ -1300,6 +1417,10 @@ pub struct DepthRequest {
     pub key: String,
     pub provider: String,
     pub reason: String,
+    /// V4-15/3：本次请求代次；取消与采用按它核对，迟到回执不混入新代次。
+    pub request_id: u64,
+    /// V4-15/3：`ready` | `failed` | `cancelled` | `stale`。
+    pub status: &'static str,
     /// 有效域 P02/P98，成功时可核对方向；失败时为 0。
     pub p02: f32,
     pub p98: f32,
@@ -1312,17 +1433,47 @@ impl DepthRequest {
             key: candidate.key.identity(),
             provider: candidate.provider_version.clone(),
             reason: String::new(),
+            request_id: candidate.request_id,
+            status: "ready",
             p02: candidate.raw.p02,
             p98: candidate.raw.p98,
             rect: Some(candidate.raw.rect),
         }
     }
 
-    fn failure(key: &AnalysisRequestKey, provider: &str, reason: &str) -> Self {
+    fn failure(key: &AnalysisRequestKey, provider: &str, reason: &str, request_id: u64) -> Self {
         Self {
             key: key.identity(),
             provider: provider.to_string(),
             reason: reason.to_string(),
+            request_id,
+            status: "failed",
+            p02: 0.0,
+            p98: 0.0,
+            rect: None,
+        }
+    }
+
+    fn cancelled(key: &AnalysisRequestKey, provider: &str, request_id: u64) -> Self {
+        Self {
+            key: key.identity(),
+            provider: provider.to_string(),
+            reason: "cancelled".to_string(),
+            request_id,
+            status: "cancelled",
+            p02: 0.0,
+            p98: 0.0,
+            rect: None,
+        }
+    }
+
+    fn stale(key: &AnalysisRequestKey, provider: &str, request_id: u64) -> Self {
+        Self {
+            key: key.identity(),
+            provider: provider.to_string(),
+            reason: "stale".to_string(),
+            request_id,
+            status: "stale",
             p02: 0.0,
             p98: 0.0,
             rect: None,
@@ -1336,6 +1487,8 @@ pub struct DepthConfirm {
     pub object_id: String,
     pub revision: u64,
     pub focus_depth: f32,
+    /// V4-15/3：本次采用对应的候选请求代次，供结算与原事务核对。
+    pub request_id: u64,
 }
 
 /// 深度分析请求键的结果类型标签。

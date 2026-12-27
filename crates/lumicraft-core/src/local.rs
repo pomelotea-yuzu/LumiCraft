@@ -438,6 +438,12 @@ pub fn radial_weight(
     }
 }
 
+/// V4-15：单笔刷头的原始覆盖权重（忽略加/擦标记），供景深修正按覆盖混合使用。
+#[must_use]
+pub fn brush_coverage(stroke: &BrushStroke, x: f32, y: f32) -> f32 {
+    brush_weight(stroke, x, y).clamp(0.0, 1.0)
+}
+
 /// 单笔刷头权重：到子路径最近距离的径向轮廓。
 fn brush_weight(stroke: &BrushStroke, x: f32, y: f32) -> f32 {
     let mut nearest = f32::INFINITY;

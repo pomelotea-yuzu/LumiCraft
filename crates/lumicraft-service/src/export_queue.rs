@@ -373,11 +373,16 @@ impl EditorService {
             .stored_revision(&binding)
             .map_err(|_| ServiceError::Fault("queue.revision"))?
             .unwrap_or(0);
-        let snapshot = lumicraft_io::snapshot_with_document(
+        let mut snapshot = lumicraft_io::snapshot_with_document(
             &prepared.session.source,
             &document,
             frozen_revision,
         );
+        // V4-15/11：新票据以 0.35.0 标记修正解释（文档本身仍保留原存档引擎）；
+        // 旧队列行保留当初保存的旧引擎标签与执行解释。
+        if item.imaging_engine == lumicraft_core::PHOTO_BLUR_V2_ENGINE_VERSION {
+            snapshot.versions.engine.clone_from(&item.imaging_engine);
+        }
         if snapshot.versions.engine != item.imaging_engine {
             return Err(ServiceError::Stale("queue.imaging_engine"));
         }

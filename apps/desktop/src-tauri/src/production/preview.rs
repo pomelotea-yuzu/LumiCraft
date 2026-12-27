@@ -55,6 +55,9 @@ pub struct PreviewReq {
     pub diagnose_exposure: bool,
     #[serde(default)]
     pub diagnose_gamut: bool,
+    /// V4-15/4：候选预览——服务端候选段 + 临时深度附件替换确认配方（不写档库）。
+    #[serde(default)]
+    pub blur_candidate: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -674,6 +677,9 @@ fn prod_preview_blocking(
         // FIX08/R03：修边工具帧——保留编辑但不叠合成层变换，供源坐标落笔。
         _ if req.observe == "edge-tool" => Observation::EdgeTool,
         _ if req.observe == "before" => Observation::Before,
+        // V4-15 · 景深/动态模糊按住对照：只旁路所选子效果（只读投影，不写历史）。
+        _ if req.observe == "blur:dof" => Observation::BlurDepthBefore,
+        _ if req.observe == "blur:motion" => Observation::BlurMotionBefore,
         _ if req.observe == "refine:liquify" => Observation::RefineLiquifyBefore,
         _ if req.observe == "refine:shaping" => Observation::RefineShapingBefore,
         // V3-15 补齐 · 人像单项/整人前后对照（临时旁路，不改档库）。
@@ -707,7 +713,7 @@ fn prod_preview_blocking(
     };
     // 先有同代尺寸再取片：请求带着它规划时用的构图身份与编辑代次，
     // 服务侧再核一次（旧 G／O 一律拒绝，不拿旧尺寸钳新视口）。
-    let mut task = match service.request_preview_composed_scoped(
+    let mut task = match service.request_preview_composed_candidate(
         req.seq,
         published,
         target,
@@ -715,6 +721,7 @@ fn prod_preview_blocking(
         &req.composition_id,
         req.edit_generation,
         req.gesture_intent,
+        req.blur_candidate,
     )? {
         PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
     };

@@ -30,10 +30,18 @@ use crate::plan::digest;
 pub const PHOTO_BLUR_DOCUMENT_SCHEMA_VERSION: u32 = 25;
 /// V3-21 存档引擎标签。成像语义按基础计算，两步骤由配方在下游追加算子版本。
 pub const PHOTO_BLUR_ENGINE_VERSION: &str = "0.27.0";
+/// V4-15 修正解释的文档 schema：段版本 2 时写 v31（高于创意风格 v2 的 v30）。
+pub const PHOTO_BLUR_V2_DOCUMENT_SCHEMA_VERSION: u32 = 31;
+/// V4-15 修正解释的存档引擎标签：旧镜头虚化先于拖影、采用新版景深才替换旧槽。
+pub const PHOTO_BLUR_V2_ENGINE_VERSION: &str = "0.35.0";
 /// 段版本：未知版本在归一前先拒绝，不伪装成空段。
 pub const PHOTO_BLUR_SEGMENT_VERSION: u32 = 1;
+/// V4-15：修正后的段版本（源图映射覆盖、清晰修正替代自动权重、共用执行顺序）。
+pub const PHOTO_BLUR_V2_SEGMENT_VERSION: u32 = 2;
 /// 景深与动态模糊算子的持久版本，进成像身份。语义变化必须升此版本。
 pub const PHOTO_BLUR_OPERATOR_VERSION: u32 = 1;
+/// V4-15：修正解释的算子版本，进成像身份。
+pub const PHOTO_BLUR_V2_OPERATOR_VERSION: u32 = 2;
 /// 新深度对象格式版本：解释、栅格布局或编码变化都要递增。
 pub const DEPTH_OBJECT_VERSION_V2: u32 = 2;
 /// 新深度解释版本（模型 + 预处理 + 归一化 + 有效标志的整体版本）。
@@ -79,6 +87,8 @@ pub enum PhotoBlurError {
     BadRaster,
     /// 新旧景深同时存在（旧 `lens_blur` 与新景深段冲突）。
     DepthOfFieldConflict,
+    /// V4-15/13：调用方取消（分段检查命中）。
+    Cancelled,
 }
 
 impl core::fmt::Display for PhotoBlurError {
@@ -98,6 +108,7 @@ impl core::fmt::Display for PhotoBlurError {
             Self::TooManyCorrections => f.write_str("photo_blur.correction_count"),
             Self::BadRaster => f.write_str("photo_blur.raster"),
             Self::DepthOfFieldConflict => f.write_str("photo_blur.dof_conflict"),
+            Self::Cancelled => f.write_str("photo_blur.cancelled"),
         }
     }
 }
@@ -205,6 +216,15 @@ impl BlurCoverage {
             || self.refine.edge != crate::EdgeAdjust::NEUTRAL
     }
 
+    /// V4-15：是否有实际覆盖内容（覆盖副本、反选、补擦或边缘调节）；空局部范围不算。
+    #[must_use]
+    pub fn has_content(&self) -> bool {
+        self.cover.is_some()
+            || self.invert
+            || !self.refine.strokes.is_empty()
+            || self.refine.edge != crate::EdgeAdjust::NEUTRAL
+    }
+
     /// 从一张命名蒙版复制出不可变覆盖副本（设计 §3）。
     ///
     /// 只复制组成顺序、反选、边缘与补擦，引用不可变覆盖对象，不带局部光色。
@@ -250,12 +270,17 @@ impl BlurCoverage {
     }
 }
 
-/// 景深里按落笔顺序排列的一处前后景修正。
+/// 景深里按落笔顺序排列的一处前后景修正（笔迹或冻结的蒙版覆盖副本）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DofCorrection {
     pub kind: CorrectionKind,
-    pub stroke: crate::BrushStroke,
+    /// 笔迹修正（旧字段继续可读）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<crate::BrushStroke>,
+    /// V4-15：从同版本命名蒙版冻结的独立覆盖副本（含反选、软边与补擦）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<BlurCoverage>,
 }
 
 /// 新解释的确认深度对象引用（不可变，栅格本体在档库不内联）。
@@ -423,7 +448,11 @@ impl DepthOfFieldItem {
             return Err(PhotoBlurError::TooManyCorrections);
         }
         for correction in &self.corrections {
-            validate_stroke(&correction.stroke)?;
+            match (&correction.stroke, &correction.coverage) {
+                (Some(stroke), _) => validate_stroke(stroke)?,
+                (None, Some(coverage)) => coverage.validate()?,
+                (None, None) => return Err(PhotoBlurError::InvalidCorrection),
+            }
         }
         self.range.validate()?;
         self.protection.validate()?;
@@ -443,6 +472,12 @@ impl DepthOfFieldItem {
     #[must_use]
     pub const fn is_effective(&self) -> bool {
         self.enabled && (self.foreground_strength > 0 || self.background_strength > 0)
+    }
+
+    /// V4-15：手工景深是否有实际内容（修正或有内容的范围/保护）；空手工范围不算。
+    #[must_use]
+    pub fn has_manual_content(&self) -> bool {
+        !self.corrections.is_empty() || self.range.has_content() || self.protection.has_content()
     }
 
     /// 是否需要深度对象：自动来源且至少一侧强度非零。
@@ -470,7 +505,13 @@ impl DepthOfFieldItem {
         ];
         for correction in &self.corrections {
             parts.push(format!("corr:{:?}", correction.kind));
-            parts.push(canonical_stroke(&correction.stroke));
+            if let Some(stroke) = correction.stroke.as_ref() {
+                parts.push(canonical_stroke(stroke));
+            }
+            if let Some(coverage) = correction.coverage.as_ref() {
+                parts.push("cov".to_string());
+                parts.extend(coverage.canonical());
+            }
         }
         if let Some(depth) = self.depth_ref.as_ref() {
             parts.extend(depth.canonical());
@@ -484,13 +525,13 @@ impl DepthOfFieldItem {
 
     /// 成像身份：只有启用且至少一侧强度非零时贡献；停用保留值不击穿缓存。
     #[must_use]
-    pub fn imaging_canonical(&self) -> Vec<String> {
+    pub fn imaging_canonical(&self, operator_version: u32) -> Vec<String> {
         if !self.is_effective() {
             return Vec::new();
         }
         let mut parts = vec![
             "dof".to_string(),
-            format!("op:{PHOTO_BLUR_OPERATOR_VERSION}"),
+            format!("op:{operator_version}"),
             format!("source:{:?}", self.source),
         ];
         if self.source == DepthSource::Auto {
@@ -508,7 +549,13 @@ impl DepthOfFieldItem {
         parts.push(format!("shape:{:?}", self.bokeh_shape));
         for correction in &self.corrections {
             parts.push(format!("corr:{:?}", correction.kind));
-            parts.push(canonical_stroke(&correction.stroke));
+            if let Some(stroke) = correction.stroke.as_ref() {
+                parts.push(canonical_stroke(stroke));
+            }
+            if let Some(coverage) = correction.coverage.as_ref() {
+                parts.push("cov".to_string());
+                parts.extend(coverage.canonical());
+            }
         }
         // 作用范围与保护即使生效也进身份：它们改变观感。
         parts.push("range".to_string());
@@ -595,13 +642,13 @@ impl MotionBlurItem {
     }
 
     #[must_use]
-    pub fn imaging_canonical(&self) -> Vec<String> {
+    pub fn imaging_canonical(&self, operator_version: u32) -> Vec<String> {
         if !self.is_effective() {
             return Vec::new();
         }
         let mut parts = vec![
             "motion".to_string(),
-            format!("op:{PHOTO_BLUR_OPERATOR_VERSION}"),
+            format!("op:{operator_version}"),
             format!("mode:{:?}", self.mode),
             format!("angle:{:.4}", self.angle_degrees),
             format!("c:{:.6},{:.6}", self.center_x, self.center_y),
@@ -640,7 +687,7 @@ impl Default for PhotoBlurSegment {
 impl PhotoBlurSegment {
     /// 严格校验：版本、两子项字段、坐标、笔迹、引用。先于任何归一执行。
     pub fn validate(&self) -> Result<(), PhotoBlurError> {
-        if self.version != PHOTO_BLUR_SEGMENT_VERSION {
+        if !(PHOTO_BLUR_SEGMENT_VERSION..=PHOTO_BLUR_V2_SEGMENT_VERSION).contains(&self.version) {
             return Err(PhotoBlurError::UnsupportedSegmentVersion(self.version));
         }
         if let Some(depth) = self.depth.as_ref() {
@@ -650,6 +697,22 @@ impl PhotoBlurSegment {
             motion.validate()?;
         }
         Ok(())
+    }
+
+    /// V4-15：段版本是否进入修正解释（v2 起）。
+    #[must_use]
+    pub const fn is_corrected(&self) -> bool {
+        self.version >= PHOTO_BLUR_V2_SEGMENT_VERSION
+    }
+
+    /// 进成像身份的算子版本：旧段 v1，修正段 v2。
+    #[must_use]
+    pub const fn operator_version(&self) -> u32 {
+        if self.is_corrected() {
+            PHOTO_BLUR_V2_OPERATOR_VERSION
+        } else {
+            PHOTO_BLUR_OPERATOR_VERSION
+        }
     }
 
     /// 整段没有任何子项时归一为缺段。
@@ -676,6 +739,22 @@ impl PhotoBlurSegment {
         self.depth
             .as_ref()
             .is_some_and(DepthOfFieldItem::needs_depth)
+    }
+
+    /// V4-15：是否明确采用有效的新版景深（自动或带实际内容的手工），替换旧镜头虚化槽。
+    /// 仅开启空手工范围不算。
+    #[must_use]
+    pub fn adopts_new_depth(&self) -> bool {
+        let Some(dof) = self.depth.as_ref() else {
+            return false;
+        };
+        if !dof.is_effective() {
+            return false;
+        }
+        match dof.source {
+            DepthSource::Auto => dof.depth_ref.is_some(),
+            DepthSource::Manual => dof.has_manual_content(),
+        }
     }
 
     /// 是否含会因镜头畸变校正改变而错位的定位编辑（设计 §5.1）。
@@ -715,15 +794,13 @@ impl PhotoBlurSegment {
     /// 成像身份：只有生效子项与算子版本进成像/块键；停用、零值不击穿缓存。
     #[must_use]
     pub fn imaging_canonical(&self) -> Vec<String> {
-        let mut parts = vec![
-            "photo_blur".to_string(),
-            format!("op:{PHOTO_BLUR_OPERATOR_VERSION}"),
-        ];
+        let operator_version = self.operator_version();
+        let mut parts = vec!["photo_blur".to_string(), format!("op:{operator_version}")];
         if let Some(depth) = self.depth.as_ref() {
-            parts.extend(depth.imaging_canonical());
+            parts.extend(depth.imaging_canonical(operator_version));
         }
         if let Some(motion) = self.motion.as_ref() {
-            parts.extend(motion.imaging_canonical());
+            parts.extend(motion.imaging_canonical(operator_version));
         }
         parts
     }
@@ -748,6 +825,15 @@ impl PhotoBlurSegment {
         {
             add(&mut ids, depth.range.cover.as_ref());
             add(&mut ids, depth.protection.cover.as_ref());
+            for correction in &depth.corrections {
+                if let Some(cover) = correction
+                    .coverage
+                    .as_ref()
+                    .and_then(|coverage| coverage.cover.as_ref())
+                {
+                    add(&mut ids, Some(cover));
+                }
+            }
         }
         if let Some(motion) = self.motion.as_ref()
             && motion.is_effective()

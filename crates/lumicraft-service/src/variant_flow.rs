@@ -499,14 +499,14 @@ impl EditorService {
     )]
     pub fn submit_export_checked(
         &self,
-        spec: ExportSpec,
+        mut spec: ExportSpec,
         binding: &super::SourceBinding,
         activation: u64,
         variant_id: &str,
         revision: u64,
         revision_token: &str,
     ) -> Result<ExportStart, ServiceError> {
-        let (session, snapshot, skin_slot, warp_slot, confirmed_document) = {
+        let (session, mut snapshot, skin_slot, warp_slot, confirmed_document) = {
             let state = lock(&self.state)?;
             let current = state
                 .binding
@@ -551,6 +551,9 @@ impl EditorService {
                 ledger.confirmed().clone(),
             )
         };
+        // V4-15/11：新票据按所见解释出片（旧冻结票保留原引擎标签）。
+        crate::stamp_blur_interpretation(&mut spec.snapshot);
+        crate::stamp_blur_interpretation(&mut snapshot);
         if same_file(&spec.target, &session.path) {
             return Err(ServiceError::Fault("target_is_source"));
         }

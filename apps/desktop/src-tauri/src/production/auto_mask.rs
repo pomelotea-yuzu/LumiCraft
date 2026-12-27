@@ -121,6 +121,48 @@ pub struct DepthPointReq {
     pub seen: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DepthBandActivationReq {
+    #[serde(default)]
+    pub activation: Option<u64>,
+    #[serde(default)]
+    pub request_id: Option<u64>,
+}
+
+/// V4-15/3：局部深度区间选区按独立用途请求深度（后台线程），与景深互不误取消。
+#[tauri::command]
+pub async fn prod_depth_band_estimate(
+    state: State<'_, ProdState>,
+    req: DepthBandActivationReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let service = Arc::clone(&state.service);
+    let joined = tauri::async_runtime::spawn_blocking(move || service.request_depth_band())
+        .await
+        .map_err(|e| format!("depth.join: {e}"))?;
+    let request = joined.map_err(|e| state.fail(e))?;
+    serde_json::to_value(request).map_err(|e| e.to_string())
+}
+
+/// V4-15/3：取消局部深度区间选区的当前或指定代次候选，不动景深候选。
+#[tauri::command]
+pub fn prod_depth_band_cancel(
+    state: State<'_, ProdState>,
+    req: DepthBandActivationReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let cancelled = state
+        .service
+        .cancel_depth_band(req.request_id)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "cancelled": cancelled }))
+}
+
 #[tauri::command]
 pub fn prod_depth_sample_point(
     state: State<'_, ProdState>,

@@ -77,6 +77,8 @@ pub struct PhotoBlurOps {
     pub motion: Option<MotionParams>,
     /// 景深是否自动来源（需要深度对象场）。
     pub dof_needs_depth: bool,
+    /// V4-15：修正解释（段版本 2）——旧镜头虚化先于拖影、采用新景深才替换旧槽。
+    pub corrected: bool,
     /// 景深作用范围是否全图且无覆盖副本/补擦（可直接用常数场）。
     pub dof_range_whole: bool,
     pub dof_protection_whole: bool,
@@ -136,6 +138,7 @@ impl PhotoBlurOps {
             segment: segment.clone(),
             dof: dof_params,
             motion: motion_params,
+            corrected: segment.is_corrected(),
             dof_needs_depth,
             dof_range_whole,
             dof_protection_whole,
@@ -152,16 +155,20 @@ impl PhotoBlurOps {
 
     /// 构造景深四分量场（SoA）。
     ///
-    /// `depth` 是与 O 格同尺寸的已采样深度场（`<0` 无效）。`weights` 每像素
-    /// `[auto_fg, auto_bg, manual_fg, manual_bg]`。自动分量由深度区间算基础权重；
-    /// 手工分量由有序修正笔迹按落笔顺序混合，坐标取归一化画面位置（首版 P=O）。
-    /// 作用范围与保护：全图时为常数 1 / 0；局部补擦按笔刷求值，无覆盖对象时成立。
+    /// `depth` 是与 O 格同尺寸的已采样深度场（`<0` 无效）。`source` 提供 O 格像素到
+    /// 源图 S 像素坐标的同一映射（含翻转/裁剪/透视/形变）与范围绑定。`weights` 每像素
+    /// `[auto_near, auto_far, manual_fg, manual_bg]`：
+    /// - 自动分量先由深度区间算基础权重；
+    /// - 按落笔序的修正以覆盖权重替代该点判断：前景/背景/清晰同时衰减自动分量并写入
+    ///   手工分量（清晰把两者都清零）；擦除把自动分量拉回基础深度、手工分量回到清晰初值；
+    /// - 作用范围与保护按实际覆盖（冻结副本含反选、复制后仅新增的边缘与补擦）在源坐标求值。
     #[must_use]
     pub fn build_dof_fields(
         &self,
         width: u32,
         height: u32,
         depth: &[f32],
+        source: &BlurFieldSource<'_>,
     ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
         use crate::photo_blur::CorrectionKind;
         let (w, h) = (width as usize, height as usize);
@@ -176,8 +183,7 @@ impl PhotoBlurOps {
         for y in 0..h {
             for x in 0..w {
                 let i = y * w + x;
-                let nx = (x as f32 + 0.5) / width as f32;
-                let ny = (y as f32 + 0.5) / height as f32;
+                let (sx, sy) = (source.source_at)(x, y);
                 let base = if auto {
                     auto_dof_weights(
                         depth.get(i).copied().unwrap_or(-1.0),
@@ -189,58 +195,75 @@ impl PhotoBlurOps {
                 } else {
                     (0.0, 0.0)
                 };
-                // 手工分量：从 (0,0) 起按序混合；擦除以当前基础判断为目标。
-                let mut manual = (0.0f32, 0.0f32);
+                let mut auto_near = base.0;
+                let mut auto_far = base.1;
+                let mut manual_near = 0.0f32;
+                let mut manual_far = 0.0f32;
                 for correction in &dof.corrections {
-                    let cover = crate::compose_strokes(
-                        std::slice::from_ref(&correction.stroke),
-                        nx * width as f32,
-                        ny * height as f32,
-                    );
-                    let erase_target = if correction.kind == CorrectionKind::Erase {
-                        base
+                    let cover = if let Some(stroke) = correction.stroke.as_ref() {
+                        // 修正的语义由 kind 决定；笔迹只提供覆盖权重（擦除笔也按覆盖混合）。
+                        crate::local::brush_coverage(stroke, sx, sy)
+                    } else if let Some(coverage) = correction.coverage.as_ref() {
+                        coverage_weight_at(coverage, source.range_bindings, sx, sy)
                     } else {
-                        (0.0, 0.0)
+                        0.0
                     };
-                    manual = apply_correction(manual, cover, correction.kind, erase_target);
-                }
-                weights[i * 4] = base.0;
-                weights[i * 4 + 1] = base.1;
-                weights[i * 4 + 2] = manual.0;
-                weights[i * 4 + 3] = manual.1;
-                // 范围/保护的全图初值；局部补擦按笔刷求值（无覆盖对象时成立）。
-                if dof.range.mode == crate::CoverageMode::Local {
-                    let mut cover = 0.0f32;
-                    for stroke in &dof.range.refine.strokes {
-                        cover = crate::compose_strokes_from(
-                            cover,
-                            std::slice::from_ref(stroke),
-                            nx * width as f32,
-                            ny * height as f32,
-                        );
+                    let wgt = if cover.is_finite() {
+                        cover.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    if wgt <= 0.0 {
+                        continue;
                     }
-                    range[i] = cover;
-                }
-                if dof.protection.mode == crate::CoverageMode::Local {
-                    let mut cover = 0.0f32;
-                    for stroke in &dof.protection.refine.strokes {
-                        cover = crate::compose_strokes_from(
-                            cover,
-                            std::slice::from_ref(stroke),
-                            nx * width as f32,
-                            ny * height as f32,
-                        );
+                    let keep = 1.0 - wgt;
+                    match correction.kind {
+                        CorrectionKind::Foreground => {
+                            auto_near *= keep;
+                            auto_far *= keep;
+                            manual_near = manual_near * keep + wgt;
+                            manual_far *= keep;
+                        }
+                        CorrectionKind::Background => {
+                            auto_near *= keep;
+                            auto_far *= keep;
+                            manual_near *= keep;
+                            manual_far = manual_far * keep + wgt;
+                        }
+                        CorrectionKind::Clear => {
+                            auto_near *= keep;
+                            auto_far *= keep;
+                            manual_near *= keep;
+                            manual_far *= keep;
+                        }
+                        CorrectionKind::Erase => {
+                            auto_near = auto_near * keep + base.0 * wgt;
+                            auto_far = auto_far * keep + base.1 * wgt;
+                            manual_near *= keep;
+                            manual_far *= keep;
+                        }
                     }
-                    protection[i] = cover;
                 }
+                weights[i * 4] = auto_near;
+                weights[i * 4 + 1] = auto_far;
+                weights[i * 4 + 2] = manual_near;
+                weights[i * 4 + 3] = manual_far;
+                range[i] = coverage_weight_at(&dof.range, source.range_bindings, sx, sy);
+                protection[i] =
+                    protection_weight_at(&dof.protection, source.range_bindings, sx, sy);
             }
         }
         (weights, depth.to_vec(), range, protection)
     }
 
-    /// 构造动态模糊范围/保护场；全图为常数 1/0，局部补擦按笔刷求值。
+    /// 构造动态模糊范围/保护场：按源图坐标与同一套覆盖求值。
     #[must_use]
-    pub fn build_motion_fields(&self, width: u32, height: u32) -> (Vec<f32>, Vec<f32>) {
+    pub fn build_motion_fields(
+        &self,
+        width: u32,
+        height: u32,
+        source: &BlurFieldSource<'_>,
+    ) -> (Vec<f32>, Vec<f32>) {
         let (w, h) = (width as usize, height as usize);
         let mut range = vec![1.0f32; w * h];
         let mut protection = vec![0.0f32; w * h];
@@ -250,41 +273,124 @@ impl PhotoBlurOps {
         for y in 0..h {
             for x in 0..w {
                 let i = y * w + x;
-                let px = x as f32 + 0.5;
-                let py = y as f32 + 0.5;
-                if motion.range.mode == crate::CoverageMode::Local {
-                    let mut cover = 0.0f32;
-                    for stroke in &motion.range.refine.strokes {
-                        cover = crate::compose_strokes_from(
-                            cover,
-                            std::slice::from_ref(stroke),
-                            px,
-                            py,
-                        );
-                    }
-                    range[i] = cover;
-                }
-                if motion.protection.mode == crate::CoverageMode::Local {
-                    let mut cover = 0.0f32;
-                    for stroke in &motion.protection.refine.strokes {
-                        cover = crate::compose_strokes_from(
-                            cover,
-                            std::slice::from_ref(stroke),
-                            px,
-                            py,
-                        );
-                    }
-                    protection[i] = cover;
-                }
+                let (sx, sy) = (source.source_at)(x, y);
+                range[i] = coverage_weight_at(&motion.range, source.range_bindings, sx, sy);
+                protection[i] =
+                    protection_weight_at(&motion.protection, source.range_bindings, sx, sy);
             }
         }
         (range, protection)
     }
 }
 
+/// V4-15/8 · 当前求值格的源图映射与固定范围绑定。
+pub struct BlurFieldSource<'a> {
+    /// 每像素的源图 S 像素坐标（含构图、翻转/透视/裁剪与形变反查）。
+    pub source_at: &'a dyn Fn(usize, usize) -> (f32, f32),
+    pub range_bindings: &'a [crate::manual_mask::RangeBinding],
+}
+
+/// 一层覆盖（范围或保护）在源图坐标上的权重。
+///
+/// 基础：全图 1、局部无副本 0；有冻结副本时取副本（软边已冻结在副本里只算一次，
+/// 反选按副本取补）。随后只对复制之后新增的边缘调节与补擦笔迹求值。
+#[must_use]
+pub fn coverage_weight_at(
+    coverage: &crate::BlurCoverage,
+    range_bindings: &[crate::manual_mask::RangeBinding],
+    x: f32,
+    y: f32,
+) -> f32 {
+    coverage_weight_with_base(coverage, range_bindings, x, y, 1.0)
+}
+
+/// 清晰保护的权重：全图未保护为 0，局部/复制副本才产生保护（范围全图为 1）。
+#[must_use]
+pub fn protection_weight_at(
+    coverage: &crate::BlurCoverage,
+    range_bindings: &[crate::manual_mask::RangeBinding],
+    x: f32,
+    y: f32,
+) -> f32 {
+    coverage_weight_with_base(coverage, range_bindings, x, y, 0.0)
+}
+
+fn coverage_weight_with_base(
+    coverage: &crate::BlurCoverage,
+    range_bindings: &[crate::manual_mask::RangeBinding],
+    x: f32,
+    y: f32,
+    whole_base: f32,
+) -> f32 {
+    let cover_map = coverage.cover.as_ref().and_then(|cover| {
+        range_bindings
+            .iter()
+            .find(|binding| binding.object_id == cover.object_id)
+            .map(|binding| &binding.coverage)
+    });
+    let base_at = |px: f32, py: f32| -> f32 {
+        let base = match (&coverage.cover, cover_map) {
+            (Some(_), Some(map)) => map.weight_at(px, py),
+            (Some(_), None) => 0.0,
+            (None, _) => {
+                if coverage.mode == crate::CoverageMode::Local {
+                    0.0
+                } else {
+                    whole_base
+                }
+            }
+        };
+        if coverage.invert { 1.0 - base } else { base }
+    };
+    let base = base_at(x, y);
+    let edged = apply_coverage_edge(coverage, base_at, base, x, y);
+    let refined = crate::compose_strokes_from(edged, &coverage.refine.strokes, x, y);
+    refined.clamp(0.0, 1.0)
+}
+
+/// 边缘调节的 8 方向采样（与蒙版求值同一组单位方向）。
+const COVERAGE_EDGE_SAMPLES: [(f32, f32); 8] = [
+    (1.0, 0.0),
+    (-1.0, 0.0),
+    (0.0, 1.0),
+    (0.0, -1.0),
+    (0.707_106_77, 0.707_106_77),
+    (-0.707_106_77, 0.707_106_77),
+    (0.707_106_77, -0.707_106_77),
+    (-0.707_106_77, -0.707_106_77),
+];
+
+fn apply_coverage_edge(
+    coverage: &crate::BlurCoverage,
+    base_at: impl Fn(f32, f32) -> f32,
+    base: f32,
+    x: f32,
+    y: f32,
+) -> f32 {
+    let edge = coverage.refine.edge;
+    if edge == crate::EdgeAdjust::NEUTRAL {
+        return base;
+    }
+    let inset = f32::from(edge.inset);
+    let smooth = f32::from(edge.smooth);
+    let feather = f32::from(edge.feather);
+    let mut w = (base - 0.5) * (1.0 + inset / 128.0) + 0.5;
+    let blend = ((smooth + feather) / (smooth + feather + 8.0)).clamp(0.0, 0.9);
+    if blend > 0.0 {
+        let radius = (smooth.max(feather) / 4.0).max(1.0);
+        let mut sum = 0.0f32;
+        for (dx, dy) in COVERAGE_EDGE_SAMPLES {
+            sum += base_at(x + dx * radius, y + dy * radius);
+        }
+        let avg = sum / COVERAGE_EDGE_SAMPLES.len() as f32;
+        w = w * (1.0 - blend) + avg * blend;
+    }
+    w.clamp(0.0, 1.0)
+}
+
 /// 景深求值所需的逐像素场（SoA，长度均为 `w*h`，`weights` 为 `w*h*4`）。
 ///
-/// `weights` 每像素四个分量依次为：`auto_fg, auto_bg, manual_fg, manual_bg`。
+/// `weights` 每像素四个分量依次为：`auto_near, auto_far, manual_fg, manual_bg`。
 /// 自动分量由深度区间求值产生，手工分量由有序修正笔迹产生；求值侧分开累计。
 #[derive(Debug, Clone, Copy)]
 pub struct DofFields<'a> {
@@ -444,6 +550,21 @@ pub fn apply_depth_of_field(
     fields: &DofFields<'_>,
     params: &DofParams,
 ) -> Result<(), PhotoBlurError> {
+    apply_depth_of_field_with_cancel(src, width, height, fields, params, None)
+}
+
+/// V4-15/13：带分段取消检查的景深散景（每 32 行检查一次；取消以 `Cancelled` 返回）。
+///
+/// # Errors
+/// 同 [`apply_depth_of_field`]，含调用方取消（`PhotoBlurError::Cancelled` 诊断码）。
+pub fn apply_depth_of_field_with_cancel(
+    src: &mut [f32],
+    width: u32,
+    height: u32,
+    fields: &DofFields<'_>,
+    params: &DofParams,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<(), PhotoBlurError> {
     let (w, h) = (width as usize, height as usize);
     let pixels = (width as usize)
         .checked_mul(height as usize)
@@ -476,6 +597,10 @@ pub fn apply_depth_of_field(
     let manual_idx = [MANUAL_FG, MANUAL_BG];
 
     for py in 0..h {
+        // V4-15/13：长循环分段取消检查（按行分块，避免只在算子前后检查）。
+        if py % 32 == 0 && cancel.is_some_and(|check| check()) {
+            return Err(PhotoBlurError::Cancelled);
+        }
         for px in 0..w {
             let pi = py * w + px;
             let p_alpha = original[pi * 4 + 3];
@@ -584,6 +709,21 @@ pub fn apply_motion_blur(
     fields: &MotionFields<'_>,
     params: &MotionParams,
 ) -> Result<(), PhotoBlurError> {
+    apply_motion_blur_with_cancel(src, width, height, fields, params, None)
+}
+
+/// V4-15/13：带分段取消检查的动态模糊（每 32 行检查一次）。
+///
+/// # Errors
+/// 同 [`apply_motion_blur`]，含调用方取消。
+pub fn apply_motion_blur_with_cancel(
+    src: &mut [f32],
+    width: u32,
+    height: u32,
+    fields: &MotionFields<'_>,
+    params: &MotionParams,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<(), PhotoBlurError> {
     let (w, h) = (width as usize, height as usize);
     let pixels = (width as usize)
         .checked_mul(height as usize)
@@ -609,6 +749,9 @@ pub fn apply_motion_blur(
     let taps = ((total * 2.0).ceil() as usize).clamp(9, 257);
 
     for py in 0..h {
+        if py % 32 == 0 && cancel.is_some_and(|check| check()) {
+            return Err(PhotoBlurError::Cancelled);
+        }
         for px in 0..w {
             let pi = py * w + px;
             let p_alpha = original[pi * 4 + 3];
@@ -739,7 +882,7 @@ mod tests {
     }
 
     #[test]
-    fn dof_manual_background_blurs_bright_dot() {
+    fn dof_manual_farground_blurs_bright_dot() {
         let (w, h) = (48usize, 48usize);
         let mut src = vec![0.02f32; w * h * 4];
         for v in src.chunks_exact_mut(4) {
@@ -1004,6 +1147,147 @@ mod tests {
             apply_correction(base, 0.0, CorrectionKind::Background, base),
             base
         );
+    }
+
+    #[test]
+    fn source_mapping_clear_overrides_and_coverage_fields() {
+        use crate::photo_blur::{
+            CorrectionKind, DepthOfFieldItem, DepthSource, DofCorrection, PhotoBlurSegment,
+        };
+        // 手工景深：一处前景修正覆盖源坐标 (4,4) 附近；O 像素按 source_at 映射到源坐标。
+        let mut dof = DepthOfFieldItem::manual_initial();
+        dof.enabled = true;
+        dof.corrections.push(DofCorrection {
+            kind: CorrectionKind::Foreground,
+            stroke: Some(crate::BrushStroke {
+                erase: false,
+                radius: 8.0,
+                feather: 0.0,
+                paths: vec![vec![crate::GradientEnd { x: 4.0, y: 4.0 }]],
+            }),
+            coverage: None,
+        });
+        let seg = PhotoBlurSegment {
+            version: 2,
+            depth: Some(dof),
+            motion: None,
+        };
+        let ops = PhotoBlurOps::from_segment(&seg).unwrap();
+        let empty: Vec<crate::manual_mask::RangeBinding> = Vec::new();
+        // O 像素 0 → 源 (4,4)（命中）；像素 1 → 源 (40,4)（未命中）。
+        let map =
+            |x: usize, _y: usize| -> (f32, f32) { if x == 0 { (4.0, 4.0) } else { (40.0, 4.0) } };
+        let source = BlurFieldSource {
+            source_at: &map,
+            range_bindings: &empty,
+        };
+        let (weights, _depth, range, protection) =
+            ops.build_dof_fields(2, 1, &[-1.0, -1.0], &source);
+        assert!(
+            weights[2] > 0.9,
+            "命中源坐标应写入手工前景权重: {}",
+            weights[2]
+        );
+        assert!(weights[6] < 0.01, "未命中源坐标不加权重: {}", weights[6]);
+        assert_eq!(range, vec![1.0, 1.0]);
+        assert_eq!(protection, vec![0.0, 0.0]);
+
+        // 自动景深：清晰修正完全清除自动虚化权重；局部擦除按软边恢复基础判断。
+        let mut auto = DepthOfFieldItem::manual_initial();
+        auto.enabled = true;
+        auto.source = DepthSource::Auto;
+        auto.focus_depth = 0.5;
+        auto.far_width = 0.1;
+        auto.near_width = 0.1;
+        auto.transition = 0.1;
+        auto.depth_ref = Some(crate::DepthObjectRefV2 {
+            object_id: "obj".into(),
+            version: crate::DEPTH_OBJECT_VERSION_V2,
+            interpretation: crate::DEPTH_INTERPRETATION_V2,
+            model_signature: "m".into(),
+            source_hex: "a".into(),
+            develop_key: "b".into(),
+            source_width: 8,
+            source_height: 8,
+            rect: crate::CoverageRect {
+                x0: 0,
+                y0: 0,
+                x1: 8,
+                y1: 8,
+            },
+            content_hex: "c".into(),
+        });
+        auto.corrections.push(DofCorrection {
+            kind: CorrectionKind::Clear,
+            stroke: Some(crate::BrushStroke {
+                erase: false,
+                radius: 6.0,
+                feather: 0.0,
+                paths: vec![vec![crate::GradientEnd { x: 8.0, y: 8.0 }]],
+            }),
+            coverage: None,
+        });
+        auto.corrections.push(DofCorrection {
+            kind: CorrectionKind::Erase,
+            stroke: Some(crate::BrushStroke {
+                erase: true,
+                radius: 2.0,
+                feather: 0.0,
+                paths: vec![vec![crate::GradientEnd { x: 8.0, y: 8.0 }]],
+            }),
+            coverage: None,
+        });
+        let seg = PhotoBlurSegment {
+            version: 2,
+            depth: Some(auto),
+            motion: None,
+        };
+        let ops = PhotoBlurOps::from_segment(&seg).unwrap();
+        // 像素 0 落在清晰+擦除中心（恢复基础），像素 1 只在清晰笔内（自动权重清零）。
+        let map =
+            |x: usize, _y: usize| -> (f32, f32) { if x == 0 { (8.0, 8.0) } else { (10.0, 8.0) } };
+        let source = BlurFieldSource {
+            source_at: &map,
+            range_bindings: &empty,
+        };
+        // 深度 0.9 比近侧清晰区间更近 → 自动前景权重非零。
+        let (weights, _depth, _range, _protection) =
+            ops.build_dof_fields(2, 1, &[0.9, 0.9], &source);
+        let fg_weight = |i: usize| weights[i * 4];
+        let bg_weight = |i: usize| weights[i * 4 + 1];
+        assert!(
+            fg_weight(0) > 0.5,
+            "擦除中心恢复基础自动权重: {}",
+            fg_weight(0)
+        );
+        assert!(
+            fg_weight(1) < 0.01 && bg_weight(1) < 0.01,
+            "清晰笔内自动权重清零"
+        );
+
+        // 范围/保护：局部范围从 0 起按软边笔刷求值；反选取补。
+        let mut cov = crate::BlurCoverage::whole();
+        cov.mode = crate::CoverageMode::Local;
+        cov.refine.strokes.push(crate::BrushStroke {
+            erase: false,
+            radius: 4.0,
+            feather: 0.5,
+            paths: vec![vec![crate::GradientEnd { x: 10.0, y: 10.0 }]],
+        });
+        let inside = coverage_weight_at(&cov, &empty, 10.0, 10.0);
+        let outside = coverage_weight_at(&cov, &empty, 30.0, 30.0);
+        assert!(
+            inside > 0.9 && outside < 0.01,
+            "局部范围按源坐标: {inside}/{outside}"
+        );
+        cov.invert = true;
+        let inverted = coverage_weight_at(&cov, &empty, 30.0, 30.0);
+        assert!(
+            inverted > 0.99,
+            "反选取补（局部笔触覆盖外为 1−0）: {inverted}"
+        );
+        let whole = crate::BlurCoverage::whole();
+        assert_eq!(coverage_weight_at(&whole, &empty, 5.0, 5.0), 1.0);
     }
 
     #[test]

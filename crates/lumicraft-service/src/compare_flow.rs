@@ -1222,6 +1222,7 @@ impl EditorService {
                 portrait.as_ref(),
                 view.auto.as_ref(),
                 view.lens.as_ref(),
+                None,
                 &ranges,
                 false,
                 false,

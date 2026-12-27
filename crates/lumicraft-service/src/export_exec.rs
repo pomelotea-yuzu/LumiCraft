@@ -1141,7 +1141,13 @@ impl EditorService {
         };
         let ((frame, core), work) = allowance.execute(|| {
             let (frame, core) = LensTrace::capture(trace.as_ref(), || {
-                if plan.has_photo_blur() {
+                // V4-15/11：新解释票据按所见执行；历史 v1 段 + 生效旧虚化只走旧虚化。
+                // 旧冻结票保留当时保存的旧引擎标签，继续走新版段优先的旧行为。
+                let new_interpretation =
+                    plan.snapshot.versions.engine == lumicraft_core::PHOTO_BLUR_V2_ENGINE_VERSION;
+                let legacy_seen_lens =
+                    new_interpretation && plan.has_lens() && !plan.photo_blur_corrected();
+                if plan.has_photo_blur() && !legacy_seen_lens {
                     // V3-21：景深/动态模糊走完整格生产者，与预览同源；beat 不落旧 lens 后端。
                     lumicraft_core::exec::produce_photo_blur_shared_frame(
                         plan,

@@ -1705,12 +1705,25 @@ fn apply_patch(
                     .validate()
                     .map_err(|e| LedgerError::Document(DocumentError::PhotoBlur(e)))?;
                 // 自动景深与生效旧镜头虚化互斥：采用新景深时移除旧槽。
-                if segment.needs_depth()
+                // V4-15：修正解释下，明确采用有效的新版自动或手工景深（手工带实际内容且
+                // 本次改动涉及景深项）才替换旧槽；仅确认拖影/空手工范围时保留旧虚化待采用。
+                let lens_effective = next
+                    .lens_blur
+                    .as_ref()
+                    .is_some_and(lumicraft_core::LensBlurSlot::is_effective);
+                let adopt_auto = segment.needs_depth();
+                let adopt_manual = segment.is_corrected()
+                    && segment.adopts_new_depth()
                     && next
-                        .lens_blur
+                        .photo_blur
                         .as_ref()
-                        .is_some_and(lumicraft_core::LensBlurSlot::is_effective)
-                {
+                        .and_then(|prev| prev.depth.as_ref())
+                        .map(lumicraft_core::DepthOfFieldItem::canonical)
+                        != segment
+                            .depth
+                            .as_ref()
+                            .map(lumicraft_core::DepthOfFieldItem::canonical);
+                if lens_effective && (adopt_auto || adopt_manual) {
                     next = next.with_lens_blur(None);
                 }
             }

@@ -1191,6 +1191,15 @@ impl RenderPlan {
         self.recipe.photo_blur.is_some()
     }
 
+    /// V4-15：景深/动态模糊段是否为修正解释（段版本 2）。
+    #[must_use]
+    pub fn photo_blur_corrected(&self) -> bool {
+        self.recipe
+            .photo_blur
+            .as_ref()
+            .is_some_and(|ops| ops.corrected)
+    }
+
     /// V3-21：把自动景深的确认深度栅格装配进执行配方。
     ///
     /// 深度对象的内容身份已在段 `depth_ref.content_hex` 里进入 [`Self::plan_id`]，

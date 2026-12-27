@@ -260,6 +260,7 @@ impl EditorService {
             portrait.as_ref(),
             auto.as_ref(),
             lens.as_ref(),
+            None,
             &ranges,
             false,
             false,
@@ -375,7 +376,36 @@ impl EditorService {
         observation: Observation,
         gesture_intent: Option<u64>,
     ) -> Result<PreviewDecision, ServiceError> {
-        let (session, mut snapshot, view, edit, observed_warp, gesture) = {
+        self.request_preview_published_scoped_candidate(
+            seq,
+            published,
+            target,
+            observation,
+            gesture_intent,
+            false,
+        )
+    }
+
+    /// V4-15/4：带候选预览开关的同一预览入口。`blur_candidate` 为真时，
+    /// 观察文档用服务端候选段替换 `photo_blur`，并随票携带临时深度附件（不写档库）。
+    ///
+    /// # Errors
+    /// 没有会话、上下文或视口代次过期、计划编译失败或预算不足。
+    #[allow(
+        clippy::needless_pass_by_value,
+        clippy::too_many_arguments,
+        reason = "在既有预览参数上追加一个候选开关；公开入口保持按值传入观察配方"
+    )]
+    pub fn request_preview_published_scoped_candidate(
+        &self,
+        seq: u64,
+        published: PublishedView,
+        target: RenderTarget,
+        observation: Observation,
+        gesture_intent: Option<u64>,
+        blur_candidate: bool,
+    ) -> Result<PreviewDecision, ServiceError> {
+        let (session, mut snapshot, view, edit, observed_warp, gesture, blur_preview, revision) = {
             let state = lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
             if state.view_generation != published.generation
@@ -388,10 +418,29 @@ impl EditorService {
                 || ledger.candidate().clone(),
                 |trial| trial.document.clone(),
             );
+            let revision = ledger.revision();
+            // V4-15/4：候选只在仍属于当前激活/分析键/修订时参与预览。
+            let blur_preview = if blur_candidate {
+                self.photo_blur_candidate_preview(
+                    &candidate,
+                    revision,
+                    state.activation_id,
+                    state.analysis.key.as_ref(),
+                    state.analysis.generation,
+                    revision,
+                )?
+            } else {
+                None
+            };
+            let candidate = blur_preview
+                .as_ref()
+                .map_or(candidate, |(doc, _, _)| doc.clone());
             let observed = observed_document(&candidate, &observation);
             let snapshot =
-                lumicraft_io::snapshot_with_document(&session.source, &observed, ledger.revision());
+                lumicraft_io::snapshot_with_document(&session.source, &observed, revision);
             let gesture = freeze_gesture_scope(state.trial.is_some(), ledger, gesture_intent)?;
+            let blur_preview =
+                blur_preview.map(|(_, attachment, generation)| (attachment, generation));
             (
                 session,
                 snapshot,
@@ -399,6 +448,8 @@ impl EditorService {
                 ledger.render_generation(),
                 observed.warp,
                 gesture,
+                blur_preview,
+                revision,
             )
         };
         let identity = PreviewIdentity {
@@ -498,6 +549,17 @@ impl EditorService {
             )?
         };
         let plan = self.with_generative_binding(plan, &snapshot)?;
+        // V4-15/4：记录候选正常效果帧的计划身份，供采用凭据核对（对照/覆盖帧不记录）。
+        if let Some((_, generation)) = blur_preview.as_ref() {
+            self.record_photo_blur_candidate_preview(
+                &plan.plan_id,
+                seq,
+                revision,
+                edit,
+                *generation,
+                &observation,
+            );
+        }
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
         let decision = gate.request_with_lut(
@@ -521,6 +583,7 @@ impl EditorService {
         gate.bind_range(seq, &range_bindings);
         gate.bind_portrait(seq, portrait.as_ref());
         gate.bind_lens(seq, lens.as_ref());
+        gate.bind_photo_blur_depth(seq, blur_preview.as_ref().map(|(attachment, _)| attachment));
         // 返回挂完附件的票副本；只挂在 gate 内会让执行端缺绑定重编出不同计划。
         let bound = gate
             .bound_task(seq)
@@ -915,6 +978,43 @@ impl EditorService {
         self.request_preview_published_scoped(seq, published, target, observation, gesture_intent)
     }
 
+    /// V4-15/4：带候选预览开关的组合请求；其余核对与 [`Self::request_preview_composed_scoped`] 同源。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::request_preview_composed`]。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "在既有组合请求参数上追加一个候选预览开关"
+    )]
+    pub fn request_preview_composed_candidate(
+        &self,
+        seq: u64,
+        published: PublishedView,
+        target: RenderTarget,
+        observation: Observation,
+        composition_id: &str,
+        edit_generation: u64,
+        gesture_intent: Option<u64>,
+        blur_candidate: bool,
+    ) -> Result<PreviewDecision, ServiceError> {
+        let current = self.composition(&observation)?;
+        if current.composition_id != composition_id {
+            return Err(ServiceError::Stale("composition"));
+        }
+        if gesture_intent.is_none() && current.edit_generation != edit_generation {
+            return Err(ServiceError::Stale("composition"));
+        }
+        self.request_preview_published_scoped_candidate(
+            seq,
+            published,
+            target,
+            observation,
+            gesture_intent,
+            blur_candidate,
+        )
+    }
+
     /// 执行一张预览票。可由调用方放到后台线程；不持状态锁。
     ///
     /// # Errors
@@ -1002,6 +1102,7 @@ impl EditorService {
                 task.portrait.as_ref(),
                 task.auto.as_ref(),
                 task.lens.as_ref(),
+                task.photo_blur_depth.as_ref(),
                 &task.ranges,
                 task.identity.gesture.is_some() && !diagnose,
                 !diagnose

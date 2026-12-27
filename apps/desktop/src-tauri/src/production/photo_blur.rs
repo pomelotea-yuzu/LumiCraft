@@ -8,6 +8,9 @@ use serde::Deserialize;
 pub struct PhotoBlurActivationReq {
     #[serde(default)]
     pub activation: Option<u64>,
+    /// V4-15/3：取消只结算它发起的请求代次；迟到的取消不清除更新的候选。
+    #[serde(default)]
+    pub request_id: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -39,25 +42,33 @@ fn document_json(doc: &lumicraft_core::EditDocument) -> serde_json::Value {
 #[tauri::command]
 pub fn prod_photo_blur_status(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
     let segment = state.service.photo_blur();
+    let lens_blur = state.service.lens_blur();
+    let lens_active = lens_blur
+        .as_ref()
+        .is_some_and(lumicraft_core::LensBlurSlot::is_effective);
     Ok(json!({
         "photoBlur": segment,
         "providerAvailable": lumicraft_service::depth::CoreMlDepthProvider::available(),
+        "lensBlur": lens_blur,
+        "lensActive": lens_active,
     }))
 }
 
 /// 按景深用途请求深度估计候选；同代次可复用，不写编辑、不进存档。
+/// V4-15/3：重工作在后台线程执行，界面可显示估计中并随时取消。
 #[tauri::command]
-pub fn prod_photo_blur_estimate(
+pub async fn prod_photo_blur_estimate(
     state: State<'_, ProdState>,
     req: PhotoBlurActivationReq,
 ) -> Result<serde_json::Value, String> {
     state
         .guard_activation(req.activation)
         .map_err(|e| state.fail(e))?;
-    let request = state
-        .service
-        .request_photo_blur_depth()
-        .map_err(|e| state.fail(e))?;
+    let service = Arc::clone(&state.service);
+    let joined = tauri::async_runtime::spawn_blocking(move || service.request_photo_blur_depth())
+        .await
+        .map_err(|e| format!("depth.join: {e}"))?;
+    let request = joined.map_err(|e| state.fail(e))?;
     serde_json::to_value(request).map_err(|e| e.to_string())
 }
 
@@ -72,7 +83,7 @@ pub fn prod_photo_blur_cancel(
         .map_err(|e| state.fail(e))?;
     let cancelled = state
         .service
-        .cancel_photo_blur_depth()
+        .cancel_photo_blur_depth(req.request_id)
         .map_err(|e| state.fail(e))?;
     Ok(json!({ "cancelled": cancelled }))
 }
@@ -199,4 +210,187 @@ pub fn prod_photo_blur_gesture_cancel(
         .draft_cancel(req.token)
         .map_err(|e| state.fail(e))?;
     Ok(json!({ "document": document_json(&restored) }))
+}
+
+// ── V4-15/4 · 景深候选：临时深度附件预览与一次事务采用 ─────────────────────
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoBlurCandidateUpdateReq {
+    #[serde(default)]
+    pub activation: Option<u64>,
+    pub request_id: u64,
+    pub segment: lumicraft_core::PhotoBlurSegment,
+    #[serde(default)]
+    pub focus_x: Option<f32>,
+    #[serde(default)]
+    pub focus_y: Option<f32>,
+}
+
+/// 更新候选的焦点/区间/参数（每一步推进候选代次；不写编辑、不进历史）。
+#[tauri::command]
+pub fn prod_photo_blur_candidate_update(
+    state: State<'_, ProdState>,
+    req: PhotoBlurCandidateUpdateReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let ack = state
+        .service
+        .update_photo_blur_candidate(&lumicraft_service::PhotoBlurCandidateUpdate {
+            activation: req.activation,
+            request_id: req.request_id,
+            segment: req.segment,
+            focus_x: req.focus_x,
+            focus_y: req.focus_y,
+        })
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(ack).map_err(|e| e.to_string())
+}
+
+/// 放弃候选（切手工/换片/取消）；只清候选，不写编辑。
+#[tauri::command]
+pub fn prod_photo_blur_candidate_leave(
+    state: State<'_, ProdState>,
+    req: PhotoBlurActivationReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    state.service.leave_photo_blur_candidate();
+    Ok(json!({ "left": true }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoBlurAdoptReq {
+    #[serde(default)]
+    pub activation: Option<u64>,
+    pub request_id: u64,
+    pub generation: u64,
+    pub frame_plan_id: String,
+    pub frame_seq: u64,
+    pub frame_revision: u64,
+    #[serde(default)]
+    pub frame_edit_generation: Option<u64>,
+}
+
+fn adopt_settlement_json(
+    state: &State<'_, ProdState>,
+    settlement: &lumicraft_service::PhotoBlurAdoptSettlement,
+) -> serde_json::Value {
+    let document = state.service.document();
+    json!({
+        "status": settlement.status,
+        "changed": settlement.changed,
+        "revision": settlement.revision,
+        "document": document.as_ref().map_or(serde_json::Value::Null, document_json),
+        "renderGeneration": state.service.render_generation(),
+        "objectId": settlement.object_id,
+        "focusDepth": settlement.focus_depth,
+        "requestId": settlement.request_id,
+        "generation": settlement.generation,
+        "planId": settlement.plan_id,
+    })
+}
+
+/// 采用所见候选：携带候选身份与最新正常效果帧的呈现凭据；一次事务写入（历史一步）。
+#[tauri::command]
+pub fn prod_photo_blur_adopt(
+    state: State<'_, ProdState>,
+    req: PhotoBlurAdoptReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let settlement = state
+        .service
+        .adopt_photo_blur_candidate(lumicraft_service::PhotoBlurAdoptRequest {
+            activation: req.activation,
+            request_id: req.request_id,
+            generation: req.generation,
+            frame_plan_id: req.frame_plan_id,
+            frame_seq: req.frame_seq,
+            frame_revision: req.frame_revision,
+            frame_edit_generation: req.frame_edit_generation,
+        })
+        .map_err(|e| state.fail(e))?;
+    Ok(adopt_settlement_json(&state, &settlement))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoBlurAdoptQueryReq {
+    #[serde(default)]
+    pub activation: Option<u64>,
+    pub request_id: u64,
+    pub generation: u64,
+    pub frame_plan_id: String,
+}
+
+/// 提交成功但回执丢失时按原事务身份查询结算；重复查询返回同一结算。
+#[tauri::command]
+pub fn prod_photo_blur_adopt_query(
+    state: State<'_, ProdState>,
+    req: PhotoBlurAdoptQueryReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    match state.service.query_photo_blur_adopt(
+        req.activation,
+        req.request_id,
+        req.generation,
+        &req.frame_plan_id,
+    ) {
+        Some(settlement) => Ok(adopt_settlement_json(&state, &settlement)),
+        None => Ok(json!({ "status": "unknown" })),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoBlurRefocusReq {
+    pub focus_x: f32,
+    pub focus_y: f32,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V4-15/5：在已采用的 v2 深度对象上按源图位置换焦（不调用模型，一步可撤销）。
+#[tauri::command]
+pub fn prod_photo_blur_refocus(
+    state: State<'_, ProdState>,
+    req: PhotoBlurRefocusReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let outcome = state
+        .service
+        .refocus_photo_blur(req.focus_x, req.focus_y)
+        .map_err(|e| state.fail(e))?;
+    let document = state.service.document();
+    Ok(json!({
+        "changed": outcome.changed,
+        "revision": outcome.revision,
+        "document": document.as_ref().map_or(serde_json::Value::Null, document_json),
+        "renderGeneration": state.service.render_generation(),
+        "focusDepth": outcome.focus_depth,
+    }))
+}
+
+/// V4-15/5：当前自动景深的清晰区间/过渡/无深度覆盖预览（只读，不写编辑）。
+#[tauri::command]
+pub fn prod_photo_blur_depth_overlay(
+    state: State<'_, ProdState>,
+) -> Result<serde_json::Value, String> {
+    let overlay = state
+        .service
+        .photo_blur_depth_overlay()
+        .map_err(|e| state.fail(e))?;
+    match overlay {
+        Some(overlay) => serde_json::to_value(overlay).map_err(|e| e.to_string()),
+        None => Ok(serde_json::Value::Null),
+    }
 }

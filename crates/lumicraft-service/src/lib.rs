@@ -138,6 +138,7 @@ pub mod patch;
 pub mod person;
 pub mod person_parts;
 pub mod photo_blur;
+pub mod photo_blur_candidate;
 pub mod photo_layer;
 /// V4-05 · 交互适窗候选的全局逐像素链 Metal 执行后端。
 pub mod pointwise_metal;
@@ -306,6 +307,10 @@ pub use patch::{
     PATCH_FORMAT_VERSION_V4, PatchError, PatchValue,
 };
 pub use person::{PersonCandidateWire, PersonConfirmWire, PersonDetectionWire};
+pub use photo_blur_candidate::{
+    BlurDepthOverlay, PhotoBlurAdoptRequest, PhotoBlurAdoptSettlement, PhotoBlurCandidateAck,
+    PhotoBlurCandidateUpdate, PhotoBlurRefocus,
+};
 pub use preset::PresetThumb;
 pub use preview::{
     GestureScope, Observation, PreviewCompletion, PreviewDecision, PreviewEvent, PreviewFrame,
@@ -822,6 +827,10 @@ pub struct EditorService {
     state: Mutex<ServiceState>,
     preview: Mutex<PreviewGate>,
     export: Mutex<ExportGate>,
+    /// V4-15/4：自动景深候选的临时深度与所见参数（只供预览，不写编辑）。
+    photo_blur_candidate: Mutex<Option<photo_blur_candidate::PhotoBlurCandidateState>>,
+    /// V4-15/4：按原事务身份可查的采用结算（有界）。
+    photo_blur_adopt_log: Mutex<Vec<PhotoBlurAdoptSettlement>>,
     /// C11 唯一批次工作位：准备即占用，所有终态在此归还。
     batch: Mutex<Option<ActiveBatch>>,
     /// 已终态但保留冻结票的批次：只服务针对性重试。
@@ -1098,6 +1107,8 @@ impl EditorService {
             state: Mutex::new(ServiceState::default()),
             preview: Mutex::new(PreviewGate::new()),
             export: Mutex::new(ExportGate::new()),
+            photo_blur_candidate: Mutex::new(None),
+            photo_blur_adopt_log: Mutex::new(Vec::new()),
             batch: Mutex::new(None),
             retired_batch: Mutex::new(None),
             last_batch: Mutex::new(None),
@@ -2484,10 +2495,10 @@ impl EditorService {
         clippy::too_many_lines,
         reason = "接纳按冻结依赖逐项解析并一次装配，集中便于审计"
     )]
-    pub fn submit_export(&self, spec: ExportSpec) -> Result<ExportStart, ServiceError> {
+    pub fn submit_export(&self, mut spec: ExportSpec) -> Result<ExportStart, ServiceError> {
         // 接纳点一次性取会话与确认快照：分两次从可变状态读，换图正好插在中间就会把 A 的
         // 内容绑到 B 的重验路径上（设计 §1）。
-        let (session, snapshot, skin_slot, warp_slot, makeup_slot, portrait_doc) = {
+        let (session, mut snapshot, skin_slot, warp_slot, makeup_slot, portrait_doc) = {
             let state = lock(&self.state)?;
             // C20-R04：坏段冷开的诊断基线不能走兼容单张出片。
             if matches!(state.archive_note, Some(ArchiveNote::Incompatible(_))) {
@@ -2519,6 +2530,9 @@ impl EditorService {
         if spec.snapshot != snapshot {
             return Err(ServiceError::Stale("export_snapshot"));
         }
+        // V4-15/11：新票据按所见解释出片（旧冻结票保留原引擎标签）。
+        stamp_blur_interpretation(&mut spec.snapshot);
+        stamp_blur_interpretation(&mut snapshot);
         if same_file(&spec.target, &session.path) {
             // "目标就是原片"要在接纳点拒掉：不覆盖式发布只挡"目标已存在"，
             // 挡不住用户把另存为指回原片（W06）。
@@ -2730,6 +2744,7 @@ impl EditorService {
         portrait: Option<&lumicraft_core::PortraitBinding>,
         auto: Option<&auto_mask::AutoAttachment>,
         lens: Option<&lens::LensAttachment>,
+        photo_blur_depth: Option<&lens::PhotoBlurDepthAttachment>,
         ranges: &[lumicraft_core::RangeBinding],
         interactive: bool,
         fast_display: bool,
@@ -2753,6 +2768,7 @@ impl EditorService {
             portrait,
             auto,
             lens,
+            photo_blur_depth,
             ranges,
             &mut None,
             interactive,
@@ -2783,6 +2799,7 @@ impl EditorService {
         portrait: Option<&lumicraft_core::PortraitBinding>,
         auto: Option<&auto_mask::AutoAttachment>,
         lens: Option<&lens::LensAttachment>,
+        photo_blur_depth_override: Option<&lens::PhotoBlurDepthAttachment>,
         ranges: &[lumicraft_core::RangeBinding],
         lease: &mut Option<&mut LeaseSource<'_>>,
         interactive: bool,
@@ -2797,7 +2814,11 @@ impl EditorService {
             self.resolve_composition_binding(snapshot, auto_bindings, source.effective_size)?;
         // V3-21：自动景深的确认 v2 深度对象随方案解析；手工/仅动态不构造假深度。
         // 附件持有栅格租约到本次执行结束（函数作用域）。
-        let photo_blur_depth = self.resolve_photo_blur_depth(snapshot)?;
+        // V4-15/4：候选预览随票携带临时深度附件（不查档库）；正式路径仍按方案解析。
+        let photo_blur_depth = match photo_blur_depth_override {
+            Some(frozen) => Some(frozen.clone()),
+            None => self.resolve_photo_blur_depth(snapshot)?,
+        };
         // V3-15：有逐人精修绑定时用含 portrait 的最宽入口；与接纳端同一份绑定编身份。
         let plan = if portrait.is_some() {
             RenderPlan::compile_with_portrait(
@@ -7469,6 +7490,14 @@ pub struct ExportResult {
     pub receipt_pending: bool,
 }
 
+/// V4-15/11：为从当前界面新建的票据标记修正解释（引擎 0.35.0）。
+///
+/// 旧冻结票与旧队列行保留当初保存的旧引擎标签，继续按接纳时的执行解释出片，
+/// 无需转换；新票据即使来自历史版本（v1 段）也按所见解释执行。
+pub(crate) fn stamp_blur_interpretation(snapshot: &mut lumicraft_core::ImagingSnapshot) {
+    snapshot.versions.engine = lumicraft_core::PHOTO_BLUR_V2_ENGINE_VERSION.to_string();
+}
+
 /// 换图前排空在途写入的等待上限。
 const REOPEN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -7525,6 +7554,26 @@ fn observed_document(candidate: &EditDocument, observation: &Observation) -> Edi
             composition: None,
             ..candidate.clone()
         },
+        // V4-15 · 景深/动态模糊单项对照：只旁路所选子效果，保留另一项与其他编辑。
+        Observation::BlurDepthBefore | Observation::BlurMotionBefore => {
+            let mut observed = candidate.clone();
+            if let Some(segment) = observed.photo_blur.as_mut() {
+                match observation {
+                    Observation::BlurDepthBefore => {
+                        if let Some(depth) = segment.depth.as_mut() {
+                            depth.enabled = false;
+                        }
+                    }
+                    Observation::BlurMotionBefore => {
+                        if let Some(motion) = segment.motion.as_mut() {
+                            motion.enabled = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            observed
+        }
         // V3-15 补齐 · 人像单项/整人前后对照：只改送显文档，不改档库、不进历史。
         // 用组开关旁路对应效果，参数值原样保留；其余人物、其他组与全局编辑照常。
         Observation::PortraitTextureBefore
@@ -7858,3 +7907,55 @@ impl EditorService {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod v415_blur_observe_tests {
+    use super::*;
+
+    fn blur_doc() -> lumicraft_core::EditDocument {
+        let mut dof = lumicraft_core::DepthOfFieldItem::manual_initial();
+        dof.enabled = true;
+        let mut motion = lumicraft_core::MotionBlurItem::initial();
+        motion.enabled = true;
+        motion.length = 200;
+        let seg = lumicraft_core::PhotoBlurSegment {
+            version: 2,
+            depth: Some(dof),
+            motion: Some(motion),
+        };
+        lumicraft_core::EditDocument::baseline().with_photo_blur(Some(seg))
+    }
+
+    #[test]
+    fn blur_observation_bypasses_only_selected_effect() {
+        let doc = blur_doc();
+        let depth_before = observed_document(&doc, &Observation::BlurDepthBefore);
+        let blur = depth_before.photo_blur.as_ref().unwrap();
+        assert!(!blur.depth.as_ref().unwrap().enabled, "景深对照只旁路景深");
+        assert!(blur.motion.as_ref().unwrap().enabled, "保留动态模糊");
+        assert_eq!(blur.motion.as_ref().unwrap().length, 200);
+        let motion_before = observed_document(&doc, &Observation::BlurMotionBefore);
+        let blur = motion_before.photo_blur.as_ref().unwrap();
+        assert!(blur.depth.as_ref().unwrap().enabled, "保留景深");
+        assert!(!blur.motion.as_ref().unwrap().enabled, "只旁路动态模糊");
+        // 观察配方不改原文档
+        assert!(
+            doc.photo_blur
+                .as_ref()
+                .unwrap()
+                .depth
+                .as_ref()
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            doc.photo_blur
+                .as_ref()
+                .unwrap()
+                .motion
+                .as_ref()
+                .unwrap()
+                .enabled
+        );
+    }
+}
