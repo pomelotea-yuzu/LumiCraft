@@ -1842,6 +1842,7 @@ fn v322_layer_tree_patch_undo_redo_and_json_roundtrip() {
         transform: NodeTransform::default(),
         mask: None,
         shadow: None,
+        stroke: None,
         clip_to: None,
         background_for: None,
         children: Vec::new(),

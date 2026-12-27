@@ -390,6 +390,7 @@ fn layer_spatial_change_and_outpaint_conflict_disable_and_undo_restore() {
         },
         mask: None,
         shadow: None,
+        stroke: None,
         clip_to: None,
         background_for: None,
         children: Vec::new(),

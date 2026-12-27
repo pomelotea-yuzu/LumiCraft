@@ -39,7 +39,8 @@ impl LayerTreeBinding {
     }
 }
 use crate::layer_composition_ops::{
-    blend_channel, clip_writeback, defringe_rgba, shadow_layer, soften_rgba, source_over_rgba,
+    blend_channel, clip_writeback, defringe_rgba, over_rgba_layers, shadow_only, soften_rgba,
+    source_over_rgba, stroke_only,
 };
 
 /// 一个节点的已解码素材（非预乘线性 RGBA）。
@@ -102,7 +103,11 @@ pub fn compose_tree_on_o_grid(
         return Err("layer_eval.frame_length");
     }
     validate_inputs(inputs, pixels)?;
-    let out = eval_children(&tree.root, o_width, o_height, frame, inputs)?;
+    let mut out = eval_children(&tree.root, o_width, o_height, frame, inputs)?;
+    // 根合成完成后执行整幅调整行：与层内/组内调整共用同一算子（设计 §4）。
+    for effect in tree.root.children.iter().filter(|n| n.kind.is_effect()) {
+        apply_adjustment(&mut out, effect, o_width, o_height, inputs);
+    }
     frame.copy_from_slice(&out);
     Ok(())
 }
@@ -215,11 +220,20 @@ fn eval_children(
             if child.mask.as_ref().is_some_and(|m| m.enabled && m.defringe) {
                 buf = defringe_rgba(&buf, ow, oh, 1.0, 3);
             }
-            // 投影：轮廓来自含蒙版的有效 alpha，绘在对象正下方，随轮廓/移动更新。
-            if let Some(shadow) = child.shadow.as_ref()
-                && shadow.enabled
+            // 描边与投影都从含蒙版、去边色后的原内容覆盖派生，可独立启停。
+            let shadow_buf = child
+                .shadow
+                .as_ref()
+                .filter(|s| s.enabled)
+                .map(|s| shadow_only(&buf, ow, oh, s));
+            if let Some(stroke) = child.stroke.as_ref()
+                && stroke.enabled
             {
-                buf = shadow_layer(&buf, ow, oh, shadow);
+                let stroke_buf = stroke_only(&buf, ow, oh, stroke);
+                buf = over_rgba_layers(&stroke_buf, &buf, ow, oh);
+            }
+            if let Some(shadow_buf) = shadow_buf {
+                buf = over_rgba_layers(&shadow_buf, &buf, ow, oh);
             }
         }
         layers.push(Layer {
@@ -374,6 +388,13 @@ fn apply_effect(buf: &mut [f32], effect: &LayerNode, ow: u32, oh: u32, inputs: &
     if !effect.visible || opacity <= 0.0 {
         return;
     }
+    // 无装配场时按调整参数直接求值（根调整与未带场的层内调整共用同一路径）。
+    if matches!(effect.kind, LayerKind::Adjustment(_))
+        && !inputs.fields.iter().any(|f| f.node_id == effect.id)
+    {
+        apply_adjustment(buf, effect, ow, oh, inputs);
+        return;
+    }
     for field in inputs
         .fields
         .iter()
@@ -420,6 +441,77 @@ fn apply_effect(buf: &mut [f32], effect: &LayerNode, ow: u32, oh: u32, inputs: &
                 let mapped = blend_channel(b[channel], s[channel], effect.blend);
                 buf[i * SAMPLES + channel] = b[channel] + w * (mapped - b[channel]);
             }
+        }
+    }
+}
+
+/// 按调整参数在目标缓冲上求值：曝光、高光、阴影、色温、色调、饱和与柔化。
+/// 逐像素 `b + w·(F(b) − b)`，`w` 为不透明度乘调整蒙版覆盖，alpha 不变以保持目标轮廓。
+#[allow(clippy::too_many_lines, reason = "调整参数映射与柔化邻域集中展开")]
+fn apply_adjustment(buf: &mut [f32], effect: &LayerNode, ow: u32, oh: u32, inputs: &TreeInputs) {
+    let LayerKind::Adjustment(params) = &effect.kind else {
+        return;
+    };
+    if !effect.visible || effect.opacity == 0 {
+        return;
+    }
+    let pixels = ow as usize * oh as usize;
+    let opacity = f32::from(effect.opacity) / 100.0;
+    let coverage: Vec<f32> = inputs
+        .masks
+        .iter()
+        .find(|m| m.node_id == effect.id)
+        .map_or_else(|| vec![1.0; pixels], |m| m.coverage.clone());
+    let exposure = 2.0_f32.powf(params.exposure_ev);
+    let saturation = (1.0 + params.saturation).max(0.0);
+    let mut processed: Vec<[f32; 3]> = Vec::with_capacity(pixels);
+    for i in 0..pixels {
+        let b = [buf[i * SAMPLES], buf[i * SAMPLES + 1], buf[i * SAMPLES + 2]];
+        let lum = 0.2126 * b[0] + 0.7152 * b[1] + 0.0722 * b[2];
+        let hi = (lum - 0.5).max(0.0) * 2.0;
+        let sh = (0.5 - lum).max(0.0) * 2.0;
+        let mut rgb = [b[0] * exposure, b[1] * exposure, b[2] * exposure];
+        for value in &mut rgb {
+            *value += params.highlights * 0.5 * hi + params.shadows * 0.5 * sh;
+        }
+        rgb[0] += params.temperature * 0.12 + params.tint * 0.04;
+        rgb[1] -= params.tint * 0.08;
+        rgb[2] -= params.temperature * 0.12 - params.tint * 0.04;
+        let gray = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        for value in &mut rgb {
+            *value = gray + (*value - gray) * saturation;
+        }
+        processed.push(rgb);
+    }
+    if params.soften_permille > 0 {
+        let radius = (ow.min(oh) as f32 * f32::from(params.soften_permille) / 1000.0).ceil() as u32;
+        if radius > 0 {
+            let mut tmp = vec![0.0_f32; pixels * SAMPLES];
+            for i in 0..pixels {
+                tmp[i * SAMPLES] = processed[i][0];
+                tmp[i * SAMPLES + 1] = processed[i][1];
+                tmp[i * SAMPLES + 2] = processed[i][2];
+                tmp[i * SAMPLES + 3] = coverage[i].clamp(0.0, 1.0);
+            }
+            let blurred = soften_rgba(&tmp, ow, oh, &coverage, radius);
+            for i in 0..pixels {
+                processed[i] = [
+                    blurred[i * SAMPLES],
+                    blurred[i * SAMPLES + 1],
+                    blurred[i * SAMPLES + 2],
+                ];
+            }
+        }
+    }
+    for i in 0..pixels {
+        let w = opacity * coverage[i].clamp(0.0, 1.0);
+        if w <= 0.0 || buf[i * SAMPLES + 3] <= 0.0 {
+            continue;
+        }
+        let b = [buf[i * SAMPLES], buf[i * SAMPLES + 1], buf[i * SAMPLES + 2]];
+        for channel in 0..3 {
+            let mapped = blend_channel(b[channel], processed[i][channel], effect.blend);
+            buf[i * SAMPLES + channel] = b[channel] + w * (mapped - b[channel]);
         }
     }
 }
@@ -541,7 +633,8 @@ fn bilinear(samples: &[f32], w: u32, h: u32, x: f32, y: f32) -> [f32; 4] {
 mod tests {
     use super::*;
     use crate::layer_composition::{
-        LayerBlendMode, LayerKind, LayerNode, PhotoSource, RepairRef, SolidColor,
+        AdjustmentParams, LayerBlendMode, LayerKind, LayerNode, PhotoSource, RepairRef,
+        ShadowParams, SolidColor, StrokeParams,
     };
 
     fn photo_tree(layers: Vec<LayerNode>) -> LayerComposition {
@@ -565,6 +658,7 @@ mod tests {
             transform: NodeTransform::default(),
             mask: None,
             shadow: None,
+            stroke: None,
             clip_to: None,
             background_for: None,
             children: Vec::new(),
@@ -586,6 +680,7 @@ mod tests {
             transform: NodeTransform::default(),
             mask: None,
             shadow: None,
+            stroke: None,
             clip_to: None,
             background_for: None,
             children: Vec::new(),
@@ -640,6 +735,7 @@ mod tests {
             transform: NodeTransform::default(),
             mask: None,
             shadow: None,
+            stroke: None,
             clip_to: None,
             background_for: None,
             children: vec![
@@ -701,6 +797,7 @@ mod tests {
             transform: NodeTransform::default(),
             mask: None,
             shadow: None,
+            stroke: None,
             clip_to: None,
             background_for: None,
             children: Vec::new(),
@@ -824,6 +921,7 @@ mod tests {
             transform: NodeTransform::default(),
             mask: None,
             shadow: None,
+            stroke: None,
             clip_to: None,
             background_for: None,
             children: Vec::new(),
@@ -862,6 +960,7 @@ mod tests {
             transform: NodeTransform::default(),
             mask: None,
             shadow: None,
+            stroke: None,
             clip_to: None,
             background_for: None,
             children: Vec::new(),
@@ -904,6 +1003,7 @@ mod tests {
             transform: NodeTransform::default(),
             mask: None,
             shadow: None,
+            stroke: None,
             clip_to: None,
             background_for: None,
             children: vec![solid_node(6, [0.3, 0.3, 0.3], 100)],
@@ -919,6 +1019,7 @@ mod tests {
             transform: NodeTransform::default(),
             mask: None,
             shadow: None,
+            stroke: None,
             clip_to: None,
             background_for: None,
             children: Vec::new(),
@@ -949,6 +1050,7 @@ mod tests {
             transform: NodeTransform::default(),
             mask: None,
             shadow: None,
+            stroke: None,
             clip_to: None,
             background_for: None,
             children: Vec::new(),
@@ -1004,6 +1106,7 @@ mod tests {
             feather: 0,
             defringe: false,
             detached_transform: None,
+            relative_transform: None,
         });
         node
     }
@@ -1093,6 +1196,7 @@ mod tests {
             },
             mask: None,
             shadow: None,
+            stroke: None,
             clip_to: None,
             background_for: None,
             children: vec![solid_node(4, [1.0, 1.0, 1.0], 100)],
@@ -1107,5 +1211,148 @@ mod tests {
         let at = |x: usize, y: usize| frame[(y * 4 + x) * 4];
         assert_eq!(at(0, 0), 0.0, "缩放后角落不应被组覆盖");
         assert!(at(2, 2) > 0.9, "组中心应保留白色：{}", at(2, 2));
+    }
+
+    fn adjustment_node(id: u64, exposure_ev: f32) -> LayerNode {
+        let mut node = solid_node(id, [0.0, 0.0, 0.0], 100);
+        node.kind = LayerKind::Adjustment(AdjustmentParams {
+            exposure_ev,
+            highlights: 0.0,
+            shadows: 0.0,
+            temperature: 0.0,
+            tint: 0.0,
+            saturation: 0.0,
+            soften_permille: 0,
+            match_source: String::new(),
+        });
+        node
+    }
+
+    #[test]
+    fn root_adjustment_executes_after_root_composition() {
+        let mut tree = LayerComposition::new();
+        let mut content = solid_node(2, [0.25, 0.25, 0.25], 80);
+        content.opacity = 80;
+        tree.root.children.push(content);
+        tree.root.children.push(adjustment_node(3, 1.0));
+        let mut frame = vec![0.0; 4 * 4 * 4];
+        for pixel in frame.as_chunks_mut::<4>().0 {
+            pixel[3] = 1.0;
+        }
+        compose_tree_on_o_grid(&mut frame, 4, 4, &tree, &TreeInputs::default()).unwrap();
+        assert!((frame[0] - 0.5).abs() < 1e-5, "整幅曝光 +1EV：{}", frame[0]);
+        assert!(
+            (frame[3] - 0.8).abs() < 1e-5,
+            "保持目标轮廓 alpha：{}",
+            frame[3]
+        );
+    }
+
+    #[test]
+    fn layer_adjustment_and_mask_coverage_respect_target_and_blend() {
+        let mut under = solid_node(2, [0.25, 0.25, 0.25], 100);
+        under.children.push(adjustment_node(3, 1.0));
+        let over = solid_node(4, [0.25, 0.25, 0.25], 100);
+        let tree = photo_tree(vec![under, over]);
+        let mut frame = vec![0.0; 4 * 4 * 4];
+        for pixel in frame.as_chunks_mut::<4>().0 {
+            pixel[3] = 1.0;
+        }
+        compose_tree_on_o_grid(&mut frame, 4, 4, &tree, &TreeInputs::default()).unwrap();
+        assert!(
+            (frame[0] - 0.25).abs() < 1e-5,
+            "上方不透明层遮住已提亮的底层"
+        );
+
+        let mut inputs = TreeInputs::default();
+        inputs.masks.push(NodeMask {
+            node_id: 3,
+            coverage: vec![0.0; 16],
+        });
+        let mut alone = solid_node(2, [0.25, 0.25, 0.25], 100);
+        alone.children.push(adjustment_node(3, 1.0));
+        let tree = photo_tree(vec![alone]);
+        let mut frame0 = vec![0.0; 4 * 4 * 4];
+        for pixel in frame0.as_chunks_mut::<4>().0 {
+            pixel[3] = 1.0;
+        }
+        compose_tree_on_o_grid(&mut frame0, 4, 4, &tree, &inputs).unwrap();
+        assert!((frame0[0] - 0.25).abs() < 1e-5, "空调整蒙版不改变画面");
+        inputs.masks[0].coverage = vec![0.5; 16];
+        let mut frame_half = frame0.clone();
+        compose_tree_on_o_grid(&mut frame_half, 4, 4, &tree, &inputs).unwrap();
+        assert!((frame_half[0] - 0.375).abs() < 1e-5, "半覆盖只引入一半变化");
+        inputs.masks[0].coverage = vec![1.0; 16];
+        let mut frame_full = frame0.clone();
+        compose_tree_on_o_grid(&mut frame_full, 4, 4, &tree, &inputs).unwrap();
+        assert!((frame_full[0] - 0.5).abs() < 1e-5, "全覆盖引入完整变化");
+    }
+
+    #[test]
+    fn stroke_and_shadow_independent_and_shadow_below() {
+        let w = 16u32;
+        let h = 16u32;
+        let pixels = (w * h) as usize;
+        let center_coverage: Vec<f32> = (0..pixels)
+            .map(|i| {
+                let x = i % w as usize;
+                let y = i / w as usize;
+                if (5..=10).contains(&x) && (5..=10).contains(&y) {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mut inputs = TreeInputs::default();
+        inputs.masks.push(NodeMask {
+            node_id: 2,
+            coverage: center_coverage,
+        });
+        let make_tree = |stroke: bool, shadow: bool| {
+            let mut subject = solid_node(2, [1.0, 0.0, 0.0], 100);
+            subject.stroke = Some(StrokeParams {
+                enabled: stroke,
+                color: [0.0, 0.0, 1.0],
+                width_permille: 125,
+                opacity_percent: 100,
+            });
+            subject.shadow = Some(ShadowParams {
+                enabled: shadow,
+                offset_x_permille: 60,
+                offset_y_permille: 0,
+                blur_permille: 0,
+                color: [0.0, 1.0, 0.0],
+                density_percent: 100,
+            });
+            photo_tree(vec![subject])
+        };
+        let eval = |tree: &LayerComposition| {
+            let mut frame = vec![0.0; pixels * 4];
+            for px in frame.as_chunks_mut::<4>().0 {
+                px[3] = 1.0;
+            }
+            compose_tree_on_o_grid(&mut frame, w, h, tree, &inputs).unwrap();
+            frame
+        };
+        let both = eval(&make_tree(true, true));
+        let stroke_only_frame = eval(&make_tree(true, false));
+        let shadow_only_frame = eval(&make_tree(false, true));
+        // 主体右侧 1px 处：描边（蓝）与投影（绿）都不在主体覆盖内。
+        let at = |frame: &[f32], x: usize, y: usize| {
+            let i = (y * w as usize + x) * 4;
+            [frame[i], frame[i + 1], frame[i + 2], frame[i + 3]]
+        };
+        assert!(at(&stroke_only_frame, 11, 7)[2] > 0.9, "外描边为蓝色");
+        assert!(at(&stroke_only_frame, 11, 7)[1] < 0.1, "只开描边时无投影");
+        assert!(at(&shadow_only_frame, 11, 7)[1] > 0.9, "投影为绿色");
+        assert!(at(&shadow_only_frame, 11, 7)[2] < 0.1, "只开投影时无描边");
+        assert_eq!(
+            at(&both, 11, 7),
+            at(&stroke_only_frame, 11, 7),
+            "描边在投影之上"
+        );
+        // 主体内部不被效果覆盖。
+        assert_eq!(at(&both, 7, 7), [1.0, 0.0, 0.0, 1.0]);
     }
 }

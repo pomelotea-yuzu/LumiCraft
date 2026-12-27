@@ -13,7 +13,14 @@ pub fn payload_kind(rel_path: &str) -> Option<&str> {
     let kind = rest.split('-').next()?;
     matches!(
         kind,
-        "original" | "lut" | "composition_asset" | "glyph" | "font" | "model" | "generative_object"
+        "original"
+            | "lut"
+            | "composition_asset"
+            | "version_snapshot"
+            | "glyph"
+            | "font"
+            | "model"
+            | "generative_object"
     )
     .then_some(kind)
 }

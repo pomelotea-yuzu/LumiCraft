@@ -36,7 +36,7 @@ pub use layer_composition::{
     LAYER_COMPOSITION_OPERATOR_VERSION, LAYER_COMPOSITION_SEGMENT_VERSION,
     LAYER_COMPOSITION_TREE_VERSION, LayerBlendMode, LayerComposition, LayerCompositionError,
     LayerKind, LayerMaskRef, LayerNode, MAX_LAYER_NODES, NodeTransform, PhotoSource, ROOT_NODE_ID,
-    RepairRef, ShadowParams, SnapshotRef, SolidColor,
+    RepairRef, ShadowParams, SnapshotRef, SolidColor, StrokeParams, VersionSnapshotSource,
 };
 pub use layer_composition_eval::{
     LayerTreeBinding, NodeAsset, NodeField, NodeMask, TreeInputs, compose_tree_on_o_grid,

@@ -131,6 +131,7 @@ fn photo_node(id: u64) -> LayerNode {
         transform: NodeTransform::default(),
         mask: None,
         shadow: None,
+        stroke: None,
         clip_to: None,
         background_for: None,
         children: Vec::new(),
@@ -152,6 +153,7 @@ fn solid_node(id: u64, color: [f32; 3]) -> LayerNode {
         transform: NodeTransform::default(),
         mask: None,
         shadow: None,
+        stroke: None,
         clip_to: None,
         background_for: None,
         children: Vec::new(),
@@ -168,6 +170,7 @@ fn mask_ref(object_id: &str, content_id: &str, enabled: bool) -> LayerMaskRef {
         feather: 0,
         defringe: false,
         detached_transform: None,
+        relative_transform: None,
     }
 }
 
@@ -254,6 +257,7 @@ fn background_subject_follows_group_transform() {
         },
         mask: None,
         shadow: None,
+        stroke: None,
         clip_to: None,
         background_for: None,
         children: vec![subject, background],

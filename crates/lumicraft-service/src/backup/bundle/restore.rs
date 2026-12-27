@@ -1249,6 +1249,34 @@ pub fn assemble_restore(
                     });
                 }
             }
+            "version_snapshot" => {
+                let object = manifest
+                    .dependencies
+                    .iter()
+                    .find(|d| d.kind == DependencyKind::VersionSnapshot && d.identity == identity)
+                    .and_then(|d| d.location_hint.as_ref())
+                    .map(|hint| {
+                        std::ffi::OsStr::from_bytes(hint)
+                            .to_string_lossy()
+                            .to_string()
+                    })
+                    .ok_or(ServiceError::Fault("bundle.snapshot_location"))?;
+                if object.is_empty() || object.contains('/') || object.contains("..") {
+                    return Err(ServiceError::Fault("bundle.snapshot_location"));
+                }
+                let target = data_root
+                    .join("version-snapshots")
+                    .join(format!("{object}.bin"));
+                let expected = apply::file_sha256(staged)
+                    .ok_or(ServiceError::Fault("bundle.payload_staged"))?;
+                if seen_targets.insert(target.clone()) {
+                    plans.push(PlannedFile {
+                        target,
+                        staged: staged.clone(),
+                        expected,
+                    });
+                }
+            }
             _ => {}
         }
     }

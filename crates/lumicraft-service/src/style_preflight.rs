@@ -782,6 +782,7 @@ mod v322_tests {
             transform: NodeTransform::default(),
             mask: None,
             shadow: None,
+            stroke: None,
             clip_to: None,
             background_for: None,
             children: Vec::new(),
@@ -845,6 +846,7 @@ mod v322_tests {
             feather: 0,
             defringe: false,
             detached_transform: None,
+            relative_transform: None,
         });
         assert!(with_mask.has_positioned_edits(), "定位蒙版随畸变错位");
     }

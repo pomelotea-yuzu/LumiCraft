@@ -125,6 +125,7 @@ fn white_mask() -> LayerMaskRef {
         feather: 0,
         defringe: false,
         detached_transform: None,
+        relative_transform: None,
     }
 }
 
@@ -146,6 +147,7 @@ fn subject_node(scale_percent: u16, children: Vec<LayerNode>) -> LayerNode {
         },
         mask: Some(white_mask()),
         shadow: None,
+        stroke: None,
         clip_to: None,
         background_for: None,
         children,
@@ -167,6 +169,7 @@ fn solid_node(id: u64, color: [f32; 3], background_for: Option<u64>) -> LayerNod
         transform: NodeTransform::default(),
         mask: None,
         shadow: None,
+        stroke: None,
         clip_to: None,
         background_for,
         children: Vec::new(),
@@ -190,6 +193,7 @@ fn match_adjustment(id: u64, locked: bool) -> LayerNode {
         transform: NodeTransform::default(),
         mask: None,
         shadow: None,
+        stroke: None,
         clip_to: None,
         background_for: None,
         children: Vec::new(),
@@ -336,7 +340,9 @@ fn background_adopts_as_managed_layer_replaces_old_background_and_disables_old_m
 
     let adopted_preview = service.export_preview(true).unwrap();
     let center = pixel(&adopted_preview.rgba, adopted_preview.width, 80, 80);
-    assert_eq!(center, before_center, "换底不改变主体中心像素");
+    // V4-18/9：调整行现按参数在共享求值中生效；基线里启用的旧匹配提亮主体，
+    // 采用新底时旧匹配默认停用，主体中心回到原色（设计 §5）。
+    assert!(before_center[0] > center[0], "基线启用的旧匹配应提亮主体");
     assert!(
         (i32::from(center[0]) - 60).abs() <= 2
             && (i32::from(center[1]) - 90).abs() <= 2
@@ -401,6 +407,7 @@ fn background_inserts_below_subject_in_its_group_when_no_associated_background()
         transform: NodeTransform::default(),
         mask: None,
         shadow: None,
+        stroke: None,
         clip_to: None,
         background_for: None,
         children: vec![subject],

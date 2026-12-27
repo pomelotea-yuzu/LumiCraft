@@ -146,6 +146,10 @@ pub fn repair_processed_color(accumulated: (f32, f32)) -> Option<f32> {
 /// （长度为像素数；空表示全 1）。`radius` 是像素半径，0 时原样返回。
 /// 先在预乘域按覆盖加权卷积，再按有效覆盖还原，零覆盖输出透明黑。
 #[must_use]
+#[allow(
+    clippy::too_many_lines,
+    reason = "可分离高斯的水平/垂直两遍与核预计算集中展开"
+)]
 pub fn soften_rgba(samples: &[f32], w: u32, h: u32, coverage: &[f32], radius: u32) -> Vec<f32> {
     let pixels = w as usize * h as usize;
     if samples.len() != pixels * 4 || radius == 0 {
@@ -154,45 +158,67 @@ pub fn soften_rgba(samples: &[f32], w: u32, h: u32, coverage: &[f32], radius: u3
     let sigma = radius as f32 * 0.5;
     let reach = (radius as i32).max(1);
     let denom = 2.0 * sigma * sigma;
+    // 高斯可分离：一次预计算 1D 核，水平/垂直各 O(w·h·r)，避免 O(w·h·r²) 的重复 exp。
+    let offsets: Vec<i32> = (-reach..=reach).collect();
+    let weights: Vec<f32> = offsets
+        .iter()
+        .map(|d: &i32| (-((*d * *d) as f32) / denom).exp())
+        .collect();
+    let (wi, hi) = (w as i32, h as i32);
+    // 水平中间量：rgb 预乘分子(3) + alpha 分子(1) + 覆盖权重和(1)。
+    let mut horiz = vec![0.0f32; pixels * 5];
+    for y in 0..hi {
+        let row = y as usize * w as usize;
+        for x in 0..wi {
+            let mut acc = [0.0f32; 5];
+            for (d, weight) in offsets.iter().zip(&weights) {
+                let px = x + *d;
+                if px < 0 || px >= wi {
+                    continue;
+                }
+                let at = row + px as usize;
+                let cov = if coverage.is_empty() {
+                    1.0
+                } else {
+                    coverage[at].clamp(0.0, 1.0)
+                };
+                if cov <= 0.0 {
+                    continue;
+                }
+                let src = at * 4;
+                let a = samples[src + 3].clamp(0.0, 1.0) * cov * weight;
+                acc[0] += samples[src] * a;
+                acc[1] += samples[src + 1] * a;
+                acc[2] += samples[src + 2] * a;
+                acc[3] += a;
+                acc[4] += cov * weight;
+            }
+            let dst = (row + x as usize) * 5;
+            horiz[dst..dst + 5].copy_from_slice(&acc);
+        }
+    }
     let mut out = vec![0.0f32; pixels * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let mut wsum = 0.0f32;
-            let mut acc = [0.0f32; 4];
-            for dy in -reach..=reach {
-                for dx in -reach..=reach {
-                    let px = x as i32 + dx;
-                    let py = y as i32 + dy;
-                    if px < 0 || py < 0 || px >= w as i32 || py >= h as i32 {
-                        continue;
-                    }
-                    let dist2 = (dx * dx + dy * dy) as f32;
-                    let weight = (-dist2 / denom).exp();
-                    let cov = if coverage.is_empty() {
-                        1.0
-                    } else {
-                        coverage[py as usize * w as usize + px as usize].clamp(0.0, 1.0)
-                    };
-                    if cov <= 0.0 {
-                        continue;
-                    }
-                    let i = (py as usize * w as usize + px as usize) * 4;
-                    let a = samples[i + 3].clamp(0.0, 1.0) * cov;
-                    acc[0] += samples[i] * a * weight;
-                    acc[1] += samples[i + 1] * a * weight;
-                    acc[2] += samples[i + 2] * a * weight;
-                    acc[3] += a * weight;
-                    wsum += cov * weight;
+    for y in 0..hi {
+        for x in 0..wi {
+            let mut acc = [0.0f32; 5];
+            for (d, weight) in offsets.iter().zip(&weights) {
+                let py = y + *d;
+                if py < 0 || py >= hi {
+                    continue;
+                }
+                let at = (py as usize * w as usize + x as usize) * 5;
+                for c in 0..5 {
+                    acc[c] += horiz[at + c] * weight;
                 }
             }
             let dst = (y as usize * w as usize + x as usize) * 4;
-            if wsum <= 0.0 || acc[3] <= 0.0 {
-                continue; // 零有效样本保留原色（调用方按输入直出），这里留透明黑由调用方决定
+            if acc[4] <= 0.0 || acc[3] <= 0.0 {
+                continue; // 零有效样本保留透明黑，由调用方决定
             }
             out[dst] = acc[0] / acc[3];
             out[dst + 1] = acc[1] / acc[3];
             out[dst + 2] = acc[2] / acc[3];
-            out[dst + 3] = (acc[3] / wsum).min(1.0);
+            out[dst + 3] = (acc[3] / acc[4]).min(1.0);
         }
     }
     out
@@ -249,6 +275,136 @@ pub fn defringe_rgba(samples: &[f32], w: u32, h: u32, strength: f32, radius: u32
                 out[i + c] = samples[i + c] + factor * (inner - samples[i + c]);
             }
         }
+    }
+    out
+}
+
+/// 从有效 alpha 生成外描边层（不含对象本身）：最大邻域扩张减去原覆盖，保留软过渡。
+#[must_use]
+pub fn stroke_only(object: &[f32], w: u32, h: u32, stroke: &crate::StrokeParams) -> Vec<f32> {
+    let pixels = w as usize * h as usize;
+    if !stroke.enabled
+        || stroke.width_permille == 0
+        || stroke.opacity_percent == 0
+        || object.len() != pixels * 4
+    {
+        return vec![0.0; object.len()];
+    }
+    let radius = (w.min(h) as f32 * f32::from(stroke.width_permille) / 1000.0)
+        .ceil()
+        .clamp(0.0, 64.0) as usize;
+    let alpha: Vec<f32> = (0..pixels)
+        .map(|i| object[i * 4 + 3].clamp(0.0, 1.0))
+        .collect();
+    let dilated = dilate_alpha(&alpha, w as usize, h as usize, radius);
+    let opacity = f32::from(stroke.opacity_percent) / 100.0;
+    let mut out = vec![0.0; pixels * 4];
+    for i in 0..pixels {
+        let outer = (dilated[i] - alpha[i]).clamp(0.0, 1.0) * opacity;
+        if outer <= 0.0 {
+            continue;
+        }
+        out[i * 4] = stroke.color[0];
+        out[i * 4 + 1] = stroke.color[1];
+        out[i * 4 + 2] = stroke.color[2];
+        out[i * 4 + 3] = outer;
+    }
+    out
+}
+
+/// 可分离 1D 最大值滤波（形态学膨胀），越界按边缘钳制。
+fn dilate_alpha(alpha: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+    if radius == 0 || w == 0 || h == 0 {
+        return alpha.to_vec();
+    }
+    let mut horizontal = vec![0.0_f32; alpha.len()];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut best = 0.0_f32;
+            for dx in -(radius as isize)..=(radius as isize) {
+                let xx = x.saturating_add_signed(dx).min(w - 1);
+                best = best.max(alpha[row + xx]);
+            }
+            horizontal[row + x] = best;
+        }
+    }
+    let mut out = vec![0.0_f32; alpha.len()];
+    for x in 0..w {
+        for y in 0..h {
+            let mut best = 0.0_f32;
+            for dy in -(radius as isize)..=(radius as isize) {
+                let yy = y.saturating_add_signed(dy).min(h - 1);
+                best = best.max(horizontal[yy * w + x]);
+            }
+            out[y * w + x] = best;
+        }
+    }
+    out
+}
+
+/// 只生成投影层（不含对象本身），从原内容有效覆盖派生。
+#[must_use]
+pub fn shadow_only(object: &[f32], w: u32, h: u32, shadow: &crate::ShadowParams) -> Vec<f32> {
+    let pixels = w as usize * h as usize;
+    if !shadow.enabled || shadow.density_percent == 0 || object.len() != pixels * 4 {
+        return vec![0.0; object.len()];
+    }
+    let mut silhouette = vec![0.0f32; pixels * 4];
+    for i in 0..pixels {
+        silhouette[i * 4] = object[i * 4 + 3];
+        silhouette[i * 4 + 1] = object[i * 4 + 3];
+        silhouette[i * 4 + 2] = object[i * 4 + 3];
+        silhouette[i * 4 + 3] = object[i * 4 + 3];
+    }
+    let radius = (w.min(h) as f32 * f32::from(shadow.blur_permille) / 1000.0).ceil() as u32;
+    let blurred = soften_rgba(&silhouette, w, h, &[], radius);
+    let density = f32::from(shadow.density_percent) / 100.0;
+    let ox = shadow.offset_x_permille as f32 / 1000.0 * w as f32;
+    let oy = shadow.offset_y_permille as f32 / 1000.0 * h as f32;
+    let mut out = vec![0.0f32; pixels * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let si = (x as f32 - ox).round() as i32;
+            let sj = (y as f32 - oy).round() as i32;
+            if si < 0 || sj < 0 || si >= w as i32 || sj >= h as i32 {
+                continue;
+            }
+            let src = (sj as usize * w as usize + si as usize) * 4;
+            let a = blurred[src + 3].clamp(0.0, 1.0) * density;
+            if a <= 0.0 {
+                continue;
+            }
+            let dst = (y as usize * w as usize + x as usize) * 4;
+            out[dst] = shadow.color[0];
+            out[dst + 1] = shadow.color[1];
+            out[dst + 2] = shadow.color[2];
+            out[dst + 3] = a;
+        }
+    }
+    out
+}
+
+/// 两层非预乘 RGBA 的 Normal source-over：`above` 在上、`below` 在下。
+#[must_use]
+pub fn over_rgba_layers(below: &[f32], above: &[f32], w: u32, h: u32) -> Vec<f32> {
+    let pixels = w as usize * h as usize;
+    if below.len() != pixels * 4 || above.len() != pixels * 4 {
+        return above.to_vec();
+    }
+    let mut out = vec![0.0; above.len()];
+    for i in 0..pixels {
+        let (rgb, a) = source_over_rgba(
+            [below[i * 4], below[i * 4 + 1], below[i * 4 + 2]],
+            below[i * 4 + 3],
+            [above[i * 4], above[i * 4 + 1], above[i * 4 + 2]],
+            above[i * 4 + 3].clamp(0.0, 1.0),
+            crate::LayerBlendMode::Normal,
+        );
+        out[i * 4] = rgb[0];
+        out[i * 4 + 1] = rgb[1];
+        out[i * 4 + 2] = rgb[2];
+        out[i * 4 + 3] = a;
     }
     out
 }

@@ -20,7 +20,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::Path;
 
-use lumicraft_core::{SnapshotRef, digest_bytes};
+use lumicraft_core::{SnapshotRef, VersionSnapshotSource, digest_bytes};
 use sha2::{Digest as _, Sha256};
 
 use crate::error::ServiceError;
@@ -49,6 +49,30 @@ pub fn store_version_snapshot(
     revision: u64,
     samples: &[f32],
 ) -> Result<SnapshotRef, ServiceError> {
+    store_version_snapshot_with_source(data_dir, width, height, revision, samples, None)
+}
+
+/// 带来源身份发布快照：画面对象按内容寻址，来源修订与照片/版本留在引用中。
+///
+/// 同画面不同修订安全复用同一对象文件，不争用文件、不互相覆盖；
+/// 来源身份随 `SnapshotRef` 持久化并进入成像身份。
+///
+/// # Errors
+/// 同 [`store_version_snapshot`]，另拒绝缺照片或版本身份的 `source`。
+pub fn store_version_snapshot_with_source(
+    data_dir: &Path,
+    width: u32,
+    height: u32,
+    revision: u64,
+    samples: &[f32],
+    source: Option<VersionSnapshotSource>,
+) -> Result<SnapshotRef, ServiceError> {
+    if source
+        .as_ref()
+        .is_some_and(|s| s.photo_id.is_empty() || s.version_id.is_empty())
+    {
+        return Err(ServiceError::Fault("version_snapshot.source_invalid"));
+    }
     let pixels = u64::from(width) * u64::from(height);
     if width == 0
         || height == 0
@@ -75,7 +99,8 @@ pub fn store_version_snapshot(
         bytes.extend_from_slice(&HEADER_VERSION.to_le_bytes());
         bytes.extend_from_slice(&width.to_le_bytes());
         bytes.extend_from_slice(&height.to_le_bytes());
-        bytes.extend_from_slice(&revision.to_le_bytes());
+        // 对象按画面内容寻址，来源修订属于引用身份，不写进共享对象头。
+        bytes.extend_from_slice(&0u64.to_le_bytes());
         for value in samples {
             bytes.extend_from_slice(&value.to_bits().to_le_bytes());
         }
@@ -91,6 +116,7 @@ pub fn store_version_snapshot(
             revision,
             width,
             height,
+            source: source.clone(),
         },
     )?;
     if stored.samples.as_slice() != samples {
@@ -102,6 +128,7 @@ pub fn store_version_snapshot(
         revision,
         width,
         height,
+        source,
     })
 }
 
@@ -159,12 +186,8 @@ pub fn load_version_snapshot(
     let version = u32::from_le_bytes(bytes[11..15].try_into().unwrap());
     let width = u32::from_le_bytes(bytes[15..19].try_into().unwrap());
     let height = u32::from_le_bytes(bytes[19..23].try_into().unwrap());
-    let revision = u64::from_le_bytes(bytes[23..31].try_into().unwrap());
-    if version != HEADER_VERSION
-        || width != reference.width
-        || height != reference.height
-        || revision != reference.revision
-    {
+    let _header_revision = u64::from_le_bytes(bytes[23..31].try_into().unwrap());
+    if version != HEADER_VERSION || width != reference.width || height != reference.height {
         return Err(ServiceError::Fault("version_snapshot.mismatch"));
     }
     let pixels = u64::from(width) * u64::from(height);
@@ -251,6 +274,47 @@ mod tests {
         let mut missing = reference;
         missing.object_id = "missing".into();
         assert!(load_version_snapshot(&dir, &missing).is_err());
+    }
+
+    #[test]
+    fn same_pixels_different_revisions_share_object_and_keep_source() {
+        let dir = temp_dir("revisions");
+        let samples = vec![0.5, 0.2, 0.1, 1.0];
+        let a = store_version_snapshot_with_source(
+            &dir,
+            1,
+            1,
+            3,
+            &samples,
+            Some(VersionSnapshotSource {
+                photo_id: "p1".into(),
+                version_id: "v1".into(),
+                revision_token: "tok-a".into(),
+            }),
+        )
+        .unwrap();
+        let b = store_version_snapshot_with_source(
+            &dir,
+            1,
+            1,
+            9,
+            &samples,
+            Some(VersionSnapshotSource {
+                photo_id: "p1".into(),
+                version_id: "v2".into(),
+                revision_token: "tok-b".into(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(a.object_id, b.object_id, "同画面不同修订共用画面对象");
+        assert_ne!(a.revision, b.revision, "来源修订留在各自引用中");
+        assert_ne!(a.source, b.source, "来源照片/版本身份各自独立");
+        assert_eq!(load_version_snapshot(&dir, &a).unwrap().samples, samples);
+        assert_eq!(load_version_snapshot(&dir, &b).unwrap().samples, samples);
+        let json = serde_json::to_string(&b).unwrap();
+        let back: SnapshotRef = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.source, b.source);
+        assert_eq!(back.canonical(), b.canonical());
     }
 
     #[test]

@@ -89,6 +89,18 @@ fn managed_asset_path(data_root: &Path, dep: &Dependency) -> Option<PathBuf> {
             let name = format!("{}.png", dep.identity.chars().take(24).collect::<String>());
             Some(data_root.join("composition-assets").join(name))
         }
+        DependencyKind::VersionSnapshot => {
+            let object = dep.location_hint.as_ref()?;
+            let object = std::ffi::OsStr::from_bytes(object).to_string_lossy();
+            if object.is_empty() || object.contains('/') || object.contains("..") {
+                return None;
+            }
+            Some(
+                data_root
+                    .join("version-snapshots")
+                    .join(format!("{object}.bin")),
+            )
+        }
         _ => None,
     }
 }
@@ -234,6 +246,33 @@ fn resolve_status(dep: &Dependency, data_root: &Path, options: CollectOptions) -
                 return PayloadStatus::Changed;
             };
             if !content_id.eq_ignore_ascii_case(&dep.identity) {
+                return PayloadStatus::Changed;
+            }
+        }
+        DependencyKind::VersionSnapshot => {
+            // 快照以内容寻址；用正式回读核对头部、尺寸、有限值与像素内容摘要。
+            let Ok(raw) = std::fs::read(&source) else {
+                return PayloadStatus::Missing;
+            };
+            if raw.len() < 31 || &raw[..11] != b"LC-V322SNAP" {
+                return PayloadStatus::Changed;
+            }
+            let width = u32::from_le_bytes(raw[15..19].try_into().unwrap_or([0; 4]));
+            let height = u32::from_le_bytes(raw[19..23].try_into().unwrap_or([0; 4]));
+            let object_id = dep
+                .location_hint
+                .as_deref()
+                .map(|v| std::ffi::OsStr::from_bytes(v).to_string_lossy().to_string())
+                .unwrap_or_default();
+            let reference = lumicraft_core::SnapshotRef {
+                object_id,
+                content_id: dep.identity.clone(),
+                revision: 1,
+                width,
+                height,
+                source: None,
+            };
+            if crate::version_snapshot::load_version_snapshot(data_root, &reference).is_err() {
                 return PayloadStatus::Changed;
             }
         }
@@ -417,5 +456,73 @@ mod tests {
             let d = dep(DependencyKind::Lut, "x", Some(loc));
             assert_eq!(managed_asset_path(&root, &d), None);
         }
+    }
+
+    #[test]
+    fn version_snapshot_is_verified_and_changes_fail_closed() {
+        let root = temp("snapshot");
+        let samples = [0.3f32, 0.2, 0.1, 1.0];
+        let reference =
+            crate::version_snapshot::store_version_snapshot(&root, 1, 1, 4, &samples).unwrap();
+        let d = dep(
+            DependencyKind::VersionSnapshot,
+            &reference.content_id,
+            Some(reference.object_id.as_bytes()),
+        );
+        let manifest = DependencyManifest {
+            schema: super::super::manifest::MANIFEST_SCHEMA,
+            dependencies: vec![d.clone()],
+        };
+        let collection = plan(
+            &manifest,
+            &root,
+            CollectOptions {
+                include_originals: false,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            collection.items[0].status,
+            PayloadStatus::Verified { .. }
+        ));
+        assert_eq!(collection.copies.len(), 1);
+
+        let wrong = dep(
+            DependencyKind::VersionSnapshot,
+            "forged",
+            Some(reference.object_id.as_bytes()),
+        );
+        let bad_manifest = DependencyManifest {
+            schema: super::super::manifest::MANIFEST_SCHEMA,
+            dependencies: vec![wrong],
+        };
+        let bad = plan(
+            &bad_manifest,
+            &root,
+            CollectOptions {
+                include_originals: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(bad.items[0].status, PayloadStatus::Changed);
+
+        let missing = dep(
+            DependencyKind::VersionSnapshot,
+            &reference.content_id,
+            Some(b"missing-object"),
+        );
+        let missing_manifest = DependencyManifest {
+            schema: super::super::manifest::MANIFEST_SCHEMA,
+            dependencies: vec![missing],
+        };
+        let no = plan(
+            &missing_manifest,
+            &root,
+            CollectOptions {
+                include_originals: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(no.items[0].status, PayloadStatus::Missing);
     }
 }

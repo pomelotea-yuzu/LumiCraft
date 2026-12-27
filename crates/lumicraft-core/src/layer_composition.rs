@@ -195,6 +195,9 @@ pub struct LayerMaskRef {
     /// 解链时的独立蒙版变换；`None` 表示沿用内容变换。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detached_transform: Option<Box<NodeTransform>>,
+    /// 重链接后相对内容变换的足够精度残差；移动内容时带动蒙版且不跳位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_transform: Option<Box<NodeTransform>>,
 }
 
 impl LayerMaskRef {
@@ -210,6 +213,9 @@ impl LayerMaskRef {
             return Err(LayerCompositionError::Transform);
         }
         if let Some(transform) = self.detached_transform.as_deref() {
+            transform.validate()?;
+        }
+        if let Some(transform) = self.relative_transform.as_deref() {
             transform.validate()?;
         }
         Ok(())
@@ -232,6 +238,10 @@ impl LayerMaskRef {
         ];
         if let Some(transform) = self.detached_transform.as_deref() {
             parts.push("detached".to_string());
+            parts.extend(transform.canonical());
+        }
+        if let Some(transform) = self.relative_transform.as_deref() {
+            parts.push("relative".to_string());
             parts.extend(transform.canonical());
         }
         parts
@@ -291,6 +301,65 @@ impl ShadowParams {
                     .join(",")
             ),
             format!("density:{}", self.density_percent),
+        ]
+    }
+}
+
+/// 单色外描边：默认关闭；宽度按本级画幅短边千分比。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrokeParams {
+    pub enabled: bool,
+    /// 线性 RGB。
+    pub color: [f32; 3],
+    /// 外描边宽度（本级画幅短边千分比）。
+    pub width_permille: u16,
+    /// 不透明度 0…100。
+    pub opacity_percent: u8,
+}
+
+impl Default for StrokeParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color: [0.0, 0.0, 0.0],
+            width_permille: 12,
+            opacity_percent: 100,
+        }
+    }
+}
+
+impl StrokeParams {
+    fn validate(&self) -> Result<(), LayerCompositionError> {
+        if self
+            .color
+            .iter()
+            .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+        {
+            return Err(LayerCompositionError::InvalidColor);
+        }
+        if self.width_permille > 200 || self.opacity_percent > 100 {
+            return Err(LayerCompositionError::Transform);
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn canonical(&self) -> Vec<String> {
+        if !self.enabled || self.width_permille == 0 || self.opacity_percent == 0 {
+            return vec!["stroke:off".to_string()];
+        }
+        vec![
+            "stroke:on".to_string(),
+            format!("width:{}", self.width_permille),
+            format!("opacity:{}", self.opacity_percent),
+            format!(
+                "color:{}",
+                self.color
+                    .map(canonical_f32)
+                    .map(|v| format!("{v:08x}"))
+                    .join(",")
+            ),
         ]
     }
 }
@@ -412,6 +481,15 @@ impl RepairRef {
     }
 }
 
+/// 固定版本快照的来源身份：区分画面对象与具体照片、版本与确切修订。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionSnapshotSource {
+    pub photo_id: String,
+    pub version_id: String,
+    pub revision_token: String,
+}
+
 /// 固定版本快照引用：选定文件、版本名、修订与高精度画面身份。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -423,6 +501,9 @@ pub struct SnapshotRef {
     /// 快照画面尺寸（裁后）。
     pub width: u32,
     pub height: u32,
+    /// 来源照片、版本与确切修订身份；旧档无此字段时按原解释读取。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<VersionSnapshotSource>,
 }
 
 impl SnapshotRef {
@@ -437,19 +518,31 @@ impl SnapshotRef {
         {
             return Err(LayerCompositionError::MaskRef);
         }
+        if let Some(source) = &self.source
+            && (source.photo_id.is_empty() || source.version_id.is_empty())
+        {
+            return Err(LayerCompositionError::MaskRef);
+        }
         Ok(())
     }
 
     #[must_use]
     pub fn canonical(&self) -> Vec<String> {
-        vec![
+        let mut parts = vec![
             "snapshot".to_string(),
             format!("object:{}", self.object_id),
             format!("content:{}", self.content_id),
             format!("revision:{}", self.revision),
             format!("w:{}", self.width),
             format!("h:{}", self.height),
-        ]
+        ];
+        if let Some(source) = &self.source {
+            parts.push(format!(
+                "source:{}|{}|{}",
+                source.photo_id, source.version_id, source.revision_token
+            ));
+        }
+        parts
     }
 }
 
@@ -524,6 +617,9 @@ pub struct LayerNode {
     pub mask: Option<LayerMaskRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow: Option<ShadowParams>,
+    /// 单色外描边，默认关闭；旧档无此字段按关闭读取。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<StrokeParams>,
     /// 剪贴底层 ID：必须指向同父下紧邻的内容层。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_to: Option<u64>,
@@ -548,6 +644,7 @@ impl LayerNode {
             transform: NodeTransform::default(),
             mask: None,
             shadow: None,
+            stroke: None,
             clip_to: None,
             background_for: None,
             children: Vec::new(),
@@ -654,6 +751,9 @@ impl LayerComposition {
         }
         if let Some(shadow) = node.shadow.as_ref() {
             shadow.validate()?;
+        }
+        if let Some(stroke) = node.stroke.as_ref() {
+            stroke.validate()?;
         }
         match &node.kind {
             LayerKind::Root | LayerKind::Group => {
@@ -773,6 +873,9 @@ impl LayerComposition {
         if let Some(shadow) = node.shadow.as_ref() {
             parts.extend(shadow.canonical());
         }
+        if let Some(stroke) = node.stroke.as_ref() {
+            parts.extend(stroke.canonical());
+        }
         if let Some(target) = node.clip_to {
             parts.push(format!("clip:{target}"));
         }
@@ -867,6 +970,7 @@ impl LayerComposition {
                 },
                 mask: None,
                 shadow: None,
+                stroke: None,
                 clip_to: None,
                 background_for: None,
                 children: Vec::new(),
@@ -874,6 +978,53 @@ impl LayerComposition {
             tree.root.children.push(node);
         }
         tree
+    }
+
+    /// 从旧平铺栈显式转换：把原栈实际采用的已确认主体覆盖转入树中显式蒙版，
+    /// 主体 `subject_cutout` 归零，保证裁切只执行一次。缺覆盖或无法核验时拒绝转换。
+    ///
+    /// # Errors
+    /// 旧栈启用了主体裁切却没有可核验的覆盖引用，或转换后的树不合法。
+    pub fn from_legacy_stack_with_cover(
+        stack: &crate::CompositionStack,
+        cover: Option<LayerMaskRef>,
+    ) -> Result<Self, LayerCompositionError> {
+        let mut tree = Self::from_legacy_stack(stack);
+        if !tree.is_effective() {
+            return Ok(tree);
+        }
+        let needs_cover = stack.layers.iter().any(|layer| {
+            matches!(
+                layer.content,
+                crate::LayerContent::Photo {
+                    subject_cutout: true
+                }
+            )
+        });
+        let Some(cover) = cover else {
+            if needs_cover {
+                return Err(LayerCompositionError::MaskRef);
+            }
+            return Ok(tree);
+        };
+        cover.validate()?;
+        let mut assigned = false;
+        for node in &mut tree.root.children {
+            if let LayerKind::Photo(PhotoSource::CurrentPhoto { subject_cutout, .. }) =
+                &mut node.kind
+                && *subject_cutout
+            {
+                *subject_cutout = false;
+                node.mask = Some(cover.clone());
+                assigned = true;
+                break;
+            }
+        }
+        if needs_cover && !assigned {
+            return Err(LayerCompositionError::MaskRef);
+        }
+        tree.validate()?;
+        Ok(tree)
     }
 }
 
@@ -903,8 +1054,10 @@ mod tests {
                 feather: 2,
                 defringe: false,
                 detached_transform: None,
+                relative_transform: None,
             }),
             shadow: None,
+            stroke: None,
             clip_to: None,
             background_for: None,
             children: Vec::new(),
@@ -934,6 +1087,7 @@ mod tests {
             transform: NodeTransform::default(),
             mask: None,
             shadow: None,
+            stroke: None,
             clip_to: Some(clip_to),
             background_for: None,
             children: Vec::new(),
@@ -1007,6 +1161,7 @@ mod tests {
             transform: NodeTransform::default(),
             mask: None,
             shadow: None,
+            stroke: None,
             clip_to: None,
             background_for: None,
             children: Vec::new(),
@@ -1077,5 +1232,68 @@ mod tests {
         let tree = LayerComposition::from_legacy_stack(&stack);
         assert!(!tree.is_effective());
         assert_eq!(tree.canonical(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn explicit_legacy_conversion_moves_cover_to_mask_once() {
+        use crate::composition::{
+            CompositionLayer, CompositionStack, LayerContent, LayerTransform,
+        };
+        let mut stack = CompositionStack::new();
+        stack.layers.push(CompositionLayer {
+            id: 1,
+            content: LayerContent::Photo {
+                subject_cutout: true,
+            },
+            visible: true,
+            opacity: 80,
+            transform: LayerTransform {
+                center_x_permille: 540,
+                ..LayerTransform::default()
+            },
+            background: false,
+        });
+        stack.layers.push(CompositionLayer {
+            id: 2,
+            content: LayerContent::Photo {
+                subject_cutout: false,
+            },
+            visible: true,
+            opacity: 100,
+            transform: LayerTransform::default(),
+            background: true,
+        });
+        assert!(
+            LayerComposition::from_legacy_stack_with_cover(&stack, None).is_err(),
+            "缺覆盖拒绝转换"
+        );
+        let cover = LayerMaskRef {
+            object_id: "cover-1".into(),
+            content_id: "cover-content".into(),
+            enabled: true,
+            inset: 0,
+            smooth: 0,
+            feather: 2,
+            defringe: false,
+            detached_transform: None,
+            relative_transform: None,
+        };
+        let tree =
+            LayerComposition::from_legacy_stack_with_cover(&stack, Some(cover.clone())).unwrap();
+        assert_eq!(tree.root.children.len(), 2, "层序保留");
+        let subject = &tree.root.children[0];
+        assert_eq!(subject.opacity, 80);
+        assert_eq!(subject.transform.center_x_permille, 540);
+        assert_eq!(
+            subject.mask.as_ref(),
+            Some(&cover),
+            "已确认覆盖转入显式蒙版"
+        );
+        match &subject.kind {
+            LayerKind::Photo(PhotoSource::CurrentPhoto { subject_cutout, .. }) => {
+                assert!(!subject_cutout, "裁切只执行一次");
+            }
+            other => panic!("期望照片节点，得到 {other:?}"),
+        }
     }
 }

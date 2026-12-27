@@ -884,6 +884,7 @@ fn v3_22_snapshot_with_document_carries_layer_composition() {
         transform: NodeTransform::default(),
         mask: None,
         shadow: None,
+        stroke: None,
         clip_to: None,
         background_for: None,
         children: Vec::new(),

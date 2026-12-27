@@ -83,13 +83,17 @@ impl EditorService {
         // V3-25/2.2：装配图层蒙版的有效覆盖（白/黑内置与档库覆盖对象），并考虑节点与组变换。
         let mut masks = Vec::new();
         if tree_has_enabled_mask(&tree.root) {
-            let (source_size, source_hex) = {
+            // 范围装配源摘要取冻结快照身份；尺寸取已核对源字节的有效画幅，
+            // 不读活动会话的源身份，保证在办、原票重试与重启续跑同一口径。
+            let source_hex = snapshot.source.as_hex().to_string();
+            let source_size = {
                 let state = crate::lock(&self.state)?;
-                let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
-                (
-                    session.source.effective_size,
-                    session.source.identity.as_hex(),
-                )
+                state
+                    .session
+                    .as_ref()
+                    .ok_or(ServiceError::NoSession)?
+                    .source
+                    .effective_size
             };
             let geometry = snapshot.geometry(Extent::new(source_size.0, source_size.1))?;
             let output = geometry.output();
@@ -218,6 +222,10 @@ fn resolve_mask_coverage(
             base
         }
     };
+    // 有符号内缩／外扩按所绑定网格尺度执行：正值内缩（腐蚀），负值外扩（膨胀）。
+    if mask.inset != 0 {
+        base = coverage_inset(&base, ow, oh, i32::from(mask.inset));
+    }
     if mask.smooth > 0 {
         base = coverage_blur(&base, ow, oh, u32::from(mask.smooth));
     }
@@ -227,7 +235,9 @@ fn resolve_mask_coverage(
     let transform = if let Some(detached) = mask.detached_transform.as_deref() {
         *detached
     } else if node_transform.mask_linked {
-        *node_transform
+        mask.relative_transform
+            .as_deref()
+            .map_or(*node_transform, |rel| compose_relative(node_transform, rel))
     } else {
         NodeTransform::default()
     };
@@ -242,6 +252,22 @@ fn resolve_mask_coverage(
         }
     }
     Some(transformed)
+}
+
+/// 重链接后按内容变换与相对残差复合，内容与蒙版保持重链接时的相对位置。
+fn compose_relative(content: &NodeTransform, rel: &NodeTransform) -> NodeTransform {
+    NodeTransform {
+        center_x_permille: content.center_x_permille + rel.center_x_permille - 500,
+        center_y_permille: content.center_y_permille + rel.center_y_permille - 500,
+        scale_percent: u16::try_from(
+            (i32::from(content.scale_percent) * i32::from(rel.scale_percent) / 100).clamp(1, 800),
+        )
+        .unwrap_or(800),
+        angle_millideg: content.angle_millideg + rel.angle_millideg,
+        flip_h: content.flip_h ^ rel.flip_h,
+        flip_v: content.flip_v ^ rel.flip_v,
+        mask_linked: content.mask_linked,
+    }
 }
 
 fn is_identity_transform(t: &NodeTransform) -> bool {
@@ -313,6 +339,50 @@ fn sample_coverage(base: &[f32], ow: u32, oh: u32, x: f32, y: f32) -> f32 {
         + (at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx) * fy
 }
 
+/// 有符号内缩/外扩：可分离 1D 形态学最小/最大滤波，越界按边缘钳制。
+/// `inset` 单位为 1/32 像素，上限 16 像素，避免大画幅下无界邻域。
+#[allow(clippy::cast_precision_loss, reason = "覆盖栅格尺寸受限，半径有界")]
+fn coverage_inset(coverage: &[f32], ow: u32, oh: u32, inset: i32) -> Vec<f32> {
+    let (w, h) = (ow as usize, oh as usize);
+    let r = i32::try_from((inset.unsigned_abs() / 32).min(16)).unwrap_or(16);
+    if r == 0 || w == 0 || h == 0 {
+        return coverage.to_vec();
+    }
+    let erode = inset > 0;
+    let mut horizontal = vec![0.0_f32; coverage.len()];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = if erode { 1.0_f32 } else { 0.0_f32 };
+            for dx in -r..=r {
+                let xx = x.saturating_add_signed(dx as isize).min(w - 1);
+                acc = if erode {
+                    acc.min(coverage[row + xx])
+                } else {
+                    acc.max(coverage[row + xx])
+                };
+            }
+            horizontal[row + x] = acc;
+        }
+    }
+    let mut out = vec![0.0_f32; coverage.len()];
+    for x in 0..w {
+        for y in 0..h {
+            let mut acc = if erode { 1.0_f32 } else { 0.0_f32 };
+            for dy in -r..=r {
+                let yy = y.saturating_add_signed(dy as isize).min(h - 1);
+                acc = if erode {
+                    acc.min(horizontal[yy * w + x])
+                } else {
+                    acc.max(horizontal[yy * w + x])
+                };
+            }
+            out[y * w + x] = acc;
+        }
+    }
+    out
+}
+
 /// 覆盖平滑/羽化：可分离均值核，越界按边缘钳制。
 #[allow(clippy::cast_precision_loss, reason = "覆盖栅格尺寸受限，半径有界")]
 fn coverage_blur(coverage: &[f32], ow: u32, oh: u32, radius: u32) -> Vec<f32> {
@@ -381,7 +451,7 @@ fn collect_assets(
 }
 
 /// 单个素材节点：解码 → 内容身份核对 → 成 `NodeAsset`。
-fn load_node_asset(
+pub(crate) fn load_node_asset(
     node_id: u64,
     reference: &CompositionAssetRef,
     provider: &Arc<dyn crate::compositing::CompositionAssetProvider>,
@@ -514,6 +584,7 @@ mod tests {
             transform: NodeTransform::default(),
             mask: None,
             shadow: None,
+            stroke: None,
             clip_to: None,
             background_for: None,
             children: Vec::new(),
@@ -530,6 +601,7 @@ mod tests {
                 transform: NodeTransform::default(),
                 mask: None,
                 shadow: None,
+                stroke: None,
                 clip_to: None,
                 background_for: None,
                 children: Vec::new(),
@@ -603,6 +675,7 @@ mod tests {
                     revision: reference.revision,
                     width: reference.width,
                     height: reference.height,
+                    source: reference.source.clone(),
                 },
             }),
             visible: true,
@@ -612,6 +685,7 @@ mod tests {
             transform: NodeTransform::default(),
             mask: None,
             shadow: None,
+            stroke: None,
             clip_to: None,
             background_for: None,
             children: Vec::new(),
@@ -673,6 +747,34 @@ mod tests {
         assert_eq!(with_tree.plan_id, before_id, "注入场不改计划身份");
         assert_eq!(with_tree.recipe().layer_tree(), Some(&binding));
         snapshot.layer_composition = None;
+    }
+
+    #[test]
+    fn coverage_inset_shrinks_and_expands_soft_edge() {
+        let w = 16u32;
+        let h = 8u32;
+        let base: Vec<f32> = (0..h)
+            .flat_map(|y| {
+                (0..w).map(move |x| {
+                    if (6..=10).contains(&x) && (2..=5).contains(&y) {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                })
+            })
+            .collect();
+        let shrunk = coverage_inset(&base, w, h, 64);
+        let expanded = coverage_inset(&base, w, h, -64);
+        assert!(
+            shrunk.iter().sum::<f32>() < base.iter().sum::<f32>(),
+            "正内缩缩小覆盖"
+        );
+        assert!(
+            expanded.iter().sum::<f32>() > base.iter().sum::<f32>(),
+            "负外扩扩大覆盖"
+        );
+        assert_eq!(coverage_inset(&base, w, h, 1), base, "小于 1/32 像素不变");
     }
 
     #[test]

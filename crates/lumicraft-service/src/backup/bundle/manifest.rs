@@ -38,6 +38,8 @@ pub enum DependencyKind {
     Model,
     /// 已采用的生成对象（本体在档库内，随快照走；此处列身份用于离线核验）。
     GenerativeObject,
+    /// 固定版本快照对象（`version-snapshots/<object_id>.bin`）。
+    VersionSnapshot,
 }
 
 impl DependencyKind {
@@ -51,6 +53,7 @@ impl DependencyKind {
             Self::Font => "font",
             Self::Model => "model",
             Self::GenerativeObject => "generative_object",
+            Self::VersionSnapshot => "version_snapshot",
         }
     }
 }
@@ -647,6 +650,23 @@ fn collect_document_refs(text: &str, reference: &Reference, c: &mut Collector) {
 fn walk_json(value: &serde_json::Value, reference: &Reference, c: &mut Collector) {
     match value {
         serde_json::Value::Object(map) => {
+            // 固定版本快照引用：按内容身份与对象名归集，随本机完整备份复制与恢复。
+            if let (Some(object_id), Some(content_id)) = (
+                map.get("object_id").and_then(|v| v.as_str()),
+                map.get("content_id").and_then(|v| v.as_str()),
+            ) && map.contains_key("revision")
+                && map.contains_key("width")
+                && map.contains_key("height")
+                && !object_id.is_empty()
+                && !content_id.is_empty()
+            {
+                c.add(
+                    DependencyKind::VersionSnapshot,
+                    content_id.to_string(),
+                    Some(object_id.as_bytes().to_vec()),
+                    reference.clone(),
+                );
+            }
             for (key, child) in map {
                 match key.as_str() {
                     "source_sha256" | "expected_sha256" => {

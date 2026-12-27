@@ -86,6 +86,9 @@ pub use generative_flow::{
 pub use generative_net::CurlGenerativeTransport;
 pub mod gesture;
 mod history_flow;
+pub mod layer_add;
+pub mod layer_diagnostics;
+pub mod layer_thumbnails;
 pub mod layer_tree;
 pub mod layout_assets;
 pub mod layout_caption;
@@ -97,6 +100,7 @@ pub mod layout_render;
 pub mod layout_slice_plan;
 pub mod layout_ticket;
 pub mod layout_ticket_flow;
+pub mod legacy_convert;
 /// V3-13 · 本机模型与离线能力的纯逻辑核心。
 pub mod local_models;
 /// V3-13 · 本机模型能力目录与候选身份的服务编排。

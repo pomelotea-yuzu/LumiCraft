@@ -1669,6 +1669,7 @@ fn v322_tree_with_photo() -> crate::LayerComposition {
         transform: NodeTransform::default(),
         mask: None,
         shadow: None,
+        stroke: None,
         clip_to: None,
         background_for: None,
         children: Vec::new(),
@@ -1734,6 +1735,7 @@ fn v322_illegal_relations_rejected() {
         transform: NodeTransform::default(),
         mask: None,
         shadow: None,
+        stroke: None,
         clip_to: None,
         background_for: None,
         children: Vec::new(),
@@ -1754,6 +1756,7 @@ fn v322_illegal_relations_rejected() {
         feather: 0,
         defringe: false,
         detached_transform: None,
+        relative_transform: None,
     });
     assert_eq!(tree.validate(), Err(crate::LayerCompositionError::MaskRef));
 
