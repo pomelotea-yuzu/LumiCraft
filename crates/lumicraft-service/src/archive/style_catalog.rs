@@ -25,6 +25,8 @@ pub(crate) const STYLE_META_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS style
 pub enum StyleKind {
     Preset,
     Lut,
+    /// V4-13：随应用附的自研风格（稳定内置身份）；收藏/显示名走同一元数据表。
+    Builtin,
 }
 
 impl StyleKind {
@@ -33,6 +35,7 @@ impl StyleKind {
         match self {
             Self::Preset => "preset",
             Self::Lut => "lut",
+            Self::Builtin => "builtin",
         }
     }
 }
@@ -54,6 +57,8 @@ pub struct StyleMeta {
 fn kind_from_str(value: &str) -> StyleKind {
     if value == StyleKind::Lut.as_str() {
         StyleKind::Lut
+    } else if value == StyleKind::Builtin.as_str() {
+        StyleKind::Builtin
     } else {
         StyleKind::Preset
     }

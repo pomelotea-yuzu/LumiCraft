@@ -330,7 +330,7 @@ pub struct ExportTicket {
     /// 已绑定输入：接纳后不再回读候选位置，随票共享租约。
     pub inputs: Vec<Arc<BoundInput>>,
     /// 接纳时冻结的 LUT 持有者；派工与重试只认票内绑定。
-    pub local_lut: Option<lumicraft_core::VerifiedLut>,
+    pub local_lut: Vec<lumicraft_core::VerifiedLut>,
     /// C14：接纳时冻结的确认人物覆盖；派工与重试只认票内绑定。
     pub person: Option<crate::person::PersonAttachment>,
     /// C15：接纳时冻结的确认皮肤精修与依赖；执行与重试只认票内绑定。
@@ -825,7 +825,7 @@ pub(crate) fn failed_ticket(
         snapshot: crate::placeholder_export_snapshot(),
         frozen_document: None,
         inputs: Vec::new(),
-        local_lut: None,
+        local_lut: Vec::new(),
         person: None,
         skin: None,
         warp: None,

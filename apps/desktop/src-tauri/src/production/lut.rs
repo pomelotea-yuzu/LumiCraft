@@ -257,3 +257,174 @@ pub fn prod_lut_apply(
         .map_err(|e| error(&state, e))?;
     Ok(json!({ "revision": outcome.revision(), "changed": outcome.changed() }))
 }
+
+// ── V4-13：有序 LUT 栈命令 ──────────────────────────────────────────────────
+
+fn stack_edit_json(
+    state: &ProdState,
+    outcome: &lumicraft_service::CommitOutcome,
+) -> serde_json::Value {
+    json!({
+        "revision": outcome.revision(),
+        "changed": outcome.changed(),
+        "renderGeneration": state.service.render_generation(),
+    })
+}
+
+#[tauri::command]
+pub fn prod_lut_stack_view(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let view = state
+        .service
+        .lut_stack_view()
+        .map_err(|e| error(&state, e))?;
+    serde_json::to_value(&view)
+        .map_err(|_| state.fail(lumicraft_service::ServiceError::Fault("lut.stack.wire")))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LutStackSetReq {
+    #[serde(default)]
+    pub stack: Option<lumicraft_core::LutStackSegment>,
+}
+
+#[tauri::command]
+pub fn prod_lut_stack_set(
+    state: State<'_, ProdState>,
+    req: LutStackSetReq,
+) -> Result<serde_json::Value, String> {
+    let outcome = state
+        .service
+        .set_lut_stack(req.stack)
+        .map_err(|e| error(&state, e))?;
+    Ok(stack_edit_json(&state, &outcome))
+}
+
+#[tauri::command]
+pub fn prod_lut_stack_gesture_begin(
+    state: State<'_, ProdState>,
+) -> Result<serde_json::Value, String> {
+    let token = state
+        .service
+        .begin_lut_stack_gesture()
+        .map_err(|e| error(&state, e))?;
+    Ok(json!({ "session": token.session, "gesture": token.gesture }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LutStackGestureReq {
+    pub token: lumicraft_service::GestureToken,
+    #[serde(default)]
+    pub stack: Option<lumicraft_core::LutStackSegment>,
+}
+
+#[tauri::command]
+pub fn prod_lut_stack_gesture_draft(
+    state: State<'_, ProdState>,
+    req: LutStackGestureReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .draft_lut_stack(req.token, req.stack)
+        .map_err(|e| error(&state, e))?;
+    Ok(json!({ "draft": "lutStack" }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LutStackTokenReq {
+    pub token: lumicraft_service::GestureToken,
+}
+
+#[tauri::command]
+pub fn prod_lut_stack_gesture_commit(
+    state: State<'_, ProdState>,
+    req: LutStackTokenReq,
+) -> Result<serde_json::Value, String> {
+    let outcome = state
+        .service
+        .commit_lut_stack_gesture(req.token)
+        .map_err(|e| error(&state, e))?;
+    Ok(stack_edit_json(&state, &outcome))
+}
+
+#[tauri::command]
+pub fn prod_lut_stack_gesture_cancel(
+    state: State<'_, ProdState>,
+    req: LutStackTokenReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .cancel_lut_stack_gesture(req.token)
+        .map_err(|e| error(&state, e))?;
+    Ok(json!({ "cancelled": true }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LutStackTrialReq {
+    pub intent: u64,
+    pub candidate: u64,
+    pub token: u64,
+    pub digest: String,
+    pub interpretation: String,
+    pub strength: u8,
+    /// `append`（加入末尾）或 `replace`（换表，需 `entryId`）。
+    pub action: String,
+    #[serde(default)]
+    pub entry_id: Option<u32>,
+    pub activation: Option<u64>,
+    pub edit_context: Option<u64>,
+    pub base_revision: Option<u64>,
+    #[serde(default)]
+    pub continue_trial: bool,
+}
+
+#[tauri::command]
+pub fn prod_lut_stack_trial(
+    state: State<'_, ProdState>,
+    req: LutStackTrialReq,
+) -> Result<serde_json::Value, String> {
+    let ack = state
+        .service
+        .lut_stack_trial_begin(
+            req.intent,
+            req.candidate,
+            req.token,
+            &req.digest,
+            &req.interpretation,
+            req.strength,
+            &req.action,
+            req.entry_id,
+            req.activation,
+            req.edit_context,
+            req.base_revision,
+            req.continue_trial,
+        )
+        .map_err(|e| error(&state, e))?;
+    Ok(lut_ack_json(&ack))
+}
+
+#[tauri::command]
+pub fn prod_lut_stack_trial_apply(
+    state: State<'_, ProdState>,
+    req: LutApplyReq,
+) -> Result<serde_json::Value, String> {
+    let outcome = state
+        .service
+        .lut_stack_trial_apply(
+            req.intent,
+            req.token,
+            req.candidate,
+            req.activation,
+            req.edit_context,
+            req.base_revision,
+        )
+        .map_err(|e| error(&state, e))?;
+    Ok(json!({
+        "revision": outcome.revision(),
+        "changed": outcome.changed(),
+        "renderGeneration": state.service.render_generation(),
+    }))
+}

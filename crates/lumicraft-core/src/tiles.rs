@@ -1310,6 +1310,7 @@ mod region_invalidation_tests {
             color_mix: Default::default(),
             external_refs: Vec::new(),
             local_lut: None,
+            lut_stack: None,
             composition: None,
             film_style: None,
             lens_blur: None,
@@ -1415,6 +1416,7 @@ mod binding_in_key_tests {
             color_mix: Default::default(),
             external_refs: Vec::new(),
             local_lut: None,
+            lut_stack: None,
             composition: None,
             film_style: None,
             lens_blur: None,
@@ -1438,21 +1440,33 @@ mod binding_in_key_tests {
         let mut snap_b = snap();
         snap_a.local_lut = Some(LocalLutRef::new(DIGEST, LOCAL_LUT_INTERPRETATION, 40).unwrap());
         snap_b.local_lut = Some(LocalLutRef::new(DIGEST, LOCAL_LUT_INTERPRETATION, 80).unwrap());
-        let plan_a =
-            RenderPlan::compile_with_local_lut(&snap_a, RenderTarget::Full, &[], Some(&lut))
-                .unwrap();
-        let plan_b =
-            RenderPlan::compile_with_local_lut(&snap_b, RenderTarget::Full, &[], Some(&lut))
-                .unwrap();
+        let plan_a = RenderPlan::compile_with_local_lut(
+            &snap_a,
+            RenderTarget::Full,
+            &[],
+            Some(std::slice::from_ref(&lut)),
+        )
+        .unwrap();
+        let plan_b = RenderPlan::compile_with_local_lut(
+            &snap_b,
+            RenderTarget::Full,
+            &[],
+            Some(std::slice::from_ref(&lut)),
+        )
+        .unwrap();
         assert_ne!(
             plan_a.recipe().canonical_no_local(),
             plan_b.recipe().canonical_no_local(),
             "拖 LUT 强度必须改变块键全局部分，不能用旧块"
         );
         // 同一强度、同一表则身份相同。
-        let plan_a2 =
-            RenderPlan::compile_with_local_lut(&snap_a, RenderTarget::Full, &[], Some(&lut))
-                .unwrap();
+        let plan_a2 = RenderPlan::compile_with_local_lut(
+            &snap_a,
+            RenderTarget::Full,
+            &[],
+            Some(std::slice::from_ref(&lut)),
+        )
+        .unwrap();
         assert_eq!(
             plan_a.recipe().canonical_no_local(),
             plan_a2.recipe().canonical_no_local()

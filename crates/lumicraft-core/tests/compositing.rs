@@ -200,6 +200,7 @@ fn identity_includes_stack_excludes_locator() {
             color_mix: Default::default(),
             external_refs: Vec::new(),
             local_lut: None,
+            lut_stack: None,
             composition: None,
             film_style: None,
             lens_blur: None,

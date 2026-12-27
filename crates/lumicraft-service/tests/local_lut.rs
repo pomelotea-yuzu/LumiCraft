@@ -213,7 +213,7 @@ fn confirmed_slot_changes_identity_but_not_develop_key() {
         &with_lut,
         RenderTarget::Full,
         &[],
-        Some(&lut),
+        Some(std::slice::from_ref(&lut)),
     )
     .unwrap();
     assert!(plan.steps.contains(&lumicraft_core::PlanStep::LocalLut));
@@ -901,8 +901,8 @@ fn compare_sides_keep_their_own_lut_bindings() {
     assert!(slots[0].is_some());
     assert!(slots[1].is_none());
     let bindings = service.compare_bindings_for_test(open.session_id).unwrap();
-    assert!(bindings[0].is_some());
-    assert!(bindings[1].is_none());
+    assert!(!bindings[0].is_empty());
+    assert!(bindings[1].is_empty());
     assert_ne!(bindings[0], bindings[1]);
 
     // 当前方案的新试用不能改变已开场的两侧绑定。

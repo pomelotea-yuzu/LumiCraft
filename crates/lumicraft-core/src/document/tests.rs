@@ -441,6 +441,7 @@ fn json_roundtrips_typed_and_rejects_unknown_shapes() {
 
         repair_spots: Vec::new(),
         local_lut: None,
+        lut_stack: None,
 
         skin: None,
         warp: None,

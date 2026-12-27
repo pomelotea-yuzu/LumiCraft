@@ -26,7 +26,9 @@ use crate::external::{
 use crate::geometry::{Extent, FrameGeometry};
 use crate::grid::PixelRegion;
 use crate::local::LocalRegion;
-use crate::lut::{LocalLutBinding, LocalLutRef, LutError, VerifiedLut};
+use crate::lut::{
+    LocalLutBinding, LocalLutGroupBinding, LocalLutRef, LocalLutStackStep, LutError, VerifiedLut,
+};
 use crate::makeup::extend_makeup_canonical;
 use crate::param::{ParamSet, ParamValue, SourceKind};
 use crate::portrait::extend_portrait_canonical;
@@ -135,6 +137,7 @@ impl ImageVersions {
                 | crate::LAYER_COMPOSITION_ENGINE_VERSION
                 | crate::GENERATIVE_ENGINE_VERSION
                 | crate::SMOOTH_CURVE_ENGINE_VERSION
+                | crate::LUT_STACK_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && (!self.source_interpretation.contains(":hdr-")
                 || self.engine == crate::HDR_ENGINE_VERSION
@@ -142,7 +145,8 @@ impl ImageVersions {
                 || self.engine == crate::PHOTO_BLUR_ENGINE_VERSION
                 || self.engine == crate::LAYER_COMPOSITION_ENGINE_VERSION
                 || self.engine == crate::GENERATIVE_ENGINE_VERSION
-                || self.engine == crate::SMOOTH_CURVE_ENGINE_VERSION)
+                || self.engine == crate::SMOOTH_CURVE_ENGINE_VERSION
+                || self.engine == crate::LUT_STACK_ENGINE_VERSION)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
     }
@@ -238,6 +242,9 @@ impl ImageVersions {
             crate::SMOOTH_CURVE_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::SMOOTH_CURVE_ENGINE_VERSION
             }
+            crate::LUT_STACK_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::LUT_STACK_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -249,7 +256,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.curves.has_smooth() {
+            if document.lut_stack.is_some() {
+                crate::LUT_STACK_ENGINE_VERSION.to_string()
+            } else if document.curves.has_smooth() {
                 crate::SMOOTH_CURVE_ENGINE_VERSION.to_string()
             } else if document
                 .generative
@@ -371,6 +380,9 @@ pub struct ImagingSnapshot {
     /// 不进 [`ImagingSnapshot::canonical`] 与 [`ImagingSnapshot::canonical_develop`]：
     /// 只有已核验附件编成步骤后，才由配方在下游身份里追加算子版本、解释、规范内容与强度。
     pub local_lut: Option<LocalLutRef>,
+    /// V4-13：文档里的有序 LUT 栈段（与旧单槽互斥）。与 `local_lut` 一样不进快照身份，
+    /// 只有已核验附件编成组绑定后才追加成像身份。
+    pub lut_stack: Option<crate::lut::LutStackSegment>,
     /// C19：当前方案已确认的合成栈；空／停用时旁路，不进显影键。
     /// 内容与素材绑定在窄编译入口追加身份，本体由服务按引用绑定。
     pub composition: Option<crate::CompositionStack>,
@@ -1299,6 +1311,7 @@ impl ImagingSnapshot {
     pub fn upstream_only(&self) -> Self {
         let mut snapshot = self.without_person_regions();
         snapshot.local_lut = None;
+        snapshot.lut_stack = None;
         snapshot.external_refs.clear();
         snapshot.composition = None;
         snapshot.layer_composition = None;
@@ -2134,7 +2147,7 @@ pub struct ImageRecipe {
     /// C30：显式复合绑定，仅在窄编译入口装配；无绑定时旧路径不变。
     composite: Option<CompositeBinding>,
     /// C13：已核验的单 LUT 步骤；零强度与无槽都不装配。
-    local_lut: Option<LocalLutBinding>,
+    local_lut: Option<LocalLutGroupBinding>,
     /// C15：已核对的确认皮肤覆盖与精修参数；未启用或全中性时不装配。
     skin: Option<crate::SkinBinding>,
     /// C16：已核对的形变对象与期望引用；未启用或全中性时不装配。

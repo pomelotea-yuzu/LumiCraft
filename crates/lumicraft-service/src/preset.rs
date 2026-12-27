@@ -211,6 +211,7 @@ pub fn render_reference_thumbnail(
         color_mix: outcome.document.color_mix,
         external_refs: Vec::new(),
         local_lut: None,
+        lut_stack: None,
         composition: None,
         film_style: outcome.document.film_style,
         lens_blur: outcome.document.lens_blur,

@@ -17,7 +17,7 @@ use crate::external::SampleTable;
 use crate::geometry::{Extent, FrameGeometry, Point};
 use crate::grid::PixelRegion;
 use crate::local::{LocalOps, LocalRegion};
-use crate::lut::{LocalLutBinding, LutError};
+use crate::lut::{LocalLutGroupBinding, LutError};
 use crate::mix::ColorMixOps;
 use crate::neighborhood::{self, SourceStages};
 use crate::plan::ImagingConfig;
@@ -128,7 +128,7 @@ struct SampleStage<'a> {
     /// C30：显式复合绑定；无绑定时旧路径不变。
     composite: Option<&'a CompositeBinding>,
     /// C13：已核验的单 LUT 步骤；零强度与无槽时为 `None`。
-    local_lut: Option<&'a LocalLutBinding>,
+    local_lut: Option<&'a LocalLutGroupBinding>,
     /// V3-20：源图调色算子；无有效分项时为 `None`。
     color_ops: Option<&'a crate::ColorOps>,
     /// C16：已核对的形变对象；未启用或全中性时为 `None`。
@@ -244,13 +244,21 @@ impl<'a> SampleStage<'a> {
             rgb[1] = rgba[1];
             rgb[2] = rgba[2];
         }
-        if let Some(binding) = self.local_lut {
-            // V3-11：按源像素中心取蒙版权重，整图 LUT 的 apply_at 等价于 apply。
-            binding.apply_at(rgb, sx, sy).map_err(ExecError::Lut)?;
-        }
-        // V3-20：创意调色在单 LUT 之后、混色之前，按稳定顺序逐项施加。
+        // V4-13：有序 LUT 组按锚点插在创意调色项之间；旧单槽锚点为 0（创意调色之前）。
+        let color_len = self.color_ops.map_or(0, crate::ColorOps::len);
+        let anchor = self
+            .local_lut
+            .map_or(0, LocalLutGroupBinding::color_anchor)
+            .min(color_len);
         if let Some(ops) = self.color_ops {
-            ops.apply(rgb);
+            ops.apply_range(rgb, 0, anchor);
+        }
+        if let Some(group) = self.local_lut {
+            // V3-11：按源像素中心取蒙版权重，整图 LUT 的 apply_at 等价于 apply。
+            group.apply_at(rgb, sx, sy).map_err(ExecError::Lut)?;
+        }
+        if let Some(ops) = self.color_ops {
+            ops.apply_range(rgb, anchor, color_len);
         }
         #[cfg(test)]
         if let Some(gain) = self.probe {

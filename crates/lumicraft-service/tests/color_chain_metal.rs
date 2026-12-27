@@ -1353,6 +1353,7 @@ fn style_snapshot(
         color_mix: ColorMix::default(),
         external_refs: Vec::new(),
         local_lut: None,
+        lut_stack: None,
         composition: None,
         film_style: film,
         lens_blur: None,

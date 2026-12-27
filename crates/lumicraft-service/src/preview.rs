@@ -131,7 +131,7 @@ pub struct PreviewTask {
     /// 与快照引用一一对应的已绑定输入；执行侧只消费这里的值。
     pub inputs: Vec<Arc<lumicraft_core::BoundInput>>,
     /// C13：随票持有的已核验 LUT（表、摘要与租约的共享持有者）；执行侧不查本机索引。
-    pub local_lut: Option<lumicraft_core::VerifiedLut>,
+    pub local_lut: Vec<lumicraft_core::VerifiedLut>,
     /// BR03：分析代次与随票持有的结果租约；正式预览恒为 `None`。
     pub analysis: Option<(u64, Arc<BudgetLease>)>,
     /// C14：随票持有的确认人物覆盖与驻留租约；执行侧只认这里的附件。
@@ -172,7 +172,7 @@ impl PreviewTask {
             self.target,
             &self.inputs,
             self.person.as_ref().map(|attachment| &attachment.binding),
-            self.local_lut.as_ref(),
+            Some(self.local_lut.as_slice()),
             self.skin.as_ref().map(|attachment| &attachment.binding),
             self.warp.as_ref().map(|attachment| &attachment.binding),
             self.makeup.as_ref().map(|attachment| &attachment.binding),
@@ -440,7 +440,7 @@ impl PreviewGate {
             target,
             snapshot,
             inputs,
-            None,
+            Vec::new(),
             None,
             None,
             None,
@@ -464,7 +464,7 @@ impl PreviewGate {
         target: RenderTarget,
         snapshot: lumicraft_core::ImagingSnapshot,
         inputs: Vec<Arc<lumicraft_core::BoundInput>>,
-        local_lut: Option<lumicraft_core::VerifiedLut>,
+        local_lut: Vec<lumicraft_core::VerifiedLut>,
         person: Option<crate::person::PersonAttachment>,
         skin: Option<crate::archive::SkinAttachment>,
         makeup: Option<crate::archive::MakeupAttachment>,
@@ -770,6 +770,7 @@ mod tests {
             color_mix: lumicraft_core::ColorMix::default(),
             external_refs: Vec::new(),
             local_lut: None,
+            lut_stack: None,
             composition: None,
             film_style: None,
             lens_blur: None,

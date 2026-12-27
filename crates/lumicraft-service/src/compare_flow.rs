@@ -37,7 +37,7 @@ pub struct CompareView {
     pub snapshot: ImagingSnapshot,
     pub inputs: Vec<Arc<lumicraft_core::BoundInput>>,
     /// 本侧确认快照冻结的 LUT 持有者；不读当前试用或对侧资源。
-    pub local_lut: Option<VerifiedLut>,
+    pub local_lut: Vec<VerifiedLut>,
     /// 本侧确认快照冻结的人物覆盖；无人物侧恒为 `None`。
     pub person: Option<crate::person::PersonAttachment>,
     /// 本侧确认快照冻结的皮肤精修。
@@ -237,7 +237,7 @@ impl EditorService {
                 o_size,
                 snapshot: self.capture_external(&snapshot),
                 inputs: Vec::new(),
-                local_lut: None,
+                local_lut: Vec::new(),
                 person: None,
                 skin: None,
                 skin_slot: record.document.skin.clone(),
@@ -377,7 +377,7 @@ impl EditorService {
                 o_size,
                 snapshot: self.capture_external(&snapshot),
                 inputs: Vec::new(),
-                local_lut: None,
+                local_lut: Vec::new(),
                 person: None,
                 skin: None,
                 skin_slot: doc.skin.clone(),
@@ -801,7 +801,7 @@ impl EditorService {
             o_size,
             snapshot: self.capture_external(&snapshot),
             inputs: Vec::new(),
-            local_lut: None,
+            local_lut: Vec::new(),
             person: None,
             skin: None,
             skin_slot: None,
@@ -851,7 +851,7 @@ impl EditorService {
                 o_size,
                 snapshot: self.capture_external(&snapshot),
                 inputs: Vec::new(),
-                local_lut: None,
+                local_lut: Vec::new(),
                 person: None,
                 skin: None,
                 skin_slot: None,
@@ -936,7 +936,7 @@ impl EditorService {
             o_size,
             snapshot: self.capture_external(&snapshot),
             inputs: Vec::new(),
-            local_lut: None,
+            local_lut: Vec::new(),
             person: None,
             skin: None,
             skin_slot: document.skin.clone(),
@@ -975,7 +975,7 @@ impl EditorService {
                 0,
             ),
             inputs: Vec::new(),
-            local_lut: None,
+            local_lut: Vec::new(),
             person: None,
             skin: None,
             skin_slot: None,
@@ -1162,7 +1162,7 @@ impl EditorService {
                 target,
                 &view.inputs,
                 view.person.as_ref().map(|attachment| &attachment.binding),
-                view.local_lut.as_ref(),
+                Some(view.local_lut.as_slice()),
                 view.skin.as_ref().map(|attachment| &attachment.binding),
                 view.warp.as_ref().map(|attachment| &attachment.binding),
                 view.makeup.as_ref().map(|attachment| &attachment.binding),
@@ -1180,7 +1180,7 @@ impl EditorService {
                 target,
                 &view.inputs,
                 view.person.as_ref().map(|attachment| &attachment.binding),
-                view.local_lut.as_ref(),
+                Some(view.local_lut.as_slice()),
                 view.skin.as_ref().map(|attachment| &attachment.binding),
                 view.warp.as_ref().map(|attachment| &attachment.binding),
                 view.makeup.as_ref().map(|attachment| &attachment.binding),
@@ -1214,7 +1214,7 @@ impl EditorService {
                 &view.inputs,
                 obsolete,
                 None,
-                view.local_lut.as_ref(),
+                Some(view.local_lut.as_slice()),
                 view.person.as_ref().map(|attachment| &attachment.binding),
                 view.skin.as_ref().map(|attachment| &attachment.binding),
                 view.warp.as_ref().map(|attachment| &attachment.binding),
@@ -1329,7 +1329,7 @@ impl EditorService {
     pub fn compare_bindings_for_test(
         &self,
         session_id: u64,
-    ) -> Option<[Option<lumicraft_core::VerifiedLut>; 2]> {
+    ) -> Option<[Vec<lumicraft_core::VerifiedLut>; 2]> {
         lock(&self.compare)
             .ok()?
             .as_ref()
@@ -1613,7 +1613,7 @@ impl EditorService {
             o_size,
             snapshot,
             inputs: Vec::new(),
-            local_lut: None,
+            local_lut: Vec::new(),
             person: None,
             skin: None,
             skin_slot: document.skin.clone(),

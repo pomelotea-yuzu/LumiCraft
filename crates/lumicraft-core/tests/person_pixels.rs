@@ -175,6 +175,7 @@ fn person_local_exposure_consumes_lut_output_and_not_the_reverse() {
         color_mix: Default::default(),
         external_refs: Vec::new(),
         local_lut: Some(LocalLutRef::new(DIGEST, LOCAL_LUT_INTERPRETATION, 80).unwrap()),
+        lut_stack: None,
         composition: None,
         film_style: None,
         lens_blur: None,
@@ -213,7 +214,7 @@ fn person_local_exposure_consumes_lut_output_and_not_the_reverse() {
         RenderTarget::Full,
         &[],
         Some(&binding),
-        Some(&lut),
+        Some(std::slice::from_ref(&lut)),
     )
     .unwrap();
     let stages = plan.stages();
@@ -246,8 +247,13 @@ fn person_local_exposure_consumes_lut_output_and_not_the_reverse() {
         None,
     )
     .unwrap();
-    let lut_only =
-        RenderPlan::compile_with_local_lut(&base, RenderTarget::Full, &[], Some(&lut)).unwrap();
+    let lut_only = RenderPlan::compile_with_local_lut(
+        &base,
+        RenderTarget::Full,
+        &[],
+        Some(std::slice::from_ref(&lut)),
+    )
+    .unwrap();
     let combined = execute_plan(&plan, &input, 1_000_000).unwrap();
     let person = execute_plan(&person_only, &input, 1_000_000).unwrap();
     let lut_frame = execute_plan(&lut_only, &input, 1_000_000).unwrap();
@@ -328,6 +334,7 @@ fn person_binding_changes_imaging_identity_but_not_develop_key() {
         color_mix: Default::default(),
         external_refs: Vec::new(),
         local_lut: None,
+        lut_stack: None,
         composition: None,
         film_style: None,
         lens_blur: None,

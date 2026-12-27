@@ -212,6 +212,166 @@ pub fn prod_preset_save(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct StyleImportBatchReq {
+    pub paths: Vec<String>,
+}
+
+/// V4-13：风格批量导入（拖入或选择器）；目录递归枚举 `.cube`，进度由状态命令轮询。
+#[tauri::command]
+pub fn prod_style_import_batch(
+    state: State<'_, ProdState>,
+    req: StyleImportBatchReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let paths: Vec<std::path::PathBuf> = req
+        .paths
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect();
+    let status = state
+        .service
+        .start_style_import(&paths)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(&status).map_err(|_| state.fail(ServiceError::Fault("style.import.wire")))
+}
+
+/// V4-13：查询当前或指定导入作业的进度与逐文件报告。
+#[tauri::command]
+pub fn prod_style_import_status(
+    state: State<'_, ProdState>,
+    job_id: Option<u64>,
+) -> Option<serde_json::Value> {
+    let status = state.service.style_import_status(job_id)?;
+    serde_json::to_value(status).ok()
+}
+
+/// V4-13：停止导入；当前单文件完成后收尾。
+#[tauri::command]
+pub fn prod_style_import_stop(state: State<'_, ProdState>, job_id: u64) -> serde_json::Value {
+    json!({ "stopped": state.service.stop_style_import(job_id) })
+}
+
+/// V4-13：继续导入（重试失败／不可读目录／原选择）。
+#[tauri::command]
+pub fn prod_style_import_retry(
+    state: State<'_, ProdState>,
+    job_id: u64,
+    scope: String,
+) -> Result<serde_json::Value, String> {
+    let status = state
+        .service
+        .retry_style_import(job_id, &scope)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(status).map_err(|_| state.fail(ServiceError::Fault("style.import.wire")))
+}
+
+/// V4-13：统一风格目录分页（个人预设、LUT、自研内置风格共用）。
+#[tauri::command]
+pub fn prod_style_catalog(
+    state: State<'_, ProdState>,
+    req: lumicraft_service::StyleCatalogRequest,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let page = state
+        .service
+        .style_catalog_list(&req)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(&page).map_err(|_| state.fail(ServiceError::Fault("style.catalog.wire")))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleItemReq {
+    pub item_id: String,
+}
+
+/// V4-13：目录条目详情（预设含逐项兼容报告与转换值）。
+#[tauri::command]
+pub fn prod_style_catalog_detail(
+    state: State<'_, ProdState>,
+    req: StyleItemReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let detail = state
+        .service
+        .style_catalog_detail(&req.item_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(&detail).map_err(|_| state.fail(ServiceError::Fault("style.catalog.wire")))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleFavoriteReq {
+    pub item_id: String,
+    pub favorite: bool,
+}
+
+/// V4-13：收藏/取消收藏目录条目。
+#[tauri::command]
+pub fn prod_style_item_favorite(
+    state: State<'_, ProdState>,
+    req: StyleFavoriteReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    state
+        .service
+        .set_catalog_favorite(&req.item_id, req.favorite)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "ok": true }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleRenameReq {
+    pub item_id: String,
+    pub display_name: String,
+}
+
+/// V4-13：改名目录条目；空名恢复资源原名。
+#[tauri::command]
+pub fn prod_style_item_rename(
+    state: State<'_, ProdState>,
+    req: StyleRenameReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    state
+        .service
+        .rename_catalog_item(&req.item_id, &req.display_name)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "ok": true }))
+}
+
+/// V4-13：当前照片风格小图（有界适窗候选渲染 + 缓存 + IPC 租约）。
+#[tauri::command]
+pub async fn prod_style_thumbnail(
+    state: State<'_, ProdState>,
+    req: lumicraft_service::StyleThumbRequest,
+) -> Result<serde_json::Value, String> {
+    let service = state.service.clone();
+    let thumb = tauri::async_runtime::spawn_blocking(move || service.style_thumbnail(&req))
+        .await
+        .map_err(|_| state.fail(ServiceError::Fault("style.thumb.worker")))?
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(&thumb).map_err(|_| state.fail(ServiceError::Fault("style.thumb.wire")))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleThumbReleaseReq {
+    pub token: u64,
+}
+
+/// V4-13：前端收取或丢弃小图载荷后归还租约。
+#[tauri::command]
+pub fn prod_style_thumb_release(
+    state: State<'_, ProdState>,
+    req: StyleThumbReleaseReq,
+) -> serde_json::Value {
+    json!({ "released": state.service.release_style_thumbnail(req.token) })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StyleImportReq {
     pub path: String,
 }

@@ -207,6 +207,7 @@ fn composite_and_local_lut_share_one_recipe_and_missing_binding_is_rejected() {
         color_mix: Default::default(),
         external_refs: Vec::new(),
         local_lut: Some(LocalLutRef::new(DIGEST, LOCAL_LUT_INTERPRETATION, 60).unwrap()),
+        lut_stack: None,
         composition: None,
         film_style: None,
         lens_blur: None,
@@ -280,7 +281,7 @@ fn composite_and_local_lut_share_one_recipe_and_missing_binding_is_rejected() {
         &[],
         &composite,
         &key,
-        Some(&lut),
+        Some(std::slice::from_ref(&lut)),
     )
     .unwrap();
     let region = RenderPlan::compile_with_composite_and_local_lut(
@@ -294,7 +295,7 @@ fn composite_and_local_lut_share_one_recipe_and_missing_binding_is_rejected() {
         &[],
         &composite,
         &key,
-        Some(&lut),
+        Some(std::slice::from_ref(&lut)),
     )
     .unwrap();
     assert_eq!(full.imaging_id, region.imaging_id);
@@ -334,7 +335,7 @@ fn composite_and_local_lut_share_one_recipe_and_missing_binding_is_rejected() {
             &[],
             &composite,
             &key,
-            Some(&lut),
+            Some(std::slice::from_ref(&lut)),
         )
         .is_ok()
     );
@@ -371,6 +372,7 @@ fn one_recipe_executes_full_region_and_fit_with_independent_reference() {
         color_mix: Default::default(),
         external_refs: Vec::new(),
         local_lut: Some(LocalLutRef::new(DIGEST, LOCAL_LUT_INTERPRETATION, 80).unwrap()),
+        lut_stack: None,
         composition: None,
         film_style: None,
         lens_blur: None,
@@ -429,9 +431,13 @@ fn one_recipe_executes_full_region_and_fit_with_independent_reference() {
     ];
     let mut first_id = String::new();
     for target in targets {
-        let plan =
-            lumicraft_core::RenderPlan::compile_with_local_lut(&snap, target, &[], Some(&lut))
-                .unwrap();
+        let plan = lumicraft_core::RenderPlan::compile_with_local_lut(
+            &snap,
+            target,
+            &[],
+            Some(std::slice::from_ref(&lut)),
+        )
+        .unwrap();
         if first_id.is_empty() {
             first_id = plan.imaging_id.clone();
         } else {
@@ -547,6 +553,7 @@ fn sub_8bit_pre_quantization_differences_survive_in_working_f32() {
         color_mix: Default::default(),
         external_refs: Vec::new(),
         local_lut: Some(reference),
+        lut_stack: None,
         composition: None,
         film_style: None,
         lens_blur: None,
@@ -565,14 +572,14 @@ fn sub_8bit_pre_quantization_differences_survive_in_working_f32() {
         &make_snapshot(ref_a),
         RenderTarget::Full,
         &[],
-        Some(&lut_a),
+        Some(std::slice::from_ref(&lut_a)),
     )
     .unwrap();
     let plan_b = lumicraft_core::RenderPlan::compile_with_local_lut(
         &make_snapshot(ref_b),
         RenderTarget::Full,
         &[],
-        Some(&lut_b),
+        Some(std::slice::from_ref(&lut_b)),
     )
     .unwrap();
     let mut input = WorkingImage::zeros(1, 1).unwrap();
@@ -620,6 +627,7 @@ fn finite_decode_overflow_fails_execution_without_a_frame() {
         color_mix: Default::default(),
         external_refs: Vec::new(),
         local_lut: Some(LocalLutRef::new(DIGEST, LOCAL_LUT_INTERPRETATION, 100).unwrap()),
+        lut_stack: None,
         composition: None,
         film_style: None,
         lens_blur: None,
@@ -636,7 +644,7 @@ fn finite_decode_overflow_fails_execution_without_a_frame() {
         &snapshot,
         RenderTarget::Full,
         &[],
-        Some(&lut),
+        Some(std::slice::from_ref(&lut)),
     )
     .unwrap();
     let mut input = WorkingImage::zeros(1, 1).unwrap();
@@ -683,6 +691,7 @@ fn composite_and_lut_match_independent_samples_and_reject_wrong_bindings() {
         color_mix: Default::default(),
         external_refs: Vec::new(),
         local_lut: Some(LocalLutRef::new(DIGEST, LOCAL_LUT_INTERPRETATION, 75).unwrap()),
+        lut_stack: None,
         composition: None,
         film_style: None,
         lens_blur: None,
@@ -781,7 +790,7 @@ fn composite_and_lut_match_independent_samples_and_reject_wrong_bindings() {
         &[],
         &binding,
         &key,
-        Some(&single),
+        Some(std::slice::from_ref(&single)),
     )
     .unwrap();
     let out = execute_plan(&combined, &input, 1_000_000).unwrap();
@@ -840,7 +849,7 @@ fn composite_and_lut_match_independent_samples_and_reject_wrong_bindings() {
             &[],
             &binding,
             &bad_key,
-            Some(&single),
+            Some(std::slice::from_ref(&single)),
         )
         .is_err()
     );
@@ -870,7 +879,7 @@ fn composite_and_lut_match_independent_samples_and_reject_wrong_bindings() {
             &[],
             &no_aux,
             &key,
-            Some(&single),
+            Some(std::slice::from_ref(&single)),
         )
         .unwrap(),
         &input,

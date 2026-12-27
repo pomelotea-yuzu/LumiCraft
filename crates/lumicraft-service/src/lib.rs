@@ -126,6 +126,7 @@ pub mod ledger;
 pub mod lens;
 pub mod lens_metal;
 pub mod lut;
+pub mod lut_stack;
 mod lut_trial;
 pub mod makeup;
 /// V3-11 · 固定颜色／亮度范围候选、确认与附件解析。
@@ -160,8 +161,11 @@ mod session_flow;
 pub use session_flow::ExpectedBrowseVariant;
 pub(crate) use session_flow::PreparedOpen;
 pub mod skin;
+pub mod style_catalog;
 mod style_catalog_service;
+pub mod style_import;
 mod style_preflight;
+pub mod style_thumbnail;
 pub mod sync;
 /// V3-10 · RAW 显影与几何构图段的按项同步。
 pub mod sync_segments;
@@ -294,6 +298,7 @@ pub use layout_ticket_flow::{
 pub use ledger::{LedgerEvent, LedgerLog, LedgerPhase, OwnerKind as LedgerOwner};
 pub use lumicraft_core::{CropRect, GradientEnd, ImageVersions, LinearGradient, ParamScope};
 pub use lut::LutImport;
+pub use lut_stack::{LutStackEntryView, LutStackView};
 pub use lut_trial::LutTrialAck;
 pub use patch::{
     AdjustmentPatch, ApplyOutcome, FilmPatch, FilmPatchSelection, LutPatch, LutPatchSelection,
@@ -306,7 +311,12 @@ pub use preview::{
     GestureScope, Observation, PreviewCompletion, PreviewDecision, PreviewEvent, PreviewFrame,
     PreviewTask, ViewportSignature,
 };
+pub use style_catalog::{
+    BuiltinStyle, StyleCatalogDetail, StyleCatalogEntry, StyleCatalogPage, StyleCatalogRequest,
+};
 pub use style_catalog_service::{ImportOutcome, ReportWire};
+pub use style_import::{StyleImportRow, StyleImportStatus, StyleImportWarning};
+pub use style_thumbnail::{StyleThumbRequest, StyleThumbnail};
 pub use sync::{
     SyncBatch, SyncConfirmReceipt, SyncItem, SyncJob, SyncOutcome, SyncPrecheck,
     SyncPrecheckRequest, SyncPrecheckRow, SyncPrepareOutcome, SyncRequest, SyncSourceConfirmation,
@@ -873,6 +883,11 @@ pub struct EditorService {
     /// UI02 参考小图的在途 IPC 租约：前端明确归还才释放。
     preset_thumbs: Mutex<std::collections::HashMap<u64, BudgetLease>>,
     preset_thumb_seq: AtomicU64,
+    /// V4-13：风格目录当前照片小图的有界缓存、在途租约与同键合并锁。
+    style_thumb_cache: Mutex<style_thumbnail::StyleThumbCache>,
+    style_thumb_leases: Mutex<std::collections::HashMap<u64, BudgetLease>>,
+    style_thumb_seq: AtomicU64,
+    style_thumb_locks: Mutex<std::collections::HashMap<String, Arc<std::sync::Mutex<()>>>>,
     /// C31/T08：画布帧与比较帧的在途 IPC 租约。桌面桥在移交字节前按**请求身份**
     /// 登记，前端原始 invoke Promise 收全包后按同一身份归还；命令返回不等于已
     /// 消费（D3/R02）。key 带类型前缀，画布帧与比较帧不能互相释放。
@@ -892,6 +907,11 @@ pub struct EditorService {
     generative: Arc<Mutex<generative::GenerativeRuntime>>,
     /// C13 本机 LUT 库：接入存档后建立，孤立诊断路径下为空。
     lut: Mutex<Option<Arc<lut::LutLibrary>>>,
+    /// V4-13：当前风格批量导入作业；后台线程逐文件提交与报告。
+    style_import: Mutex<Option<Arc<style_import::StyleImportJob>>>,
+    style_import_seq: AtomicU64,
+    /// V4-13：档库挂载／切换代次；导入作业据此停止接纳剩余文件。
+    archive_epoch: Arc<AtomicU64>,
     /// BR02 测试／C13 接线：外部输入提供者。产品构建没有安装者。
     external: Mutex<Option<ExternalBinder>>,
     /// 分配探针：只在真正要分配样点缓冲时递增。
@@ -1100,8 +1120,15 @@ impl EditorService {
             sync_accept_hook: Mutex::new(None),
             sync_row_hook: Mutex::new(None),
             trial_seq: AtomicU64::new(1),
+            style_import: Mutex::new(None),
+            style_import_seq: AtomicU64::new(1),
+            archive_epoch: Arc::new(AtomicU64::new(0)),
             preset_thumbs: Mutex::new(std::collections::HashMap::new()),
             preset_thumb_seq: AtomicU64::new(1),
+            style_thumb_cache: Mutex::new(style_thumbnail::StyleThumbCache::default()),
+            style_thumb_leases: Mutex::new(std::collections::HashMap::new()),
+            style_thumb_seq: AtomicU64::new(1),
+            style_thumb_locks: Mutex::new(std::collections::HashMap::new()),
             frame_leases: Mutex::new(std::collections::HashMap::new()),
             frame_ledger: Mutex::new(frame_ledger::FrameAckLedger::new()),
             frame_quarantined: AtomicBool::new(false),
@@ -2531,7 +2558,7 @@ impl EditorService {
                 RenderTarget::Full,
                 &[],
                 person.as_ref().map(|attachment| &attachment.binding),
-                local_lut.as_ref(),
+                Some(local_lut.as_slice()),
                 skin.as_ref().map(|attachment| &attachment.binding),
                 warp.as_ref().map(|attachment| &attachment.binding),
                 makeup.as_ref().map(|attachment| &attachment.binding),
@@ -2547,7 +2574,7 @@ impl EditorService {
                 RenderTarget::Full,
                 &[],
                 person.as_ref().map(|attachment| &attachment.binding),
-                local_lut.as_ref(),
+                Some(local_lut.as_slice()),
                 skin.as_ref().map(|attachment| &attachment.binding),
                 warp.as_ref().map(|attachment| &attachment.binding),
                 makeup.as_ref().map(|attachment| &attachment.binding),
@@ -2672,7 +2699,7 @@ impl EditorService {
         inputs: &[Arc<BoundInput>],
         cancel: Option<&dyn Fn() -> bool>,
         analysis: Option<&lumicraft_core::AnalysisBinding>,
-        local_lut: Option<&lumicraft_core::VerifiedLut>,
+        local_lut: Option<&[lumicraft_core::VerifiedLut]>,
         person: Option<&lumicraft_core::PersonMaskBinding>,
         skin: Option<&lumicraft_core::SkinBinding>,
         warp: Option<&lumicraft_core::WarpBinding>,
@@ -2725,7 +2752,7 @@ impl EditorService {
         inputs: &[Arc<BoundInput>],
         cancel: Option<&dyn Fn() -> bool>,
         analysis: Option<&lumicraft_core::AnalysisBinding>,
-        local_lut: Option<&lumicraft_core::VerifiedLut>,
+        local_lut: Option<&[lumicraft_core::VerifiedLut]>,
         person: Option<&lumicraft_core::PersonMaskBinding>,
         skin: Option<&lumicraft_core::SkinBinding>,
         warp: Option<&lumicraft_core::WarpBinding>,
@@ -5095,6 +5122,7 @@ impl EditorService {
     /// V4-02：把已打开的档库接入服务：启动保存线程、释放 LUT 库句柄并安装本机素材 provider。
     /// 启动裁决通过后才调用；确认失败重新接回旧库时也走同一入口。
     fn finish_attach(&self, archive: Arc<Archive>, data_dir: &Path) -> Result<(), ServiceError> {
+        self.bump_archive_epoch();
         self.queue.resume();
         let mut slot = lock(&self.archive)?;
         let mut writer = lock(&self.writer)?;
@@ -5373,6 +5401,11 @@ impl EditorService {
 
     pub(crate) fn archive_handle(&self) -> Option<Arc<Archive>> {
         self.archive.lock().ok().and_then(|a| a.clone())
+    }
+
+    /// V4-13：档库挂载／切换／分离都推进代次；后台导入据此停止接纳剩余文件。
+    fn bump_archive_epoch(&self) {
+        self.archive_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// C32 D4：本机发布记录。跟随已接入存档的数据根；无存档（诊断路径）时不可用。
@@ -5820,6 +5853,7 @@ impl EditorService {
         }
         // LUT 库持有同一份 Archive 的 Arc；先释放它，工作区锁才能随最后一个持有者归还。
         *lock(&self.lut)? = None;
+        self.bump_archive_epoch();
         let mut slot = lock(&self.archive)?;
         if let Some(archive) = slot.take() {
             match Arc::try_unwrap(archive) {
@@ -6213,6 +6247,7 @@ impl EditorService {
             worker.join();
         }
         *lock(&self.lut)? = None;
+        self.bump_archive_epoch();
         let attached = lock(&self.archive)?.take();
         let had_attached = attached.is_some();
         let db_path = workspace.join(crate::archive::DB_FILE_NAME);
@@ -7027,6 +7062,7 @@ impl EditorService {
         }
         // 释放 LUT 库持有的 Arc<Archive>，使下面能独占 Archive。
         *lock(&self.lut)? = None;
+        self.bump_archive_epoch();
         let archive = lock(&self.archive)?.take();
 
         let op_id = op_id.map_or_else(|| backup::flow::new_id("res-"), str::to_string);
@@ -7295,7 +7331,7 @@ pub struct FrozenExport {
     /// 票内已绑定的外部输入；执行时只读这里，不回读候选位置。
     pub inputs: Vec<Arc<BoundInput>>,
     /// 票内已核验的 LUT 持有者；执行与重试不查本机索引。
-    pub local_lut: Option<lumicraft_core::VerifiedLut>,
+    pub local_lut: Vec<lumicraft_core::VerifiedLut>,
     /// C14：票内已核验的确认人物覆盖与驻留租约。
     pub person: Option<person::PersonAttachment>,
     /// C15：票内已核验的确认皮肤精修与驻留租约。

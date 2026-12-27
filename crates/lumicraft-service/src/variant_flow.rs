@@ -579,7 +579,7 @@ impl EditorService {
             &snapshot,
             RenderTarget::Full,
             &[],
-            local_lut.as_ref(),
+            Some(local_lut.as_slice()),
             person.as_ref(),
             skin.as_ref().map(|attachment| &attachment.binding),
             warp.as_ref().map(|attachment| &attachment.binding),

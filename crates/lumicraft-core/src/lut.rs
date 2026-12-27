@@ -107,6 +107,14 @@ pub enum LutError {
     InvalidCanonicalLength,
     /// 规范二进制含非有限样点。
     NonFiniteSample,
+    /// 有序栈段版本未知。
+    UnsupportedStackVersion,
+    /// 条目 ID 为零或超限。
+    InvalidEntryId,
+    /// 段内条目 ID 重复。
+    DuplicateEntryId,
+    /// 条目数超过单版本上限。
+    TooManyEntries,
 }
 
 impl fmt::Display for LutError {
@@ -125,6 +133,10 @@ impl fmt::Display for LutError {
             Self::InvalidCanonicalSize => "lut.invalid_canonical_size",
             Self::InvalidCanonicalLength => "lut.invalid_canonical_length",
             Self::NonFiniteSample => "lut.non_finite_sample",
+            Self::UnsupportedStackVersion => "lut.stack_unsupported_version",
+            Self::InvalidEntryId => "lut.invalid_entry_id",
+            Self::DuplicateEntryId => "lut.duplicate_entry_id",
+            Self::TooManyEntries => "lut.too_many_entries",
         };
         write!(f, "{code}")
     }
@@ -231,6 +243,194 @@ fn is_sha256_hex(text: &str) -> bool {
         && text
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+// ── V4-13：有序多 LUT 栈 ──────────────────────────────────────────────────────
+
+/// 有序栈段版本。
+pub const LUT_STACK_SEGMENT_VERSION: u32 = 1;
+/// 有序栈算子版本：并入每项成像身份；语义变化必须升此版本。
+pub const LUT_STACK_OPERATOR_VERSION: u32 = 1;
+/// 单个版本最多保存的 LUT 条目数。
+pub const LUT_STACK_MAX_ENTRIES: usize = 16;
+
+/// 有序栈中的一条 LUT：稳定条目 ID、表内容、解释、强度、启停与作用范围。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LutStackEntry {
+    /// 版本内稳定条目 ID（>=1，段内唯一）。
+    pub id: u32,
+    pub content_sha256: String,
+    pub interpretation: String,
+    pub strength_percent: u8,
+    /// 停用保留表、强度与范围，但不贡献颜色也不要求资源可用。
+    #[serde(default = "default_entry_enabled")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_id: Option<crate::manual_mask::MaskId>,
+}
+
+const fn default_entry_enabled() -> bool {
+    true
+}
+
+impl LutStackEntry {
+    /// 构造并校验一条栈条目。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`LutError`]。
+    pub fn new(
+        id: u32,
+        content_sha256: impl Into<String>,
+        interpretation: impl Into<String>,
+        strength_percent: u8,
+    ) -> Result<Self, LutError> {
+        let entry = Self {
+            id,
+            content_sha256: content_sha256.into(),
+            interpretation: interpretation.into(),
+            strength_percent,
+            enabled: true,
+            mask_id: None,
+        };
+        entry.validate()?;
+        Ok(entry)
+    }
+
+    /// 从旧单槽引用生成条目（迁移用；调用方分配 ID）。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`LutError`]。
+    pub fn from_reference(id: u32, reference: &LocalLutRef) -> Result<Self, LutError> {
+        let entry = Self {
+            id,
+            content_sha256: reference.content_sha256.clone(),
+            interpretation: reference.interpretation.clone(),
+            strength_percent: reference.strength_percent,
+            enabled: true,
+            mask_id: reference.mask_id,
+        };
+        entry.validate()?;
+        Ok(entry)
+    }
+
+    /// 当前条目对应的引用视图（强度、解释与范围）。
+    #[must_use]
+    pub fn reference(&self) -> LocalLutRef {
+        LocalLutRef {
+            content_sha256: self.content_sha256.clone(),
+            interpretation: self.interpretation.clone(),
+            strength_percent: self.strength_percent,
+            mask_id: self.mask_id,
+        }
+    }
+
+    /// 校验 ID、摘要、解释、强度与范围 ID。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`LutError`]。
+    pub fn validate(&self) -> Result<(), LutError> {
+        if self.id == 0 {
+            return Err(LutError::InvalidEntryId);
+        }
+        self.reference().validate()
+    }
+
+    /// 是否可能贡献颜色（启用且非零强度；蒙版是否有效由编译期判）。
+    #[must_use]
+    pub const fn is_effective(&self) -> bool {
+        self.enabled && self.strength_percent > 0
+    }
+
+    /// 存档内容身份：包含条目 ID、启停与全部字段。
+    #[must_use]
+    pub fn canonical(&self) -> Vec<String> {
+        let mut out = vec![
+            "lut_entry".to_string(),
+            format!("id:{}", self.id),
+            format!("enabled:{}", u8::from(self.enabled)),
+        ];
+        out.extend(self.reference().canonical());
+        out
+    }
+}
+
+/// 有序 LUT 栈段：数组顺序即执行顺序，组内连续执行。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LutStackSegment {
+    pub version: u32,
+    pub entries: Vec<LutStackEntry>,
+}
+
+impl LutStackSegment {
+    /// 从单条旧槽迁移为一段（保持实际位置由首次写栈的锚点决定）。
+    ///
+    /// # Errors
+    ///
+    /// 引用本身不合法。
+    pub fn from_legacy(reference: &LocalLutRef) -> Result<Self, LutError> {
+        Ok(Self {
+            version: LUT_STACK_SEGMENT_VERSION,
+            entries: vec![LutStackEntry::from_reference(1, reference)?],
+        })
+    }
+
+    /// 校验段版本、条目数、ID 唯一与逐条字段。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`LutError`]。
+    pub fn validate(&self) -> Result<(), LutError> {
+        if self.version != LUT_STACK_SEGMENT_VERSION {
+            return Err(LutError::UnsupportedStackVersion);
+        }
+        if self.entries.len() > LUT_STACK_MAX_ENTRIES {
+            return Err(LutError::TooManyEntries);
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            entry.validate()?;
+            if !seen.insert(entry.id) {
+                return Err(LutError::DuplicateEntryId);
+            }
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 段内下一个未占用的条目 ID（不回收已删 ID，避免控件身份复用）。
+    #[must_use]
+    pub fn next_entry_id(&self) -> u32 {
+        self.entries
+            .iter()
+            .map(|entry| entry.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    /// 存档内容身份：完整有序状态（含停用与零强度条目）。
+    #[must_use]
+    pub fn canonical(&self) -> Vec<String> {
+        let mut out = vec![
+            "lut_stack".to_string(),
+            format!("version:{}", self.version),
+            "operator".to_string(),
+            LUT_STACK_OPERATOR_VERSION.to_string(),
+        ];
+        for entry in &self.entries {
+            out.extend(entry.canonical());
+        }
+        out
+    }
 }
 
 #[derive(Debug)]
@@ -531,6 +731,99 @@ impl LocalLutBinding {
             *slot = mixed;
         }
         *rgb = out;
+        Ok(())
+    }
+}
+
+/// 有序 LUT 组中的一个已核对步骤；旧单槽迁移前以 `entry_id = 0` 表示。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalLutStackStep {
+    pub entry_id: u32,
+    pub binding: LocalLutBinding,
+}
+
+/// 一次已核对的有序 LUT 组：按确认顺序解析出的生效步骤与创意调色锚点。
+///
+/// 锚点是创意调色有效效果中位于本组之前的数量：旧单槽固定 0（创意调色之前），
+/// 新栈按 `color_order` 中 LUT 键的位置决定，组内条目连续执行。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalLutGroupBinding {
+    steps: Vec<LocalLutStackStep>,
+    color_anchor: usize,
+}
+
+impl LocalLutGroupBinding {
+    /// 构造一个非空有序组。
+    ///
+    /// # Errors
+    ///
+    /// 空组返回 [`LutError::MissingBinding`]。
+    pub fn new(steps: Vec<LocalLutStackStep>, color_anchor: usize) -> Result<Self, LutError> {
+        if steps.is_empty() {
+            return Err(LutError::MissingBinding);
+        }
+        Ok(Self {
+            steps,
+            color_anchor,
+        })
+    }
+
+    #[must_use]
+    pub fn steps(&self) -> &[LocalLutStackStep] {
+        &self.steps
+    }
+
+    #[must_use]
+    pub const fn color_anchor(&self) -> usize {
+        self.color_anchor
+    }
+
+    #[must_use]
+    pub fn is_full_scope(&self) -> bool {
+        self.steps.iter().all(|step| step.binding.is_full_scope())
+    }
+
+    /// 进入成像／计划身份的规范文本：旧单槽保持原单步身份，新栈带算子版本与顺序。
+    #[must_use]
+    pub fn canonical(&self) -> Vec<String> {
+        if self.color_anchor == 0 && self.steps.len() == 1 && self.steps[0].entry_id == 0 {
+            return self.steps[0].binding.canonical();
+        }
+        let mut out = vec![
+            "local_lut_group".to_string(),
+            "operator".to_string(),
+            LUT_STACK_OPERATOR_VERSION.to_string(),
+            "color_anchor".to_string(),
+            self.color_anchor.to_string(),
+        ];
+        out.push(format!("steps:{}", self.steps.len()));
+        for step in &self.steps {
+            out.extend(step.binding.canonical());
+        }
+        out
+    }
+
+    /// 按组内顺序逐项施加（整图旧语义）。
+    ///
+    /// # Errors
+    ///
+    /// 任一条目出现非有限输入／溢出时返回对应分类。
+    pub fn apply(&self, rgb: &mut [f32; 3]) -> Result<(), LutError> {
+        for step in &self.steps {
+            step.binding.apply(rgb)?;
+        }
+        Ok(())
+    }
+
+    /// 在源网格 S 像素中心按组内顺序逐项施加；每项独立按自己的蒙版权重混合。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::apply`]。
+    pub fn apply_at(&self, rgb: &mut [f32; 3], sx: u32, sy: u32) -> Result<(), LutError> {
+        for step in &self.steps {
+            step.binding.apply_at(rgb, sx, sy)?;
+        }
         Ok(())
     }
 }

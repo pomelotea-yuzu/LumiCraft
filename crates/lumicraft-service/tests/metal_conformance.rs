@@ -425,6 +425,7 @@ fn composed_lens_uses_the_same_pre_film_placement_for_every_target() {
         color_mix: lumicraft_core::ColorMix::default(),
         external_refs: Vec::new(),
         local_lut: None,
+        lut_stack: None,
         composition: Some(stack),
         film_style: Some(film),
         lens_blur: None,

@@ -142,9 +142,11 @@ fn submission(
         coverage,
         strength,
     };
-    let local_lut = service
+    let local_lut: Vec<_> = service
         .prepare_local_lut_ref_verified(snapshot.local_lut.as_ref().unwrap())
-        .unwrap();
+        .unwrap()
+        .into_iter()
+        .collect();
     CompositeSubmission {
         snapshot,
         binding,
@@ -211,7 +213,7 @@ fn missing_required_attachment_is_rejected_not_downgraded() {
 
     // 少 LUT 附件：不能悄悄退回"只有复合"的计划。
     sub = submission(&service, sub.binding.lut.clone(), RenderTarget::Full, 0.75);
-    sub.local_lut = None;
+    sub.local_lut = Vec::new();
     assert!(service.execute_composite_submission_for_test(&sub).is_err());
 
     // 确认快照不符：旧提交不能搭到新确认上。

@@ -1421,10 +1421,29 @@ impl ColorOps {
     /// 从段装配算子。无有效分项时返回 `None`；`skin_protection` 由服务按当次确认覆盖解析。
     #[must_use]
     pub fn from_segment(segment: &CreativeStyleSegment, skin_protection: f32) -> Option<Self> {
-        let color = segment.color.as_ref()?;
+        Self::from_segment_with_anchor(segment, skin_protection).0
+    }
+
+    /// 同 [`Self::from_segment`]，并返回 LUT 组锚点：`color_order` 中位于 LUT 键之前的
+    /// 有效创意调色项数量（用于有序 LUT 栈与创意调色的相对顺序）。
+    #[must_use]
+    pub fn from_segment_with_anchor(
+        segment: &CreativeStyleSegment,
+        skin_protection: f32,
+    ) -> (Option<Self>, usize) {
+        let Some(color) = segment.color.as_ref() else {
+            return (None, 0);
+        };
         let mut effects = Vec::new();
         let mut weights = Vec::new();
+        let mut anchor = 0usize;
+        let mut anchored = false;
         for key in &segment.color_order {
+            if key == COLOR_LUT_KEY {
+                anchor = effects.len();
+                anchored = true;
+                continue;
+            }
             match key.as_str() {
                 COLOR_GRADIENT_KEY => {
                     if let Some(g) = &color.gradient
@@ -1496,17 +1515,20 @@ impl ColorOps {
             }
         }
         if effects.is_empty() {
-            return None;
+            return (None, if anchored { anchor } else { 0 });
         }
-        Some(Self {
-            effects,
-            weights,
-            protect_neutral: color
-                .reference_match
-                .as_ref()
-                .is_some_and(|m| m.protect_neutral),
-            skin_protection: skin_protection.clamp(0.0, 1.0),
-        })
+        (
+            Some(Self {
+                effects,
+                weights,
+                protect_neutral: color
+                    .reference_match
+                    .as_ref()
+                    .is_some_and(|m| m.protect_neutral),
+                skin_protection: skin_protection.clamp(0.0, 1.0),
+            }),
+            if anchored { anchor } else { 0 },
+        )
     }
 
     #[must_use]
@@ -1589,7 +1611,23 @@ impl ColorOps {
     /// 施加到线性 RGB。工作白以上的像素对匹配类效果免疫（设计 §2），
     /// 其余效果走有界代理差值回写，保留负通道与超白余量，alpha 不动。
     pub fn apply(&self, rgb: &mut [f32; 3]) {
-        for (effect, weight) in self.effects.iter().zip(self.weights.iter()) {
+        self.apply_range(rgb, 0, self.effects.len());
+    }
+
+    /// 已编译有效效果数量（用于 LUT 组锚点越界收紧）。
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.effects.len()
+    }
+
+    /// 只施加 `[start, end)` 区间的有效效果；用于在 LUT 组前后分段求值。
+    pub fn apply_range(&self, rgb: &mut [f32; 3], start: usize, end: usize) {
+        let end = end.min(self.effects.len());
+        let start = start.min(end);
+        for (effect, weight) in self.effects[start..end]
+            .iter()
+            .zip(self.weights[start..end].iter())
+        {
             if *weight <= 0.0 {
                 continue;
             }

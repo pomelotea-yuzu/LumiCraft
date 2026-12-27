@@ -2,11 +2,12 @@
 use super::{
     AnalysisBinding, AnalysisError, AnalysisRequestKey, Arc, BoundInput, CompositeBinding,
     ContrastAdjustment, CropRect, ExternalError, Framing, ImageRecipe, ImagingSnapshot, InputSlot,
-    LightAdjustments, LocalLutBinding, LocalRegion, LutError, PersonMaskBinding, PlanError,
-    PlanStep, RenderTarget, SUPPORTED_INTERPRETATIONS, SampleTable, SaturationAdjustment,
-    VerifiedLut, VibranceAdjustment, digest, extend_canonical, extend_composite_canonical,
-    extend_makeup_canonical, extend_person_canonical, extend_portrait_canonical,
-    extend_skin_canonical, extend_warp_canonical, ordinary_white_balance_gains,
+    LightAdjustments, LocalLutBinding, LocalLutGroupBinding, LocalLutRef, LocalLutStackStep,
+    LocalRegion, LutError, PersonMaskBinding, PlanError, PlanStep, RenderTarget,
+    SUPPORTED_INTERPRETATIONS, SampleTable, SaturationAdjustment, VerifiedLut, VibranceAdjustment,
+    digest, extend_canonical, extend_composite_canonical, extend_makeup_canonical,
+    extend_person_canonical, extend_portrait_canonical, extend_skin_canonical,
+    extend_warp_canonical, ordinary_white_balance_gains,
 };
 use crate::auto_mask::extend_auto_canonical;
 
@@ -32,7 +33,7 @@ impl ImageRecipe {
         analysis: Option<&AnalysisBinding>,
         person: Option<&PersonMaskBinding>,
         composite: Option<(&CompositeBinding, &AnalysisRequestKey)>,
-        local_lut: Option<&VerifiedLut>,
+        local_luts: Option<&[VerifiedLut]>,
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
@@ -46,7 +47,7 @@ impl ImageRecipe {
             analysis,
             person,
             composite,
-            local_lut,
+            local_luts,
             skin,
             warp,
             makeup,
@@ -70,7 +71,7 @@ impl ImageRecipe {
         analysis: Option<&AnalysisBinding>,
         person: Option<&PersonMaskBinding>,
         composite: Option<(&CompositeBinding, &AnalysisRequestKey)>,
-        local_lut: Option<&VerifiedLut>,
+        local_luts: Option<&[VerifiedLut]>,
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
@@ -435,10 +436,10 @@ impl ImageRecipe {
         }
         // V3-20：构图后光效在 C20 胶片之后追加；柔焦/辉光为有限邻域。
         // 指定皮肤覆盖是逐像素权重，由执行侧随像素传入；这里先装配无覆盖的算子。
-        let color_ops = snapshot
-            .creative_style
-            .as_ref()
-            .and_then(|seg| crate::ColorOps::from_segment(seg, 0.0));
+        let (color_ops, lut_color_anchor) =
+            snapshot.creative_style.as_ref().map_or((None, 0), |seg| {
+                crate::ColorOps::from_segment_with_anchor(seg, 0.0)
+            });
         let effect_ops = crate::EffectOps::from_stack(
             snapshot
                 .creative_style
@@ -459,8 +460,13 @@ impl ImageRecipe {
         // 单 LUT 与复合同位：都落在曲线后、混色前；两者并存时复合在前。
         // FIX09 T02：LUT scope 按蒙版权重混合，自动/固定范围蒙版必须用同一份已核对
         // 绑定编译，不能用空表把范围组件判 broken（否则 scoped LUT 全旁路）。
-        let local_lut_binding =
-            Self::local_lut_step(snapshot, local_lut, &range_bindings, &mut steps)?;
+        let local_lut_binding = Self::local_lut_step(
+            snapshot,
+            local_luts,
+            &range_bindings,
+            &mut steps,
+            lut_color_anchor,
+        )?;
         // C16：形变在源网格算子（含局部增益）之后、构图取样之前。它在 W 像素中心
         // 反查 q=A(M(w)) 一次取源值，所以必须排在所有 S 域逐像素算子之后。
         if warp_binding.is_some() || refine_binding.is_some() {
@@ -691,43 +697,66 @@ impl ImageRecipe {
         steps.insert(at, PlanStep::Composite);
     }
 
-    /// 核对文档槽与附件，并在曲线（与复合）之后、颜色混合之前插入单 LUT 步骤。
+    /// 核对文档单槽或有序栈与附件，并在曲线（与复合）之后、颜色混合之前插入 LUT 组步骤。
     ///
-    /// 零强度与无槽都不编步骤、不追加身份；引用非零强度却缺附件时明确失败。
+    /// 旧单槽固定锚点为创意调色之前；新栈以 `color_order` 中 LUT 键的位置经
+    /// `stack_anchor` 传入，组内条目连续执行。停用、零强度与失效范围蒙版条目不编步骤。
     fn local_lut_step(
         snapshot: &ImagingSnapshot,
-        lut: Option<&VerifiedLut>,
+        luts: Option<&[VerifiedLut]>,
         ranges: &[crate::manual_mask::RangeBinding],
         steps: &mut Vec<PlanStep>,
-    ) -> Result<Option<LocalLutBinding>, PlanError> {
-        let Some(reference) = snapshot.local_lut.as_ref().filter(|r| r.is_effective()) else {
-            return Ok(None);
-        };
-        let lut = lut.ok_or(PlanError::Lut(LutError::MissingBinding))?;
-        lut.matches(reference).map_err(PlanError::Lut)?;
-        let mut binding = LocalLutBinding::new(lut.clone(), reference.strength_percent)
-            .map_err(PlanError::Lut)?;
-        // V3-11：LUT 绑定蒙版时，编译蒙版求值器并按稳定 ID 找索引，混合量按权重缩放。
-        // 固定范围对象由窄编译入口绑定；此处空表时范围组件按 broken 旁路（fail closed）。
-        if let Some(mask_id) = reference.mask_id {
-            // FIX09 T02：scope 蒙版缺失、停用或无来源时旁路整个 LUT（不扩成全图，
-            // 也不让无关出片失败）。停用/删除随编辑保存，重新启用会重新核对。
-            let Some(segment) = snapshot.manual_masks.as_ref() else {
-                return Ok(None);
-            };
-            let Some(mask_index) = segment.masks.iter().position(|mask| mask.id == mask_id) else {
-                return Ok(None);
-            };
-            if !segment.masks[mask_index].enabled || !segment.masks[mask_index].has_source() {
-                return Ok(None);
+        stack_anchor: usize,
+    ) -> Result<Option<LocalLutGroupBinding>, PlanError> {
+        let attachments = luts.unwrap_or(&[]);
+        let mut compiled: Vec<LocalLutStackStep> = Vec::new();
+        let mut color_anchor = 0usize;
+        if let Some(stack) = snapshot.lut_stack.as_ref() {
+            color_anchor = stack_anchor;
+            for entry in &stack.entries {
+                if !entry.is_effective() {
+                    continue;
+                }
+                let reference = entry.reference();
+                let lut = attachments
+                    .iter()
+                    .find(|lut| {
+                        lut.content_sha256() == reference.content_sha256
+                            && lut.interpretation() == reference.interpretation
+                    })
+                    .ok_or(if attachments.is_empty() {
+                        PlanError::Lut(LutError::MissingBinding)
+                    } else {
+                        PlanError::Lut(LutError::ReferenceMismatch)
+                    })?;
+                lut.matches(&reference).map_err(PlanError::Lut)?;
+                let Some(binding) = Self::scoped_lut_step(snapshot, lut, &reference, ranges) else {
+                    continue;
+                };
+                compiled.push(LocalLutStackStep {
+                    entry_id: entry.id,
+                    binding,
+                });
             }
-            let masks = crate::CompiledMasks::compile(Some(segment), ranges);
-            binding = binding.with_scope(crate::lut::LutScope {
-                masks,
-                mask_index,
-                mask_id,
-            });
+        } else {
+            let Some(reference) = snapshot.local_lut.as_ref().filter(|r| r.is_effective()) else {
+                return Ok(None);
+            };
+            let Some(first) = attachments.first() else {
+                return Err(PlanError::Lut(LutError::MissingBinding));
+            };
+            first.matches(reference).map_err(PlanError::Lut)?;
+            if let Some(binding) = Self::scoped_lut_step(snapshot, first, reference, ranges) {
+                compiled.push(LocalLutStackStep {
+                    entry_id: 0,
+                    binding,
+                });
+            }
         }
+        if compiled.is_empty() {
+            return Ok(None);
+        }
+        let group = LocalLutGroupBinding::new(compiled, color_anchor).map_err(PlanError::Lut)?;
         let after = steps.iter().rposition(|step| {
             matches!(step, PlanStep::Curves | PlanStep::Composite) || {
                 #[cfg(test)]
@@ -757,7 +786,31 @@ impl ImageRecipe {
                 .unwrap_or(steps.len()),
         };
         steps.insert(at, PlanStep::LocalLut);
-        Ok(Some(binding))
+        Ok(Some(group))
+    }
+
+    /// 构造单条生效 LUT 步骤并解析其蒙版范围；范围缺失、停用或无来源时旁路（fail closed）。
+    fn scoped_lut_step(
+        snapshot: &ImagingSnapshot,
+        lut: &VerifiedLut,
+        reference: &LocalLutRef,
+        ranges: &[crate::manual_mask::RangeBinding],
+    ) -> Option<LocalLutBinding> {
+        let binding = LocalLutBinding::new(lut.clone(), reference.strength_percent).ok()?;
+        let Some(mask_id) = reference.mask_id else {
+            return Some(binding);
+        };
+        let segment = snapshot.manual_masks.as_ref()?;
+        let mask_index = segment.masks.iter().position(|mask| mask.id == mask_id)?;
+        if !segment.masks[mask_index].enabled || !segment.masks[mask_index].has_source() {
+            return None;
+        }
+        let masks = crate::CompiledMasks::compile(Some(segment), ranges);
+        Some(binding.with_scope(crate::lut::LutScope {
+            masks,
+            mask_index,
+            mask_id,
+        }))
     }
 
     pub(crate) const fn white_balance(&self) -> Option<[f32; 3]> {
@@ -859,7 +912,7 @@ impl ImageRecipe {
     }
 
     /// C13：已核验的单 LUT 步骤；零强度与无槽时恒为 `None`。
-    pub(crate) const fn local_lut(&self) -> Option<&LocalLutBinding> {
+    pub(crate) const fn local_lut(&self) -> Option<&LocalLutGroupBinding> {
         self.local_lut.as_ref()
     }
 
@@ -1038,7 +1091,7 @@ impl ImageRecipe {
     pub fn compile_with_local_lut(
         snapshot: &ImagingSnapshot,
         inputs: &[Arc<BoundInput>],
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
         Self::of(
@@ -1129,7 +1182,7 @@ impl ImageRecipe {
         inputs: &[Arc<BoundInput>],
         binding: &CompositeBinding,
         expected: &AnalysisRequestKey,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
         Self::of(
@@ -1158,7 +1211,7 @@ impl ImageRecipe {
         inputs: &[Arc<BoundInput>],
         expected: &AnalysisRequestKey,
         binding: &AnalysisBinding,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
         if expected.source_hex != snapshot.source.as_hex()
@@ -1229,7 +1282,7 @@ impl ImageRecipe {
         snapshot: &ImagingSnapshot,
         inputs: &[Arc<BoundInput>],
         person: Option<&PersonMaskBinding>,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
         Self::of(
@@ -1258,7 +1311,7 @@ impl ImageRecipe {
         snapshot: &ImagingSnapshot,
         inputs: &[Arc<BoundInput>],
         person: Option<&PersonMaskBinding>,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
         skin: Option<&crate::SkinBinding>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
@@ -1288,7 +1341,7 @@ impl ImageRecipe {
         snapshot: &ImagingSnapshot,
         inputs: &[Arc<BoundInput>],
         person: Option<&PersonMaskBinding>,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
     ) -> Result<Self, PlanError> {
@@ -1308,7 +1361,7 @@ impl ImageRecipe {
         snapshot: &ImagingSnapshot,
         inputs: &[Arc<BoundInput>],
         person: Option<&PersonMaskBinding>,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
@@ -1337,7 +1390,7 @@ impl ImageRecipe {
         target: RenderTarget,
         inputs: &[Arc<BoundInput>],
         person: Option<&PersonMaskBinding>,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
@@ -1375,7 +1428,7 @@ impl ImageRecipe {
         target: RenderTarget,
         inputs: &[Arc<BoundInput>],
         person: Option<&PersonMaskBinding>,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
@@ -1415,7 +1468,7 @@ impl ImageRecipe {
         target: RenderTarget,
         inputs: &[Arc<BoundInput>],
         person: Option<&PersonMaskBinding>,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
@@ -1457,7 +1510,7 @@ impl ImageRecipe {
         target: RenderTarget,
         inputs: &[Arc<BoundInput>],
         person: Option<&PersonMaskBinding>,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,

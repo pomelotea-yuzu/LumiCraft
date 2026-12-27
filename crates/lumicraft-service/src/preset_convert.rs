@@ -182,8 +182,8 @@ pub fn convert(preset: &DevelopPreset) -> ConvertedPreset {
                     }
                 }
             }
-            // ProcessVersion 自身是元信息，不作为调整项报告。
-            "ProcessVersion" => continue,
+            // 预设身份与处理版本属于元信息，不作为调整项报告（V4-13：避免误报部分兼容）。
+            "ProcessVersion" | "PresetType" | "UUID" => continue,
             source => unsupported(unsupported_reason(source)),
         };
         if report.source_key.is_empty() {

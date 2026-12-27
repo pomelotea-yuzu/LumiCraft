@@ -21,3 +21,8 @@
   chunk 级 PNG 容器。三者只增测试工具，不进入应用运行依赖。
 - 期望表写入 `fixtures/expected/`（入库）；图片产物写入 `artifacts/c03-fixtures/`（不入库）。
 - 口径与实测偏差见 `openspec/changes/archive/2026-12-02-establish-macos-image-pipeline/implementation/03-fixtures.md`。
+
+## V4-13 自制 LUT 文本夹具
+
+- `tools/gen_v4_13_luts.py`：生成自研 `.cube` 文本到 `artifacts/v4-13-fixtures/`（不入库），覆盖有效 UTF-8（含中文标题/注释）、UTF-8 BOM、CRLF、UTF-16 BOM、二进制容器、未知指令、坏样点、短表、1D 表与非单位域。
+- `.cube` 属洁净度禁止入库的素材类型，仓库只保存生成脚本；单测使用内嵌文本。

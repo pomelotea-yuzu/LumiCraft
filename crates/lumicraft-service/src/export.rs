@@ -121,7 +121,7 @@ pub struct ExportTask {
     /// 入场时编译的 `Full` 计划身份，执行时再核对一次。
     pub plan_id: String,
     /// C13：入场时冻结的已核验 LUT；执行与重试只认票内持有者。
-    pub local_lut: Option<VerifiedLut>,
+    pub local_lut: Vec<VerifiedLut>,
     /// C14：入场时冻结的确认人物覆盖与驻留租约。
     pub person: Option<crate::person::PersonAttachment>,
     /// C15：入场时冻结的确认皮肤精修与驻留租约；执行时只认这里的附件。
@@ -202,7 +202,7 @@ impl ExportGate {
     /// 入场即冻结源结论与定位：任务票随后不再读当前会话。
     #[must_use]
     pub fn submit(&mut self, spec: ExportSpec, source: SourceRef, path: PathBuf) -> ExportStart {
-        self.submit_with_lut(spec, source, path, None)
+        self.submit_with_lut(spec, source, path, Vec::new())
     }
 
     /// 同 [`Self::submit`]，另把已核验 LUT 冻结进票。
@@ -212,7 +212,7 @@ impl ExportGate {
         spec: ExportSpec,
         source: SourceRef,
         path: PathBuf,
-        local_lut: Option<VerifiedLut>,
+        local_lut: Vec<VerifiedLut>,
     ) -> ExportStart {
         if self.in_flight.is_some() {
             return ExportStart::Busy;
@@ -427,6 +427,7 @@ mod tests {
             color_mix: lumicraft_core::ColorMix::default(),
             external_refs: Vec::new(),
             local_lut: None,
+            lut_stack: None,
             composition: None,
             film_style: None,
             lens_blur: None,

@@ -43,7 +43,7 @@ impl RenderPlan {
         snapshot: &ImagingSnapshot,
         target: RenderTarget,
         inputs: &[Arc<BoundInput>],
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
     ) -> Result<Self, PlanError> {
         let recipe = ImageRecipe::compile_with_local_lut(snapshot, inputs, lut)?;
         Self::from_recipe(recipe, snapshot, target)
@@ -59,7 +59,7 @@ impl RenderPlan {
         target: RenderTarget,
         inputs: &[Arc<BoundInput>],
         person: Option<&PersonMaskBinding>,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
     ) -> Result<Self, PlanError> {
         let recipe = ImageRecipe::compile_with_person_and_local_lut(snapshot, inputs, person, lut)?;
         Self::from_recipe(recipe, snapshot, target)
@@ -75,7 +75,7 @@ impl RenderPlan {
         target: RenderTarget,
         inputs: &[Arc<BoundInput>],
         person: Option<&PersonMaskBinding>,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
         skin: Option<&crate::SkinBinding>,
     ) -> Result<Self, PlanError> {
         let recipe = ImageRecipe::compile_with_skin(snapshot, inputs, person, lut, skin)?;
@@ -92,7 +92,7 @@ impl RenderPlan {
         target: RenderTarget,
         inputs: &[Arc<BoundInput>],
         person: Option<&PersonMaskBinding>,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
     ) -> Result<Self, PlanError> {
@@ -114,7 +114,7 @@ impl RenderPlan {
         target: RenderTarget,
         inputs: &[Arc<BoundInput>],
         person: Option<&PersonMaskBinding>,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
@@ -146,7 +146,7 @@ impl RenderPlan {
         target: RenderTarget,
         inputs: &[Arc<BoundInput>],
         person: Option<&PersonMaskBinding>,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
@@ -173,7 +173,7 @@ impl RenderPlan {
         target: RenderTarget,
         inputs: &[Arc<BoundInput>],
         person: Option<&PersonMaskBinding>,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
@@ -207,7 +207,7 @@ impl RenderPlan {
         target: RenderTarget,
         inputs: &[Arc<BoundInput>],
         person: Option<&PersonMaskBinding>,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
@@ -244,7 +244,7 @@ impl RenderPlan {
         target: RenderTarget,
         inputs: &[Arc<BoundInput>],
         person: Option<&PersonMaskBinding>,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
@@ -282,7 +282,7 @@ impl RenderPlan {
         target: RenderTarget,
         inputs: &[Arc<BoundInput>],
         person: Option<&PersonMaskBinding>,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
@@ -339,7 +339,7 @@ impl RenderPlan {
         inputs: &[Arc<BoundInput>],
         binding: &CompositeBinding,
         expected: &AnalysisRequestKey,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
     ) -> Result<Self, PlanError> {
         let recipe = ImageRecipe::compile_with_composite_and_local_lut(
             snapshot, inputs, binding, expected, lut,
@@ -358,7 +358,7 @@ impl RenderPlan {
         inputs: &[Arc<BoundInput>],
         expected: &AnalysisRequestKey,
         binding: &AnalysisBinding,
-        lut: Option<&VerifiedLut>,
+        lut: Option<&[VerifiedLut]>,
     ) -> Result<Self, PlanError> {
         let recipe = ImageRecipe::compile_with_analysis_and_local_lut(
             snapshot, inputs, expected, binding, lut,
@@ -633,10 +633,13 @@ impl RenderPlan {
         }
         let local_lut = match recipe.local_lut.as_ref() {
             None => None,
-            Some(binding) => {
-                if !binding.is_full_scope() {
+            Some(group) => {
+                // V4-13：GPU 颜色链当前只表达单步整图且锚点在创意调色之前；
+                // 其它组合走完整 CPU 通用渲染（等义）。
+                if !group.is_full_scope() || group.color_anchor() != 0 || group.steps().len() != 1 {
                     return None;
                 }
+                let binding = &group.steps()[0].binding;
                 let lut = binding.lut();
                 let cube = lut.cube();
                 let interpretation = match lut.interpretation() {
@@ -895,7 +898,12 @@ impl RenderPlan {
         let local_lut_scoped = recipe
             .local_lut
             .as_ref()
-            .is_some_and(|binding| !binding.is_full_scope());
+            .is_some_and(|group| !group.is_full_scope());
+        if let Some(group) = recipe.local_lut.as_ref()
+            && (group.steps().len() != 1 || group.color_anchor() != 0)
+        {
+            return None;
+        }
         let masks_or_analysis = recipe.manual_masks.is_some()
             || recipe.person.is_some()
             || !recipe.auto_masks.is_empty()
@@ -954,7 +962,8 @@ impl RenderPlan {
         if prefix == super::SourcePrefix::ColorBeforeLocalLut {
             return Some((chain, prefix));
         }
-        if let Some(binding) = recipe.local_lut.as_ref() {
+        if let Some(group) = recipe.local_lut.as_ref() {
+            let binding = &group.steps()[0].binding;
             let lut = binding.lut();
             let cube = lut.cube();
             let interpretation = match lut.interpretation() {

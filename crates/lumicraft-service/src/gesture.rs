@@ -91,6 +91,9 @@ pub enum EditPatch {
     ColorMix(ColorMix),
     /// C13：一个方案的本地 LUT 槽整体替换；`None` 表示移除。
     LocalLut(Option<lumicraft_core::LocalLutRef>),
+    /// V4-13：有序 LUT 栈整体替换；`None` 表示移除。与旧单槽互斥，
+    /// 写入本段时清掉旧槽；段内 ID/强度/解释/范围由文档校验把关。
+    LutStack(Option<lumicraft_core::LutStackSegment>),
     /// C15：一个方案的确认精修槽整体替换；`None` 表示停用并移除。
     Skin(Option<lumicraft_core::SkinSlot>),
     /// C16：一个方案的确认形变槽整体替换；`None` 表示停用并移除。
@@ -1601,6 +1604,14 @@ fn apply_patch(
                     .map_err(|error| LedgerError::Document(DocumentError::LocalLut(error)))?;
             }
             next = next.with_local_lut(slot.clone());
+        }
+        EditPatch::LutStack(stack) => {
+            if let Some(stack) = stack {
+                stack
+                    .validate()
+                    .map_err(|error| LedgerError::Document(DocumentError::LocalLut(error)))?;
+            }
+            next = next.with_lut_stack(stack.clone());
         }
         EditPatch::Skin(slot) => {
             if let Some(slot) = slot {

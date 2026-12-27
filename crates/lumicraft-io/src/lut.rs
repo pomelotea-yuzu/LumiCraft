@@ -7,6 +7,9 @@
 //! 支持子集由 C13-02 锁定：UTF-8（可带 BOM）、空行、`#` 注释（可尾随）、可选 `TITLE`、
 //! 必填 `LUT_3D_SIZE`（2–65）、恰好 `N³` 行 RGB 三元样点（R 最快，其次 G、B），域可省略、
 //! 用成对的单位 `DOMAIN_MIN`／`DOMAIN_MAX`，或用单个 `LUT_3D_INPUT_RANGE 0 1`，不混用。
+//!
+//! V4-13：本机样本的失败项均为带控制字节的二进制容器而非编码异常，因此继续拒绝 UTF-16
+//! 与局部非 UTF-8 元数据，并将二进制内容单列为 `binary_content` 以便给出可执行提示。
 
 use std::fmt;
 use std::io::BufRead;
@@ -29,6 +32,8 @@ pub enum CubeError {
     LineTooLong,
     /// 不是合法 UTF-8。
     InvalidEncoding,
+    /// 内容含 NUL 或其他控制字节，不是 `.cube` 文本（常见于压缩／加密容器）。
+    BinaryContent,
     /// 未知指令。
     UnknownDirective,
     /// 头部字段重复。
@@ -60,6 +65,7 @@ impl fmt::Display for CubeError {
             Self::FileTooLarge => "file_too_large",
             Self::LineTooLong => "line_too_long",
             Self::InvalidEncoding => "invalid_encoding",
+            Self::BinaryContent => "binary_content",
             Self::UnknownDirective => "unknown_directive",
             Self::DuplicateHeader => "duplicate_header",
             Self::HeaderAfterSample => "header_after_sample",
@@ -312,8 +318,18 @@ impl<R: BufRead> CubeReader<R> {
     }
 }
 
-/// 去掉注释与首尾空白；非法 UTF-8 直接拒绝。
+/// 去掉注释与首尾空白；二进制控制字节与非法 UTF-8 分别拒绝。
 fn strip_comment(raw: &[u8]) -> Result<&str, CubeError> {
+    // UTF-16 BOM 是可识别的非 UTF-8 编码；样本里没有，按拒绝原因报告而不是当成二进制。
+    if raw.starts_with(&[0xFF, 0xFE]) || raw.starts_with(&[0xFE, 0xFF]) {
+        return Err(CubeError::InvalidEncoding);
+    }
+    let has_control = raw
+        .iter()
+        .any(|byte| (*byte < 0x20 && !matches!(*byte, b'\t' | b'\r' | b'\n')) || *byte == 0x7F);
+    if has_control {
+        return Err(CubeError::BinaryContent);
+    }
     let text = std::str::from_utf8(raw).map_err(|_| CubeError::InvalidEncoding)?;
     let text = match text.find('#') {
         Some(index) => &text[..index],
@@ -555,6 +571,41 @@ mod tests {
         for (name, text, want) in cases {
             assert_eq!(parse(&text), Err(want), "{name}");
         }
+    }
+
+    #[test]
+    fn utf8_title_comment_and_crlf_are_accepted() {
+        let body = samples(2).replace('\n', "\r\n");
+        let text = format!("# 中文注释：拍摄风格\r\nTITLE \"暖调 01\"\r\nLUT_3D_SIZE 2\r\n{body}");
+        let mut reader = CubeReader::new(BufReader::new(text.as_bytes()), CubeLimits::default());
+        let header = reader.read_header().unwrap();
+        assert_eq!(header.title.as_deref(), Some("暖调 01"));
+        let mut out = Vec::new();
+        reader.read_samples(&header, &mut out).unwrap();
+        assert_eq!(out.len(), 24);
+    }
+
+    #[test]
+    fn binary_content_and_encoding_failures_keep_distinct_reasons() {
+        // 本机 30 份失败样本均为可打印签名后跟控制字节的二进制容器（非文本 .cube）。
+        let mut binary = b"LUT0".to_vec();
+        binary.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x10, 0x80, 0x0D, 0x00]);
+        let mut reader = CubeReader::new(BufReader::new(binary.as_slice()), CubeLimits::default());
+        assert_eq!(reader.read_header(), Err(CubeError::BinaryContent));
+
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "LUT_3D_SIZE 2\n".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let mut reader = CubeReader::new(BufReader::new(utf16.as_slice()), CubeLimits::default());
+        assert_eq!(reader.read_header(), Err(CubeError::InvalidEncoding));
+
+        let invalid_comment = b"LUT_3D_SIZE 2\n# \xFF\xFE\n0 0 0\n".to_vec();
+        let mut reader = CubeReader::new(
+            BufReader::new(invalid_comment.as_slice()),
+            CubeLimits::default(),
+        );
+        assert_eq!(reader.read_header(), Err(CubeError::InvalidEncoding));
     }
 
     #[test]

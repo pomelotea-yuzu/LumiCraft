@@ -620,6 +620,7 @@ fn gradient_and_crop_survive_the_round_trip_bit_for_bit() {
 
         repair_spots: Vec::new(),
         local_lut: None,
+        lut_stack: None,
 
         skin: None,
         warp: None,

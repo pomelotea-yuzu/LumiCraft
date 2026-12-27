@@ -61,10 +61,14 @@ pub const LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION: u32 =
 /// V3-25：可选生成式处理段（补片与画幅扩展，schema v27，当前最高）。
 pub const GENERATIVE_DOCUMENT_SCHEMA_VERSION: u32 =
     crate::generative::GENERATIVE_DOCUMENT_SCHEMA_VERSION;
-/// V4-08/3.5：含非中性平滑曲线时写 schema v28（当前最高），可携带其他成像段。
+/// V4-08/3.5：含非中性平滑曲线时写 schema v28，可携带其他成像段。
 pub const SMOOTH_CURVE_DOCUMENT_SCHEMA_VERSION: u32 = 28;
 /// V4-08/3.5：schema v28 配套存档引擎标签。
 pub const SMOOTH_CURVE_ENGINE_VERSION: &str = "0.32.0";
+/// V4-13：含有序 LUT 栈段时写 schema v29（当前最高），可携带其他成像段。
+pub const LUT_STACK_DOCUMENT_SCHEMA_VERSION: u32 = 29;
+/// V4-13：schema v29 配套存档引擎标签。
+pub const LUT_STACK_ENGINE_VERSION: &str = "0.33.0";
 
 /// C07 的文档 schema：多选区局部调整，无修补点。读档时按当时的规则校验。
 pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 3;
@@ -274,6 +278,8 @@ pub enum DocumentError {
     CompositionConflict,
     /// V3-25：可选生成式处理段不合法（版本、字段、几何、扩图越界）。
     Generative(crate::GenerativeError),
+    /// V4-13：旧单 LUT 槽与有序 LUT 栈同时存在（二者互斥）。
+    LutStackConflict,
     /// 参数校验失败：沿用 C03 的细分分类，不在这儿再抄一份规则。
     Parameter(crate::ParamError),
     /// JSON 结构本身不合法（缺字段、类型错、未知字段）。
@@ -338,6 +344,7 @@ impl fmt::Display for DocumentError {
             Self::LayerComposition(error) => write!(f, "{error}"),
             Self::CompositionConflict => f.write_str("layer_composition.composition_conflict"),
             Self::Generative(error) => write!(f, "{error}"),
+            Self::LutStackConflict => f.write_str("lut.stack_conflict"),
             Self::Parameter(e) => write!(f, "{e}"),
             Self::Malformed => write!(f, "document.malformed"),
         }
@@ -1013,6 +1020,10 @@ pub struct EditDocument {
     /// C13：本地 LUT 槽。只有引用、解释与强度；`None` 表示没有选过本地 LUT。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_lut: Option<LocalLutRef>,
+    /// V4-13：有序 LUT 栈。与旧单槽互斥；首次确认栈编辑时由旧单槽迁移并改用本段。
+    /// 条目含稳定 ID、内容、解释、启停、强度与蒙版范围；数组顺序即执行顺序。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lut_stack: Option<crate::lut::LutStackSegment>,
     /// C15：当前方案的确认人像精修槽。只有引用、S 笔迹、点、参数与总开关；
     /// 皮肤对象本体在档库，不内联在文档里。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1112,6 +1123,7 @@ impl Default for EditDocument {
             curves: Curves::default(),
             color_mix: ColorMix::default(),
             local_lut: None,
+            lut_stack: None,
             skin: None,
             warp: None,
             makeup: None,
@@ -1160,6 +1172,7 @@ impl EditDocument {
             && self.curves.is_neutral()
             && self.color_mix.is_neutral()
             && self.local_lut.is_none()
+            && self.lut_stack.is_none()
             && self.skin.is_none()
             && self.warp.is_none()
             && self.makeup.is_none()
@@ -1187,6 +1200,17 @@ impl EditDocument {
     #[must_use]
     pub fn with_local_lut(mut self, slot: Option<LocalLutRef>) -> Self {
         self.local_lut = slot;
+        self.schema = self.effective_schema();
+        self
+    }
+
+    /// V4-13：整体替换有序 LUT 栈；空栈归一为缺段。新栈与旧单槽互斥，写入本段时清掉旧槽。
+    #[must_use]
+    pub fn with_lut_stack(mut self, segment: Option<crate::lut::LutStackSegment>) -> Self {
+        self.lut_stack = segment.filter(|stack| !stack.entries.is_empty());
+        if self.lut_stack.is_some() {
+            self.local_lut = None;
+        }
         self.schema = self.effective_schema();
         self
     }
@@ -1389,8 +1413,11 @@ impl EditDocument {
     /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        // V4-08/3.5：含非中性平滑曲线派生到 v28（当前最高），可携带其他成像段。
-        if self.curves.has_smooth() {
+        // V4-13：含有序 LUT 栈段派生到 v29（当前最高），可携带其他成像段。
+        if self.lut_stack.is_some() {
+            LUT_STACK_DOCUMENT_SCHEMA_VERSION
+        // V4-08/3.5：含非中性平滑曲线派生到 v28，可携带其他成像段。
+        } else if self.curves.has_smooth() {
             SMOOTH_CURVE_DOCUMENT_SCHEMA_VERSION
         // V3-25：含有效生成段派生到 v27。
         } else if self
@@ -1562,6 +1589,16 @@ impl EditDocument {
         if let Some(slot) = self.local_lut.as_ref() {
             slot.validate().map_err(DocumentError::LocalLut)?;
         }
+        if let Some(stack) = self.lut_stack.as_ref() {
+            stack.validate().map_err(DocumentError::LocalLut)?;
+            if self.local_lut.is_some() {
+                return Err(DocumentError::LutStackConflict);
+            }
+            // 旧单槽与新栈互斥；空栈不允许作为合法文档保存。
+            if stack.is_empty() {
+                return Err(DocumentError::Malformed);
+            }
+        }
         if let Some(slot) = self.skin.as_ref() {
             slot.params
                 .validate()
@@ -1696,6 +1733,15 @@ impl EditDocument {
     )]
     pub fn normalized(mut self, extent: (u32, u32)) -> Self {
         self.framing = self.framing.normalized();
+        // V4-13：空栈归一为缺段并回落 schema；停用与零强度条目保留。
+        if self
+            .lut_stack
+            .as_ref()
+            .is_some_and(crate::lut::LutStackSegment::is_empty)
+        {
+            self.lut_stack = None;
+            self.schema = self.effective_schema();
+        }
         // V3-07：中性扩展段归一为缺段，schema 随之回落；非中性段保留并按自身版本解释。
         if self
             .frame_extras
@@ -1849,6 +1895,7 @@ impl EditDocument {
             && normalized.curves.is_neutral()
             && normalized.color_mix.is_neutral()
             && normalized.local_lut.is_none()
+            && normalized.lut_stack.is_none()
             && normalized.skin.is_none()
             && normalized.makeup.is_none()
             && normalized.film_style.is_none()
@@ -1927,6 +1974,9 @@ impl EditDocument {
         }
         if let Some(slot) = self.local_lut.as_ref() {
             parts.extend(slot.canonical());
+        }
+        if let Some(stack) = self.lut_stack.as_ref() {
+            parts.extend(stack.canonical());
         }
         if let Some(slot) = self.skin.as_ref() {
             parts.extend(slot.canonical());
@@ -2175,6 +2225,7 @@ impl C06Document {
             curves: self.curves,
             color_mix: self.color_mix,
             local_lut: None,
+            lut_stack: None,
             skin: None,
             warp: None,
             makeup: None,
@@ -2267,6 +2318,7 @@ impl PreviousDocument {
             curves: self.curves,
             color_mix: self.color_mix,
             local_lut: None,
+            lut_stack: None,
             skin: None,
             warp: None,
             makeup: None,

@@ -168,12 +168,12 @@ pub use document::{
     CURVE_TICKS, ColorMix, CropRect, CurveChannel, CurveInterpolation, CurvePoint, Curves,
     DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, FINE_ANGLE_LIMIT_TENTHS, Framing,
     GLOBAL_PARAM_KEYS, GradientEnd, HUE_SHIFT_LIMIT, HueBand, InputProfile,
-    LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS, LUT_DOCUMENT_SCHEMA_VERSION, LegacyDocument,
-    LinearGradient, MAKEUP_DOCUMENT_SCHEMA_VERSION, MAX_QUARTER_TURNS,
-    PERSON_DOCUMENT_SCHEMA_VERSION, PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope, PreviousDocument,
-    SKIN_DOCUMENT_SCHEMA_VERSION, SMOOTH_CURVE_DOCUMENT_SCHEMA_VERSION,
-    SMOOTH_CURVE_ENGINE_VERSION, ToneCurve, WARP_DOCUMENT_SCHEMA_VERSION, local_exposure_spec,
-    migrate_gradient,
+    LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS, LUT_DOCUMENT_SCHEMA_VERSION,
+    LUT_STACK_DOCUMENT_SCHEMA_VERSION, LUT_STACK_ENGINE_VERSION, LegacyDocument, LinearGradient,
+    MAKEUP_DOCUMENT_SCHEMA_VERSION, MAX_QUARTER_TURNS, PERSON_DOCUMENT_SCHEMA_VERSION,
+    PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope, PreviousDocument, SKIN_DOCUMENT_SCHEMA_VERSION,
+    SMOOTH_CURVE_DOCUMENT_SCHEMA_VERSION, SMOOTH_CURVE_ENGINE_VERSION, ToneCurve,
+    WARP_DOCUMENT_SCHEMA_VERSION, local_exposure_spec, migrate_gradient,
 };
 pub use exec::{
     Composition, ExecError, LensSharedFrame, band_from_lens_frame, execute, execute_composed,
@@ -270,8 +270,9 @@ pub use lut::{
     LOCAL_LUT_CANONICAL_TAG, LOCAL_LUT_CANONICAL_VERSION, LOCAL_LUT_INTERPRETATION,
     LOCAL_LUT_MAX_STRENGTH, LOCAL_LUT_OPERATOR_VERSION, LOCAL_LUT_SHA256_LEN,
     LUT_INTERPRETATION_P3_SRGB, LUT_INTERPRETATION_SRGB_LINEAR, LUT_INTERPRETATIONS,
-    LocalLutBinding, LocalLutRef, LutError, VerifiedLut, interpretation_label,
-    is_supported_interpretation,
+    LUT_STACK_MAX_ENTRIES, LUT_STACK_OPERATOR_VERSION, LUT_STACK_SEGMENT_VERSION, LocalLutBinding,
+    LocalLutGroupBinding, LocalLutRef, LocalLutStackStep, LutError, LutStackEntry, LutStackSegment,
+    VerifiedLut, interpretation_label, is_supported_interpretation,
 };
 pub use makeup::{
     MAKEUP_COVERAGE_RESULT_TYPE, MAKEUP_MAPPING_VERSION, MAKEUP_MASK_SCHEMA_VERSION,

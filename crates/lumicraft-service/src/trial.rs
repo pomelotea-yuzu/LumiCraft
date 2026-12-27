@@ -30,6 +30,8 @@ pub struct TrialState {
     pub document: EditDocument,
     /// 按项预检摘要；确认时随候选一起消费，不重算、不重放补丁。
     pub effects: Vec<crate::style_preflight::EffectRow>,
+    /// V4-13：有序 LUT 候选（追加/换表）标记；存在时 apply 提交候选文档而非重放单槽补丁。
+    pub style_lut: Option<crate::lut_stack::LutStackCandidate>,
 }
 
 /// 给前端的一条按项预检结论（serde 友好，不含非静态引用）。
@@ -76,14 +78,26 @@ fn effect_kind_code(kind: crate::style_preflight::EffectKind) -> String {
 /// 审阅意见 1：`all=true`（"试全部"）才展开预设保存的全部项；`all=false` 时即使
 /// `keys` 为空也是**显式空集合**，返回空补丁，由调用方撤销候选并禁用应用。
 /// 标量、LUT、胶片与光色按项共用一份选择表，可混选；空标量子集合法（全类型项）。
-fn project(
+pub(crate) fn project(
     preset: &PresetRecord,
     keys: &[String],
     all: bool,
 ) -> Result<AdjustmentPatch, ServiceError> {
     if all {
-        return Ok(preset.patch.clone());
+        // V4-13：新导入预设带默认选择集合时只展开默认项（直接兼容项）；旧预设与手工保存
+        // 未记录默认选择，沿用旧约定展开全部已保存项。
+        return match preset.default_keys.as_deref() {
+            Some(default_keys) => project_selected(preset, default_keys),
+            None => Ok(preset.patch.clone()),
+        };
     }
+    project_selected(preset, keys)
+}
+
+fn project_selected(
+    preset: &PresetRecord,
+    keys: &[String],
+) -> Result<AdjustmentPatch, ServiceError> {
     let mut scalar_keys = Vec::new();
     let mut light_keys = Vec::new();
     let mut want_lut = false;
@@ -340,6 +354,7 @@ impl EditorService {
                 base,
                 document,
                 effects: effects.clone(),
+                style_lut: None,
             });
             generation
         };
@@ -600,6 +615,7 @@ mod tests {
             id: "1".to_string(),
             name: "p".to_string(),
             patch,
+            default_keys: None,
         }
     }
 
@@ -647,6 +663,33 @@ mod tests {
         let light = projected.light_color.unwrap();
         assert!(light.band_red.is_some());
         assert!(light.band_blue.is_none());
+    }
+
+    #[test]
+    fn imported_default_keys_limit_all_trial_and_approximate_needs_explicit_selection() {
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(
+            "exposure.ev".to_string(),
+            patch::PatchValue::Set(lumicraft_core::ParamValue::F32(0.5)),
+        );
+        entries.insert(
+            "tone.contrast".to_string(),
+            patch::PatchValue::Set(lumicraft_core::ParamValue::F32(0.25)),
+        );
+        let record = PresetRecord {
+            id: "9".to_string(),
+            name: "mixed".to_string(),
+            patch: AdjustmentPatch::v1(entries),
+            default_keys: Some(vec!["exposure.ev".to_string()]),
+        };
+        let all = project(&record, &[], true).unwrap();
+        assert_eq!(all.entries.len(), 1, "试全部只展开默认选中的直接项");
+        assert!(all.entries.contains_key("exposure.ev"));
+        let selected = project(&record, &["tone.contrast".to_string()], false).unwrap();
+        assert_eq!(selected.entries.len(), 1, "近似项显式选用后带实际值");
+        assert!(selected.entries.contains_key("tone.contrast"));
+        let empty = project(&record, &[], false).unwrap();
+        assert!(empty.entries.is_empty(), "空选不会隐式试全部");
     }
 
     #[test]

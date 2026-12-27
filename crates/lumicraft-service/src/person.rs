@@ -567,7 +567,7 @@ pub(crate) fn compile_plan_with_deps(
     snapshot: &ImagingSnapshot,
     target: RenderTarget,
     inputs: &[Arc<lumicraft_core::BoundInput>],
-    lut: Option<&lumicraft_core::VerifiedLut>,
+    lut: Option<&[lumicraft_core::VerifiedLut]>,
     person: Option<&PersonAttachment>,
     skin: Option<&lumicraft_core::SkinBinding>,
     warp: Option<&lumicraft_core::WarpBinding>,

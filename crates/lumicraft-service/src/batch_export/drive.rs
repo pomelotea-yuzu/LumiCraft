@@ -226,7 +226,7 @@ impl EditorService {
                 .ok()?
                 .0,
             &ticket.inputs,
-            ticket.local_lut.as_ref(),
+            Some(ticket.local_lut.as_slice()),
             ticket.person.as_ref(),
             ticket.skin.as_ref().map(|attachment| &attachment.binding),
             ticket.warp.as_ref().map(|attachment| &attachment.binding),

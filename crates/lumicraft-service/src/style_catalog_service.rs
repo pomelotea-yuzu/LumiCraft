@@ -14,9 +14,9 @@
 use std::path::Path;
 
 use lumicraft_io::develop_preset::parse_preset;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::archive::{StyleKind, StyleMeta};
+use crate::archive::StyleKind;
 use crate::error::ServiceError;
 use crate::preset_convert::{ConvertedPreset, convert};
 use crate::{EditorService, archive, preset};
@@ -41,7 +41,7 @@ pub struct ImportOutcome {
     pub usable: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReportWire {
     pub source_key: String,
@@ -49,9 +49,25 @@ pub struct ReportWire {
     pub target_key: Option<String>,
     pub reason: Option<String>,
     pub selected_by_default: bool,
+    /// V4-13：实际转换后的目标值（近似项也有）；无法转换或旧报告缺值为 `None`。
+    #[serde(default)]
+    pub value: Option<f64>,
 }
 
-fn report_wires(converted: &ConvertedPreset) -> Vec<ReportWire> {
+fn converted_value(converted: &ConvertedPreset, target: &str) -> Option<f64> {
+    converted
+        .full_patch
+        .entries
+        .get(target)
+        .and_then(|value| match value {
+            crate::patch::PatchValue::Set(lumicraft_core::ParamValue::F32(v)) => {
+                Some(f64::from(*v))
+            }
+            _ => None,
+        })
+}
+
+pub(crate) fn report_wires(converted: &ConvertedPreset) -> Vec<ReportWire> {
     converted
         .reports
         .iter()
@@ -61,8 +77,24 @@ fn report_wires(converted: &ConvertedPreset) -> Vec<ReportWire> {
             target_key: r.target_key.clone(),
             reason: r.reason.map(str::to_string),
             selected_by_default: r.selected_by_default,
+            value: r
+                .target_key
+                .as_deref()
+                .and_then(|target| converted_value(converted, target)),
         })
         .collect()
+}
+
+/// 报告里默认选中的目标键（排序去重）；判重与默认试用共用同一份口径。
+pub(crate) fn default_selected_keys(reports: &[ReportWire]) -> Vec<String> {
+    let mut keys: Vec<String> = reports
+        .iter()
+        .filter(|row| row.selected_by_default)
+        .filter_map(|row| row.target_key.clone())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
 impl EditorService {
@@ -93,18 +125,23 @@ impl EditorService {
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;
+        let wires = report_wires(&converted);
+        if !converted.has_usable() {
+            // 仅含无法转换项：不建空预设，但把逐项原因带回给界面排查。
+            return Ok(rejected(&name, "preset.no_usable_items", wires, false));
+        }
 
-        // 判重：规范补丁指纹（忽略来源路径与显示名），同内容返回已有条目。
-        let direct = effective_patch(&converted);
-        let fingerprint = preset::patch_fingerprint(direct);
-        if let Some(existing) = archive.find_preset_by_fingerprint(&fingerprint)? {
+        // V4-13：保存全部可用转换值（含近似项）与默认选择，判重按两者组合。
+        let fingerprint = preset::patch_fingerprint(&converted.full_patch);
+        let defaults = default_selected_keys(&wires);
+        if let Some(existing) = archive.find_preset_by_dedupe(&fingerprint, &defaults)? {
             return Ok(ImportOutcome {
                 status: "duplicate".to_string(),
                 resource_id: existing.id.clone(),
                 kind: StyleKind::Preset.as_str().to_string(),
                 display_name: existing.name.clone(),
                 reason: String::new(),
-                reports: report_wires(&converted),
+                reports: wires,
                 usable: converted.has_usable(),
             });
         }
@@ -112,31 +149,26 @@ impl EditorService {
         // 名称唯一：同名异内容用带序号的新名，展示实际名并可再改名。
         let base_name = sanitize_name(&converted.title);
         let final_name = archive.unique_preset_name(&base_name)?;
-        let patch = effective_patch(&converted).clone();
-        let record = match archive.create_preset(&final_name, &patch) {
+        let report_json = serde_json::to_string(&wires).unwrap_or_default();
+        let record = match archive.create_preset_with_meta(
+            &final_name,
+            &converted.full_patch,
+            &source_note(&name, parsed.format.as_str()),
+            &report_json,
+        ) {
             Ok(r) => r,
             Err(archive::ArchiveError::PresetDuplicate) => {
                 return Err(ServiceError::Fault("style.preset_name_race"));
             }
             Err(e) => return Err(e.into()),
         };
-        // 元数据与导入报告随条目一次写入：索引可见时报告已完整。
-        let meta = StyleMeta {
-            kind: StyleKind::Preset,
-            resource_id: record.id.clone(),
-            favorite: false,
-            display_name: String::new(),
-            source_note: source_note(&name, parsed.format.as_str()),
-            import_report: serde_json::to_string(&report_wires(&converted)).unwrap_or_default(),
-        };
-        archive.put_style_meta(&meta)?;
         Ok(ImportOutcome {
             status: "imported".to_string(),
             resource_id: record.id,
             kind: StyleKind::Preset.as_str().to_string(),
             display_name: final_name,
             reason: String::new(),
-            reports: report_wires(&converted),
+            reports: wires,
             usable: converted.has_usable(),
         })
     }
@@ -178,15 +210,6 @@ impl EditorService {
     }
 }
 
-/// 直接项非空时用直接补丁冻结报告；否则用完整补丁（近似项需用户勾选，这里仅保存）。
-fn effective_patch(converted: &ConvertedPreset) -> &crate::patch::AdjustmentPatch {
-    if converted.direct_patch.entries.is_empty() && converted.has_usable() {
-        &converted.full_patch
-    } else {
-        &converted.direct_patch
-    }
-}
-
 fn rejected(name: &str, reason: &str, reports: Vec<ReportWire>, usable: bool) -> ImportOutcome {
     ImportOutcome {
         status: "rejected".to_string(),
@@ -199,7 +222,7 @@ fn rejected(name: &str, reason: &str, reports: Vec<ReportWire>, usable: bool) ->
     }
 }
 
-fn sanitize_name(title: &str) -> String {
+pub(crate) fn sanitize_name(title: &str) -> String {
     let trimmed = title.trim();
     if trimmed.is_empty() {
         "未命名预设".to_string()
@@ -239,26 +262,5 @@ mod tests {
     fn sanitize_name_bounds_length() {
         assert_eq!(sanitize_name("  "), "未命名预设");
         assert_eq!(sanitize_name(&"x".repeat(100)).len(), 64);
-    }
-
-    #[test]
-    fn effective_patch_prefers_direct_when_present() {
-        use crate::patch::{AdjustmentPatch, PatchValue};
-        use lumicraft_core::ParamValue;
-        use std::collections::BTreeMap;
-        let mut direct = BTreeMap::new();
-        direct.insert(
-            "exposure.ev".to_string(),
-            PatchValue::Set(ParamValue::F32(0.5)),
-        );
-        let converted = ConvertedPreset {
-            title: "t".to_string(),
-            source_format: "xmp",
-            reports: Vec::new(),
-            direct_patch: AdjustmentPatch::v1(direct),
-            full_patch: AdjustmentPatch::v1(BTreeMap::new()),
-            rule_version: 1,
-        };
-        assert_eq!(effective_patch(&converted).entries.len(), 1);
     }
 }

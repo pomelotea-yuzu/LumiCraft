@@ -149,7 +149,7 @@ impl EditorService {
 
     /// 渲染一份确认文档到线性工作图，同时返回是否含 HDR 输入与任务许可（供调用方择路编码）。
     #[allow(clippy::too_many_arguments)]
-    fn render_document_work(
+    pub(crate) fn render_document_work(
         &self,
         session: &crate::Session,
         document: &lumicraft_core::EditDocument,
@@ -218,7 +218,7 @@ impl EditorService {
             &inputs,
             None,
             None,
-            lut.as_ref(),
+            Some(lut.as_slice()),
             person.as_ref().map(|attachment| &attachment.binding),
             skin.as_ref().map(|attachment| &attachment.binding),
             warp.as_ref().map(|attachment| &attachment.binding),
@@ -435,7 +435,7 @@ impl EditorService {
                 target,
                 &inputs,
                 person.as_ref().map(|attachment| &attachment.binding),
-                local_lut.as_ref(),
+                Some(local_lut.as_slice()),
                 skin.as_ref().map(|attachment| &attachment.binding),
                 warp.as_ref().map(|attachment| &attachment.binding),
                 makeup.as_ref().map(|attachment| &attachment.binding),
@@ -452,7 +452,7 @@ impl EditorService {
                 target,
                 &inputs,
                 person.as_ref().map(|attachment| &attachment.binding),
-                local_lut.as_ref(),
+                Some(local_lut.as_slice()),
                 skin.as_ref().map(|attachment| &attachment.binding),
                 warp.as_ref().map(|attachment| &attachment.binding),
                 makeup.as_ref().map(|attachment| &attachment.binding),
@@ -761,7 +761,7 @@ impl EditorService {
                 target,
                 &inputs,
                 person.as_ref().map(|attachment| &attachment.binding),
-                local_lut.as_ref(),
+                Some(local_lut.as_slice()),
                 skin.as_ref().map(|attachment| &attachment.binding),
                 warp.as_ref().map(|attachment| &attachment.binding),
                 makeup.as_ref().map(|attachment| &attachment.binding),
@@ -778,7 +778,7 @@ impl EditorService {
                 target,
                 &inputs,
                 person.as_ref().map(|attachment| &attachment.binding),
-                local_lut.as_ref(),
+                Some(local_lut.as_slice()),
                 skin.as_ref().map(|attachment| &attachment.binding),
                 warp.as_ref().map(|attachment| &attachment.binding),
                 makeup.as_ref().map(|attachment| &attachment.binding),
@@ -960,7 +960,7 @@ impl EditorService {
                 &task.inputs,
                 Some(&superseded),
                 task.analysis_binding.as_ref(),
-                task.local_lut.as_ref(),
+                Some(task.local_lut.as_slice()),
                 task.person.as_ref().map(|attachment| &attachment.binding),
                 task.skin.as_ref().map(|attachment| &attachment.binding),
                 task.warp.as_ref().map(|attachment| &attachment.binding),

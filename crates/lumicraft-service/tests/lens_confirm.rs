@@ -260,6 +260,7 @@ fn confirmed_depth_resolves_to_lens_plan_step() {
         color_mix: lumicraft_core::ColorMix::default(),
         external_refs: Vec::new(),
         local_lut: None,
+        lut_stack: None,
         composition: None,
         film_style: None,
         lens_blur: doc.lens_blur.clone(),

@@ -14,7 +14,7 @@ use sha2::{Digest as _, Sha256};
 
 use lumicraft_core::{
     InputLease, LOCAL_LUT_CANONICAL_TAG, LOCAL_LUT_CANONICAL_VERSION, LOCAL_LUT_INTERPRETATION,
-    LocalLutRef, LutCube, LutError, VerifiedLut,
+    LocalLutRef, LutCube, LutError, LutStackEntry, VerifiedLut,
 };
 use lumicraft_io::{CubeError, CubeLimits, CubeReader, cube_sample_bytes, cube_sample_count};
 
@@ -38,6 +38,8 @@ fn new_asset_id() -> String {
 pub struct LutImport {
     pub asset: LutAsset,
     pub short_digest: String,
+    /// V4-13：按规范表摘要命中已有条目（同内容复用，不新建对象）。
+    pub duplicate: bool,
 }
 
 /// 一次已准备的 LUT 绑定：表与租约的共享持有者，可克隆进票与计划。
@@ -108,6 +110,18 @@ impl LutLibrary {
         let asset_id = new_asset_id();
         let canonical_len = u64::try_from(cube.canonical_len()).unwrap_or(u64::MAX);
         let digest = self.publish_object(&asset_id, &cube, canonical_len, 1)?;
+        // V4-13：规范表摘要命中已有条目时按重复返回并复用旧对象，不再留下新目录。
+        if let Some(existing) = self
+            .archive
+            .lut_asset_by_content(&digest, LOCAL_LUT_INTERPRETATION)?
+        {
+            self.remove_object_dir(&asset_id);
+            return Ok(LutImport {
+                asset: existing,
+                short_digest: short_digest(&digest),
+                duplicate: true,
+            });
+        }
         let location = format!("{}/{asset_id}/v1.lut", crate::archive::LUT_ASSET_DIR);
         let asset = LutAsset::new(asset_id, name, digest.clone(), canonical_len, location)
             .map_err(ArchiveError::Lut)?;
@@ -122,6 +136,7 @@ impl LutLibrary {
                 return Ok(LutImport {
                     asset: existing,
                     short_digest: short_digest(&digest),
+                    duplicate: true,
                 });
             }
             Err(error) => {
@@ -132,6 +147,7 @@ impl LutLibrary {
         Ok(LutImport {
             asset,
             short_digest: short_digest(&digest),
+            duplicate: false,
         })
     }
 
@@ -296,9 +312,11 @@ impl LutLibrary {
         if !reference.is_effective() {
             return Ok(());
         }
+        // 规范对象按内容摘要在档库只存一份（存储标签固定）；输入解释是成像解释，
+        // 同一表可在不同条目以不同解释取用。
         let asset = self
             .archive
-            .lut_asset_by_content(&reference.content_sha256, &reference.interpretation)
+            .lut_asset_by_content(&reference.content_sha256, LOCAL_LUT_INTERPRETATION)
             .map_err(|_| LutIssue::MissingObject)?
             .ok_or(LutIssue::MissingObject)?;
         self.diagnose_asset(&asset)
@@ -367,7 +385,7 @@ impl LutLibrary {
         }
         let asset = self
             .archive
-            .lut_asset_by_content(&reference.content_sha256, &reference.interpretation)?
+            .lut_asset_by_content(&reference.content_sha256, LOCAL_LUT_INTERPRETATION)?
             .ok_or(ArchiveError::Lut(LutIssue::MissingObject))?;
         let path = asset.absolute_location(&self.data_dir);
         let file = File::open(path.clone())
@@ -410,7 +428,7 @@ impl LutLibrary {
         let lut = VerifiedLut::new(
             Arc::new(cube),
             digest,
-            LOCAL_LUT_INTERPRETATION,
+            reference.interpretation.clone(),
             Some(shared),
         )?;
         *self
@@ -472,6 +490,7 @@ impl LutLibrary {
                 .lut_asset(asset_id)?
                 .ok_or(ArchiveError::Rejected)?,
             short_digest: short_digest(&digest),
+            duplicate: false,
         })
     }
 
@@ -490,6 +509,39 @@ impl LutLibrary {
         if let Ok(mut slot) = self.prepared.lock() {
             *slot = None;
         }
+    }
+}
+
+/// 文档当前生效的 LUT 依赖（按确认顺序）：启停、强度与有效范围蒙版统一判定。
+fn lut_dependencies(snapshot: &lumicraft_core::ImagingSnapshot) -> Vec<LocalLutRef> {
+    let masks = snapshot.manual_masks.as_ref();
+    let mask_active = |mask_id: Option<lumicraft_core::manual_mask::MaskId>| -> bool {
+        match mask_id {
+            None => true,
+            Some(id) => masks.is_some_and(|segment| {
+                segment
+                    .masks
+                    .iter()
+                    .any(|mask| mask.id == id && mask.enabled && mask.has_source())
+            }),
+        }
+    };
+    if let Some(stack) = snapshot.lut_stack.as_ref() {
+        stack
+            .entries
+            .iter()
+            .filter(|entry| entry.is_effective())
+            .map(LutStackEntry::reference)
+            .filter(|reference| mask_active(reference.mask_id))
+            .collect()
+    } else {
+        snapshot
+            .local_lut
+            .as_ref()
+            .filter(|reference| reference.is_effective() && mask_active(reference.mask_id))
+            .cloned()
+            .into_iter()
+            .collect()
     }
 }
 
@@ -654,8 +706,8 @@ impl EditorService {
         Ok(Some(library.prepare_verified(reference)?))
     }
 
-    /// 按一份快照的准备值取 LUT；无槽或零强度返回 `None`，有槽但本机没有资源则拒绝。
-    /// 不修改任何会话状态，只复用／建立带租约的共享持有者。
+    /// 按一份快照的准备值取 LUT 绑定：合并旧单槽与有序栈，按启停、强度与有效范围
+    /// 统一判定依赖；停用、零强度、空或停用蒙版不要求资源。按确认顺序返回全部生效表。
     ///
     /// # Errors
     ///
@@ -663,43 +715,75 @@ impl EditorService {
     pub fn prepare_local_lut(
         &self,
         snapshot: &lumicraft_core::ImagingSnapshot,
-    ) -> Result<Option<PreparedLut>, ServiceError> {
-        let Some(reference) = snapshot.local_lut.as_ref() else {
-            return Ok(None);
-        };
-        if !reference.is_effective() {
-            return Ok(None);
+    ) -> Result<Vec<PreparedLut>, ServiceError> {
+        let dependencies = lut_dependencies(snapshot);
+        if dependencies.is_empty() {
+            return Ok(Vec::new());
         }
         let Some(library) = self.lut_library() else {
             return Err(ServiceError::External("lut_library_unavailable".into()));
         };
-        Ok(Some(library.prepare_verified(reference)?))
+        let mut out = Vec::with_capacity(dependencies.len());
+        let mut verified: Vec<(String, String)> = Vec::new();
+        for reference in dependencies {
+            let key = (
+                reference.content_sha256.clone(),
+                reference.interpretation.clone(),
+            );
+            let lut = if verified.contains(&key) {
+                library.prepare(&reference)?
+            } else {
+                verified.push(key);
+                library.prepare_verified(&reference)?
+            };
+            out.push(lut);
+        }
+        Ok(out)
     }
 
-    /// V3-09：为**预览**准备 LUT；资源失联时降级为无 LUT 临时配方并报告恢复态。
+    /// V3-09：为**预览**准备 LUT；资源失联时旁路受影响条目并报告恢复态。
     /// 预算不足等其它错误照常返回（可重试）。正式出片不走这里，仍核验原引用。
     ///
     /// 返回 `(预览快照, 绑定, 是否恢复)`；调用方把恢复态标注给用户，且不写档不进导出。
     pub(crate) fn prepare_lut_for_view(
         &self,
         snapshot: &lumicraft_core::ImagingSnapshot,
-    ) -> Result<(lumicraft_core::ImagingSnapshot, Option<PreparedLut>, bool), ServiceError> {
+    ) -> Result<(lumicraft_core::ImagingSnapshot, Vec<PreparedLut>, bool), ServiceError> {
         match self.prepare_local_lut(snapshot) {
-            Ok(value) => Ok((snapshot.clone(), value, false)),
+            Ok(luts) => Ok((snapshot.clone(), luts, false)),
             Err(error) => {
-                let missing = snapshot.local_lut.as_ref().is_some_and(|reference| {
-                    reference.is_effective()
-                        && self
-                            .lut_library()
-                            .is_some_and(|library| library.verify(reference).is_err())
-                });
-                if missing {
-                    let mut fallback = snapshot.clone();
-                    fallback.local_lut = None;
-                    Ok((fallback, None, true))
-                } else {
-                    Err(error)
+                let Some(library) = self.lut_library() else {
+                    return Err(error);
+                };
+                let missing: Vec<LocalLutRef> = lut_dependencies(snapshot)
+                    .into_iter()
+                    .filter(|reference| library.verify(reference).is_err())
+                    .collect();
+                if missing.is_empty() {
+                    return Err(error);
                 }
+                let mut fallback = snapshot.clone();
+                if let Some(stack) = fallback.lut_stack.as_mut() {
+                    stack.entries.retain(|entry| {
+                        !missing.iter().any(|reference| {
+                            reference.content_sha256 == entry.content_sha256
+                                && reference.interpretation == entry.interpretation
+                        })
+                    });
+                    if stack.entries.is_empty() {
+                        fallback.lut_stack = None;
+                    }
+                }
+                if fallback.local_lut.as_ref().is_some_and(|reference| {
+                    missing.iter().any(|missing| {
+                        missing.content_sha256 == reference.content_sha256
+                            && missing.interpretation == reference.interpretation
+                    })
+                }) {
+                    fallback.local_lut = None;
+                }
+                let luts = self.prepare_local_lut(&fallback)?;
+                Ok((fallback, luts, true))
             }
         }
     }
@@ -716,15 +800,24 @@ impl EditorService {
         &self,
         path: &std::path::Path,
     ) -> Result<LutImport, ServiceError> {
-        let reference = {
+        let references: Vec<LocalLutRef> = {
             let state = lock(&self.state)?;
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
-            ledger
-                .confirmed()
-                .local_lut
-                .clone()
-                .ok_or(ServiceError::Fault("lut.reconnect_no_slot"))?
+            let document = ledger.confirmed();
+            if let Some(stack) = document.lut_stack.as_ref() {
+                stack
+                    .entries
+                    .iter()
+                    .map(LutStackEntry::reference)
+                    .filter(LocalLutRef::is_effective)
+                    .collect()
+            } else {
+                document.local_lut.clone().into_iter().collect()
+            }
         };
+        if references.is_empty() {
+            return Err(ServiceError::Fault("lut.reconnect_no_slot"));
+        }
         let library = self
             .lut_library()
             .ok_or(ServiceError::Fault("lut.unavailable"))?;
@@ -735,11 +828,12 @@ impl EditorService {
             .trim_end_matches(".cube")
             .to_string();
         let imported = library.import(path, &name)?;
-        if !imported
-            .asset
-            .content_sha256
-            .eq_ignore_ascii_case(&reference.content_sha256)
-        {
+        if !references.iter().any(|reference| {
+            imported
+                .asset
+                .content_sha256
+                .eq_ignore_ascii_case(&reference.content_sha256)
+        }) {
             // 误选其它表：不接回、不改引用与索引，也不清恢复态。
             return Err(ServiceError::External(
                 "lut.reconnect_digest_mismatch".into(),

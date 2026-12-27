@@ -72,6 +72,7 @@ fn base_snapshot() -> ImagingSnapshot {
         color_mix: ColorMix::default(),
         external_refs: Vec::new(),
         local_lut: None,
+        lut_stack: None,
         composition: None,
         film_style: None,
         lens_blur: None,
@@ -457,8 +458,13 @@ fn gpu_prefix_tail_matches_cpu_with_scoped_lut() {
             height: 48,
         },
     ] {
-        let plan = RenderPlan::compile_with_local_lut(&snapshot, target, &[], Some(&verified))
-            .expect("compile scoped lut");
+        let plan = RenderPlan::compile_with_local_lut(
+            &snapshot,
+            target,
+            &[],
+            Some(std::slice::from_ref(&verified)),
+        )
+        .expect("compile scoped lut");
         assert!(plan.color_chain().is_none());
         let (_, prefix) = plan.source_prefix_plan().expect("prefix plan");
         assert_eq!(prefix, SourcePrefix::ColorBeforeLocalLut);

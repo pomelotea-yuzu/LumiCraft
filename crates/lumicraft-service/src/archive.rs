@@ -284,6 +284,9 @@ pub struct PresetRecord {
     pub id: String,
     pub name: String,
     pub patch: AdjustmentPatch,
+    /// V4-13：导入报告给出的默认选中项（目标键）；手工保存或旧导入为 `None`，
+    /// 沿用「试全部＝整个补丁」的旧语义。
+    pub default_keys: Option<Vec<String>>,
 }
 
 /// 预设目录的一行。坏记录只标不可用，不吞错、不清库、不封照片存档。
@@ -1339,10 +1342,12 @@ impl Archive {
             if let Some((name, patch_text)) = row {
                 let patch =
                     patch::from_json(&patch_text).map_err(|_| ArchiveError::PresetCorrupt)?;
+                let default_keys = preset_default_keys(&conn, &entry.id)?;
                 return Ok(Some(PresetRecord {
                     id: entry.id,
                     name,
                     patch,
+                    default_keys,
                 }));
             }
         }
@@ -1424,7 +1429,98 @@ impl Archive {
             id: id.to_string(),
             name: name.to_string(),
             patch: patch.clone(),
+            default_keys: None,
         })
+    }
+
+    /// V4-13：在同一次事务里写入预设与导入元数据（来源与逐项报告），保证条目可见时
+    /// 报告已完整；任一步失败整笔回滚，不留下只有条目的半成品。
+    ///
+    /// # Errors
+    ///
+    /// 名称非法、重名、补丁非法或 SQL 失败。
+    pub fn create_preset_with_meta(
+        &self,
+        name: &str,
+        patch: &AdjustmentPatch,
+        source_note: &str,
+        import_report: &str,
+    ) -> Result<PresetRecord, ArchiveError> {
+        let name = normalize_preset_name(name).ok_or(ArchiveError::PresetName)?;
+        patch::validate(patch).map_err(|_| ArchiveError::PresetCorrupt)?;
+        let text = patch::to_json(patch).map_err(|_| ArchiveError::PresetCorrupt)?;
+        let now = now_seconds();
+        let mut guard = self.connection()?;
+        let conn: &mut Connection = &mut guard;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ArchiveError::Write("preset_begin"))?;
+        let duplicate: Option<i64> = tx
+            .query_row(
+                "SELECT preset_id FROM preset WHERE name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("preset_name_probe"))?;
+        if duplicate.is_some() {
+            return Err(ArchiveError::PresetDuplicate);
+        }
+        tx.execute(
+            "INSERT INTO preset (name, patch_format, patch, created_at)
+                  VALUES (?1, ?2, ?3, ?4)",
+            params![name, patch.format_version, text, now],
+        )
+        .map_err(|_| ArchiveError::Write("preset_insert"))?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO style_meta (kind, resource_id, favorite, display_name, source_note, import_report, created_at)
+             VALUES (?1, ?2, 0, '', ?3, ?4, ?5)
+             ON CONFLICT(kind, resource_id) DO UPDATE SET
+               source_note = excluded.source_note,
+               import_report = excluded.import_report",
+            params![
+                StyleKind::Preset.as_str(),
+                id.to_string(),
+                source_note,
+                import_report,
+                now,
+            ],
+        )
+        .map_err(|_| ArchiveError::Write("style_meta_put"))?;
+        tx.commit()
+            .map_err(|_| ArchiveError::Write("preset_commit"))?;
+        Ok(PresetRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            patch: patch.clone(),
+            default_keys: Some(report_default_keys(import_report)),
+        })
+    }
+
+    /// V4-13：按「全部可用转换值指纹 + 默认选择键集合」找已有预设，供导入判重。
+    /// 可用值或默认选择不同的预设不被视为重复，可各自试用。
+    ///
+    /// # Errors
+    ///
+    /// SQL 失败。
+    pub fn find_preset_by_dedupe(
+        &self,
+        fingerprint: &str,
+        defaults: &[String],
+    ) -> Result<Option<PresetRecord>, ArchiveError> {
+        let entries = self.list_presets()?;
+        for entry in entries {
+            if !entry.usable || entry.patch_id != fingerprint {
+                continue;
+            }
+            let meta = self.style_meta(StyleKind::Preset, &entry.id)?;
+            let stored = report_default_keys(&meta.import_report);
+            if stored == defaults {
+                return Ok(Some(self.load_preset(&entry.id)?));
+            }
+        }
+        Ok(None)
     }
 
     /// 按创建顺序读预设目录。坏行按条标不可用，不影响照片存档或其它预设。
@@ -1532,10 +1628,12 @@ impl Archive {
         if i64::from(patch.format_version) != format {
             return Err(ArchiveError::PresetCorrupt);
         }
+        let default_keys = preset_default_keys(&conn, id)?;
         Ok(PresetRecord {
             id: id.to_string(),
             name,
             patch,
+            default_keys,
         })
     }
 
@@ -1949,6 +2047,42 @@ fn now_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// 从冻结的导入报告里取出默认选中的目标键（排序去重）；旧报告无该字段时为空。
+fn report_default_keys(import_report: &str) -> Vec<String> {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(import_report).unwrap_or_default();
+    let mut keys: Vec<String> = rows
+        .iter()
+        .filter(|row| {
+            row.get("selectedByDefault")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        })
+        .filter_map(|row| {
+            row.get("targetKey")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// 读取一条预设的默认选中键；无报告或旧行返回 `None`（沿用旧全部语义）。
+fn preset_default_keys(conn: &Connection, id: &str) -> Result<Option<Vec<String>>, ArchiveError> {
+    let report: Option<String> = conn
+        .query_row(
+            "SELECT import_report FROM style_meta WHERE kind = ?1 AND resource_id = ?2",
+            params![StyleKind::Preset.as_str(), id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| ArchiveError::Write("style_meta_read"))?;
+    Ok(report
+        .filter(|text| !text.is_empty())
+        .map(|text| report_default_keys(&text)))
 }
 
 #[cfg(test)]

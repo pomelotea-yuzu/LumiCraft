@@ -703,7 +703,7 @@ fn compatible_single_and_batch_freeze_person_and_lut_together() {
         ExportStart::Accepted(task) => task,
         ExportStart::Busy => panic!("不该忙"),
     };
-    assert!(task.person.is_some() && task.local_lut.is_some());
+    assert!(task.person.is_some() && !task.local_lut.is_empty());
     let frozen_plan = task.plan_id.clone();
     let result = service.run_export(task.id).unwrap();
     assert_eq!(result.published, out.join("single.png"));

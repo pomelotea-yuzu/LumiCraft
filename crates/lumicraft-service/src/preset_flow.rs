@@ -218,6 +218,20 @@ impl EditorService {
     ///
     /// 未接入存档、条目不存在或条目损坏。
     pub fn load_preset(&self, id: &str) -> Result<PresetRecord, ServiceError> {
+        // V4-13：内置风格用稳定身份 `builtin:<key>` 走同一试用与预览选择路径。
+        if let Some(key) = id.strip_prefix("builtin:") {
+            let patch = crate::style_catalog::builtin_patch(key)
+                .ok_or(ServiceError::Fault("style.item_missing"))?;
+            let name = crate::style_catalog::builtin_name(key)
+                .unwrap_or("内置风格")
+                .to_string();
+            return Ok(PresetRecord {
+                id: id.to_string(),
+                name,
+                patch,
+                default_keys: None,
+            });
+        }
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;

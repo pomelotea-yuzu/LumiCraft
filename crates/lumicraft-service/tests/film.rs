@@ -53,6 +53,7 @@ fn snapshot(doc: &EditDocument) -> ImagingSnapshot {
         color_mix: doc.color_mix,
         external_refs: Vec::new(),
         local_lut: doc.local_lut.clone(),
+        lut_stack: doc.lut_stack.clone(),
         composition: doc.composition.clone(),
         film_style: doc.film_style,
         lens_blur: doc.lens_blur.clone(),

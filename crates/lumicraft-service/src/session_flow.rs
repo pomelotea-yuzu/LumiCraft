@@ -265,7 +265,7 @@ impl EditorService {
                 &view_snapshot,
                 RenderTarget::Full,
                 &[],
-                local_lut.as_ref(),
+                Some(local_lut.as_slice()),
             )?;
             // 冷解码结果留在工作缓存里，首帧直接复用；租约由 working_for 自行归还。
             let bytes = session.verified()?;

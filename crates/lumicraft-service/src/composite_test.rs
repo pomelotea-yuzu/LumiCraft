@@ -21,7 +21,7 @@ pub struct CompositeSubmission {
     pub binding: CompositeBinding,
     pub expected: AnalysisRequestKey,
     pub target: RenderTarget,
-    pub local_lut: Option<lumicraft_core::VerifiedLut>,
+    pub local_lut: Vec<lumicraft_core::VerifiedLut>,
 }
 
 impl EditorService {
@@ -56,7 +56,7 @@ impl EditorService {
             &[],
             &submission.binding,
             &submission.expected,
-            submission.local_lut.as_ref(),
+            Some(submission.local_lut.as_slice()),
         )?;
         if !plan.stages().contains(&"working.composite") {
             return Err(ServiceError::Fault("composite.stage"));

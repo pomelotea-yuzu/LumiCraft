@@ -328,6 +328,7 @@ fn auto_region_signature_tracks_inversion_and_stroke_polarity() {
         curves: lumicraft_core::Curves::default(),
         color_mix: lumicraft_core::ColorMix::default(),
         local_lut: None,
+        lut_stack: None,
         external_refs: Vec::new(),
         revision: 1,
     };

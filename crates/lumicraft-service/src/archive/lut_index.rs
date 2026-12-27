@@ -291,6 +291,36 @@ impl Archive {
             .map_err(|_| ArchiveError::Write("lut_list_row"))
     }
 
+    /// V4-13：全量 LUT 元数据（只读索引表，不打开对象文件），供统一目录在分页前
+    /// 搜索、分类与收藏过滤；排序稳定为名称 + 身份。
+    ///
+    /// # Errors
+    ///
+    /// SQL 失败。
+    pub fn all_lut_assets(&self) -> Result<Vec<LutAsset>, ArchiveError> {
+        let conn = self.connection()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT asset_id, name, content_sha256, interpretation, size_bytes, location
+                   FROM local_lut ORDER BY name, asset_id",
+            )
+            .map_err(|_| ArchiveError::Write("lut_all_prepare"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(LutAsset {
+                    asset_id: row.get(0)?,
+                    name: row.get(1)?,
+                    content_sha256: row.get(2)?,
+                    interpretation: row.get(3)?,
+                    size_bytes: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                    location: row.get(5)?,
+                })
+            })
+            .map_err(|_| ArchiveError::Write("lut_all_query"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ArchiveError::Write("lut_all_row"))
+    }
+
     /// 重绑：只在同一索引事务里把指针切到新管理位置；内容与解释必须与原条目一致。
     /// 失败保留旧指针，不原地覆盖，也不失效旧准备。
     ///

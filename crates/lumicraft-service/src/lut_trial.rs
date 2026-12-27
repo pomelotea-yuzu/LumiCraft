@@ -124,6 +124,7 @@ impl EditorService {
                 document,
                 // LUT 走自己的 lut_trial_apply，按项摘要不参与；留空仅供只读查询。
                 effects: Vec::new(),
+                style_lut: None,
             });
             (activation_id, context, revision, generation, issued)
         };

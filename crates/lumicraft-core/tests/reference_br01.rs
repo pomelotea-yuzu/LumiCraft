@@ -105,6 +105,7 @@ fn fixture() -> ImagingSnapshot {
         color_mix,
         external_refs: Vec::new(),
         local_lut: None,
+        lut_stack: None,
         composition: None,
         film_style: None,
         lens_blur: None,

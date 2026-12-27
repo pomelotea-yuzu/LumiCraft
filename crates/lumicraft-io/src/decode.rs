@@ -1134,6 +1134,7 @@ pub fn snapshot_for(
         color_mix: lumicraft_core::ColorMix::default(),
         external_refs: Vec::new(),
         local_lut: None,
+        lut_stack: None,
         composition: None,
         film_style: None,
         lens_blur: None,
@@ -1206,6 +1207,8 @@ pub fn snapshot_with_document(
     snapshot.color_mix = document.color_mix;
     // C13：本地 LUT 槽随确认文档一起进快照；资源本体由服务按引用另行绑定。
     snapshot.local_lut.clone_from(&document.local_lut);
+    // V4-13：有序 LUT 栈随确认文档进快照；与旧单槽互斥，资源由服务按引用绑定。
+    snapshot.lut_stack.clone_from(&document.lut_stack);
     // C19：合成栈随确认文档进快照；素材本体在档库，由服务按层引用绑定。
     snapshot.composition.clone_from(&document.composition);
     // C20：胶片段随确认文档进快照；只存设置，颗粒种子在配方编译时从源指纹派生。

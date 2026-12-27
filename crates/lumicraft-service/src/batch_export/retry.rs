@@ -388,7 +388,7 @@ impl EditorService {
             &original.0.snapshot,
             retry_target,
             &inputs,
-            retry_lut.as_ref(),
+            Some(retry_lut.as_slice()),
             retry_person.as_ref(),
             retry_skin.as_ref().map(|attachment| &attachment.binding),
             retry_warp.as_ref().map(|attachment| &attachment.binding),
