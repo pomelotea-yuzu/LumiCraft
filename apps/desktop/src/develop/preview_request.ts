@@ -114,15 +114,15 @@ export interface GestureScopeLike {
 }
 
 /**
- * V4-05：只有「光色」视图里的全部为全局补丁的活跃手势才启用同一手势候选接纳；
- * 其他工具、观察配方与对照继续按编辑代次严格校验。
+ * V4-17/14：任何活跃手势在「成片」观察下都复用同一手势候选接纳（光色全局滑杆、
+ * 逐人肤质/形变滑杆与局部/修复/液化笔迹）；「前」/工具观察、对照与无手势时继续按
+ * 编辑代次严格校验。服务仍按意图号、补丁序号与内容键核对冻结快照是否属于活跃手势。
  */
 export function gestureScopeIntent(
   gesture: GestureScopeLike | null | undefined,
   context: { tool: string; observe: string; compare: boolean },
 ): number | null {
   if (!gesture || typeof gesture.intent !== "number" || gesture.intent <= 0) return null;
-  if (gesture.globalOnly === false) return null;
-  if (context.compare || context.tool !== "view" || context.observe !== "after") return null;
+  if (context.compare || context.observe !== "after") return null;
   return gesture.intent;
 }

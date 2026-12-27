@@ -424,13 +424,18 @@ impl EditorService {
                 return Err(ServiceError::Stale("stale_context"));
             }
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
-            let candidate = state.trial.as_ref().map_or_else(
-                || ledger.candidate().clone(),
-                |trial| trial.document.clone(),
-            );
+            // V4-17/13：对照观察固定使用当前确认修订，不采纳未确认草稿或试色候选。
+            let candidate = if observation.uses_confirmed_revision() {
+                ledger.confirmed().clone()
+            } else {
+                state.trial.as_ref().map_or_else(
+                    || ledger.candidate().clone(),
+                    |trial| trial.document.clone(),
+                )
+            };
             let revision = ledger.revision();
             // V4-15/4：候选只在仍属于当前激活/分析键/修订时参与预览。
-            let blur_preview = if blur_candidate {
+            let blur_preview = if blur_candidate && !observation.uses_confirmed_revision() {
                 self.photo_blur_candidate_preview(
                     &candidate,
                     revision,
@@ -469,6 +474,7 @@ impl EditorService {
             viewport: published.viewport,
             edit_generation: edit,
             gesture,
+            observation: observation.identity_key(),
         };
         let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
         // V3-09：LUT 失联时降级为无 LUT 临时配方，画布标注恢复态；其它错误照常返回。
@@ -480,8 +486,13 @@ impl EditorService {
             }
         }
         let person = crate::person::resolve_person_attachment(self, &snapshot)?;
-        // C15/C17：滑杆草稿随候选文档进入预览，确认头不动但照片像素必须变。
-        let candidate_document = self.candidate_document();
+        // C15/C17：滑杆草稿随候选文档进入预览，确认头不动但照片像素必须变；
+        // V4-17/13：对照观察只认确认修订，不掺入草稿附件。
+        let candidate_document = if observation.uses_confirmed_revision() {
+            None
+        } else {
+            self.candidate_document()
+        };
         let skin = crate::skin::resolve_skin_attachment(
             self,
             &snapshot,
@@ -788,10 +799,14 @@ impl EditorService {
             let state = lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
-            let candidate = state.trial.as_ref().map_or_else(
-                || ledger.candidate().clone(),
-                |trial| trial.document.clone(),
-            );
+            let candidate = if observation.uses_confirmed_revision() {
+                ledger.confirmed().clone()
+            } else {
+                state.trial.as_ref().map_or_else(
+                    || ledger.candidate().clone(),
+                    |trial| trial.document.clone(),
+                )
+            };
             let observed = observed_document(&candidate, &observation);
             let snapshot =
                 lumicraft_io::snapshot_with_document(&session.source, &observed, ledger.revision());
@@ -813,6 +828,7 @@ impl EditorService {
             viewport,
             edit_generation: edit,
             gesture,
+            observation: observation.identity_key(),
         };
         let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
         // V3-09：LUT 失联时降级为无 LUT 临时配方，画布标注恢复态；其它错误照常返回。
@@ -824,8 +840,13 @@ impl EditorService {
             }
         }
         let person = crate::person::resolve_person_attachment(self, &snapshot)?;
-        // C15/C17：滑杆草稿随候选文档进入预览，确认头不动但照片像素必须变。
-        let candidate_document = self.candidate_document();
+        // C15/C17：滑杆草稿随候选文档进入预览，确认头不动但照片像素必须变；
+        // V4-17/13：对照观察只认确认修订，不掺入草稿附件。
+        let candidate_document = if observation.uses_confirmed_revision() {
+            None
+        } else {
+            self.candidate_document()
+        };
         let skin = crate::skin::resolve_skin_attachment(
             self,
             &snapshot,

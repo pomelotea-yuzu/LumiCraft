@@ -295,6 +295,33 @@ pub fn prod_shaping_adjust(
     shaping_action_json(&state, &wire)
 }
 
+/// V4-17/14：部位参数预检（不写文档）；通过时附候选整段供统一手势预览/确认。
+#[tauri::command]
+pub fn prod_shaping_adjust_preview(
+    state: State<'_, ProdState>,
+    req: ShapingAdjustReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .preview_shaping_adjust(
+            &req.entry_id,
+            &req.part_id,
+            &lumicraft_service::shaping_support::ShapingPartAdjust {
+                amount: req.amount,
+                boundary: req.boundary,
+                inner: req.inner,
+                outer: req.outer,
+                restore: req.restore,
+                axis: req.axis,
+            },
+        )
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(wire).map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShapingPaintReq {
@@ -392,16 +419,15 @@ fn shaping_action_json(
     wire: &lumicraft_service::shaping_support::ShapingActionWire,
 ) -> Result<serde_json::Value, String> {
     let mut value = serde_json::to_value(wire).map_err(|e| e.to_string())?;
-    if wire.ok {
-        if let Some(document) = state.service.document() {
-            if let Some(obj) = value.as_object_mut() {
-                obj.insert("document".into(), document_json(&document));
-                obj.insert(
-                    "renderGeneration".into(),
-                    json!(state.service.render_generation()),
-                );
-            }
-        }
+    if wire.ok
+        && let Some(document) = state.service.document()
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert("document".into(), document_json(&document));
+        obj.insert(
+            "renderGeneration".into(),
+            json!(state.service.render_generation()),
+        );
     }
     Ok(value)
 }

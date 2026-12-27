@@ -78,9 +78,13 @@ test("手势候选作用域仅限光色视图的全局补丁手势（after、非
   assert.equal(gestureScopeIntent(gesture, { tool: "view", observe: "after", compare: false }), 3);
   assert.equal(gestureScopeIntent(gesture, { tool: "view", observe: "before", compare: false }), null);
   assert.equal(gestureScopeIntent(gesture, { tool: "view", observe: "after", compare: true }), null);
-  assert.equal(gestureScopeIntent(gesture, { tool: "crop", observe: "after", compare: false }), null);
-  assert.equal(gestureScopeIntent(gesture, { tool: "gradient", observe: "after", compare: false }), null);
-  assert.equal(gestureScopeIntent({ ...gesture, globalOnly: false }, { tool: "view", observe: "after", compare: false }), null);
+  assert.equal(gestureScopeIntent(gesture, { tool: "crop", observe: "crop", compare: false }), null);
+  // V4-17/14：逐人精修/形变/局部笔迹的活跃手势同样接纳候选帧（成片观察下）。
+  assert.equal(gestureScopeIntent(gesture, { tool: "portrait", observe: "after", compare: false }), 3);
+  assert.equal(gestureScopeIntent(gesture, { tool: "gradient", observe: "after", compare: false }), 3);
+  assert.equal(gestureScopeIntent({ ...gesture, globalOnly: false }, { tool: "portrait", observe: "after", compare: false }), 3);
+  assert.equal(gestureScopeIntent({ ...gesture, globalOnly: false }, { tool: "gradient", observe: "after", compare: false }), 3);
+  assert.equal(gestureScopeIntent(gesture, { tool: "portrait", observe: "portrait:all", compare: false }), null);
   assert.equal(gestureScopeIntent(null, { tool: "view", observe: "after", compare: false }), null);
   // 请求携带手势意图
   const req = build({ mode: "fit", observe: "after", grid: { width: 10, height: 10 } }, { gestureIntent: 3 });

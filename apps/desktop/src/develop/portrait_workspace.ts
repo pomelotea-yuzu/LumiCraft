@@ -342,21 +342,50 @@ export function describePortraitContext(input: PortraitContextInput): PortraitCo
 }
 
 /** V4-17/1：按类别给出单项对照的观察配方（无可用配方返回空串）。 */
-export function portraitItemObserve(category: PortraitCategory, entryId: string | null): string {
+export interface PortraitItemObserveOptions {
+  /** 当前选中的参数 key（如 texture.smooth / tone.cool_warm / facial.left_eye.whiten）。 */
+  fieldKey?: string;
+  /** 当前选中的修复项 ID（普通修复或本人祛瑕）。 */
+  repairId?: number | null;
+  /** 当前选中的形变部位 ID。 */
+  partId?: string | null;
+  /** 当前形变条目 ID（按人形变条目）。 */
+  shapingEntryId?: string | null;
+}
+
+export function portraitItemObserve(
+  category: PortraitCategory,
+  entryId: string | null,
+  options?: PortraitItemObserveOptions,
+): string {
+  const fieldKey = options?.fieldKey ?? "";
+  const repairId = options?.repairId;
+  const partId = options?.partId ?? "";
+  const shapingEntryId = options?.shapingEntryId ?? "";
   switch (category) {
     case "texture":
+      if (entryId && fieldKey) return `portrait:field@${entryId}:${fieldKey}`;
       return "portrait:texture";
     case "tone":
+      if (entryId && fieldKey) return `portrait:field@${entryId}:${fieldKey}`;
       return "portrait:tone";
     case "facial":
+      if (entryId && fieldKey) return `portrait:field@${entryId}:${fieldKey}`;
       return entryId ? `features:facial@${entryId}` : "features:facial";
     case "hair":
+      if (entryId && fieldKey) return `portrait:field@${entryId}:${fieldKey}`;
       return entryId ? `features:hair@${entryId}` : "features:hair";
     case "makeup":
+      if (entryId && fieldKey) return `portrait:field@${entryId}:${fieldKey}`;
       return entryId ? `features:cosmetic@${entryId}` : "features:cosmetic";
     case "faceShape":
     case "bodyShape":
+      if (shapingEntryId && partId) return `refine:part@${shapingEntryId}:${partId}`;
       return "refine:shaping";
+    case "blemish":
+      return repairId != null && Number.isFinite(Number(repairId))
+        ? `repair:item@${Number(repairId)}`
+        : "";
     default:
       return "";
   }
@@ -489,6 +518,11 @@ export interface PortraitWorkspaceDeps {
   refreshStatus?: () => void;
   drawOverlay?: () => void;
   applyPatches?: (patches: any[], options?: any) => Promise<any> | any;
+  /** V4-17/14：统一手势意图（生产页接共享 gestureController）；缺省按无草稿一次性提交。 */
+  ensureGesture?: () => Promise<any>;
+  finishGesture?: () => Promise<any>;
+  cancelGesture?: () => Promise<any>;
+  awaitSettleDecision?: () => Promise<any>;
   readSampledItems?: () => any[];
   /** 写观察配方（portrait:/features:/refine: 或空串清空），由页面回写预览状态。 */
   setObserve?: (observe: string) => void;
@@ -709,8 +743,31 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
   let featurePart = "left_eye";
   let makeupPart = "lipstick";
   let shapePart = "";
-  let gesture: { session: number; gesture: number } | null = null;
-  let pendingDraft: Promise<void> = Promise.resolve();
+  // V4-17/14：统一手势意图草稿（肤质/五官滑杆与快速精修共用；松手一次确认）。
+  interface PortraitDraftSession {
+    mutations: Array<(segment: any) => void>;
+    segment: any;
+    allowEmpty: boolean;
+    open: boolean;
+    sealed: boolean;
+    cancelled: boolean;
+    flushing: boolean;
+    flushPromise: Promise<void>;
+    finishPromise: Promise<void> | null;
+  }
+  let portraitDraft: PortraitDraftSession | null = null;
+  // 部位参数：服务预检通过后经统一手势写 refine 段，输入只保留最新待核对值。
+  interface ShapeDraftSession {
+    pending: { partId: string; adjust: Record<string, number> } | null;
+    open: boolean;
+    sealed: boolean;
+    cancelled: boolean;
+    flushing: boolean;
+    flushPromise: Promise<void>;
+    finishPromise: Promise<void> | null;
+    lastValue: { partId: string; value: number } | null;
+  }
+  let shapeDraft: ShapeDraftSession | null = null;
   let busy = false;
   let compareKind: "" | "item" | "person" | "all" = "";
   let blemishWire: any = null;
@@ -724,11 +781,13 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
   let quickDraft: QuickRetouchDraft | null = null;
   let quickEntryId = "";
   let quickRequestId = "";
-  let quickPending: Promise<void> = Promise.resolve();
   const firstRangeAdopted = new Set<string>();
   // V4-17/12：多人共同调整标量的提示与逐人失败回执。
   let sharedHint = "";
   let sharedIssues: any[] = [];
+  // V4-17/13：单项对照的当前参数 key / 修复项 ID，以及对照观察身份刷新。
+  let selectedParamPath = "";
+  let activeRepairId: number | null = null;
   // V4-17/9：五官/头发/妆容候选与范围状态。
   let featureCandidates: any[] = [];
   let featureSuggestFor = "";
@@ -743,6 +802,15 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
   let shapeHint = "";
   let shapeCalibrateDiff: { partId: string; previous: any } | null = null;
   let shapeOverlayKind = "action";
+  // V4-17/15：旧单槽肤质提示与显式切换（草稿预览撤下旧槽；采用同一步建中性条目）。
+  let legacyDismissed = false;
+  let legacyStage: {
+    requestId: string;
+    activation: number;
+    revision: number;
+    personObjectId: string;
+    skinObjectId: string;
+  } | null = null;
   // V4-17/3：人物观测摘要缓存（同版本同人切回复用；切人/切版本丢弃迟到回执）。
   const observationCache = new Map<string, any>();
   let observationKey = "";
@@ -871,6 +939,12 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       shapeOverlayKind = "action";
       sharedHint = "";
       sharedIssues = [];
+      selectedParamPath = "";
+      activeRepairId = null;
+      if (compareKind === "item" || compareKind === "person") {
+        compareKind = "";
+        deps.setObserve?.("");
+      }
       coverageVisible = false;
       deps.setCoverageOverlay?.(null);
       paintPart = "";
@@ -887,6 +961,18 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       observationKey = "";
       observationPendingKey = "";
       observationRequest += 1;
+      if (portraitDraft) {
+        portraitDraft.cancelled = true;
+        portraitDraft.mutations = [];
+        portraitDraft = null;
+      }
+      if (shapeDraft) {
+        shapeDraft.cancelled = true;
+        shapeDraft.pending = null;
+        shapeDraft = null;
+      }
+      legacyDismissed = false;
+      legacyStage = null;
     }
     scope = nextScope;
     portraitSegment = clone(ctx.portraitSegment ?? null);
@@ -930,11 +1016,77 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     void detectPeople(true);
   }
 
+  function defaultParamPathForCategory(): string {
+    switch (category) {
+      case "texture": return "texture.smooth";
+      case "tone": return "tone.even";
+      case "facial": return "facial.left_eye.whiten";
+      case "hair": return "hair.tint";
+      case "makeup": return "cosmetic.lipstick.opacity";
+      default: return "";
+    }
+  }
+
+  function pathMatchesCategory(path: string, target: PortraitCategory): boolean {
+    if (!path) return false;
+    if (target === "texture") return path.startsWith("texture.");
+    if (target === "tone") return path.startsWith("tone.") || path.startsWith("light.");
+    if (target === "facial") return path.startsWith("facial.");
+    if (target === "hair") return path.startsWith("hair.");
+    if (target === "makeup") return path.startsWith("cosmetic.");
+    return false;
+  }
+
+  function featurePathFromKey(key: string): string {
+    if (key.startsWith("portrait.facial.") || key.startsWith("portrait.hair.")) {
+      return key.slice("portrait.".length);
+    }
+    if (key.startsWith("portrait.makeup.")) {
+      return `cosmetic.${key.slice("portrait.makeup.".length)}`;
+    }
+    return "";
+  }
+
+  function currentCompareObserve(kind: "item" | "person"): string {
+    const group = currentGroup();
+    if (kind === "person") {
+      return portraitPersonObserve(group?.portraitEntryId ?? group?.shapingEntryId ?? null);
+    }
+    return portraitItemObserve(category, group?.portraitEntryId ?? null, {
+      fieldKey: selectedParamPath,
+      repairId: activeRepairId,
+      partId: shapePart,
+      shapingEntryId: group?.shapingEntryId ?? null,
+    });
+  }
+
+  function refreshCompareObserve(): void {
+    if (compareKind !== "item" && compareKind !== "person") return;
+    const next = currentCompareObserve(compareKind);
+    const current = deps.readObserve?.() ?? "";
+    if (!next) {
+      compareKind = "";
+      deps.setObserve?.("");
+      return;
+    }
+    if (current !== next) deps.setObserve?.(next);
+  }
+
+  function selectParamPath(path: string): void {
+    if (!path || selectedParamPath === path) return;
+    selectedParamPath = path;
+    if (compareKind === "item") {
+      refreshCompareObserve();
+      renderCompare();
+    }
+  }
+
   function renderAll(): void {
     renderCategories();
     renderPeople();
     renderRange();
     renderParams();
+    refreshCompareObserve();
     renderCompare();
     syncContextBar();
   }
@@ -955,6 +1107,13 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     return selection.multi && selection.selected.includes(key);
   }
 
+  function keepShapePartIfPresent(): void {
+    if (!shapePart) return;
+    const group = persons.find((item) => item.key === selection.primary);
+    const has = (group?.shapingEntry?.parts ?? []).some((part: any) => part.part_id === shapePart);
+    if (!has) shapePart = "";
+  }
+
   function choosePerson(key: string): void {
     if (selection.multi) {
       const next = toggleSelected(selection, key);
@@ -962,6 +1121,7 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       selection = next;
       sharedHint = "";
       sharedIssues = [];
+      activeRepairId = null;
       if (primaryChanged) {
         void cancelGesture();
         cancelStaged();
@@ -972,7 +1132,7 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
         shapeCalibration = null;
         shapeHint = "";
         shapeCalibrateDiff = null;
-        shapePart = "";
+        keepShapePartIfPresent();
         if (coverageVisible && (category === "faceShape" || category === "bodyShape")) {
           coverageVisible = false;
           deps.setCoverageOverlay?.(null);
@@ -997,14 +1157,15 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     shapeCalibration = null;
     shapeHint = "";
     shapeCalibrateDiff = null;
-    shapePart = "";
     sharedHint = "";
     sharedIssues = [];
+    activeRepairId = null;
     if (coverageVisible && (category === "faceShape" || category === "bodyShape")) {
       coverageVisible = false;
       deps.setCoverageOverlay?.(null);
     }
     selection = selectSingle(selection, key);
+    keepShapePartIfPresent();
     candidate = null;
     recomputeWire = null;
     rangeRequest += 1;
@@ -1424,10 +1585,29 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     return QUICK_RETOUCH_ITEMS.every((item) => readQuickOriginal(entry, item.key) === 0);
   }
 
-  function quickDraftSegment(): any | null {
-    if (!quickDraft) return null;
+  /** 草稿目标值与当前条目/未封存草稿一致时不发起空手势（避免首补丁无变化被判过期）。 */
+  function quickPreviewUnchanged(actual: Map<string, number>): boolean {
+    const session = portraitDraft && !portraitDraft.sealed ? portraitDraft : null;
+    if (session && !session.open) return false;
+    const base = session?.open ? session.segment : context().portraitSegment;
+    const entry = base?.entries?.find((item: PortraitEntryLike) => item.entry_id === quickEntryId);
+    if (!entry) return false;
+    const same = (value: unknown, target: number): boolean => Math.abs(Number(value ?? 0) - target) < 1e-6;
+    return same(entry.texture?.smooth, actual.get("texture.smooth") ?? 0)
+      && same(entry.tone?.reduce_red, actual.get("tone.reduce_red") ?? 0)
+      && same(entry.light?.under_eye, actual.get("light.under_eye") ?? 0)
+      && same(entry.light?.shine, actual.get("light.shine") ?? 0);
+  }
+
+  function queueQuickPreview(): void {
+    if (!quickOpen || !quickDraft) return;
+    const entryId = quickEntryId;
     const actual = new Map(quickDraft.items.map((item) => [item.key, quickRetouchActual(quickDraft!, item)]));
-    const next = draftSegment((entry) => {
+    if (quickPreviewUnchanged(actual)) return;
+    queuePortraitDraft((segment) => {
+      if (!quickOpen || !quickDraft) return;
+      const entry = segment?.entries?.find((item: PortraitEntryLike) => item.entry_id === entryId);
+      if (!entry) return;
       entry.texture = { ...(entry.texture ?? {}), smooth: actual.get("texture.smooth") ?? 0 };
       entry.tone = { ...(entry.tone ?? {}), reduce_red: actual.get("tone.reduce_red") ?? 0 };
       entry.light = {
@@ -1435,24 +1615,6 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
         under_eye: actual.get("light.under_eye") ?? 0,
         shine: actual.get("light.shine") ?? 0,
       };
-    });
-    return next;
-  }
-
-  function queueQuickPreview(): void {
-    const next = quickDraftSegment();
-    if (!next) return;
-    quickPending = quickPending.then(async () => {
-      try {
-        const token = await ensureGesture();
-        if (!quickOpen || activation() !== context().activationId) return;
-        await deps.invoke("prod_portrait_gesture_draft", {
-          req: { token, segment: next, activation: activation() },
-        });
-        deps.requestPreview();
-      } catch (error: any) {
-        deps.fail(error?.message || String(error));
-      }
     });
   }
 
@@ -1464,6 +1626,7 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       setStatus("先采用有效范围并启用当前人物再快速精修");
       return;
     }
+    if (portraitDraft && !portraitDraft.sealed) await cancelGesture();
     quickEntryId = entryId;
     const firstTime = firstRangeAdopted.has(entryId) && quickAllOriginalZero(entry);
     quickDraft = createQuickRetouchDraft(entry, { firstTime });
@@ -1477,7 +1640,7 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
 
   async function cancelQuickRetouch(): Promise<void> {
     if (!quickOpen && !quickDraft) return;
-    if (gesture) await cancelGesture();
+    await cancelGesture();
     quickOpen = false;
     quickDraft = null;
     renderParams();
@@ -1509,15 +1672,16 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       revision,
       entryId,
       smooth: actual.get("texture.smooth") ?? 0,
-      reduce_red: actual.get("tone.reduce_red") ?? 0,
-      under_eye: actual.get("light.under_eye") ?? 0,
+      reduceRed: actual.get("tone.reduce_red") ?? 0,
+      underEye: actual.get("light.under_eye") ?? 0,
       shine: actual.get("light.shine") ?? 0,
       blemishes,
     };
     busy = true;
     renderParams();
     try {
-      if (gesture) await cancelGesture();
+      await cancelGesture();
+      await deps.awaitSettleDecision?.();
       let out: any;
       try {
         out = await deps.invoke("prod_quick_retouch_apply", { req });
@@ -1620,6 +1784,7 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       const check = doc.createElement("input");
       check.type = "checkbox";
       check.dataset.quickItem = item.key;
+      check.setAttribute?.("aria-label", `纳入${item.label}`);
       check.checked = item.include;
       check.disabled = busy || !item.available;
       check.addEventListener("change", () => {
@@ -1667,6 +1832,7 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       const check = doc.createElement("input");
       check.type = "checkbox";
       check.dataset.quickBlemish = candidate.id;
+      check.setAttribute?.("aria-label", `纳入祛瑕 #${index + 1}`);
       check.checked = draft.blemishes.has(candidate.id);
       check.disabled = busy;
       check.addEventListener("change", () => {
@@ -1907,6 +2073,181 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     return box;
   }
 
+  function legacySkinSlot(): any | null {
+    const slot = context().skinSlot;
+    if (!slot || slot.enabled === false || legacyDismissed) return null;
+    if (!slot.person_object_id) return null;
+    return slot;
+  }
+
+  function legacySkinNotice(): any | null {
+    const slot = legacySkinSlot();
+    if (!slot || (category !== "texture" && category !== "tone")) return null;
+    const box = doc.createElement("div");
+    box.className = "portrait-subpanel";
+    box.id = "pw-legacy-skin";
+    const group = persons.find((item) => item.personObjectId === slot.person_object_id);
+    const text = doc.createElement("p");
+    text.className = "tool-hint";
+    text.id = "pw-legacy-skin-text";
+    const smooth = Number(slot.params?.smooth ?? 0);
+    text.textContent = legacyStage
+      ? `旧版肤质（${group?.label ?? "旧单槽人物"}）：已暂存新版范围；采用会同时撤下旧槽并建立中性人物条目（可一步撤销）。`
+      : `旧版肤质（${group?.label ?? "旧单槽人物"}）：仍使用旧单槽柔肤 ${smooth.toFixed(2)}；可原样续修，或显式切换到新版逐人条目。`;
+    box.appendChild(text);
+    const actions = doc.createElement("div");
+    actions.className = "tool-row";
+    const add = (id: string, label: string, handler: () => void): void => {
+      const button = doc.createElement("button");
+      button.type = "button";
+      button.id = id;
+      button.textContent = label;
+      button.disabled = busy;
+      button.addEventListener("click", handler);
+      actions.appendChild(button);
+    };
+    if (!legacyStage) {
+      add("pw-legacy-continue", "原样续修", () => deps.manualFallback?.("texture"));
+      add("pw-legacy-switch", "显式切换到新版", () => { void startLegacySwitch(); });
+      add("pw-legacy-dismiss", "取消", () => {
+        legacyDismissed = true;
+        renderParams();
+      });
+    } else {
+      add("pw-legacy-adopt", "采用切换", () => { void adoptLegacySwitch(); });
+      add("pw-legacy-cancel", "取消切换", () => { void cancelLegacySwitch(); });
+    }
+    box.appendChild(actions);
+    return box;
+  }
+
+  async function startLegacySwitch(): Promise<void> {
+    const slot = legacySkinSlot();
+    const act = activation();
+    if (!slot || act == null || busy) return;
+    busy = true;
+    try {
+      await settleBeforeOneShot();
+      const ctx = context();
+      const revision = Number(ctx.revision ?? 0);
+      const requestId = nextStageRequestId("legacy");
+      const skin = await deps.invoke("prod_skin_detect_for", { personId: slot.person_object_id });
+      if (act !== activation()) return;
+      if (!skin?.key || !skin.candidates?.length) {
+        setStatus("未找到可用的新版皮肤范围；可原样续修旧版肤质或用手绘范围");
+        return;
+      }
+      const wire = await deps.invoke("prod_portrait_stage_skin", {
+        req: {
+          requestId,
+          activation: act,
+          revision,
+          entryId: "",
+          personObjectId: slot.person_object_id,
+          seen: skin.key,
+          clearLegacySkin: true,
+        },
+      });
+      if (act !== activation()) return;
+      const skinObj = (wire?.objects ?? []).find((item: any) => item?.role === "skin");
+      const skinObjectId = String(skinObj?.objectId ?? "");
+      if (!skinObjectId) {
+        deps.fail("没有生成新版皮肤范围");
+        return;
+      }
+      legacyStage = {
+        requestId,
+        activation: act,
+        revision,
+        personObjectId: String(slot.person_object_id),
+        skinObjectId,
+      };
+      candidate = {
+        requestId,
+        activation: act,
+        revision,
+        personObjectId: String(slot.person_object_id),
+        objectId: skinObjectId,
+        developPrefix: String(skinObj?.developPrefix ?? ""),
+        kind: "skin",
+      };
+      rangeStatus = "candidate";
+      rangeDetail = "新版范围候选已暂存；采用切换会同时撤下旧槽。";
+      // 草稿预览：撤下旧槽（skin 清空）+ 暂存的新条目范围，采用前不写档。
+      if (deps.applyPatches) {
+        const tempEntry = {
+          entry_id: `legacy-switch-${requestId}`,
+          person_object_id: String(slot.person_object_id),
+          enabled: true,
+          texture_enabled: true,
+          tone_enabled: true,
+          light_enabled: true,
+          texture: { smooth: 0 },
+          tone: { even: 0, reduce_red: 0, cool_warm: 0, neck: 0 },
+          light: { under_eye: 0, shine: 0, fine_light: 0 },
+          restore_strokes: [],
+          skin_object_id: skinObjectId,
+          protection_object_id: null,
+          features: null,
+          blemish_repair_ids: [],
+        };
+        await deps.applyPatches([{ kind: "skin", clear: true }]);
+        if (act !== activation()) return;
+        queuePortraitDraft((segment) => {
+          if (!segment) return;
+          segment.entries = [...(segment.entries ?? []), tempEntry];
+        }, true);
+      }
+      renderParams();
+      deps.requestPreview();
+      deps.status("已暂存新版范围：采用会撤下旧槽并建立中性人物条目（可撤销）");
+    } catch (error: any) {
+      if (act === activation()) deps.fail(error?.message || String(error));
+    } finally {
+      busy = false;
+      renderParams();
+    }
+  }
+
+  async function adoptLegacySwitch(): Promise<void> {
+    const stage = legacyStage;
+    if (!stage || busy) return;
+    if (!candidate || candidate.requestId !== stage.requestId) {
+      candidate = {
+        requestId: stage.requestId,
+        activation: stage.activation,
+        revision: stage.revision,
+        personObjectId: stage.personObjectId,
+        objectId: stage.skinObjectId,
+        developPrefix: "",
+        kind: "skin",
+      };
+    }
+    await adoptRange();
+    if (activation() === stage.activation && !context().skinSlot) {
+      legacyStage = null;
+      rangeDetail = "已切换到新版肤质；旧槽已撤下，可一步撤销恢复旧效果。";
+      renderParams();
+    }
+  }
+
+  async function cancelLegacySwitch(): Promise<void> {
+    const stage = legacyStage;
+    legacyStage = null;
+    if (stage?.requestId) {
+      void deps
+        .invoke("prod_portrait_stage_cancel", {
+          req: { requestId: stage.requestId, activation: stage.activation },
+        })
+        .catch(() => {});
+    }
+    if (candidate?.requestId === stage?.requestId) candidate = null;
+    await cancelGesture();
+    rangeStatus = entryHasRange(currentEntry()) ? "adopted" : "idle";
+    rangeDetail = "";
+    renderAll();
+  }
+
   function renderParams(): void {
     if (!el.params) return;
     for (const row of rows.values()) row.dispose();
@@ -1927,7 +2268,19 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       paintRows();
       return;
     }
+    if (!pathMatchesCategory(selectedParamPath, category)) {
+      selectedParamPath = defaultParamPathForCategory();
+    }
+    if (category === "blemish") {
+      const repairs = associatedBlemishRepairs();
+      if (activeRepairId != null && !repairs.some((item) => Number(item.id) === activeRepairId)) {
+        activeRepairId = null;
+      }
+      if (activeRepairId == null && repairs.length) activeRepairId = Number(repairs[0].id);
+    }
     const entry = currentEntry();
+    const legacyNotice = legacySkinNotice();
+    if (legacyNotice) nodes.push(legacyNotice);
     if (category === "texture" || category === "tone") {
       const quickRow = doc.createElement("div");
       quickRow.className = "tool-row";
@@ -2082,10 +2435,13 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
 
   async function commitFeatureRange(label: string, protection: boolean, strokes: any[]): Promise<void> {
     const entryId = currentGroup()?.portraitEntryId;
-    const act = activation();
-    if (!entryId || act == null || busy) return;
+    if (!entryId || busy) return;
     busy = true;
+    let act: number | undefined;
     try {
+      await settleBeforeOneShot();
+      act = activation();
+      if (act == null) return;
       const out = await deps.invoke("prod_feature_paint_range", {
         req: { entryId, label, protection, strokes, activation: act },
       });
@@ -2515,7 +2871,7 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
         unit: "float",
       }, {
         onBind: (input) => bindShapeInput(input as any, partId),
-        onInput: () => { /* 松手后统一核对过渡与折叠并提交 */ },
+        onInput: (_key, value) => onShapeInput(partId, value),
         onCommit: (_key, value) => { void onShapeCommit(partId, value); },
         onReset: () => { void onShapeCommit(partId, 0, true); },
       });
@@ -2593,6 +2949,10 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       const selected = shapePart === partId;
       addButton("pw-shape-select", selected ? "已选该部位" : "选择该部位", busy, () => {
         shapePart = partId;
+        if (compareKind === "item") {
+          refreshCompareObserve();
+          renderCompare();
+        }
         renderParams();
         deps.drawOverlay?.();
       }, selected);
@@ -2604,6 +2964,10 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       const paintButton = (id: string, text: string, role: string, disabled: boolean): void => {
         addButton(id, paintPart === role ? `退出${text}` : text, disabled, () => {
           shapePart = partId;
+          if (compareKind === "item") {
+            refreshCompareObserve();
+            renderCompare();
+          }
           paintPart = paintPart === role ? "" : role;
           shapeCalibration = null;
           shapeHint = paintPart
@@ -2731,8 +3095,15 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       const row = doc.createElement("div");
       row.className = "tool-row";
       row.dataset.repairId = String(repair.id);
+      row.dataset.active = String(activeRepairId === Number(repair.id));
+      row.addEventListener("click", () => {
+        activeRepairId = Number(repair.id);
+        refreshCompareObserve();
+        renderParams();
+        renderCompare();
+      });
       const label = doc.createElement("span");
-      label.textContent = `#${repair.id} 点修${repair.enabled === false ? " · 已停用" : ""}${blemishSourcePick === Number(repair.id) ? " · 点选新源" : ""}`;
+      label.textContent = `#${repair.id} 点修${repair.enabled === false ? " · 已停用" : ""}${activeRepairId === Number(repair.id) ? " · 已选对照" : ""}${blemishSourcePick === Number(repair.id) ? " · 点选新源" : ""}`;
       row.appendChild(label);
       const resample = doc.createElement("button");
       resample.type = "button";
@@ -2780,7 +3151,8 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
 
   function renderCompare(): void {
     const observe = deps.readObserve?.() ?? "";
-    const single = portraitItemObserve(category, currentGroup()?.portraitEntryId ?? null);
+    const single = currentCompareObserve("item");
+    const person = currentCompareObserve("person");
     const active = Boolean(observe && observe !== "before" && observe !== "after");
     const set = (button: any, on: boolean): void => {
       if (!button) return;
@@ -2788,7 +3160,7 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       button.setAttribute("aria-pressed", String(on));
     };
     set(el.compareItem, active && Boolean(single) && observe === single && compareKind === "item");
-    set(el.comparePerson, active && compareKind === "person");
+    set(el.comparePerson, active && Boolean(person) && observe === person && compareKind === "person");
     set(el.compareAll, Boolean(context().compare));
   }
 
@@ -2823,14 +3195,90 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
 
   // ---------- 参数提交（草稿手势 → 松手一次确认） ----------
 
-  function ensureGesture(): Promise<{ session: number; gesture: number }> {
-    if (gesture) return Promise.resolve(gesture);
-    const run = async (): Promise<{ session: number; gesture: number }> => {
-      const token = await deps.invoke("prod_portrait_gesture_begin");
-      if (!gesture) gesture = { session: token.session, gesture: token.gesture };
-      return gesture;
+  function portraitPatch(segment: any): any[] {
+    return [{ kind: "portrait", segmentJson: JSON.stringify(segment) }];
+  }
+
+  function refinePatch(segment: any): any[] {
+    return [{ kind: "refine", segmentJson: JSON.stringify(segment) }];
+  }
+
+  function newPortraitDraft(allowEmpty = false): PortraitDraftSession {
+    return {
+      mutations: [],
+      segment: null,
+      allowEmpty,
+      open: false,
+      sealed: false,
+      cancelled: false,
+      flushing: false,
+      flushPromise: Promise.resolve(),
+      finishPromise: null,
     };
-    return run();
+  }
+
+  async function flushPortraitDrafts(session: PortraitDraftSession): Promise<void> {
+    if (session.flushing) return;
+    session.flushing = true;
+    try {
+      while (session.mutations.length) {
+        if (session.cancelled) return;
+        const act = activation();
+        if (!session.open) {
+          // ensure 会等待前一结算完成；此后取到的确认文档才是下一笔的有效基线。
+          try {
+            await deps.ensureGesture?.();
+          } catch (error: any) {
+            if (!session.cancelled
+              && !String(error?.message || error).includes("gesture.cancelled")
+              && act === activation()) {
+              deps.fail(error?.message || String(error));
+            }
+            if (!session.cancelled) session.mutations = [];
+            return;
+          }
+          if (session.cancelled) return;
+          if (act !== activation()) {
+            session.mutations = [];
+            return;
+          }
+          session.segment = clone(context().portraitSegment ?? null);
+          session.open = true;
+        }
+        const mutators = session.mutations.splice(0);
+        const base = session.segment ?? context().portraitSegment ?? null;
+        const next = base ? clone(base) : (session.allowEmpty ? { version: 1, entries: [] } : null);
+        if (!next) {
+          session.mutations = [];
+          deps.fail("当前人物缺少精修条目");
+          return;
+        }
+        for (const mutate of mutators) mutate(next);
+        session.segment = next;
+        try {
+          await deps.applyPatches?.(portraitPatch(next));
+        } catch (error: any) {
+          if (!session.cancelled) {
+            session.mutations = [];
+            if (act === activation()) deps.fail(error?.message || String(error));
+          }
+          return;
+        }
+        if (session.cancelled) return;
+        if (act !== activation()) return;
+        deps.requestPreview();
+      }
+    } finally {
+      session.flushing = false;
+    }
+  }
+
+  function queuePortraitDraft(mutate: (segment: any) => void, allowEmpty = false): void {
+    if (!portraitDraft || portraitDraft.sealed) portraitDraft = newPortraitDraft(allowEmpty);
+    const session = portraitDraft;
+    if (allowEmpty) session.allowEmpty = true;
+    session.mutations.push(mutate);
+    if (!session.flushing) session.flushPromise = flushPortraitDrafts(session);
   }
 
   /** 滑杆指针/键盘结束：松手一次确认；键盘单步或点击未起手势时按当前值直接提交。 */
@@ -2898,19 +3346,12 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     }
     const item = findSpec(key);
     if (!item) return;
-    const next = draftSegment((entry) => setPath(entry, item.path, value));
-    if (!next) return;
-    pendingDraft = pendingDraft.then(async () => {
-      try {
-        const token = await ensureGesture();
-        if (activation() !== context().activationId) return;
-        await deps.invoke("prod_portrait_gesture_draft", {
-          req: { token, segment: next, activation: activation() },
-        });
-        deps.requestPreview();
-      } catch (error: any) {
-        deps.fail(error?.message || String(error));
-      }
+    selectParamPath(item.path);
+    const entryId = selection.primary;
+    if (!entryId) return;
+    queuePortraitDraft((segment) => {
+      const entry = segment?.entries?.find((item: PortraitEntryLike) => item.entry_id === entryId);
+      if (entry) setPath(entry, item.path, value);
     });
   }
 
@@ -2921,13 +3362,15 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     }
     const item = findSpec(key);
     if (!item) return;
+    selectParamPath(item.path);
     if (reset) {
-      if (gesture) await cancelGesture();
+      if (portraitDraft && !portraitDraft.sealed) await cancelGesture();
       const next = draftSegment((entry) => setPath(entry, item.path, 0));
       if (next) await commitPortrait(next, "已复位该项");
       return;
     }
-    if (gesture) {
+    const session = portraitDraft;
+    if (session && !session.sealed) {
       await finishGesture();
       return;
     }
@@ -2936,41 +3379,87 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
   }
 
   async function finishGesture(note?: string): Promise<void> {
-    if (!gesture) return;
-    const token = gesture;
-    gesture = null;
+    const session = portraitDraft;
+    if (!session) return;
+    if (session.finishPromise) return session.finishPromise;
+    if (session.sealed) return;
+    session.sealed = true;
     const act = activation();
-    try {
-      await pendingDraft;
-      const out = await deps.invoke("prod_portrait_gesture_commit", { req: { token } });
-      if (deps.applyRevision(out, act) === false) return;
-      deps.status(note ?? "人像参数已更新");
-      deps.clearError?.();
-      deps.refreshStatus?.();
-      deps.requestPreview();
-      syncFromDocument();
-    } catch (error: any) {
-      if (act === activation()) deps.fail(error?.message || String(error));
-    }
+    const run = (async () => {
+      try {
+        while (session.flushing) await session.flushPromise;
+        if (session.cancelled || !session.open) return;
+        const result = deps.finishGesture ? await deps.finishGesture() : null;
+        if (act !== activation()) return;
+        if (result && (result.status === "rejected" || result.status === "unsettled" || result.status === "unknown")) {
+          deps.fail(result.reason || `gesture.${result.status}`);
+          return;
+        }
+        if (result && result.revision != null) deps.applyRevision?.(result, act);
+        deps.status(note ?? "人像参数已更新");
+        deps.clearError?.();
+        deps.refreshStatus?.();
+        deps.requestPreview();
+        // 若已开始下一笔（新会话），不重建控件，避免打断新手势的拖动。
+        if (!portraitDraft || portraitDraft === session) syncFromDocument();
+      } catch (error: any) {
+        if (act === activation()) deps.fail(error?.message || String(error));
+      } finally {
+        if (portraitDraft === session) portraitDraft = null;
+      }
+    })();
+    session.finishPromise = run;
+    return run;
   }
 
   async function cancelGesture(): Promise<void> {
-    if (!gesture) return;
-    const token = gesture;
-    gesture = null;
-    await pendingDraft;
+    const p = portraitDraft;
+    const s = shapeDraft;
+    const pCancellable = Boolean(p && !p.sealed);
+    const sCancellable = Boolean(s && !s.sealed);
+    if (!pCancellable && !sCancellable) return;
+    if (p && pCancellable) {
+      p.cancelled = true;
+      p.mutations = [];
+      if (portraitDraft === p) portraitDraft = null;
+    }
+    if (s && sCancellable) {
+      s.cancelled = true;
+      s.pending = null;
+      if (shapeDraft === s) shapeDraft = null;
+    }
     try {
-      await deps.invoke("prod_portrait_gesture_cancel", { req: { token } });
+      await deps.cancelGesture?.();
     } catch {
       // 切图/提交后令牌可能已失效
     }
+    deps.requestPreview();
+  }
+
+  /** 一次性命令（复位/标定/补画/采用）前：等封存确认落定并取消未确认草稿。 */
+  async function settleBeforeOneShot(): Promise<void> {
+    if (portraitDraft && !portraitDraft.sealed) {
+      portraitDraft.cancelled = true;
+      portraitDraft.mutations = [];
+      portraitDraft = null;
+    }
+    if (shapeDraft && !shapeDraft.sealed) {
+      shapeDraft.cancelled = true;
+      shapeDraft.pending = null;
+      shapeDraft = null;
+    }
+    if (deps.awaitSettleDecision) await deps.awaitSettleDecision();
+    else if (deps.cancelGesture) await deps.cancelGesture().catch(() => {});
   }
 
   async function commitPortrait(segment: any, note: string): Promise<void> {
     if (busy) return;
-    const act = activation();
     busy = true;
+    let act: number | undefined;
     try {
+      await settleBeforeOneShot();
+      act = activation();
+      if (act == null) return;
       let out: any = null;
       let finalNote = note;
       const entryId = selection.primary;
@@ -3033,11 +3522,17 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     };
   }
 
-  function featureTarget(entry: PortraitEntryLike): any {
-    const features = entry.features;
-    if (category === "facial") {
+  function featureTargetIn(
+    entry: PortraitEntryLike,
+    cat: PortraitCategory,
+    part: string,
+    mpart: string,
+  ): any {
+    if (!entry.features) entry.features = defaultFeatures();
+    const features: any = entry.features;
+    if (cat === "facial") {
       if (!features.facial) features.facial = {};
-      const key = featurePart;
+      const key = part;
       if (!features.facial[key]) {
         features.facial[key] = {
           item_id: `${entry.entry_id}-${key}`,
@@ -3049,7 +3544,7 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       }
       return features.facial[key];
     }
-    if (category === "hair") {
+    if (cat === "hair") {
       if (!features.hair) features.hair = {};
       if (!features.hair.hair) {
         features.hair.hair = {
@@ -3062,9 +3557,9 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       }
       return features.hair.hair;
     }
-    if (category === "makeup") {
+    if (cat === "makeup") {
       if (!features.cosmetic) features.cosmetic = {};
-      const key = makeupPart;
+      const key = mpart;
       if (!features.cosmetic[key]) {
         features.cosmetic[key] = {
           item_id: `${entry.entry_id}-${key}`,
@@ -3079,32 +3574,32 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     return null;
   }
 
+  function featureTarget(entry: PortraitEntryLike): any {
+    return featureTargetIn(entry, category, featurePart, makeupPart);
+  }
+
   function onFeatureInput(key: string, value: number): void {
+    selectParamPath(featurePathFromKey(key));
     const item = currentFeatureEntry();
     if (!item || !item.range_object_id || item.enabled === false) return;
+    const entryId = selection.primary;
+    if (!entryId) return;
     const field = key.split(".").pop() ?? "";
-    const next = draftFeatures((entry) => {
-      const target = featureTarget(entry);
+    const cat = category;
+    const part = featurePart;
+    const mpart = makeupPart;
+    queuePortraitDraft((segment) => {
+      const entry = segment?.entries?.find((item: PortraitEntryLike) => item.entry_id === entryId);
+      if (!entry) return;
+      const target = featureTargetIn(entry, cat, part, mpart);
       if (!target) return;
       if (!target.params) target.params = {};
       target.params[field] = value;
     });
-    if (!next) return;
-    pendingDraft = pendingDraft.then(async () => {
-      try {
-        const token = await ensureGesture();
-        if (activation() !== context().activationId) return;
-        await deps.invoke("prod_portrait_gesture_draft", {
-          req: { token, segment: next, activation: activation() },
-        });
-        deps.requestPreview();
-      } catch (error: any) {
-        deps.fail(error?.message || String(error));
-      }
-    });
   }
 
   async function onFeatureCommit(key: string, value: number, reset = false): Promise<void> {
+    selectParamPath(featurePathFromKey(key));
     const field = key.split(".").pop() ?? "";
     if (!reset) {
       const item = currentFeatureEntry();
@@ -3114,7 +3609,7 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       }
     }
     if (reset) {
-      if (gesture) await cancelGesture();
+      if (portraitDraft && !portraitDraft.sealed) await cancelGesture();
       const next = draftFeatures((entry) => {
         const target = featureTarget(entry);
         if (!target) return;
@@ -3124,7 +3619,8 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       if (next) await commitPortrait(next, "已复位该项");
       return;
     }
-    if (gesture) {
+    const session = portraitDraft;
+    if (session && !session.sealed) {
       await finishGesture();
       return;
     }
@@ -3145,13 +3641,181 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     return () => input?.removeEventListener?.("change", commitValue);
   }
 
+  function newShapeDraft(): ShapeDraftSession {
+    return {
+      pending: null,
+      open: false,
+      sealed: false,
+      cancelled: false,
+      flushing: false,
+      flushPromise: Promise.resolve(),
+      finishPromise: null,
+      lastValue: null,
+    };
+  }
+
+  function queueShapeAdjust(partId: string, adjust: Record<string, number>): ShapeDraftSession {
+    if (!shapeDraft || shapeDraft.sealed) shapeDraft = newShapeDraft();
+    const session = shapeDraft;
+    session.pending = {
+      partId,
+      adjust: { ...(session.pending?.partId === partId ? session.pending.adjust : {}), ...adjust },
+    };
+    if (!session.flushing) session.flushPromise = flushShapeAdjusts(session);
+    return session;
+  }
+
+  /** 部位参数输入：只保留最新待核对值；预检通过后送入统一手势草稿，失败保留原值。 */
+  async function flushShapeAdjusts(session: ShapeDraftSession): Promise<void> {
+    if (session.flushing) return;
+    session.flushing = true;
+    try {
+      while (session.pending) {
+        if (session.cancelled) return;
+        const act = activation();
+        if (!session.open) {
+          try {
+            await deps.ensureGesture?.();
+          } catch (error: any) {
+            if (!session.cancelled
+              && !String(error?.message || error).includes("gesture.cancelled")
+              && act === activation()) {
+              deps.fail(error?.message || String(error));
+            }
+            if (!session.cancelled) session.pending = null;
+            return;
+          }
+          if (session.cancelled) return;
+          if (act !== activation()) {
+            session.pending = null;
+            return;
+          }
+          session.open = true;
+        }
+        const group = currentGroup();
+        if (!group?.shapingEntryId) {
+          session.pending = null;
+          return;
+        }
+        const { partId, adjust } = session.pending;
+        session.pending = null;
+        let preview: any;
+        try {
+          preview = await deps.invoke("prod_shaping_adjust_preview", {
+            req: { entryId: group.shapingEntryId, partId, ...adjust, activation: act },
+          });
+        } catch (error: any) {
+          if (!session.cancelled && act === activation()) {
+            shapeHint = error?.message || String(error);
+            deps.fail(shapeHint);
+          }
+          continue;
+        }
+        if (session.cancelled) return;
+        if (act !== activation()) return;
+        const action = preview?.action ?? preview;
+        if (!action || action.ok === false || !preview?.segment) {
+          shapeHint = String(action?.hint ?? "参数未通过；已保留原值");
+          deps.fail(shapeHint);
+          renderParams();
+          continue;
+        }
+        try {
+          await deps.applyPatches?.(refinePatch(preview.segment));
+        } catch (error: any) {
+          session.pending = null;
+          if (!session.cancelled) {
+            session.open = false;
+            await deps.cancelGesture?.().catch(() => {});
+            if (act === activation()) {
+              shapeHint = error?.message || String(error);
+              deps.fail(shapeHint);
+            }
+          }
+          return;
+        }
+        if (session.cancelled) return;
+        if (act !== activation()) return;
+        shapeHint = String(action.hint ?? "已核对部位参数");
+        deps.requestPreview();
+      }
+    } finally {
+      session.flushing = false;
+    }
+  }
+
+  async function finishShapeGesture(note?: string): Promise<void> {
+    const session = shapeDraft;
+    if (!session) return;
+    if (session.finishPromise) return session.finishPromise;
+    if (session.sealed) return;
+    session.sealed = true;
+    const act = activation();
+    const run = (async () => {
+      try {
+        while (session.flushing) await session.flushPromise;
+        if (session.cancelled || !session.open) return;
+        const result = deps.finishGesture ? await deps.finishGesture() : null;
+        if (act !== activation()) return;
+        if (result && (result.status === "rejected" || result.status === "unsettled" || result.status === "unknown")) {
+          shapeHint = result.reason || "部位参数未确认";
+          deps.fail(shapeHint);
+          renderParams();
+          return;
+        }
+        if (result && result.revision != null) deps.applyRevision?.(result, act);
+        if (result?.status === "confirmed") shapeHint = "已更新部位参数";
+        if (!shapeHint) shapeHint = note ?? "已更新部位参数";
+        deps.status(shapeHint);
+        deps.clearError?.();
+        deps.refreshStatus?.();
+        deps.requestPreview();
+        if (!shapeDraft || shapeDraft === session) {
+          syncFromDocument();
+          deps.refreshCoverageOverlay?.();
+        }
+      } catch (error: any) {
+        if (act === activation()) {
+          shapeHint = error?.message || String(error);
+          deps.fail(shapeHint);
+        }
+      } finally {
+        if (shapeDraft === session) shapeDraft = null;
+      }
+    })();
+    session.finishPromise = run;
+    return run;
+  }
+
+  function onShapeInput(partId: string, value: number): void {
+    if (partId && shapePart !== partId) {
+      shapePart = partId;
+      if (compareKind === "item") {
+        refreshCompareObserve();
+        renderCompare();
+      }
+    }
+    const session = queueShapeAdjust(partId, { amount: value });
+    session.lastValue = { partId, value };
+  }
+
   async function onShapeCommit(partId: string, value: number, reset = false): Promise<void> {
+    if (partId && shapePart !== partId) {
+      shapePart = partId;
+      if (compareKind === "item") {
+        refreshCompareObserve();
+        renderCompare();
+      }
+    }
     if (reset) {
       const group = currentGroup();
-      const act = activation();
-      if (!group?.shapingEntryId || act == null || busy) return;
+      if (!group?.shapingEntryId || busy) return;
       busy = true;
+      let act: number | undefined;
       try {
+        await settleBeforeOneShot();
+        act = activation();
+        if (act == null) return;
         const out = await deps.invoke("prod_refine_reset_part", {
           req: { entryId: group.shapingEntryId, partId, activation: act },
         });
@@ -3172,6 +3836,15 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
         busy = false;
         renderParams();
       }
+      return;
+    }
+    const session = shapeDraft;
+    if (session && !session.sealed) {
+      if (session.lastValue?.partId !== partId || session.lastValue.value !== value) {
+        const next = queueShapeAdjust(partId, { amount: value });
+        next.lastValue = { partId, value };
+      }
+      await finishShapeGesture();
       return;
     }
     await commitShapeAdjust(partId, { amount: value });
@@ -3281,11 +3954,16 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     start: { x: number; y: number },
     end: { x: number; y: number },
   ): Promise<void> {
-    const group = currentGroup();
-    const act = activation();
-    if (!group?.personObjectId || act == null || busy) return;
+    const initial = currentGroup();
+    if (!initial?.personObjectId || busy) return;
     busy = true;
+    let act: number | undefined;
     try {
+      await settleBeforeOneShot();
+      act = activation();
+      if (act == null) return;
+      const group = currentGroup();
+      if (!group?.personObjectId) return;
       const out = await deps.invoke("prod_shaping_calibrate", {
         req: {
           entryId: group.shapingEntryId ?? "",
@@ -3326,30 +4004,62 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     }
   }
 
+  /** 离散调整（恢复/边界/数值输入/复位）：先预检再走统一手势一次确认。 */
   async function commitShapeAdjust(
     partId: string,
     adjust: Record<string, number>,
   ): Promise<void> {
-    const group = currentGroup();
-    const act = activation();
-    if (!group?.shapingEntryId || act == null || busy) {
-      if (!group?.shapingEntryId) setStatus("先标定该部位");
+    const initial = currentGroup();
+    if (!initial?.shapingEntryId || busy) {
+      if (!initial?.shapingEntryId) setStatus("先标定该部位");
       return;
     }
     busy = true;
+    let act: number | undefined;
     try {
-      const out = await deps.invoke("prod_shaping_adjust", {
+      await settleBeforeOneShot();
+      act = activation();
+      if (act == null) return;
+      const group = currentGroup();
+      if (!group?.shapingEntryId) {
+        setStatus("先标定该部位");
+        return;
+      }
+      const preview = await deps.invoke("prod_shaping_adjust_preview", {
         req: { entryId: group.shapingEntryId, partId, ...adjust, activation: act },
       });
       if (act !== activation()) return;
-      if (out?.ok === false) {
-        shapeHint = String(out?.hint ?? "参数未通过；已保留原值");
+      const action = preview?.action ?? preview;
+      if (!action || action.ok === false || !preview?.segment) {
+        shapeHint = String(action?.hint ?? "参数未通过；已保留原值");
         deps.fail(shapeHint);
         renderParams();
         return;
       }
-      if (out?.document && deps.applyRevision(out, act) === false) return;
-      shapeHint = String(out?.hint ?? "已更新部位参数");
+      if (deps.applyPatches) {
+        const result = await deps.applyPatches(refinePatch(preview.segment), { commit: true });
+        if (act !== activation()) return;
+        if (result && (result.status === "rejected" || result.status === "unsettled" || result.status === "unknown")) {
+          shapeHint = result.reason || "部位参数未确认";
+          deps.fail(shapeHint);
+          renderParams();
+          return;
+        }
+        if (result?.revision != null) deps.applyRevision?.(result, act);
+      } else {
+        const out = await deps.invoke("prod_shaping_adjust", {
+          req: { entryId: group.shapingEntryId, partId, ...adjust, activation: act },
+        });
+        if (act !== activation()) return;
+        if (out?.ok === false) {
+          shapeHint = String(out?.hint ?? "参数未通过；已保留原值");
+          deps.fail(shapeHint);
+          renderParams();
+          return;
+        }
+        if (out?.document && deps.applyRevision(out, act) === false) return;
+      }
+      shapeHint = String(action.hint ?? "已更新部位参数");
       deps.status(shapeHint);
       deps.clearError?.();
       deps.refreshStatus?.();
@@ -3368,12 +4078,18 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
   }
 
   async function toggleShapePart(partId: string): Promise<void> {
-    const group = currentGroup();
-    const act = activation();
-    const part = currentShapePart(partId);
-    if (!group?.shapingEntryId || !part || act == null || busy) return;
+    const initial = currentGroup();
+    const initialPart = currentShapePart(partId);
+    if (!initial?.shapingEntryId || !initialPart || busy) return;
     busy = true;
+    let act: number | undefined;
     try {
+      await settleBeforeOneShot();
+      act = activation();
+      if (act == null) return;
+      const group = currentGroup();
+      const part = currentShapePart(partId);
+      if (!group?.shapingEntryId || !part) return;
       const out = await deps.invoke("prod_refine_set_part", {
         req: { entryId: group.shapingEntryId, partId, enabled: part.enabled === false, activation: act },
       });
@@ -3399,9 +4115,8 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
   }
 
   async function commitShapePaint(stroke: any): Promise<void> {
-    const group = currentGroup();
-    const act = activation();
-    if (!group?.shapingEntryId || !shapePart || act == null || busy) return;
+    const initial = currentGroup();
+    if (!initial?.shapingEntryId || !shapePart || busy) return;
     const mode = paintPart === "shape-support"
       ? "support"
       : paintPart === "shape-protect" || paintPart === "shape-unprotect"
@@ -3409,7 +4124,13 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
         : "exclude";
     const erase = paintPart === "shape-unprotect" || paintPart === "shape-unexclude";
     busy = true;
+    let act: number | undefined;
     try {
+      await settleBeforeOneShot();
+      act = activation();
+      if (act == null) return;
+      const group = currentGroup();
+      if (!group?.shapingEntryId || !shapePart) return;
       const out = await deps.invoke("prod_shaping_paint", {
         req: {
           entryId: group.shapingEntryId,
@@ -3630,11 +4351,14 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
 
   async function adoptRange(): Promise<void> {
     if (!candidate || busy) return;
-    const act = activation();
     const requestId = candidate.requestId;
     const revision = candidate.revision;
     busy = true;
+    let act: number | undefined;
     try {
+      await settleBeforeOneShot();
+      act = activation();
+      if (act == null) return;
       let out: any;
       try {
         out = await deps.invoke("prod_portrait_adopt_range", {
@@ -4133,6 +4857,7 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
         });
         if (act !== activation()) return;
         blemishSelected.add(candidate.id);
+        if (out?.repairId != null) activeRepairId = Number(out.repairId);
         await refreshAfterBlemish(out, act);
         deps.status(`已采用一处祛瑕 #${out?.repairId ?? ""}`);
       } else {
@@ -4170,6 +4895,7 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       });
       if (act !== activation()) return;
       blemishManual = null;
+      if (out?.repairId != null) activeRepairId = Number(out.repairId);
       await refreshAfterBlemish(out, act);
       deps.status(`已采用手工祛瑕 #${out?.repairId ?? ""}`);
     } catch (error: any) {
@@ -4300,12 +5026,12 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
       renderCompare();
       return;
     }
-    const observe = kind === "item"
-      ? portraitItemObserve(category, currentGroup()?.portraitEntryId ?? null)
-      : portraitPersonObserve(currentGroup()?.portraitEntryId ?? null);
+    const observe = currentCompareObserve(kind);
     if (!observe) {
       compareKind = "";
-      setStatus("该类别暂无可用的单项对照");
+      setStatus(kind === "item"
+        ? "该类别暂无可用的单项对照；请先选择参数、修复项或部位"
+        : "当前人物缺少对照目标");
       renderCompare();
       return;
     }
@@ -4441,9 +5167,12 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     shapeCalibrateDiff = null;
     sharedHint = "";
     sharedIssues = [];
+    selectedParamPath = "";
+    activeRepairId = null;
     quickOpen = false;
     quickDraft = null;
     quickRequestId = "";
+    legacyStage = null;
     if (candidate || rangeStatus === "picking" || rangeStatus === "candidate"
       || paintPart || manualRequestId) {
       rangeRequest += 1;
@@ -4479,6 +5208,8 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
     shapeCalibrateDiff = null;
     sharedHint = "";
     sharedIssues = [];
+    selectedParamPath = "";
+    activeRepairId = null;
     if (quickOpen) {
       quickOpen = false;
       quickDraft = null;

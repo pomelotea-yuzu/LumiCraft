@@ -594,6 +594,23 @@ pub(super) fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
             };
             EditPatch::Refine(segment)
         }
+        "portrait" => {
+            // V4-17/14：逐人精修段整段替换；clear/缺省 → 移除整段。严格校验在账本应用时做。
+            let segment = if clear {
+                None
+            } else {
+                let text = req.segment_json.ok_or("portrait patch needs segmentJson")?;
+                Some(serde_json::from_str(&text).map_err(|_| "portrait bad segment")?)
+            };
+            EditPatch::Portrait(segment)
+        }
+        "skin" => {
+            // V4-17/15：旧单槽肤质显式切换的草稿预览只支持撤下旧槽；新条目随 portrait 补丁写入。
+            if !clear {
+                return Err("skin patch supports clear only");
+            }
+            EditPatch::Skin(None)
+        }
         "creativeStyle" => {
             // V3-20：创意风格段整体替换；clear/缺省 → 移除整段。严格校验在账本应用时做。
             let segment = if clear {

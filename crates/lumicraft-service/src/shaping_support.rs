@@ -115,6 +115,15 @@ pub struct ShapingActionWire {
     pub previous: Option<ShapingPartWire>,
 }
 
+/// V4-17/14：部位参数预检结果：通过时附上候选整段供统一手势预览/确认，
+/// 不通过时 `action` 给出原因与可接受上限，`segment` 为空且不写文档。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShapingPreviewWire {
+    pub action: ShapingActionWire,
+    pub segment: Option<RefineSegment>,
+}
+
 fn geometry_wire(geometry: &PartGeometry) -> ShapingGeometryWire {
     ShapingGeometryWire {
         start: [geometry.start.x, geometry.start.y],
@@ -303,6 +312,13 @@ fn find_part_mut<'a>(
         .iter_mut()
         .find(|entry| entry.entry_id == entry_id)
         .and_then(|entry| entry.parts.iter_mut().find(|part| part.part_id == part_id))
+}
+
+struct PreparedShapingAdjust {
+    segment: RefineSegment,
+    previous: Option<ShapingPartWire>,
+    part: ShapingPartWire,
+    revision: u64,
 }
 
 impl EditorService {
@@ -595,16 +611,80 @@ impl EditorService {
     ///
     /// # Errors
     /// 无会话、条目/部位不存在、参数非法或档库写失败。
-    #[allow(
-        clippy::too_many_lines,
-        reason = "调整需在同一处核对范围、过渡、折叠与当前部位读数"
-    )]
     pub fn adjust_shaping_part(
         &self,
         entry_id: &str,
         part_id: &str,
         adjust: &ShapingPartAdjust,
     ) -> Result<ShapingActionWire, ServiceError> {
+        let (_session, doc, _revision) = self.current_doc_and_source()?;
+        let prepared = match self.prepare_shaping_adjust(entry_id, part_id, adjust)? {
+            Ok(prepared) => prepared,
+            Err(rejected) => return Ok(rejected),
+        };
+        let outcome = self.apply_refine_segment(Some(prepared.segment))?;
+        let committed = self.document().unwrap_or(doc);
+        let updated = committed
+            .refine
+            .as_ref()
+            .and_then(|segment| find_part(segment, entry_id, part_id))
+            .map(|part| part_wire(entry_id, part));
+        Ok(ShapingActionWire {
+            ok: true,
+            reason: String::new(),
+            hint: "已更新部位参数".to_string(),
+            limit: None,
+            revision: outcome.revision(),
+            changed: outcome.changed(),
+            entry_id: entry_id.to_string(),
+            part: updated,
+            previous: prepared.previous,
+        })
+    }
+
+    /// V4-17/14：只核对并生成候选整段，不写文档；供部位参数走统一手势预览/确认。
+    ///
+    /// # Errors
+    /// 无会话或条目/部位不存在。
+    pub fn preview_shaping_adjust(
+        &self,
+        entry_id: &str,
+        part_id: &str,
+        adjust: &ShapingPartAdjust,
+    ) -> Result<ShapingPreviewWire, ServiceError> {
+        match self.prepare_shaping_adjust(entry_id, part_id, adjust)? {
+            Ok(prepared) => Ok(ShapingPreviewWire {
+                action: ShapingActionWire {
+                    ok: true,
+                    reason: String::new(),
+                    hint: "已核对部位参数".to_string(),
+                    limit: None,
+                    revision: prepared.revision,
+                    changed: false,
+                    entry_id: entry_id.to_string(),
+                    part: Some(prepared.part),
+                    previous: prepared.previous,
+                },
+                segment: Some(prepared.segment),
+            }),
+            Err(action) => Ok(ShapingPreviewWire {
+                action,
+                segment: None,
+            }),
+        }
+    }
+
+    /// 在候选段上应用调整并核对参数、过渡空间与折叠；不写文档。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "调整需在同一处核对范围、过渡、折叠与当前部位读数"
+    )]
+    fn prepare_shaping_adjust(
+        &self,
+        entry_id: &str,
+        part_id: &str,
+        adjust: &ShapingPartAdjust,
+    ) -> Result<Result<PreparedShapingAdjust, ShapingActionWire>, ServiceError> {
         let (_session, doc, revision) = self.current_doc_and_source()?;
         let mut segment = doc.refine.clone().unwrap_or_default();
         let Some(current_part) = find_part(&segment, entry_id, part_id).cloned() else {
@@ -624,17 +704,17 @@ impl EditorService {
         if let Some(amount) = adjust.amount
             && (!amount.is_finite() || !(-1.0..=1.0).contains(&amount))
         {
-            return Ok(invalid("位移量需在 -1 到 1 之间".to_string()));
+            return Ok(Err(invalid("位移量需在 -1 到 1 之间".to_string())));
         }
         if let Some(restore) = adjust.restore
             && (!restore.is_finite() || !(0.0..=1.0).contains(&restore))
         {
-            return Ok(invalid("恢复权重需在 0 到 1 之间".to_string()));
+            return Ok(Err(invalid("恢复权重需在 0 到 1 之间".to_string())));
         }
         if let Some(boundary) = adjust.boundary
             && (!boundary.is_finite() || boundary <= 0.0)
         {
-            return Ok(invalid("边界半宽需大于 0".to_string()));
+            return Ok(Err(invalid("边界半宽需大于 0".to_string())));
         }
         let Some(target) = find_part_mut(&mut segment, entry_id, part_id) else {
             return Err(ServiceError::Fault("shaping.part_missing"));
@@ -658,13 +738,13 @@ impl EditorService {
             if let Some(geometry) = target.geometry.as_mut() {
                 geometry.boundary = boundary;
             } else {
-                return Ok(invalid("该部位尚未标定，无法调整边界".to_string()));
+                return Ok(Err(invalid("该部位尚未标定，无法调整边界".to_string())));
             }
         }
         if target.params.validate().is_err() {
-            return Ok(invalid(
+            return Ok(Err(invalid(
                 "部位参数无效：内外半径需为正且外半径大于内半径，方向需为单位向量".to_string(),
-            ));
+            )));
         }
         if let Some(geometry) = target.geometry.as_ref()
             && !transition_ok(geometry.boundary, target.params.inner, target.params.outer)
@@ -673,14 +753,14 @@ impl EditorService {
             let hint = format!(
                 "过渡空间不足：外半径与内半径至少相差 {min_gap:.1} 源像素，请加大过渡或降低边界"
             );
-            return Ok(failure(
+            return Ok(Err(failure(
                 "transition_insufficient",
                 hint,
                 None,
                 revision,
                 entry_id,
                 current_wire,
-            ));
+            )));
         }
         let (fold_ok, limit) = fold_check(&segment, entry_id, part_id);
         if !fold_ok {
@@ -688,33 +768,24 @@ impl EditorService {
             let hint = format!(
                 "该力度可能折叠或拉伸过度；当前边界与过渡下位移量约不超过 {safe:.2}，已保留原值"
             );
-            return Ok(failure(
+            return Ok(Err(failure(
                 "fold_risk",
                 hint,
                 limit,
                 revision,
                 entry_id,
                 current_wire,
-            ));
+            )));
         }
-        let outcome = self.apply_refine_segment(Some(segment))?;
-        let committed = self.document().unwrap_or(doc);
-        let updated = committed
-            .refine
-            .as_ref()
-            .and_then(|segment| find_part(segment, entry_id, part_id))
-            .map(|part| part_wire(entry_id, part));
-        Ok(ShapingActionWire {
-            ok: true,
-            reason: String::new(),
-            hint: "已更新部位参数".to_string(),
-            limit: None,
-            revision: outcome.revision(),
-            changed: outcome.changed(),
-            entry_id: entry_id.to_string(),
-            part: updated,
+        let part = find_part(&segment, entry_id, part_id)
+            .map(|part| part_wire(entry_id, part))
+            .ok_or(ServiceError::Fault("shaping.part_missing"))?;
+        Ok(Ok(PreparedShapingAdjust {
+            segment,
             previous: current_wire,
-        })
+            part,
+            revision,
+        }))
     }
 
     /// V4-17/10：在既有支撑/保护/排除覆盖上补画或擦除笔迹。

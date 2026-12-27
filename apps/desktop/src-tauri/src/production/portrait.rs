@@ -46,16 +46,15 @@ pub fn prod_portrait_shared_adjust(
         )
         .map_err(|e| state.fail(e))?;
     let mut value = serde_json::to_value(&wire).map_err(|e| e.to_string())?;
-    if wire.ok {
-        if let Some(document) = state.service.document() {
-            if let Some(obj) = value.as_object_mut() {
-                obj.insert("document".into(), document_json(&document));
-                obj.insert(
-                    "renderGeneration".into(),
-                    json!(state.service.render_generation()),
-                );
-            }
-        }
+    if wire.ok
+        && let Some(document) = state.service.document()
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert("document".into(), document_json(&document));
+        obj.insert(
+            "renderGeneration".into(),
+            json!(state.service.render_generation()),
+        );
     }
     Ok(value)
 }
@@ -409,6 +408,9 @@ pub struct PortraitStageSkinReq {
     pub person_object_id: String,
     #[serde(default)]
     pub seen: Option<String>,
+    /// V4-17/15：显式切换旧单槽肤质（采用时同一步撤下旧槽）。
+    #[serde(default)]
+    pub clear_legacy_skin: bool,
 }
 
 /// V4-17/4：把当前皮肤候选暂存为条目皮肤范围（不改照片）。
@@ -420,17 +422,29 @@ pub fn prod_portrait_stage_skin(
     state
         .guard_activation(Some(req.activation))
         .map_err(|e| state.fail(e))?;
-    let wire = state
-        .service
-        .stage_portrait_skin_candidate(
-            &req.request_id,
-            req.activation,
-            req.revision,
-            &req.entry_id,
-            &req.person_object_id,
-            req.seen.as_deref(),
-        )
-        .map_err(|e| state.fail(e))?;
+    let wire = if req.clear_legacy_skin {
+        state
+            .service
+            .stage_portrait_legacy_skin_candidate(
+                &req.request_id,
+                req.activation,
+                req.revision,
+                req.seen.as_deref(),
+            )
+            .map_err(|e| state.fail(e))?
+    } else {
+        state
+            .service
+            .stage_portrait_skin_candidate(
+                &req.request_id,
+                req.activation,
+                req.revision,
+                &req.entry_id,
+                &req.person_object_id,
+                req.seen.as_deref(),
+            )
+            .map_err(|e| state.fail(e))?
+    };
     serde_json::to_value(wire).map_err(|e| e.to_string())
 }
 

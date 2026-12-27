@@ -1548,6 +1548,7 @@ impl EditorService {
             viewport,
             edit_generation: edit,
             gesture: None,
+            observation: Observation::After.identity_key(),
         };
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
@@ -7652,6 +7653,143 @@ const REOPEN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// 离页等待落定的上限。超时不等于失败，只是还没落定，UI 因此留在当前页。
 const LEAVE_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// V4-17/13：旁路指定人物条目的一个参数 key（只改送显投影）。
+fn bypass_portrait_scalar(entry: &mut lumicraft_core::PortraitEntry, key: &str) {
+    match key {
+        "texture.smooth" => entry.texture.smooth = 0.0,
+        "tone.even" => entry.tone.even = 0.0,
+        "tone.reduce_red" => entry.tone.reduce_red = 0.0,
+        "tone.cool_warm" => entry.tone.cool_warm = 0.0,
+        "tone.neck" => entry.tone.neck = 0.0,
+        "light.under_eye" => entry.light.under_eye = 0.0,
+        "light.shine" => entry.light.shine = 0.0,
+        "light.fine_light" => entry.light.fine_light = 0.0,
+        _ => {
+            if let Some(features) = entry.features.as_mut() {
+                bypass_feature_scalar(features, key);
+            }
+        }
+    }
+}
+
+fn bypass_feature_scalar(features: &mut lumicraft_core::PortraitFeatures, key: &str) {
+    let parts: Vec<&str> = key.split('.').collect();
+    match parts.as_slice() {
+        ["facial", side, field] if *side == "left_eye" || *side == "right_eye" => {
+            let item = if *side == "left_eye" {
+                features.facial.left_eye.as_mut()
+            } else {
+                features.facial.right_eye.as_mut()
+            };
+            if let Some(item) = item {
+                match *field {
+                    "whiten" => item.params.whiten = 0.0,
+                    "reduce_cast" => item.params.reduce_cast = 0.0,
+                    "iris_detail" => item.params.iris_detail = 0.0,
+                    "sparkle" => item.params.sparkle = 0.0,
+                    _ => {}
+                }
+            }
+        }
+        ["facial", "lips", field] => {
+            if let Some(item) = features.facial.lips.as_mut() {
+                match *field {
+                    "hue" => item.params.hue = 0.0,
+                    "saturation" => item.params.saturation = 0.0,
+                    "wrinkle" => item.params.wrinkle = 0.0,
+                    _ => {}
+                }
+            }
+        }
+        ["facial", "teeth", field] => {
+            if let Some(item) = features.facial.teeth.as_mut() {
+                match *field {
+                    "reduce_cast" => item.params.reduce_cast = 0.0,
+                    "whiten" => item.params.whiten = 0.0,
+                    _ => {}
+                }
+            }
+        }
+        ["hair", field] => {
+            if let Some(item) = features.hair.hair.as_mut() {
+                match *field {
+                    "tint" => item.params.tint = 0.0,
+                    "gloss" => item.params.gloss = 0.0,
+                    _ => {}
+                }
+            }
+        }
+        ["cosmetic", part, field] => {
+            let item = match *part {
+                "brow" => features.cosmetic.brow.as_mut(),
+                "eyeshadow" => features.cosmetic.eyeshadow.as_mut(),
+                "blush" => features.cosmetic.blush.as_mut(),
+                "lipstick" => features.cosmetic.lipstick.as_mut(),
+                _ => None,
+            };
+            if let Some(item) = item {
+                match *field {
+                    "opacity" => item.params.opacity = 0.0,
+                    "color" => item.params.color = [1.0, 1.0, 1.0],
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// V4-17/13：当前人物对照投影：旁路该人精修、关联祛瑕与逐人形变。
+fn bypass_portrait_person(doc: &mut EditDocument, target: &str) {
+    let portrait_index = doc.portrait.as_ref().and_then(|segment| {
+        segment
+            .entries
+            .iter()
+            .position(|entry| entry.entry_id == target)
+    });
+    let person_object_id = portrait_index
+        .and_then(|index| {
+            doc.portrait
+                .as_ref()
+                .map(|segment| segment.entries[index].person_object_id.clone())
+        })
+        .or_else(|| {
+            doc.refine.as_ref().and_then(|segment| {
+                segment
+                    .shaping
+                    .entries
+                    .iter()
+                    .find(|entry| entry.entry_id == target)
+                    .map(|entry| entry.person_object_id.clone())
+            })
+        });
+    let mut blemish_ids: Vec<u32> = Vec::new();
+    if let (Some(index), Some(segment)) = (portrait_index, doc.portrait.as_mut()) {
+        let entry = &mut segment.entries[index];
+        entry.enabled = false;
+        entry.features = None;
+        blemish_ids.extend(entry.blemish_repair_ids.iter().copied());
+    }
+    if !blemish_ids.is_empty() {
+        if let Some(sampled) = doc.sampled_repairs.as_mut() {
+            sampled
+                .items
+                .retain(|item| !blemish_ids.contains(&item.id()));
+        }
+        doc.repair_spots
+            .retain(|spot| !blemish_ids.contains(&spot.id));
+    }
+    if let Some(person) = person_object_id
+        && let Some(refine) = doc.refine.as_mut()
+    {
+        for entry in &mut refine.shaping.entries {
+            if entry.person_object_id == person {
+                entry.enabled = false;
+            }
+        }
+    }
+}
+
 /// 观察配方对应的文档投影。只读，不写回账本。
 #[allow(
     clippy::too_many_lines,
@@ -7785,6 +7923,67 @@ fn observed_document(candidate: &EditDocument, observation: &Observation) -> Edi
                             features.cosmetic_enabled = false;
                         }
                         _ => unreachable!(),
+                    }
+                }
+            }
+            observed
+        }
+        // V4-17/13 · 精确单项字段对照：只旁路指定人物条目的一个参数 key。
+        Observation::PortraitFieldBefore { entry_id, key } => {
+            let mut observed = candidate.clone();
+            if let Some(entry) = observed
+                .portrait
+                .as_mut()
+                .and_then(|segment| segment.find_mut(entry_id))
+            {
+                bypass_portrait_scalar(entry, key);
+            }
+            observed
+        }
+        // V4-17/13 · 当前人物对照：旁路该人精修、关联祛瑕与逐人形变；
+        // 保留另一人、全局调整与独立液化。
+        Observation::PortraitPersonBefore { entry_id } => {
+            let mut observed = candidate.clone();
+            bypass_portrait_person(&mut observed, entry_id);
+            observed
+        }
+        // V4-17/13 · 单处修复对照：按修复项 ID 旁路普通修复或本人祛瑕。
+        Observation::RepairBefore { repair_id } => {
+            let mut observed = candidate.clone();
+            if let Some(sampled) = observed.sampled_repairs.as_mut() {
+                sampled.items.retain(|item| item.id() != *repair_id);
+            }
+            observed.repair_spots.retain(|spot| spot.id != *repair_id);
+            observed
+        }
+        // V4-17/13 · 部位对照：只旁路指定形变条目里的单个部位。
+        Observation::ShapingPartBefore { entry_id, part_id } => {
+            let mut observed = candidate.clone();
+            if let Some(segment) = observed.refine.as_mut() {
+                let mut index = segment
+                    .shaping
+                    .entries
+                    .iter()
+                    .position(|entry| entry.entry_id == *entry_id);
+                if index.is_none() {
+                    let person = observed
+                        .portrait
+                        .as_ref()
+                        .and_then(|portrait| portrait.find(entry_id))
+                        .map(|entry| entry.person_object_id.clone());
+                    if let Some(person) = person {
+                        index = segment
+                            .shaping
+                            .entries
+                            .iter()
+                            .position(|entry| entry.person_object_id == person);
+                    }
+                }
+                if let Some(index) = index {
+                    for part in &mut segment.shaping.entries[index].parts {
+                        if part.part_id == *part_id {
+                            part.enabled = false;
+                        }
                     }
                 }
             }

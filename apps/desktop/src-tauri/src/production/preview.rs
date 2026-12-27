@@ -687,6 +687,52 @@ fn prod_preview_blocking(
         _ if req.observe == "portrait:tone" => Observation::PortraitToneBefore,
         _ if req.observe == "portrait:light" => Observation::PortraitLightBefore,
         _ if req.observe == "portrait:all" => Observation::PortraitAllBefore,
+        // V4-17/13 · 精确单项字段/当前人物/修复项/部位对照（固定目标，只读投影）。
+        _ if req.observe.starts_with("portrait:field@") => {
+            let rest = req.observe.trim_start_matches("portrait:field@");
+            match rest.split_once(':') {
+                Some((entry_id, key)) if !entry_id.is_empty() && !key.is_empty() => {
+                    Observation::PortraitFieldBefore {
+                        entry_id: entry_id.to_string(),
+                        key: key.to_string(),
+                    }
+                }
+                _ => Observation::After,
+            }
+        }
+        _ if req.observe.starts_with("portrait:person@")
+            || req.observe.starts_with("portrait:all@") =>
+        {
+            let entry_id = req
+                .observe
+                .split_once('@')
+                .map_or("", |(_, id)| id)
+                .to_string();
+            if entry_id.is_empty() {
+                Observation::After
+            } else {
+                Observation::PortraitPersonBefore { entry_id }
+            }
+        }
+        _ if req.observe.starts_with("repair:item@") => req
+            .observe
+            .trim_start_matches("repair:item@")
+            .parse::<u32>()
+            .map_or(Observation::After, |repair_id| Observation::RepairBefore {
+                repair_id,
+            }),
+        _ if req.observe.starts_with("refine:part@") => {
+            let rest = req.observe.trim_start_matches("refine:part@");
+            match rest.split_once(':') {
+                Some((entry_id, part_id)) if !entry_id.is_empty() && !part_id.is_empty() => {
+                    Observation::ShapingPartBefore {
+                        entry_id: entry_id.to_string(),
+                        part_id: part_id.to_string(),
+                    }
+                }
+                _ => Observation::After,
+            }
+        }
         // V3-16 · 五官/头发/妆容三组前后对照（临时旁路，不改档库）。
         // `features:<group>@<entryId>` 只旁路当前人物；无 @ 后缀沿用全局旁路。
         _ if req.observe.starts_with("features:") => {

@@ -61,6 +61,25 @@ pub enum Observation {
     /// V4-15 · 景深/动态模糊的按住看调整前：只旁路所选子效果，不写编辑、不进历史。
     BlurDepthBefore,
     BlurMotionBefore,
+    /// V4-17/13 · 单项字段对照：只旁路指定人物条目的一个参数 key。
+    PortraitFieldBefore {
+        entry_id: String,
+        key: String,
+    },
+    /// V4-17/13 · 当前人物对照：旁路该人精修、关联祛瑕与逐人形变，
+    /// 保留另一人、全局调整与独立液化。
+    PortraitPersonBefore {
+        entry_id: String,
+    },
+    /// V4-17/13 · 单处修复对照：按修复项 ID 旁路普通修复或本人祛瑕。
+    RepairBefore {
+        repair_id: u32,
+    },
+    /// V4-17/13 · 部位对照：旁路指定形变条目里的单个部位，保留其他部位与人物。
+    ShapingPartBefore {
+        entry_id: String,
+        part_id: String,
+    },
 }
 
 impl Observation {
@@ -96,6 +115,36 @@ impl Observation {
             Self::FeatureAllBefore | Self::FeatureAllBeforeId(_) => "features:all",
             Self::BlurDepthBefore => "blur:dof",
             Self::BlurMotionBefore => "blur:motion",
+            Self::PortraitFieldBefore { .. } => "portrait:field",
+            Self::PortraitPersonBefore { .. } => "portrait:person",
+            Self::RepairBefore { .. } => "repair:item",
+            Self::ShapingPartBefore { .. } => "refine:part",
+        }
+    }
+
+    /// 对照观察固定使用当前确认修订，不采纳未确认草稿或试色候选。
+    #[must_use]
+    pub fn uses_confirmed_revision(&self) -> bool {
+        !matches!(self, Self::After | Self::CropTool | Self::EdgeTool)
+    }
+
+    /// 观察身份：进入预览票据身份与帧接纳，选择、条目或目标变化即作废旧帧。
+    #[must_use]
+    pub fn identity_key(&self) -> String {
+        match self {
+            Self::PortraitFieldBefore { entry_id, key } => {
+                format!("portrait:field@{entry_id}:{key}")
+            }
+            Self::PortraitPersonBefore { entry_id } => format!("portrait:person@{entry_id}"),
+            Self::RepairBefore { repair_id } => format!("repair:item@{repair_id}"),
+            Self::ShapingPartBefore { entry_id, part_id } => {
+                format!("refine:part@{entry_id}:{part_id}")
+            }
+            Self::FeatureFacialBeforeId(id) => format!("features:facial@{id}"),
+            Self::FeatureHairBeforeId(id) => format!("features:hair@{id}"),
+            Self::FeatureCosmeticBeforeId(id) => format!("features:cosmetic@{id}"),
+            Self::FeatureAllBeforeId(id) => format!("features:all@{id}"),
+            _ => self.as_str().to_string(),
         }
     }
 }
@@ -118,6 +167,8 @@ pub struct PreviewIdentity {
     pub edit_generation: u64,
     /// V4-05：仅全局曝光等活跃手势候选携带；其他工具保持按编辑代次严格校验。
     pub gesture: Option<GestureScope>,
+    /// V4-17/13：观察身份；对照目标或观察配方变化时旧帧由门禁丢弃。
+    pub observation: String,
 }
 
 /// 一张预览票据。**入场即冻结**成像输入：执行时只用 `snapshot`，
@@ -828,6 +879,7 @@ mod tests {
             viewport: viewport(width),
             edit_generation: edit,
             gesture: None,
+            observation: Observation::After.identity_key(),
         }
     }
 

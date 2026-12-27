@@ -181,17 +181,14 @@ test("控制器：已有肤质条目直接显示参数、范围已确认并可�
   let lastDraft = null;
   let revision = 2;
   let previews = 0;
+  const patches = [];
+  let begins = 0;
+  let finishes = 0;
+  let cancels = 0;
   const workspace = createPortraitWorkspace({
     document: doc,
     invoke: async (name, req) => {
       calls.push([name, req]);
-      if (name === "prod_portrait_gesture_begin") return { session: 1, gesture: 5 };
-      if (name === "prod_portrait_gesture_draft") { lastDraft = req.req.segment; return {}; }
-      if (name === "prod_portrait_gesture_commit") {
-        revision += 1;
-        docState = { ...docState, portrait: lastDraft };
-        return { revision, changed: true, document: docState };
-      }
       return {};
     },
     readContext: () => ({
@@ -212,7 +209,26 @@ test("控制器：已有肤质条目直接显示参数、范围已确认并可�
     requestPreview: () => { previews += 1; },
     refreshStatus: () => {},
     drawOverlay: () => {},
-    applyPatches: async () => {},
+    applyPatches: async (list, options) => {
+      patches.push({ list, options });
+      for (const patch of list) {
+        if (patch.kind === "portrait") lastDraft = JSON.parse(patch.segmentJson);
+      }
+      if (options?.commit) {
+        revision += 1;
+        docState = { ...docState, portrait: lastDraft };
+        return { status: "confirmed", revision, document: docState, renderGeneration: revision };
+      }
+      return { draft: docState };
+    },
+    ensureGesture: async () => { begins += 1; },
+    finishGesture: async () => {
+      finishes += 1;
+      revision += 1;
+      docState = { ...docState, portrait: lastDraft };
+      return { status: "confirmed", revision, document: docState, renderGeneration: revision };
+    },
+    cancelGesture: async () => { cancels += 1; },
     readSampledItems: () => [],
     setObserve: () => {},
     readObserve: () => "",
@@ -230,12 +246,14 @@ test("控制器：已有肤质条目直接显示参数、范围已确认并可�
   input.value = "0.8";
   input.fire("input");
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.ok(calls.some(([name]) => name === "prod_portrait_gesture_begin"));
-  assert.ok(calls.some(([name]) => name === "prod_portrait_gesture_draft"));
+  assert.equal(begins, 1, "走统一手势意图开始一次");
+  assert.equal(patches.length, 1);
+  assert.equal(patches[0].list[0].kind, "portrait");
   assert.equal(revision, 2, "拖动中不推进修订");
   input.fire("change");
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.ok(calls.some(([name]) => name === "prod_portrait_gesture_commit"));
+  assert.equal(finishes, 1, "松手一次确认");
+  assert.equal(cancels, 0);
   assert.equal(revision, 3);
   assert.equal(docState.portrait.entries[0].texture.smooth, 0.8);
   assert.ok(previews > 0);
@@ -1159,9 +1177,6 @@ test("控制器：快速精修面板采用、丢回执查回、切人不采用�
           candidates: [{ id: "b:1", x: 32.5, y: 32.5, radius: 5, score: 0.8 }],
         };
       }
-      if (name === "prod_portrait_gesture_begin") return { session: 1, gesture: 1 };
-      if (name === "prod_portrait_gesture_draft") return { token: req.req.token };
-      if (name === "prod_portrait_gesture_cancel") return {};
       if (name === "prod_quick_retouch_apply") {
         applyAttempts += 1;
         if (applyAttempts === 1) throw new Error("回执丢失");
@@ -1206,7 +1221,10 @@ test("控制器：快速精修面板采用、丢回执查回、切人不采用�
       return true;
     },
     requestPreview: () => {}, refreshStatus: () => {}, drawOverlay: () => {},
-    applyPatches: async () => {}, readSampledItems: () => [],
+    applyPatches: async (patches) => { calls.push(["applyPatches", patches]); }, readSampledItems: () => [],
+    ensureGesture: async () => {}, finishGesture: async () => ({ status: "unchanged" }),
+    cancelGesture: async () => { calls.push(["cancelGesture", {}]); },
+    awaitSettleDecision: async () => null,
     setObserve: () => {}, readObserve: () => "",
   });
   workspace.setVisible(true);
@@ -1215,10 +1233,12 @@ test("控制器：快速精修面板采用、丢回执查回、切人不采用�
   await new Promise((resolve) => setTimeout(resolve, 0));
   const panel = () => findById(params(), "pw-quick-panel");
   assert.ok(panel());
-  // 已存在条目原值全零：默认全部保留；显式勾选柔肤并设总强度 50%，再固定候选值。
+  // 已存在条目原值全零：默认全部保留；没有实际变化时不发起空预览手势。
   assert.match(findById(panel(), "pw-quick-summary").textContent, /保留原值/);
+  assert.equal(calls.filter(([name]) => name === "applyPatches").length, 0, "全保留草稿不发起预览手势");
   const smoothCheck = panel().children.find((child) => child.dataset?.quickRow === "texture.smooth")?.children[0];
   assert.equal(smoothCheck.checked, false);
+  assert.equal(smoothCheck.attrs["aria-label"], "纳入保纹理柔肤");
   smoothCheck.checked = true;
   smoothCheck.fire("change");
   const total = findById(panel(), "pw-quick-total");
@@ -1247,7 +1267,10 @@ test("控制器：快速精修面板采用、丢回执查回、切人不采用�
   await new Promise((resolve) => setTimeout(resolve, 0));
   const applyCall = calls.find(([name]) => name === "prod_quick_retouch_apply");
   assert.equal(applyCall[1].req.smooth, 0.33);
-  assert.equal(applyCall[1].req.reduce_red, 0);
+  assert.equal(applyCall[1].req.reduceRed, 0, "线上字段为 camelCase");
+  assert.equal(applyCall[1].req.underEye, 0);
+  assert.equal(applyCall[1].req.shine, 0);
+  assert.ok(!("reduce_red" in applyCall[1].req), "不得发送 snake_case 字段");
   assert.equal(applyCall[1].req.blemishes.length, 1);
   assert.ok(calls.some(([name]) => name === "prod_quick_retouch_query"));
   assert.equal(calls.filter(([name]) => name === "prod_quick_retouch_apply").length, 1, "不重复确认");
@@ -1271,7 +1294,7 @@ test("控制器：快速精修面板采用、丢回执查回、切人不采用�
   const beforeCancelRev = revision;
   findById(params(), "pw-quick-cancel").fire("click");
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.ok(calls.some(([name]) => name === "prod_portrait_gesture_cancel"));
+  assert.ok(calls.some(([name]) => name === "cancelGesture"), "取消走统一手势取消");
   assert.equal(revision, beforeCancelRev);
   assert.ok(!params().children.some((child) => child.id === "pw-quick-panel"));
 });
@@ -1569,24 +1592,28 @@ test("控制器：脸形/身形候选核对、手工标定、取消重标定、�
           document: docState,
         };
       }
-      if (name === "prod_shaping_adjust") {
+      if (name === "prod_shaping_adjust_preview") {
         const req = args.req;
         if (adjustReject) {
           return {
-            ok: false, reason: "fold_risk",
-            hint: "该力度可能折叠或拉伸过度；当前边界与过渡下位移量约不超过 0.25，已保留原值",
-            limit: 0.25, revision, changed: false,
+            action: {
+              ok: false, reason: "fold_risk",
+              hint: "该力度可能折叠或拉伸过度；当前边界与过渡下位移量约不超过 0.25，已保留原值",
+              limit: 0.25, revision, changed: false,
+            },
+            segment: null,
           };
         }
-        revision += 1;
         const refine = JSON.parse(JSON.stringify(ensureRefine()));
         const part = refine.shaping.entries.find((item) => item.entry_id === req.entryId)
           ?.parts.find((item) => item.part_id === req.partId);
         if (req.amount != null) part.params.amount = req.amount;
         if (req.restore != null) part.restore = req.restore;
         if (req.boundary != null) part.geometry.boundary = req.boundary;
-        docState = { ...docState, refine };
-        return { ok: true, hint: "已更新部位参数", revision, changed: true, document: docState };
+        return {
+          action: { ok: true, hint: "已核对部位参数", revision, changed: false, part },
+          segment: refine,
+        };
       }
       if (name === "prod_shaping_paint") {
         revision += 1;
@@ -1640,7 +1667,24 @@ test("控制器：脸形/身形候选核对、手工标定、取消重标定、�
       return true;
     },
     requestPreview: () => {}, refreshStatus: () => {}, drawOverlay: () => {},
-    applyPatches: async () => {}, readSampledItems: () => [],
+    applyPatches: async (list, options) => {
+      for (const patch of list) {
+        if (patch.kind === "refine") {
+          const refine = JSON.parse(patch.segmentJson);
+          if (options?.commit) {
+            revision += 1;
+            docState = { ...docState, refine };
+            return { status: "confirmed", revision, document: docState, renderGeneration: revision };
+          }
+          return { draft: { ...docState, refine } };
+        }
+      }
+      return { status: "unchanged", revision, document: docState };
+    },
+    ensureGesture: async () => {},
+    finishGesture: async () => ({ status: "unchanged", revision, document: docState }),
+    cancelGesture: async () => {},
+    readSampledItems: () => [],
     setObserve: () => {}, readObserve: () => "",
     setCoverageOverlay: (target) => { overlayTargets.push(target); },
     refreshCoverageOverlay: () => {},
@@ -2023,4 +2067,173 @@ test("控制器：多人共同调整标量、混合、显式绝对值、缺范�
   const applyCall = calls.filter(([name]) => name === "prod_portrait_apply").at(-1);
   assert.ok(applyCall, "回到单人后走单人提交");
   assert.deepEqual(docState.portrait.entries.map((item) => item.tone.even), [0.33, 0.33, 0.9]);
+});
+
+test("控制器：单项字段/当前人物/修复/部位对照的观察身份、改选换版本与退出恢复", async () => {
+  const { doc, nodes } = makeDoc();
+  const calls = [];
+  let docState = {
+    portrait: {
+      version: 1,
+      entries: [
+        entry({
+          entry_id: "e1", person_object_id: "p1", skin_object_id: "s1",
+          blemish_repair_ids: [7, 8],
+          tone: { even: 0.4, reduce_red: 0, cool_warm: 0.8, neck: 0 },
+        }),
+        entry({
+          entry_id: "e2", person_object_id: "p2", skin_object_id: "s2",
+          tone: { even: 0.2, reduce_red: 0, cool_warm: -0.4, neck: 0 },
+        }),
+      ],
+    },
+    refine: {
+      version: 2,
+      liquify: { enabled: true, strokes: [], restores: [], freeze: [], freeze_version: 0 },
+      shaping: {
+        enabled: true,
+        entries: [
+          {
+            entry_id: "se1", person_object_id: "p1", enabled: true,
+            parts: [
+              { part_id: "jaw", kind: "jaw", side: "center", enabled: true },
+              { part_id: "mouth", kind: "mouth", side: "center", enabled: true },
+            ],
+          },
+          {
+            entry_id: "se2", person_object_id: "p2", enabled: true,
+            parts: [{ part_id: "jaw", kind: "jaw", side: "center", enabled: true }],
+          },
+        ],
+      },
+    },
+    sampled_repairs: {
+      version: 1,
+      items: [
+        { entry: "sampled", id: 7, enabled: true, target_anchor: { x: 16, y: 24 } },
+        { entry: "sampled", id: 8, enabled: true, target_anchor: { x: 18, y: 26 } },
+      ],
+    },
+  };
+  let revision = 5;
+  let activationId = 1;
+  let observe = "";
+  const observeLog = [];
+  const workspace = createPortraitWorkspace({
+    document: doc,
+    invoke: async (name, args) => {
+      calls.push([name, args]);
+      if (name === "prod_portrait_apply") {
+        revision += 1;
+        return { revision, changed: true, document: docState };
+      }
+      return {};
+    },
+    readContext: () => ({
+      portraitSegment: docState.portrait, refineSegment: docState.refine,
+      doc: docState, document: docState,
+      activationId, revision, sourceHex: "aa", compare: false,
+    }),
+    status: () => {}, clearError: () => {}, fail: () => {},
+    applyRevision: (out) => {
+      if (out.revision < revision) return false;
+      revision = out.revision;
+      if (out.document) docState = out.document;
+      return true;
+    },
+    requestPreview: () => {}, refreshStatus: () => {}, drawOverlay: () => {},
+    applyPatches: async () => {}, readSampledItems: () => [],
+    setObserve: (value) => { observe = value; observeLog.push(value); },
+    readObserve: () => observe,
+    setWholeCompare: async () => {},
+  });
+  // 精确单项/部位/修复观察字符串（不传选项时保持旧口径兼容）。
+  assert.equal(portraitItemObserve("tone", "e1", { fieldKey: "tone.cool_warm" }), "portrait:field@e1:tone.cool_warm");
+  assert.equal(portraitItemObserve("facial", "e1", { fieldKey: "facial.left_eye.whiten" }), "portrait:field@e1:facial.left_eye.whiten");
+  assert.equal(portraitItemObserve("faceShape", "e1", { shapingEntryId: "se1", partId: "jaw" }), "refine:part@se1:jaw");
+  assert.equal(portraitItemObserve("blemish", "e1", { repairId: 7 }), "repair:item@7");
+  assert.equal(portraitPersonObserve("e1"), "portrait:all@e1");
+
+  workspace.setVisible(true);
+  workspace.setCategory("tone");
+  const params = () => nodes.get("pw-params");
+  const findDeep = (predicate) => {
+    const stack = [...(params().children ?? [])];
+    while (stack.length) {
+      const node = stack.shift();
+      if (predicate(node)) return node;
+      stack.push(...(node.children ?? []));
+    }
+    return null;
+  };
+  const findRow = (key) => findDeep((node) => node.dataset?.param === key);
+  const people = () => nodes.get("pw-people");
+  const wait = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  // 选中冷暖参数后开启单项对照：观察固定到该人该字段。
+  const coolRow = findRow("portrait.tone.cool_warm");
+  coolRow.children[1].children[0].value = "0.8";
+  coolRow.children[1].children[0].fire("change");
+  await wait();
+  const applyBeforeCompare = calls.filter(([name]) => name === "prod_portrait_apply").length;
+  const revisionBeforeCompare = revision;
+  nodes.get("pw-compare-item").fire("click");
+  assert.equal(observe, "portrait:field@e1:tone.cool_warm");
+  assert.equal(nodes.get("pw-compare-item").dataset.active, "1");
+
+  // 等待中改选：观察目标更新到新人，不写文档也不记历史。
+  people().children[1].fire("click");
+  assert.equal(observe, "portrait:field@e2:tone.cool_warm");
+  assert.equal(revision, revisionBeforeCompare);
+  assert.equal(calls.filter(([name]) => name === "prod_portrait_apply").length, applyBeforeCompare);
+
+  // 退出对照：观察清空、按钮复位，历史与修订不变。
+  nodes.get("pw-compare-item").fire("click");
+  assert.equal(observe, "");
+  assert.equal(nodes.get("pw-compare-item").dataset.active, "0");
+  assert.equal(revision, revisionBeforeCompare);
+
+  // 当前人物对照：切人更新目标，切类别保留，退出清空。
+  people().children[0].fire("click");
+  nodes.get("pw-compare-person").fire("click");
+  assert.equal(observe, "portrait:all@e1");
+  assert.equal(nodes.get("pw-compare-person").dataset.active, "1");
+  workspace.setCategory("facial");
+  assert.equal(observe, "portrait:all@e1");
+  people().children[1].fire("click");
+  assert.equal(observe, "portrait:all@e2");
+  nodes.get("pw-compare-person").fire("click");
+  assert.equal(observe, "");
+
+  // 部位对照：选择部位后只旁路该部位；切人更新到该人的形变条目。
+  people().children[0].fire("click");
+  workspace.setCategory("faceShape");
+  findById(params(), "pw-shape-select-jaw").fire("click");
+  nodes.get("pw-compare-item").fire("click");
+  assert.equal(observe, "refine:part@se1:jaw");
+  people().children[1].fire("click");
+  assert.equal(observe, "refine:part@se2:jaw");
+  nodes.get("pw-compare-item").fire("click");
+  assert.equal(observe, "");
+
+  // 修复对照：默认选首处归属祛瑕，点选第二处修复后观察身份随之更新。
+  people().children[0].fire("click");
+  workspace.setCategory("blemish");
+  nodes.get("pw-compare-item").fire("click");
+  assert.equal(observe, "repair:item@7");
+  const row8 = findDeep((node) => node.dataset?.repairId === "8");
+  row8.fire("click");
+  assert.equal(observe, "repair:item@8");
+  nodes.get("pw-compare-item").fire("click");
+  assert.equal(observe, "");
+
+  // 换版本（激活变化）：对照退出、观察清空，不产生任何编辑。
+  workspace.setCategory("tone");
+  nodes.get("pw-compare-person").fire("click");
+  assert.equal(observe, "portrait:all@e1");
+  activationId = 2;
+  workspace.syncFromDocument();
+  assert.equal(observe, "");
+  assert.equal(calls.filter(([name]) => name === "prod_portrait_apply").length, applyBeforeCompare);
+  assert.ok(observeLog.includes(""), "退出与换版本均清空观察");
 });

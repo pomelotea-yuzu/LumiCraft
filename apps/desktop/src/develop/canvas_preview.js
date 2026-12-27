@@ -25,6 +25,7 @@ export function createCanvasPreview({
   drawOverlay, scheduleViewportRefresh, fix02, fail, clearError, nativeHeadroom, presentNative,
   onBeforePlan = null, onFrameAccepted = null, onDisplayEnvironmentChanged = null,
   onDiagnosticsUpdated = null, readPanelMode = () => "",
+  onObservationMismatch = null,
 }) {
   // V4-5.5/1.4：原生照片层模式下画布需可透明（露出下方原生层），其余保持不透明最快路径。
   let ctx = canvas.getContext("2d", { alpha: Boolean(state.nativePhoto), colorSpace: DISPLAY_SRGB });
@@ -221,6 +222,27 @@ export function createCanvasPreview({
     return t.center_x_permille !== 500 || t.center_y_permille !== 500 || t.scale_percent !== 100;
   }
 
+  // V4-17/13：当前应呈现的观察身份；迟到帧的观察与此不符即丢弃并要求重取。
+  function expectedObserveKey() {
+    if (state.compareOverlay || state.compare) return "before";
+    if (state.featureCompare) return `features:${state.featureCompare}`;
+    if (state.portraitCompare) return `portrait:${state.portraitCompare}`;
+    if (state.repairCompare) return `repair:${state.repairCompare}`;
+    if (state.tool === "view" && readPanelMode() === "style" && state.blurCompare) {
+      return `blur:${state.blurCompare}`;
+    }
+    if (state.tool === "crop" && !state.checkingFinal) return "crop";
+    const refineCompare = state.tool === "gradient"
+      && ["bodyShape", "refineLiquify"].includes(state.localTool) && state.refineCompare;
+    if (refineCompare) return `refine:${state.refineCompare}`;
+    if (state.tool === "gradient"
+      && (state.localTool === "brush" || isAutoKind(state.localTool))
+      && photoLayerTransformed()) {
+      return "edge-tool";
+    }
+    return "after";
+  }
+
   function targetPlan(vp, report) {
     // 三种观察配方各自的几何由服务算好：构图工具看 G，其余看成片 O。
     // V3-07「检查成片」在草稿的裁后画面上用适窗/100%，返回继续改框。
@@ -253,6 +275,18 @@ export function createCanvasPreview({
         const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);
         return { mode: "full100", observe, composition, grid: { width: region.width, height: region.height }, origin: { x: region.x, y: region.y } };
       }
+      if (state.view === "custom") {
+        const region = regionForZoom(output, vp, state.pan, state.zoom);
+        state.pan.x = region.x;
+        state.pan.y = region.y;
+        return {
+          mode: "scaled", observe, composition,
+          grid: { width: region.width, height: region.height },
+          origin: { x: region.x, y: region.y },
+          region: { width: region.width, height: region.height },
+          target: scaledTargetSize(region, vp, state.zoom),
+        };
+      }
       return { mode: "fit", observe, composition, grid: output, origin: { x: 0, y: 0 } };
     }
     // V3-15 补齐 · 人像单项/整人前后对照：沿用当前视图几何，只把 observe 换成
@@ -265,6 +299,43 @@ export function createCanvasPreview({
           mode: "full100", observe, composition,
           grid: { width: region.width, height: region.height },
           origin: { x: region.x, y: region.y },
+        };
+      }
+      if (state.view === "custom") {
+        const region = regionForZoom(output, vp, state.pan, state.zoom);
+        state.pan.x = region.x;
+        state.pan.y = region.y;
+        return {
+          mode: "scaled", observe, composition,
+          grid: { width: region.width, height: region.height },
+          origin: { x: region.x, y: region.y },
+          region: { width: region.width, height: region.height },
+          target: scaledTargetSize(region, vp, state.zoom),
+        };
+      }
+      return { mode: "fit", observe, composition, grid: output, origin: { x: 0, y: 0 } };
+    }
+    // V4-17/13 · 单处修复对照：沿当前视图几何，只旁路指定修复项。
+    if (state.repairCompare) {
+      const observe = `repair:${state.repairCompare}`;
+      if (state.view === "full100") {
+        const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);
+        return {
+          mode: "full100", observe, composition,
+          grid: { width: region.width, height: region.height },
+          origin: { x: region.x, y: region.y },
+        };
+      }
+      if (state.view === "custom") {
+        const region = regionForZoom(output, vp, state.pan, state.zoom);
+        state.pan.x = region.x;
+        state.pan.y = region.y;
+        return {
+          mode: "scaled", observe, composition,
+          grid: { width: region.width, height: region.height },
+          origin: { x: region.x, y: region.y },
+          region: { width: region.width, height: region.height },
+          target: scaledTargetSize(region, vp, state.zoom),
         };
       }
       return { mode: "fit", observe, composition, grid: output, origin: { x: 0, y: 0 } };
@@ -509,7 +580,9 @@ export function createCanvasPreview({
           && requestedActivation === state.activationId
           && requestedView === state.viewGeneration
           && requestedDisplay.displayGeneration === state.displayMode.snapshot().generation
-          && seq > state.lastFrameSeq;
+          && seq > state.lastFrameSeq
+          // V4-17/13：等待中改选/换目标后，旧观察身份的帧不得覆盖当前画面。
+          && plan.observe === expectedObserveKey();
         const rejection = frameRejection(
           meta,
           {
@@ -537,7 +610,13 @@ export function createCanvasPreview({
         if (rejection === "unsupported_version") throw new Error("帧协议版本不受支持");
         if (rejection === "missing_composition") throw new Error("帧缺少构图回执");
 
-        if (!stillCurrent()) return;
+        if (!stillCurrent()) {
+          if (plan.observe !== expectedObserveKey()) {
+            onObservationMismatch?.();
+            previewQueued = true;
+          }
+          return;
+        }
         // V3-03/3.4：按接纳帧的色域确保画布上下文匹配，再绘制。P3 帧落 display-p3 上下文，
         // 由系统做最后一次屏幕适配；sRGB 回退落 sRGB 上下文。覆盖层坐标系不变。
         ensureCanvasColorSpace(meta.colorSpace);
@@ -569,7 +648,13 @@ export function createCanvasPreview({
               displayGeneration: requestedDisplay.displayGeneration,
             },
           }).catch(() => false));
-          if (!stillCurrent()) return;
+          if (!stillCurrent()) {
+            if (plan.observe !== expectedObserveKey()) {
+              onObservationMismatch?.();
+              previewQueued = true;
+            }
+            return;
+          }
           if (nativePresented) {
             state.presentedFrame = {
               key: `preview:${meta.seq}`, width: meta.width, height: meta.height,

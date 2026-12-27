@@ -104,6 +104,8 @@ pub(crate) struct PortraitStage {
     /// V4-17/5：重识别本人边界后的重算采用（随边界更新关联引用）。
     pub recompute: bool,
     pub old_person_object_id: String,
+    /// V4-17/15：显式切换旧单槽肤质：采用时同一步撤下旧槽并建立中性逐人条目。
+    pub clear_legacy_skin: bool,
     pub objects: Vec<StagedPortraitObject>,
 }
 
@@ -342,6 +344,7 @@ impl EditorService {
                 part: target.part.to_string(),
                 recompute: false,
                 old_person_object_id: String::new(),
+                clear_legacy_skin: false,
                 objects: Vec::new(),
             },
         };
@@ -591,6 +594,51 @@ impl EditorService {
             part: "skin",
         };
         self.put_stage_object(&target, "skin", stored, develop_prefix)
+    }
+
+    /// V4-17/15：显式切换旧单槽肤质：按旧槽人物重新派生皮肤范围并暂存，
+    /// 采用时同一步撤下旧槽并建立中性逐人条目（可撤销恢复旧效果）。
+    ///
+    /// # Errors
+    ///
+    /// 没有旧肤质槽、皮肤候选失效、激活/基线不符、覆盖非法或暂存槽不可用。
+    pub fn stage_portrait_legacy_skin_candidate(
+        &self,
+        request_id: &str,
+        activation: u64,
+        revision: u64,
+        seen: Option<&str>,
+    ) -> Result<PortraitStageWire, ServiceError> {
+        let person_object_id = {
+            let state = crate::lock(&self.state)?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            ledger
+                .confirmed()
+                .skin
+                .as_ref()
+                .map(|slot| slot.person_object_id.clone())
+                .ok_or(ServiceError::Fault("portrait.legacy_missing"))?
+        };
+        let wire = self.stage_portrait_skin_candidate(
+            request_id,
+            activation,
+            revision,
+            "",
+            &person_object_id,
+            seen,
+        )?;
+        {
+            let mut slot = crate::lock(&self.portrait_stage)?;
+            if let Some(stage) = slot
+                .stages
+                .iter_mut()
+                .rev()
+                .find(|stage| stage.request_id == request_id && stage.activation == activation)
+            {
+                stage.clear_legacy_skin = true;
+            }
+        }
+        Ok(wire)
     }
 
     /// V4-17/4：把笔迹采样的覆盖暂存为本人边界、皮肤/部位或保护（不写档库）。
@@ -1084,6 +1132,17 @@ impl EditorService {
                     }
                 }
             }
+        }
+        // V4-17/15：显式切换旧单槽肤质：同一步撤下旧槽并保留新中性条目（可撤销恢复）。
+        if stage.clear_legacy_skin {
+            let legacy = confirmed
+                .skin
+                .as_ref()
+                .ok_or(ServiceError::Fault("portrait.legacy_missing"))?;
+            if legacy.person_object_id != person_object_id {
+                return Err(ServiceError::Fault("portrait.legacy_person"));
+            }
+            confirmed.skin = None;
         }
         confirmed.schema = confirmed.effective_schema();
         let source_kind = source.source_kind();

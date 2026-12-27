@@ -802,6 +802,8 @@ const state = {
   // 只是送显观察配方，不改档库、不进历史；切工具/离面板时清空。
   portraitCompare: "",
   featureCompare: "",
+  // V4-17/13：单处修复对照（repair:item@<id>）。
+  repairCompare: "",
   // V4-17/2：本人覆盖对象 → 覆盖内容身份，用于同覆盖异 ID 的人物配对。
   personCoverage: {},
   // V4-15/10：景深/动态模糊「按住看调整前」的只读对照（空、dof、motion），不写编辑。
@@ -1165,6 +1167,7 @@ const {
 } = createCanvasPreview({
   document, canvas, overlay, state, invoke, frameProbe, showHistogram, drawOverlay,
   readPanelMode: () => styleController.mode,
+  onObservationMismatch: () => status("对照目标已变化，待更新；可再次点按退出对照"),
   onBeforePlan: (report, vp) => reconcileViewForReport(report, vp),
   onDiagnosticsUpdated: (update) => handleWorkDiagnosticsUpdated(update),
   onFrameAccepted: (accepted) => {
@@ -3617,7 +3620,8 @@ portraitWorkspace = createPortraitWorkspace({
     state.revision = out.revision;
     state.editGeneration = out.renderGeneration;
     state.doc = out.document;
-    state.draft = null;
+    // 若已有下一笔手势在途，保留它的草稿；仅无活跃手势时清空。
+    if (!gestureController.activeGesture) state.draft = null;
     void refreshVariantIdentity();
     syncControlsFrom(state.doc);
     return true;
@@ -3626,20 +3630,28 @@ portraitWorkspace = createPortraitWorkspace({
   refreshStatus: () => refreshStatus(),
   drawOverlay: () => scheduleOverlay(),
   applyPatches: (patches, options) => applyPatches(patches, options),
+  // V4-17/14：人像滑杆/部位参数/形变笔迹复用同一手势意图与结算查询。
+  ensureGesture: () => ensureGesture(),
+  finishGesture: () => finishGesture(),
+  cancelGesture: () => cancelGesture(),
+  awaitSettleDecision: () => gestureController.awaitSettleDecision(),
   readSampledItems: () => segmentItems(current()),
   setObserve: (observe) => {
     state.portraitCompare = "";
     state.featureCompare = "";
     state.refineCompare = "";
+    state.repairCompare = "";
     if (observe.startsWith("portrait:")) state.portraitCompare = observe.slice("portrait:".length);
     else if (observe.startsWith("features:")) state.featureCompare = observe.slice("features:".length);
     else if (observe.startsWith("refine:")) state.refineCompare = observe.slice("refine:".length);
+    else if (observe.startsWith("repair:")) state.repairCompare = observe.slice("repair:".length);
     void requestPreview();
   },
   readObserve: () => {
     if (state.compare) return "before";
     if (state.portraitCompare) return `portrait:${state.portraitCompare}`;
     if (state.featureCompare) return `features:${state.featureCompare}`;
+    if (state.repairCompare) return `repair:${state.repairCompare}`;
     if (state.refineCompare) return `refine:${state.refineCompare}`;
     return "";
   },
@@ -5866,6 +5878,7 @@ async function invalidateContext() {
     state.blurCompare = null;
     setBlurHoldNote(held, "");
   }
+  if (state.refineStroke) state.refineStroke.cancelled = true;
   state.warpStroke = null;
   state.refineStroke = null;
   state.refineMarking = null;
@@ -5952,7 +5965,12 @@ function syncLocalPanel(doc) {
   syncAutoPanel();
   skinController.setVisible(state.tool === "gradient" && state.localTool === "skin");
   // V4-17/1：正式「人像」页与旧局部子工具并存；进入正式页时同步当前人物、类别与参数。
-  portraitWorkspace?.setVisible(state.tool === "portrait");
+  // V4-17/14：手势草稿回执只更新工作副本，不重建人像页控件（避免拖动中丢指针捕获）；确认后再同步。
+  if (state.tool === "portrait") {
+    if (!state.draft && !state.gesture && !state.gesturePending) portraitWorkspace?.setVisible(true);
+  } else {
+    portraitWorkspace?.setVisible(false);
+  }
   portraitController.setVisible(state.tool === "gradient" && state.localTool === "portrait");
   portraitFeaturesController.setVisible(state.tool === "gradient" && state.localTool === "portrait");
   makeupController.setVisible(state.tool === "gradient" && state.localTool === "makeup");
@@ -9624,6 +9642,26 @@ function refinePatch(segment) {
   return { kind: "refine", segmentJson: JSON.stringify(segment) };
 }
 
+// V4-17/14：等手势登记（含前一结算）后再取基线与当前帧映射，避免下一笔覆盖刚确认的修改。
+async function refreshRefineStroke(stroke) {
+  try {
+    await stroke.ready;
+  } catch {
+    return false;
+  }
+  if (stroke.cancelled) return false;
+  if (state.activationId !== stroke.paint.activation || state.editContext !== stroke.paint.context) return false;
+  if (state.tool !== "gradient" || state.localTool !== "refineLiquify") return false;
+  const fresh = state.paintedEdit && matchesRefinePaint(state.paintedEdit)
+    ? state.paintedEdit
+    : { ...stroke.paint, revision: state.revision };
+  if (!matchesRefinePaint(fresh)) return false;
+  stroke.paint = fresh;
+  stroke.baseline = state.doc?.refine ?? null;
+  refineController.beginStroke();
+  return true;
+}
+
 // 用起笔帧的确认修订投影，画面草稿变化后仍沿用同一份基线。
 async function refineStrokeDraft(stroke) {
   const sequence = ++stroke.sequence;
@@ -9651,6 +9689,7 @@ function queueRefineStroke(stroke) {
 }
 
 async function abortLiquify(error) {
+  if (state.refineStroke) state.refineStroke.cancelled = true;
   state.warpStroke = null;
   state.refineStroke = null;
   await cancelGesture();
@@ -9958,13 +9997,22 @@ canvas.addEventListener("pointerdown", async (event) => {
       const strength = Number(document.getElementById("refine-strength").value);
       if (!point || !(strength > 0)) return;
       canvas.setPointerCapture(event.pointerId);
+      refineController.cancelStroke();
       refineController.beginStroke();
-      state.refineStroke = {
+      const stroke = {
         paint, pointerId: event.pointerId, points: [point.w], breaks: [], sequence: 0,
         brush: refineController.brush(), baseline: state.doc?.refine ?? null,
-        options: refineController.brushOptions(),
+        options: refineController.brushOptions(), cancelled: false,
       };
-      await ensureGesture();
+      state.refineStroke = stroke;
+      stroke.ready = ensureGesture().catch(() => undefined);
+      await stroke.ready;
+      if (state.refineStroke === stroke && !(await refreshRefineStroke(stroke))) {
+        if (state.refineStroke === stroke) {
+          state.refineStroke = null;
+          await cancelGesture().catch(() => {});
+        }
+      }
     } else if (state.tool === "gradient" && state.localTool === "bodyShape") {
       const marking = state.refineMarking;
       const point = refinePoint(event, state.paintedEdit);
@@ -10379,11 +10427,11 @@ canvas.addEventListener("pointerup", async (event) => {
     if (stroke.pointerId !== event.pointerId) return;
     state.refineStroke = null;
     try {
+      if (!(await refreshRefineStroke(stroke))) { await cancelGesture(); return; }
       const point = refinePoint(event, stroke.paint);
       if (!stroke.outside && point && Math.hypot(point.w.x - stroke.points.at(-1).x, point.w.y - stroke.points.at(-1).y) >= 0.5) {
         if (stroke.points.length < 257) stroke.points.push(point.w);
       }
-      await state.gesturePending;
       if (!matchesRefinePaint(stroke.paint)) { await cancelGesture(); return; }
       const draft = await refineStrokeDraft(stroke);
       if (!draft) { await cancelGesture(); return; }
@@ -10393,7 +10441,7 @@ canvas.addEventListener("pointerup", async (event) => {
       await cancelGesture();
       fail(error?.message || String(error));
     } finally {
-      refineController.cancelStroke();
+      if (!state.refineStroke) refineController.cancelStroke();
     }
     return;
   }

@@ -976,6 +976,7 @@ pub fn run() {
             production::refine::prod_refine_project,
             production::refine::prod_shaping_calibrate,
             production::refine::prod_shaping_adjust,
+            production::refine::prod_shaping_adjust_preview,
             production::refine::prod_shaping_paint,
             production::refine::prod_shaping_effective_overlay,
             production::refine::prod_shaping_overlay_view,
