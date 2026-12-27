@@ -211,7 +211,6 @@ import {
   localToolName,
   repairToolName,
 } from "./develop/local_repair_modes.js";
-import { createParamRow } from "./shared/param_row.js";
 
 // FIX08/R03：修边落笔守卫。只有已绘制、未叠层变换、同激活同修订的 c18-tool 帧可接源落点。
 function edgeStrokeAllowed() {
@@ -2201,6 +2200,7 @@ function renderMaskPanel() {
       state.selectedComponentId = null;
       // 绘制模式开启时，选中蒙版即切换绘制目标。
       canvasModes.selectMask(mask.id);
+      invalidateRangeCandidateOnTargetChange();
       renderMaskPanel();
       refreshDepthBandPanel();
       void refreshMaskOverlay();
@@ -2232,6 +2232,7 @@ function renderMaskPanel() {
         info.title = "选中此组成区（范围规则与重算作用于所选项）";
         info.addEventListener("click", () => {
           state.selectedComponentId = state.selectedComponentId === comp.id ? null : comp.id;
+          invalidateRangeCandidateOnTargetChange();
           renderMaskPanel();
           syncAutoPanel();
           syncLocalContextBar();
@@ -2760,7 +2761,12 @@ function cancelColorRangePick() {
 }
 
 async function ensureRangeBaseline() {
+  const before = state.revision;
   await commitNewMaskBaseline();
+  // 基线推进后先取新帧，候选覆盖与取色才能对齐最新呈现帧。
+  if (state.revision !== before) {
+    await requestPreview().catch(() => {});
+  }
 }
 
 async function startColorRangePick() {
@@ -2893,9 +2899,9 @@ async function generateRangeCandidate() {
       rangeFlow.sample = {
         x: fresh.x,
         y: fresh.y,
-        sampleRgb: fresh.sample_rgb,
-        displayRgb: fresh.display_rgb,
-        nearGray: fresh.near_gray,
+        sampleRgb: fresh.sampleRgb,
+        displayRgb: fresh.displayRgb,
+        nearGray: fresh.nearGray,
       };
       rangeFlow.samplePoint = { x: fresh.x + 0.5, y: fresh.y + 0.5 };
     } catch {
@@ -2970,6 +2976,20 @@ function sameKindTarget(maskId, kind) {
   return selectedRangeComponent(maskId, kind === "luminance" ? "luminance_range" : "color_range");
 }
 
+/** 目标蒙版或组成区改选后，用户所见候选不再对应当前目标：立即作废。 */
+function invalidateRangeCandidateOnTargetChange() {
+  const candidate = rangeFlow.candidate;
+  const requestId = rangeFlow.requestId;
+  if (!candidate && !requestId) return;
+  const maskId = maskPanel.state.selectedMaskId;
+  const kind = rangeFlow.kind ?? candidate?.kind ?? "color";
+  const targetNow = sameKindTarget(maskId, kind);
+  const sameTarget = candidate
+    ? candidate.mask_id === maskId && (candidate.component_id ?? null) === (targetNow?.id ?? null)
+    : false;
+  if (!sameTarget) invalidateRangeCandidate("目标已改选，请重新生成候选。");
+}
+
 async function confirmRangeCandidate() {
   const candidate = rangeFlow.candidate;
   if (!candidate || rangeFlow.busy || state.compare || state.serviceFrozen) return;
@@ -3025,6 +3045,7 @@ async function confirmRangeCandidate() {
     await refreshStatus();
     syncControlsFrom(state.doc);
     renderMaskPanel();
+    syncRangeUi();
     void refreshMaskOverlay();
     drawOverlay();
     status(rangeFlow.adoptedHint);
@@ -3113,9 +3134,9 @@ async function pickColorRangeAt(event) {
   rangeFlow.sample = {
     x: sample.x,
     y: sample.y,
-    sampleRgb: sample.sample_rgb,
-    displayRgb: sample.display_rgb,
-    nearGray: sample.near_gray,
+    sampleRgb: sample.sampleRgb,
+    displayRgb: sample.displayRgb,
+    nearGray: sample.nearGray,
   };
   rangeFlow.samplePoint = { x: sample.x + 0.5, y: sample.y + 0.5 };
   const rectNow = canvas.getBoundingClientRect();
@@ -3127,11 +3148,11 @@ async function pickColorRangeAt(event) {
     device,
     source: { x: sample.x + 0.5, y: sample.y + 0.5 },
     key: `${frame.frameActivation}|${frame.frameRevision}|${frame.view}|${frame.generation}`,
-    displayRgb: sample.display_rgb,
+    displayRgb: sample.displayRgb,
   };
   canvasModes.exitColorRangePick();
   rangeFlow.adoptedHint = "";
-  if (sample.near_gray) {
+  if (sample.nearGray) {
     invalidateRangeCandidate("样本接近灰色：请改点或改用亮度范围；该次不能采用为颜色范围，原覆盖保留。");
     rangeFlow.message = "样本接近灰色：请改点或改用亮度范围；该次不能采用为颜色范围，原覆盖保留。";
     rangeFlow.error = "";
@@ -3165,7 +3186,6 @@ maskPanelEl.rangeCancel?.addEventListener("click", () => {
   syncRangeUi();
   drawOverlay();
 });
-syncRangeUi();
 
 // V3-11：蒙版笔刷预设与半径快捷键。预设存本机，不进照片历史。
 function syncBrushUI() {
@@ -6539,7 +6559,7 @@ function syncRepairPanel(doc) {
   repairDeleteBtn.disabled = locked || !spot;
   repairHintEl.textContent = spot
     ? `已选 #${spot.id}：拖动标记可移点，右侧改半径，删除按钮移除该点。`
-    : "在画面上点击瑕疵落点；点已有标记可选中并拖动。";
+    : repairToolHint(state.sampledRepair.tool);
   // V3-12：同步四种工具、取样修复列表与选中项控件。
   syncSampledRepairPanel(target);
 }
@@ -6679,6 +6699,21 @@ function syncSampledRepairPanel(doc) {
   syncRepairContextBar();
 }
 
+/** 修复工具的就近指引：仿制仅在缺源时要求先取源。 */
+function repairToolHint(kind, sr = state.sampledRepair) {
+  if (kind === TOOL_KINDS.clone) {
+    return sr.cloneSource || sr.cloneOffset
+      ? "仿制：在目标处落笔，来源随偏移成对移动；重新指定取样可更新偏移。"
+      : "先「指定取样」（或按住 Option 点取），再在目标处落笔；未取源不会生成修复。";
+  }
+  const hints = {
+    point: "在瑕疵上点一下：默认就近选源，也可先「指定取样」。",
+    brush: "沿杂线绘制：一笔共用一个偏移，松手确认。",
+    area: "在画面圈选区域，松手后自动找源；可再换源或重新查找。",
+  };
+  return hints[kind] ?? "";
+}
+
 /** 选中工具：只改界面状态，不修改照片；从「下一处」开始并清掉旧取源/候选。 */
 function selectRepairTool(kind) {
   if (!TOOL_KINDS[kind]) return;
@@ -6690,16 +6725,17 @@ function selectRepairTool(kind) {
   sr.pendingSource = null;
   sr.cloneSource = null;
   sr.cloneOffset = null;
-  const hints = {
-    point: "在瑕疵上点一下：默认就近选源，也可先「指定取样」。",
-    brush: "沿杂线绘制：一笔共用一个偏移，松手确认。",
-    clone: "先「指定取样」（或按住 Option 点取），再在目标处落笔；后续笔沿用偏移。",
-    area: "在画面圈选区域，松手后自动找源；可再换源或重新查找。",
-  };
-  if (repairHintEl) repairHintEl.textContent = hints[kind];
+  if (repairHintEl) repairHintEl.textContent = repairToolHint(kind, sr);
   syncRepairPanel(current());
   syncCanvasCursor();
   drawOverlay();
+}
+
+if (repairToolsEl) {
+  repairToolsEl.addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-repair-tool]");
+    if (btn) selectRepairTool(btn.dataset.repairTool);
+  });
 }
 
 /** 强度改动：选中项改该项强度，否则改下一处的默认值。 */
@@ -7056,7 +7092,7 @@ async function convertLegacyRepairSource(spot, anchor) {
     state.revision = wire.revision ?? state.revision;
     state.doc = (await invoke("prod_document").catch(() => null)) ?? state.doc;
     state.draft = null;
-    sr.selectedId = Number(wire.repair_id ?? spot.id);
+    sr.selectedId = Number(wire.repairId ?? spot.id);
     sr.pickTarget = sr.selectedId;
     state.repair.selectedId = null;
     await refreshVariantIdentity();
@@ -7180,12 +7216,12 @@ async function relocateSelectedRepair() {
     });
     if (sr.relocateRequest?.requestId !== requestId
       || activation !== state.activationId || revision !== state.revision) return;
-    if (suggestion.same_as_current) {
+    if (suggestion.sameAsCurrent) {
       status("找到的来源与当前相同（未变），保留原项。");
       syncRepairPanel(current());
       return;
     }
-    const anchor = anchorCenter({ x: suggestion.source_anchor[0], y: suggestion.source_anchor[1] });
+    const anchor = anchorCenter({ x: suggestion.sourceAnchor[0], y: suggestion.sourceAnchor[1] });
     if (resolved.kind !== "sampled") {
       await convertLegacyRepairSource(resolved.spot ?? legacySpotFromEntry(resolved.item), anchor);
       return;
@@ -7331,7 +7367,7 @@ async function pumpRepairQueue() {
             },
           });
           if (activation !== state.activationId) { sr.queue.length = 0; break; }
-          const anchor = anchorCenter({ x: suggestion.source_anchor[0], y: suggestion.source_anchor[1] });
+          const anchor = anchorCenter({ x: suggestion.sourceAnchor[0], y: suggestion.sourceAnchor[1] });
           bare = { ...bare, source_anchor: anchor, source_mode: "auto", algorithm_version: 2 };
         } catch (error) {
           if (activation !== state.activationId) { sr.queue.length = 0; break; }

@@ -267,6 +267,7 @@ export function componentKindLabel(kind) {
     brush: "画笔",
     color_range: "颜色范围",
     luminance_range: "亮度范围",
+    automatic: "自动选区",
   }[kind] ?? kind;
 }
 

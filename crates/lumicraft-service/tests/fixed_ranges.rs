@@ -25,6 +25,14 @@ use lumicraft_service::manual_mask_range::{
 };
 use lumicraft_service::{EditorService, ParamValue, ServiceError};
 
+fn settle_saves(service: &EditorService) {
+    drop(service.flush_saves(std::time::Duration::from_secs(5)));
+    assert!(
+        !service.has_unsaved_edits(),
+        "基线修订应在采用前完成保存，避免采用与后台保存竞态"
+    );
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -132,6 +140,7 @@ fn sample_color_reads_linear_rgb_and_flags_near_gray() {
     service.attach_archive(&dir.join("workspace")).unwrap();
     service.open(&src).unwrap();
     service.commit().unwrap();
+    settle_saves(&service);
 
     let red = service.sample_range_color_at(4, 4).unwrap();
     let blue = service.sample_range_color_at(14, 4).unwrap();
@@ -168,11 +177,13 @@ fn ordinary_range_base_ignores_exposure_change() {
     service.attach_archive(&dir.join("workspace")).unwrap();
     service.open(&src).unwrap();
     service.commit().unwrap();
+    settle_saves(&service);
     let before = service.sample_range_color_at(4, 4).unwrap();
     service
         .set_param("exposure.ev", ParamValue::F32(1.5))
         .unwrap();
     service.commit().unwrap();
+    settle_saves(&service);
     let after = service.sample_range_color_at(4, 4).unwrap();
     assert_eq!(
         before.sample_rgb, after.sample_rgb,
@@ -189,6 +200,7 @@ fn candidate_rejects_invalid_rules_and_bad_targets() {
     service.attach_archive(&dir.join("workspace")).unwrap();
     service.open(&src).unwrap();
     service.commit().unwrap();
+    settle_saves(&service);
 
     let activation = service.activation_id();
     let revision = service.committed().unwrap().revision;
@@ -238,6 +250,7 @@ fn candidate_rejects_invalid_rules_and_bad_targets() {
         .set_manual_masks(Some(empty_mask_segment()))
         .unwrap();
     service.commit().unwrap();
+    settle_saves(&service);
     let revision = service.committed().unwrap().revision;
     // 目标组成区不存在：拒绝。
     assert!(matches!(
@@ -279,10 +292,12 @@ fn fixed_range_adopt_writes_object_revision_history_and_reopens() {
         service.attach_archive(&ws).unwrap();
         service.open(&src).unwrap();
         let before = service.commit().unwrap();
+        settle_saves(&service);
         service
             .set_manual_masks(Some(empty_mask_segment()))
             .unwrap();
         let base = service.commit().unwrap();
+        settle_saves(&service);
         assert_eq!(base.revision, 1);
         let activation = service.activation_id();
         let undo_before = service.undo_depth();
@@ -381,6 +396,7 @@ fn fixed_range_adopt_writes_object_revision_history_and_reopens() {
             .set_param("exposure.ev", ParamValue::F32(0.5))
             .unwrap();
         let snap = service.commit().unwrap();
+        settle_saves(&service);
         assert_ne!(
             snap.imaging_id(),
             imaging_with_range,
@@ -407,10 +423,12 @@ fn confirm_without_candidate_or_stale_baseline_is_rejected() {
     service.attach_archive(&dir.join("workspace")).unwrap();
     service.open(&src).unwrap();
     service.commit().unwrap();
+    settle_saves(&service);
     service
         .set_manual_masks(Some(empty_mask_segment()))
         .unwrap();
     service.commit().unwrap();
+    settle_saves(&service);
     let activation = service.activation_id();
     let revision = service.committed().unwrap().revision;
     let result = service.confirm_range_candidate(RangeConfirmRequest {
@@ -441,6 +459,7 @@ fn confirm_without_candidate_or_stale_baseline_is_rejected() {
         .set_param("exposure.ev", ParamValue::F32(0.25))
         .unwrap();
     let next = service.commit().unwrap();
+    settle_saves(&service);
     let refused = service.confirm_range_candidate(RangeConfirmRequest {
         request_id: "stale-1".to_string(),
         activation,
@@ -476,10 +495,12 @@ fn wrong_order_requests_only_replace_targeted_component() {
     service.attach_archive(&dir.join("workspace")).unwrap();
     service.open(&src).unwrap();
     service.commit().unwrap();
+    settle_saves(&service);
     service
         .set_manual_masks(Some(mask_with_two_ranges()))
         .unwrap();
     let base = service.commit().unwrap();
+    settle_saves(&service);
     let activation = service.activation_id();
 
     // 两个候选错序发出（目标都是第二个组成区）：只保留最新一份，旧代次取消精确作废。
@@ -569,10 +590,12 @@ fn candidate_preview_readable_then_cleared_and_cancel_clears() {
     service.attach_archive(&dir.join("workspace")).unwrap();
     service.open(&src).unwrap();
     service.commit().unwrap();
+    settle_saves(&service);
     service
         .set_manual_masks(Some(empty_mask_segment()))
         .unwrap();
     let base = service.commit().unwrap();
+    settle_saves(&service);
     let activation = service.activation_id();
 
     assert!(
@@ -656,10 +679,12 @@ fn large_image_candidate_uses_bounded_grid_and_reports_precision() {
     service.attach_archive(&dir.join("workspace")).unwrap();
     service.open(&src).unwrap();
     service.commit().unwrap();
+    settle_saves(&service);
     service
         .set_manual_masks(Some(empty_mask_segment()))
         .unwrap();
     let base = service.commit().unwrap();
+    settle_saves(&service);
     let activation = service.activation_id();
 
     let candidate = service

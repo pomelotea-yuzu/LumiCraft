@@ -25,6 +25,14 @@ use lumicraft_service::sampled_repair::{
 };
 use lumicraft_service::{EditorService, ServiceError};
 
+fn settle_saves(service: &EditorService) {
+    drop(service.flush_saves(std::time::Duration::from_secs(5)));
+    assert!(
+        !service.has_unsaved_edits(),
+        "基线修订应在采用前完成保存，避免采用与后台保存竞态"
+    );
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -95,6 +103,7 @@ fn legacy_repair_source_conversion_is_in_place_and_undoable() {
     service.attach_archive(&dir.join("workspace")).unwrap();
     service.open(&src).unwrap();
     service.commit().unwrap();
+    settle_saves(&service);
     let spot_a = RepairSpot {
         id: 1,
         center: GradientEnd { x: 10.5, y: 10.5 },
@@ -218,6 +227,7 @@ fn find_repair_source_returns_bounded_suggestion_and_rejects_transparent() {
     service.attach_archive(&dir.join("workspace")).unwrap();
     service.open(&src).unwrap();
     let base = service.commit().unwrap();
+    settle_saves(&service);
     let activation = service.activation_id();
     let item = SampledRepair {
         id: 1,
@@ -262,6 +272,7 @@ fn find_repair_source_returns_bounded_suggestion_and_rejects_transparent() {
     service2.attach_archive(&dir.join("ws2")).unwrap();
     service2.open(&clear).unwrap();
     let base2 = service2.commit().unwrap();
+    settle_saves(&service2);
     let mut transparent_item = item;
     transparent_item.source_anchor = GradientEnd { x: 16.5, y: 16.5 };
     transparent_item.target_anchor = GradientEnd { x: 16.5, y: 16.5 };
@@ -290,9 +301,11 @@ fn bake_old_double_protection_freezes_base_cover() {
     service.attach_archive(&dir.join("workspace")).unwrap();
     service.open(&src).unwrap();
     service.commit().unwrap();
+    settle_saves(&service);
     // 建立命名蒙版并冻结为保护覆盖对象。
     service.set_manual_masks(Some(test_mask_segment())).unwrap();
     let base = service.commit().unwrap();
+    settle_saves(&service);
     let cover = service.freeze_mask_for_repair(1).unwrap();
     let activation = service.activation_id();
     let old_item = SampledRepair {
@@ -371,8 +384,10 @@ fn mask_and_candidate_overlay_views_follow_presented_frame_grid() {
     service.attach_archive(&dir.join("workspace")).unwrap();
     service.open(&src).unwrap();
     service.commit().unwrap();
+    settle_saves(&service);
     service.set_manual_masks(Some(test_mask_segment())).unwrap();
     service.commit().unwrap();
+    settle_saves(&service);
     let activation = service.activation_id();
 
     // 裁切 10..30 → 输出 20×20；覆盖视图以 O 网格对齐。
@@ -503,8 +518,10 @@ fn low_budget_keeps_old_coverage_and_can_retry_later() {
     service.attach_archive(&dir.join("workspace")).unwrap();
     service.open(&src).unwrap();
     service.commit().unwrap();
+    settle_saves(&service);
     service.set_manual_masks(Some(test_mask_segment())).unwrap();
     let base = service.commit().unwrap();
+    settle_saves(&service);
     let activation = service.activation_id();
 
     // 预算不足：候选不生成、原覆盖与修订保持不变，可稍后重试。

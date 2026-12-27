@@ -21,14 +21,18 @@ pub struct AutoConfirmReq {
 }
 
 #[tauri::command]
-pub fn prod_auto_detect(
+pub async fn prod_auto_detect(
     state: State<'_, ProdState>,
     req: AutoDetectReq,
 ) -> Result<serde_json::Value, String> {
-    let detection = state
-        .service
-        .request_auto_candidates(req.kind)
-        .map_err(|e| state.fail(e))?;
+    // V4-16/13：本机识别放后台线程并保持可取消（取消清候选槽与代次）。
+    let service = Arc::clone(&state.service);
+    let kind = req.kind;
+    let joined =
+        tauri::async_runtime::spawn_blocking(move || service.request_auto_candidates(kind))
+            .await
+            .map_err(|e| format!("auto.detect.join: {e}"))?;
+    let detection = joined.map_err(|e| state.fail(e))?;
     serde_json::to_value(detection).map_err(|e| e.to_string())
 }
 
@@ -48,7 +52,7 @@ pub fn prod_auto_confirm(
 }
 
 #[tauri::command]
-pub fn prod_auto_range_confirm(
+pub async fn prod_auto_range_confirm(
     state: State<'_, ProdState>,
     selection: lumicraft_core::AutoSelectKind,
     candidate_id: String,
@@ -57,10 +61,13 @@ pub fn prod_auto_range_confirm(
     state
         .guard_activation(Some(activation))
         .map_err(|error| state.fail(error))?;
-    let confirmed = state
-        .service
-        .confirm_auto_range_candidate(selection, Some(&candidate_id))
-        .map_err(|error| state.fail(error))?;
+    let service = Arc::clone(&state.service);
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        service.confirm_auto_range_candidate(selection, Some(&candidate_id))
+    })
+    .await
+    .map_err(|error| format!("auto.range_confirm.join: {error}"))?;
+    let confirmed = joined.map_err(|error| state.fail(error))?;
     serde_json::to_value(confirmed).map_err(|error| error.to_string())
 }
 
@@ -75,20 +82,23 @@ pub struct AutoRangePreviewReq {
 }
 
 #[tauri::command]
-pub fn prod_auto_range_preview(
+pub async fn prod_auto_range_preview(
     state: State<'_, ProdState>,
     req: AutoRangePreviewReq,
 ) -> Result<serde_json::Value, String> {
-    let pair = state
-        .service
-        .preview_auto_mask_composition(
+    let service = Arc::clone(&state.service);
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        service.preview_auto_mask_composition(
             req.selection,
             &req.candidate_id,
             req.mask,
             req.activation,
             req.revision,
         )
-        .map_err(|error| state.fail(error))?;
+    })
+    .await
+    .map_err(|error| format!("auto.range_preview.join: {error}"))?;
+    let pair = joined.map_err(|error| state.fail(error))?;
     serde_json::to_value(pair).map_err(|error| error.to_string())
 }
 
@@ -246,11 +256,14 @@ pub fn prod_auto_face_range(
 
 /// V3-14/2.2：请求前景分离实例（只传意图，不上传像素）。
 #[tauri::command]
-pub fn prod_auto_object_detect(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
-    let detection = state
-        .service
-        .request_object_candidates()
-        .map_err(|e| state.fail(e))?;
+pub async fn prod_auto_object_detect(
+    state: State<'_, ProdState>,
+) -> Result<serde_json::Value, String> {
+    let service = Arc::clone(&state.service);
+    let joined = tauri::async_runtime::spawn_blocking(move || service.request_object_candidates())
+        .await
+        .map_err(|e| format!("auto.object_detect.join: {e}"))?;
+    let detection = joined.map_err(|e| state.fail(e))?;
     serde_json::to_value(detection).map_err(|e| e.to_string())
 }
 

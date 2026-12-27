@@ -792,10 +792,6 @@ impl EditorService {
             {
                 return Err(ServiceError::Stale("range.adopt_revision"));
             }
-            let variant_id = state
-                .variant
-                .as_ref()
-                .map_or_else(String::new, |v| v.variant_id.clone());
             let binding = state
                 .binding
                 .clone()
@@ -803,6 +799,20 @@ impl EditorService {
             let archive = self
                 .archive_handle()
                 .ok_or(ServiceError::Fault("archive.detached"))?;
+            // 先等已确认修订落定再读方案头：否则后台首存与本次采用交错时，
+            // 空方案标识会被当成无档首存，插入冲突被误报为基线过期。
+            if !self.queue.settle(std::time::Duration::ZERO)
+                || self
+                    .queue
+                    .failed_for_binding(&binding, req.revision)
+                    .is_some()
+            {
+                return Err(ServiceError::Busy("range.adopt_save"));
+            }
+            let variant_id = state
+                .variant
+                .as_ref()
+                .map_or_else(String::new, |v| v.variant_id.clone());
             let expected_token = archive.variant_revision_token(
                 &binding,
                 (!variant_id.is_empty()).then_some(variant_id.as_str()),

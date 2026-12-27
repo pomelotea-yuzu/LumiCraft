@@ -64,8 +64,9 @@ fn source() -> PathBuf {
 }
 
 fn import(service: &EditorService, name: &str, boost: f32) {
+    let seq = SEQ.fetch_add(1, Ordering::SeqCst);
     let path = std::env::temp_dir().join(format!(
-        "lumicraft-v413-cube-{name}-{}-{}.cube",
+        "lumicraft-v413-cube-{name}-{}-{}-{seq}.cube",
         std::process::id(),
         boost.to_bits()
     ));
