@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-暂无活动提案。
+- [V4-13 · 个人预设和 LUT](2026-12-26-browse-personal-styles-and-stack-luts/proposal.md) · [设计](2026-12-26-browse-personal-styles-and-stack-luts/design.md) · [实施任务](2026-12-26-browse-personal-styles-and-stack-luts/tasks.md)
 
 ## 已归档
 

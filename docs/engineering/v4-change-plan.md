@@ -259,7 +259,7 @@
 
 **范围边界**　本项以试用和应用为主。创意效果的参数与参考调色由 14 处理，跨档库资源分享归 21。私有 LUT 仅用于本机测试。
 
-**相关规范与代码**　[预设与 LUT 规范](../../openspec/specs/personal-styles/spec.md) · [LUT 面板](../../apps/desktop/src/lut_panel.js) · [文件读取](../../crates/lumicraft-io/src/lut.rs)
+**相关提案、规范与代码**　[活动提案](../../openspec/changes/2026-12-26-browse-personal-styles-and-stack-luts/proposal.md) · [预设与 LUT 规范](../../openspec/specs/personal-styles/spec.md) · [LUT 面板](../../apps/desktop/src/develop/lut_panel.js) · [文件读取](../../crates/lumicraft-io/src/lut.rs)
 
 ### V4-14 创意风格与参考调色
 
