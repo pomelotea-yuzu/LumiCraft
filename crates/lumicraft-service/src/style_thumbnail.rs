@@ -301,7 +301,8 @@ impl EditorService {
             if let Some((png, width, height)) = lock(&self.style_thumb_cache)?.get(&key) {
                 self.issue_thumbnail(key.clone(), png.as_ref(), width, height)
             } else {
-                let (mut work, hdr, _permit) = self.render_document_work(
+                let (mut work, hdr, _permit) = self.render_document_work_background(
+                    &format!("style-thumb:{key}"),
                     &session,
                     &candidate_doc,
                     revision,

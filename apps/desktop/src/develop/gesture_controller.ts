@@ -166,7 +166,7 @@ const SETTLE_STATUSES: readonly SettleStatus[] = [
   "unknown",
 ];
 
-const GLOBAL_GESTURE_KINDS = new Set(["global", "curve", "mix", "lightColor", "hdr"]);
+const GLOBAL_GESTURE_KINDS = new Set(["global", "curve", "mix", "lightColor", "hdr", "lutStack"]);
 
 export function createGestureController(deps: GestureControllerDeps): GestureController {
   let intentCounter = 0;

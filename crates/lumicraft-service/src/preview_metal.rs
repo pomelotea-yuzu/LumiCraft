@@ -443,10 +443,11 @@ struct ColorParams {
     has_red_curve: u32,
     has_green_curve: u32,
     has_blue_curve: u32,
-    has_lut: u32,
-    lut_size: u32,
-    lut_strength: f32,
-    lut_interpretation: u32,
+    lut_count: u32,
+    lut_sizes: [u32; 4],
+    lut_strengths: [f32; 4],
+    lut_interpretations: [u32; 4],
+    lut_offsets: [u32; 4],
     has_mix: u32,
     mix_bands: [f32; 24],
     has_split: u32,
@@ -677,9 +678,15 @@ fn build_chain_buffers(
     }
     let split = chain.split.unwrap_or([0.0; 6]);
     let (color_ops, stops) = build_color_ops(&chain.color_ops)?;
+    if chain.local_luts.len() > 4 {
+        return None;
+    }
     let mut lut_samples = Vec::new();
-    let mut lut_size = 0u32;
-    if let Some(lut) = chain.local_lut.as_ref() {
+    let mut lut_sizes = [0u32; 4];
+    let mut lut_strengths = [0.0f32; 4];
+    let mut lut_interpretations = [0u32; 4];
+    let mut lut_offsets = [0u32; 4];
+    for (index, lut) in chain.local_luts.iter().enumerate() {
         let points = u64::from(lut.size)
             .checked_mul(u64::from(lut.size))
             .and_then(|v| v.checked_mul(u64::from(lut.size)))
@@ -689,9 +696,15 @@ fn build_chain_buffers(
         if lut.size < 2 || u64::try_from(lut.samples.len()).ok()? != points {
             return None;
         }
-        lut_size = lut.size;
-        lut_samples.clone_from(&lut.samples);
+        lut_offsets[index] = u32::try_from(lut_samples.len()).ok()?;
+        lut_sizes[index] = lut.size;
+        lut_strengths[index] = f32::from(lut.strength_percent) / 100.0;
+        lut_interpretations[index] = u32::from(lut.interpretation);
+        lut_samples.extend_from_slice(&lut.samples);
     }
+    let lut_count = u32::try_from(chain.local_luts.len()).ok()?;
+    // 传给桥接的总 f32 样点数（多表连续打包，按 lut_offsets 寻址）。
+    let lut_size = u32::try_from(lut_samples.len()).ok()?;
     let locals: Vec<LocalRegion> = chain
         .locals
         .iter()
@@ -761,13 +774,11 @@ fn build_chain_buffers(
         has_red_curve: u32::from(chain.curves[1].is_some()),
         has_green_curve: u32::from(chain.curves[2].is_some()),
         has_blue_curve: u32::from(chain.curves[3].is_some()),
-        has_lut: u32::from(chain.local_lut.is_some()),
-        lut_size,
-        lut_strength: chain
-            .local_lut
-            .as_ref()
-            .map_or(0.0, |lut| f32::from(lut.strength_percent) / 100.0),
-        lut_interpretation: u32::from(chain.local_lut.as_ref().map_or(0, |lut| lut.interpretation)),
+        lut_count,
+        lut_sizes,
+        lut_strengths,
+        lut_interpretations,
+        lut_offsets,
         has_mix: u32::from(chain.mix.is_some()),
         mix_bands,
         has_split: u32::from(chain.split.is_some()),

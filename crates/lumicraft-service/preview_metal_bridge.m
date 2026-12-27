@@ -110,10 +110,11 @@ typedef struct {
     uint32_t has_red_curve;
     uint32_t has_green_curve;
     uint32_t has_blue_curve;
-    uint32_t has_lut;
-    uint32_t lut_size;
-    float lut_strength;
-    uint32_t lut_interpretation;
+    uint32_t lut_count;
+    uint32_t lut_sizes[4];
+    float lut_strengths[4];
+    uint32_t lut_interpretations[4];
+    uint32_t lut_offsets[4];
     uint32_t has_mix;
     float mix_bands[24]; // 8 × (hue_shift 度, saturation, lightness)，后两项为原始整数
     uint32_t has_split;
@@ -343,7 +344,7 @@ static const char *kColorChainKernelSource =
     "    uint has_vibrance; float vibrance;\n"
     "    uint has_saturation; float saturation;\n"
     "    uint has_luma_curve; uint has_rgb_curve; uint has_red_curve; uint has_green_curve; uint has_blue_curve;\n"
-    "    uint has_lut; uint lut_size; float lut_strength; uint lut_interpretation;\n"
+    "    uint lut_count; uint lut_sizes[4]; float lut_strengths[4]; uint lut_interpretations[4]; uint lut_offsets[4];\n"
     "    uint has_mix; float mix_bands[24];\n"
     "    uint has_split; float split_center; float split_width; float split_softness; float split_hue_shift; float split_saturation; float split_lightness;\n"
     "    uint has_grading; float grading_bands[12]; float grading_balance; float grading_mix;\n"
@@ -722,28 +723,34 @@ static const char *kColorChainKernelSource =
     "            rgb[c] = lc_dec(code);\n"
     "        }\n"
     "    }\n"
-    "    if (p.has_lut != 0u) {\n"
-    "        if (rgb.r >= 0.0f && rgb.g >= 0.0f && rgb.b >= 0.0f && rgb.r <= 1.0f && rgb.g <= 1.0f && rgb.b <= 1.0f) {\n"
+    "    if (p.lut_count > 0u) {\n"
+    "        for (uint lut_index = 0u; lut_index < p.lut_count; ++lut_index) {\n"
+    "            if (!(rgb.r >= 0.0f && rgb.g >= 0.0f && rgb.b >= 0.0f && rgb.r <= 1.0f && rgb.g <= 1.0f && rgb.b <= 1.0f)) {\n"
+    "                continue;\n"
+    "            }\n"
+    "            uint lsize = p.lut_sizes[lut_index];\n"
+    "            uint linterp = p.lut_interpretations[lut_index];\n"
+    "            device const float *lbase = lut + p.lut_offsets[lut_index];\n"
     "            float3 enc;\n"
-    "            if (p.lut_interpretation == 1u) {\n"
+    "            if (linterp == 1u) {\n"
     "                enc = rgb;\n"
-    "            } else if (p.lut_interpretation == 2u) {\n"
+    "            } else if (linterp == 2u) {\n"
     "                float3 p3 = lc_srgb_to_p3(rgb);\n"
     "                enc = clamp(float3(lc_enc_pin(p3.r), lc_enc_pin(p3.g), lc_enc_pin(p3.b)), 0.0f, 1.0f);\n"
     "            } else {\n"
     "                enc = clamp(float3(lc_enc_pin(rgb.r), lc_enc_pin(rgb.g), lc_enc_pin(rgb.b)), 0.0f, 1.0f);\n"
     "            }\n"
-    "            float3 looked = lc_lut_sample(lut, p.lut_size, enc);\n"
+    "            float3 looked = lc_lut_sample(lbase, lsize, enc);\n"
     "            float3 working;\n"
-    "            if (p.lut_interpretation == 1u) {\n"
+    "            if (linterp == 1u) {\n"
     "                working = looked;\n"
-    "            } else if (p.lut_interpretation == 2u) {\n"
+    "            } else if (linterp == 2u) {\n"
     "                float3 p3 = float3(lc_dec_pin(looked.r), lc_dec_pin(looked.g), lc_dec_pin(looked.b));\n"
     "                working = lc_p3_to_srgb(p3);\n"
     "            } else {\n"
     "                working = float3(lc_dec_pin(looked.r), lc_dec_pin(looked.g), lc_dec_pin(looked.b));\n"
     "            }\n"
-    "            float mixv = p.lut_strength;\n"
+    "            float mixv = p.lut_strengths[lut_index];\n"
     "            rgb = rgb * (1.0f - mixv) + working * mixv;\n"
     "        }\n"
     "    }\n"
@@ -1731,7 +1738,7 @@ int lc_preview_texture_to_srgb8(void *session_handle, void *tex_handle, uint8_t 
 /// 按 GPU 颜色链对源纹理求值并输出到新的 rgba32Float 纹理（同设备/队列）。
 int lc_preview_color_chain(void *session_handle, void *src_tex_handle, const LcrColorParams *params,
                            const float *luts, const LcrLocalRegion *locals, uint32_t local_count,
-                           const float *lut_samples, uint32_t lut_size,
+                           const float *lut_samples, uint32_t lut_total,
                            const LcrColorOp *color_ops, uint32_t color_op_count,
                            const float *stops, uint32_t stop_count,
                            uint32_t dst_width, uint32_t dst_height, void **out_tex_handle) {
@@ -1772,8 +1779,8 @@ int lc_preview_color_chain(void *session_handle, void *src_tex_handle, const Lcr
         if (lutBuf == nil) return LC_PM_TEXTURE_FAIL;
         [enc setBuffer:lutBuf offset:0 atIndex:1];
         size_t lutBytes = 16;
-        if (params->has_lut != 0u && lut_size > 0 && lut_samples != NULL) {
-            lutBytes = sizeof(float) * (size_t)lut_size * (size_t)lut_size * (size_t)lut_size * 3u;
+        if (params->lut_count > 0u && lut_total > 0 && lut_samples != NULL) {
+            lutBytes = sizeof(float) * (size_t)lut_total;
         }
         id<MTLBuffer> lut3dBuf = nil;
         if (lutBytes > 16) {

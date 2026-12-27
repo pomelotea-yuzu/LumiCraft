@@ -99,6 +99,12 @@ export function createStyleController(deps: any) {
   const refreshPanel: () => Promise<any> = deps.refreshPanel ?? (async () => {});
   const onModeChange: (mode: string) => void = deps.onModeChange ?? (() => {});
   const sharedIntent = deps.sharedIntent ?? null;
+  const applyStackGesture: (segment: any) => Promise<any> =
+    deps.applyStackGesture ?? (() => Promise.resolve());
+  const finishStackGesture: () => Promise<any> =
+    deps.finishStackGesture ?? (() => Promise.resolve(null));
+  const cancelStackGesture: () => Promise<any> =
+    deps.cancelStackGesture ?? (() => Promise.resolve());
 
   const get = (id: string): any => doc.getElementById(id);
 
@@ -147,14 +153,7 @@ export function createStyleController(deps: any) {
 
   let stackView: StackView | null = null;
   let stackEntries: StackEntryModel[] = [];
-  let stackGesture: {
-    entryId: number;
-    token: any;
-    ready: Promise<any> | null;
-    latest: any;
-    active: boolean;
-  } | null = null;
-  let stackPendingCommit = false;
+  let stackGesture: { entryId: number } | null = null;
 
   let saveItems: SaveItem[] = [];
   let saveSelected = new Set<string>();
@@ -979,13 +978,14 @@ export function createStyleController(deps: any) {
     thumbPending.clear();
     thumbQueue = [];
     const cards = browse.entries.map((entry) => {
-      const card = doc.createElement("button");
-      card.type = "button";
+      const card = doc.createElement("div");
       card.className = "style-card";
       card.dataset.id = entry.id;
       card.dataset.kind = entry.kind;
       card.dataset.usable = entry.usable ? "1" : "0";
       card.setAttribute("role", "listitem");
+      card.tabIndex = entry.usable ? 0 : -1;
+      if (!entry.usable) card.setAttribute("aria-disabled", "true");
       if (entry.id === browse.selectedId) card.dataset.active = "1";
       card.dataset.favorite = entry.favorite ? "1" : "0";
 
@@ -1059,9 +1059,13 @@ export function createStyleController(deps: any) {
       actionRow.append(favBtn, renameBtn);
 
       card.append(thumb, nameRow, meta, actionRow);
-      card.disabled = !entry.usable;
       card.addEventListener("click", () => {
-        void pinEntry(entry);
+        if (entry.usable) void pinEntry(entry);
+      });
+      card.addEventListener("keydown", (event: any) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        if (entry.usable) void pinEntry(entry);
       });
       card.addEventListener("pointerenter", (event: any) => {
         if (event.pointerType !== "mouse") return;
@@ -1537,24 +1541,14 @@ export function createStyleController(deps: any) {
     }
   }
 
-  async function beginStackGesture(entryId: number) {
+  function beginStackGesture(entryId: number) {
     if (stackGesture) return;
-    stackGesture = { entryId, token: null, ready: null, latest: null, active: true };
-    const current = stackGesture;
-    current.ready = invoke("prod_lut_stack_gesture_begin")
-      .then((token: any) => {
-        if (stackGesture !== current) return null;
-        current.token = token;
-        if (current.latest) sendStackDraft();
-        return token;
-      })
-      .catch(async (error: any) => {
-        if (stackGesture === current) {
-          stackGesture = null;
-          fail(errorText(error));
-          await refreshStack();
-        }
-      });
+    stackGesture = { entryId };
+    const payload = stackSegmentPayload(stackEntries);
+    // 指针按下即登记共享意图手势，实时草稿预览沿用同一候选接纳与结算。
+    void Promise.resolve(applyStackGesture(payload)).catch((error: any) => {
+      fail(errorText(error));
+    });
   }
 
   function queueStackDraft(entries: StackEntryModel[]) {
@@ -1564,18 +1558,7 @@ export function createStyleController(deps: any) {
       void commitStack(entries);
       return;
     }
-    stackGesture.latest = payload;
-    if (stackGesture.token) sendStackDraft();
-  }
-
-  function sendStackDraft() {
-    if (!stackGesture || !stackGesture.token || !stackGesture.latest) return;
-    const token = stackGesture.token;
-    const stack = stackGesture.latest;
-    stackGesture.latest = null;
-    void invoke("prod_lut_stack_gesture_draft", { req: { token, stack } })
-      .then(() => requestPreview())
-      .catch((error: any) => fail(errorText(error)));
+    void Promise.resolve(applyStackGesture(payload)).catch((error: any) => fail(errorText(error)));
   }
 
   async function endStackGesture(cancelled: boolean) {
@@ -1583,28 +1566,19 @@ export function createStyleController(deps: any) {
     if (!gesture) return;
     stackGesture = null;
     try {
-      if (gesture.ready) await gesture.ready;
-      if (!gesture.token) {
-        await refreshStack();
-        return;
-      }
       if (cancelled) {
-        await invoke("prod_lut_stack_gesture_cancel", { req: { token: gesture.token } });
+        await Promise.resolve(cancelStackGesture());
         await refreshStack();
         await requestPreview();
         status_message("已取消本次强度调整");
         return;
       }
-      if (gesture.latest) {
-        await invoke("prod_lut_stack_gesture_draft", { req: { token: gesture.token, stack: gesture.latest } });
-      }
-      const out = await invoke("prod_lut_stack_gesture_commit", { req: { token: gesture.token } });
-      applyRevision(out);
+      await Promise.resolve(finishStackGesture());
       await refreshStatus();
       await refreshStack();
       await requestPreview();
       clearError();
-    } catch (error) {
+    } catch (error: any) {
       fail(errorText(error));
       await refreshStack();
       await requestPreview();
@@ -2001,12 +1975,9 @@ export function createStyleController(deps: any) {
     get("style-import-preset")?.addEventListener("click", () => void pickPresets());
     const dropZone = get("style-drop-zone");
     if (dropZone) {
-      dropZone.addEventListener("click", () => void pickFiles());
-      dropZone.addEventListener("keydown", (event: any) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          void pickFiles();
-        }
+      dropZone.addEventListener("click", (event: any) => {
+        if (event?.target?.closest?.("button")) return;
+        void pickFiles();
       });
     }
     get("style-import-stop")?.addEventListener("click", () => void stopImport());

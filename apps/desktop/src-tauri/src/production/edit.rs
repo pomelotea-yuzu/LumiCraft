@@ -557,6 +557,19 @@ pub(super) fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
             };
             EditPatch::InputProfile(profile)
         }
+        "lutStack" => {
+            // V4-13：LUT 栈整段替换（clear/缺省 → 移除）；严格校验由账本应用时完成。
+            let segment = if clear {
+                None
+            } else {
+                let text = req.segment_json.ok_or("lutStack patch needs segmentJson")?;
+                Some(
+                    serde_json::from_str::<lumicraft_core::LutStackSegment>(&text)
+                        .map_err(|_| "lutStack bad segment")?,
+                )
+            };
+            EditPatch::LutStack(segment)
+        }
         "manualMasks" => {
             // V3-11：命名蒙版段整体替换；clear/缺省 → 移除整段。严格校验在账本应用时做。
             let segment = if clear {

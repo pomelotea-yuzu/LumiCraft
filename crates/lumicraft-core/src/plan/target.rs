@@ -7,6 +7,9 @@ use super::{
     VerifiedLut, VibranceAdjustment, canonical_target, digest,
 };
 
+/// GPU 颜色链支持的有序 LUT 条数上限；超出时回退完整 CPU 渲染。
+const GPU_LUT_MAX: usize = 4;
+
 impl RenderPlan {
     /// 编译计划：先编目标无关配方，再由同一配方编出这张目标的执行计划。
     ///
@@ -631,28 +634,37 @@ impl RenderPlan {
         if has_extra {
             return None;
         }
-        let local_lut = match recipe.local_lut.as_ref() {
-            None => None,
+        let local_luts = match recipe.local_lut.as_ref() {
+            None => Vec::new(),
             Some(group) => {
-                // V4-13：GPU 颜色链当前只表达单步整图且锚点在创意调色之前；
-                // 其它组合走完整 CPU 通用渲染（等义）。
-                if !group.is_full_scope() || group.color_anchor() != 0 || group.steps().len() != 1 {
+                // V4-13：GPU 颜色链支持整图 1–4 条按确认顺序施加且锚点在创意调色之前；
+                // 锚点后移、蒙版作用域或超过 4 条时走完整 CPU 通用渲染（等义）。
+                if !group.is_full_scope()
+                    || group.color_anchor() != 0
+                    || group.steps().len() > GPU_LUT_MAX
+                {
                     return None;
                 }
-                let binding = &group.steps()[0].binding;
-                let lut = binding.lut();
-                let cube = lut.cube();
-                let interpretation = match lut.interpretation() {
-                    crate::lut::LUT_INTERPRETATION_SRGB_LINEAR => 1,
-                    crate::lut::LUT_INTERPRETATION_P3_SRGB => 2,
-                    _ => 0,
-                };
-                Some(super::ColorChainLut {
-                    size: cube.size,
-                    samples: cube.samples.to_vec(),
-                    interpretation,
-                    strength_percent: binding.strength_percent(),
-                })
+                group
+                    .steps()
+                    .iter()
+                    .map(|step| {
+                        let binding = &step.binding;
+                        let lut = binding.lut();
+                        let cube = lut.cube();
+                        let interpretation = match lut.interpretation() {
+                            crate::lut::LUT_INTERPRETATION_SRGB_LINEAR => 1,
+                            crate::lut::LUT_INTERPRETATION_P3_SRGB => 2,
+                            _ => 0,
+                        };
+                        super::ColorChainLut {
+                            size: cube.size,
+                            samples: cube.samples.to_vec(),
+                            interpretation,
+                            strength_percent: binding.strength_percent(),
+                        }
+                    })
+                    .collect()
             }
         };
         let mut locals = Vec::new();
@@ -772,7 +784,7 @@ impl RenderPlan {
             mono,
             locals,
             neighborhood: recipe.neighborhood,
-            local_lut,
+            local_luts,
             color_ops,
             finish,
         })
@@ -888,7 +900,7 @@ impl RenderPlan {
                     mono: None,
                     locals: Vec::new(),
                     neighborhood: None,
-                    local_lut: None,
+                    local_luts: Vec::new(),
                     color_ops: Vec::new(),
                     finish: None,
                 },
@@ -900,7 +912,8 @@ impl RenderPlan {
             .as_ref()
             .is_some_and(|group| !group.is_full_scope());
         if let Some(group) = recipe.local_lut.as_ref()
-            && (group.steps().len() != 1 || group.color_anchor() != 0)
+            && group.is_full_scope()
+            && (group.steps().len() > GPU_LUT_MAX || group.color_anchor() != 0)
         {
             return None;
         }
@@ -955,7 +968,7 @@ impl RenderPlan {
             mono: None,
             locals: Vec::new(),
             neighborhood: recipe.neighborhood,
-            local_lut: None,
+            local_luts: Vec::new(),
             color_ops: Vec::new(),
             finish: None,
         };
@@ -963,20 +976,22 @@ impl RenderPlan {
             return Some((chain, prefix));
         }
         if let Some(group) = recipe.local_lut.as_ref() {
-            let binding = &group.steps()[0].binding;
-            let lut = binding.lut();
-            let cube = lut.cube();
-            let interpretation = match lut.interpretation() {
-                crate::lut::LUT_INTERPRETATION_SRGB_LINEAR => 1,
-                crate::lut::LUT_INTERPRETATION_P3_SRGB => 2,
-                _ => 0,
-            };
-            chain.local_lut = Some(super::ColorChainLut {
-                size: cube.size,
-                samples: cube.samples.to_vec(),
-                interpretation,
-                strength_percent: binding.strength_percent(),
-            });
+            for step in group.steps() {
+                let binding = &step.binding;
+                let lut = binding.lut();
+                let cube = lut.cube();
+                let interpretation = match lut.interpretation() {
+                    crate::lut::LUT_INTERPRETATION_SRGB_LINEAR => 1,
+                    crate::lut::LUT_INTERPRETATION_P3_SRGB => 2,
+                    _ => 0,
+                };
+                chain.local_luts.push(super::ColorChainLut {
+                    size: cube.size,
+                    samples: cube.samples.to_vec(),
+                    interpretation,
+                    strength_percent: binding.strength_percent(),
+                });
+            }
         }
         chain.color_ops = recipe
             .color_ops

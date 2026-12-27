@@ -701,6 +701,21 @@ impl ImageRecipe {
     ///
     /// 旧单槽固定锚点为创意调色之前；新栈以 `color_order` 中 LUT 键的位置经
     /// `stack_anchor` 传入，组内条目连续执行。停用、零强度与失效范围蒙版条目不编步骤。
+    fn mask_scope_active(
+        snapshot: &ImagingSnapshot,
+        mask_id: Option<crate::manual_mask::MaskId>,
+    ) -> bool {
+        match mask_id {
+            None => true,
+            Some(id) => snapshot.manual_masks.as_ref().is_some_and(|segment| {
+                segment
+                    .masks
+                    .iter()
+                    .any(|mask| mask.id == id && mask.enabled && mask.has_source())
+            }),
+        }
+    }
+
     fn local_lut_step(
         snapshot: &ImagingSnapshot,
         luts: Option<&[VerifiedLut]>,
@@ -718,6 +733,9 @@ impl ImageRecipe {
                     continue;
                 }
                 let reference = entry.reference();
+                if !Self::mask_scope_active(snapshot, reference.mask_id) {
+                    continue;
+                }
                 let lut = attachments
                     .iter()
                     .find(|lut| {
@@ -742,6 +760,9 @@ impl ImageRecipe {
             let Some(reference) = snapshot.local_lut.as_ref().filter(|r| r.is_effective()) else {
                 return Ok(None);
             };
+            if !Self::mask_scope_active(snapshot, reference.mask_id) {
+                return Ok(None);
+            }
             let Some(first) = attachments.first() else {
                 return Err(PlanError::Lut(LutError::MissingBinding));
             };

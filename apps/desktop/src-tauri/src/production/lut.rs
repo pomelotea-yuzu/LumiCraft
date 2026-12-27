@@ -17,6 +17,13 @@ pub struct LutImportReq {
     pub name: String,
 }
 
+/// V4-13：布局重连只需来源路径，由服务按当前文档引用核对内容。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LutReconnectReq {
+    pub path: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LutListReq {
@@ -148,7 +155,7 @@ pub fn prod_lut_recovery_status(state: State<'_, ProdState>) -> serde_json::Valu
 #[tauri::command]
 pub fn prod_lut_reconnect(
     state: State<'_, ProdState>,
-    req: LutImportReq,
+    req: LutReconnectReq,
 ) -> Result<serde_json::Value, String> {
     let imported = state
         .service

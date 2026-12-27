@@ -146,6 +146,7 @@ fn chain_locals(regions: &[LocalRegion]) -> Vec<ColorChainLocal> {
 struct Fixture {
     chain: ColorChain,
     lut: Option<LocalLutBinding>,
+    luts: Vec<LocalLutBinding>,
     curves: Option<CurveOps>,
     luma_curve: Option<LumaCurveOps>,
     mix: Option<lumicraft_core::ColorMixOps>,
@@ -264,7 +265,7 @@ fn fixture(with_mono: bool) -> Fixture {
         mono: mono.as_ref().map(lumicraft_core::MonoOps::weights),
         locals: chain_locals(&regions),
         neighborhood: None,
-        local_lut: None,
+        local_luts: Vec::new(),
         color_ops: Vec::new(),
         finish: None,
     };
@@ -272,6 +273,7 @@ fn fixture(with_mono: bool) -> Fixture {
     Fixture {
         chain,
         lut: None,
+        luts: Vec::new(),
         curves,
         luma_curve,
         mix,
@@ -324,7 +326,11 @@ fn cpu_reference(fx: &Fixture, src: &WorkingImage) -> Vec<f32> {
             if let Some(curves) = fx.curves.as_ref() {
                 curves.apply(&mut rgb);
             }
-            if let Some(lut) = fx.lut.as_ref() {
+            if !fx.luts.is_empty() {
+                for lut in &fx.luts {
+                    lut.apply(&mut rgb).expect("cpu lut");
+                }
+            } else if let Some(lut) = fx.lut.as_ref() {
                 lut.apply(&mut rgb).expect("cpu lut");
             }
             if let Some(mix) = fx.mix.as_ref() {
@@ -637,7 +643,11 @@ fn apply_color_and_local(
     if let Some(curves) = fx.curves.as_ref() {
         curves.apply(rgb);
     }
-    if let Some(lut) = fx.lut.as_ref() {
+    if !fx.luts.is_empty() {
+        for lut in &fx.luts {
+            lut.apply(rgb).expect("cpu lut");
+        }
+    } else if let Some(lut) = fx.lut.as_ref() {
         lut.apply(rgb).expect("cpu lut");
     }
     if let Some(mix) = fx.mix.as_ref() {
@@ -1177,12 +1187,12 @@ fn lut_chain_gpu_matches_core_cube() {
             .expect("verified");
         let binding = LocalLutBinding::new(verified, 65).expect("binding");
         let mut fx = fixture(false);
-        fx.chain.local_lut = Some(ColorChainLut {
+        fx.chain.local_luts = vec![ColorChainLut {
             size,
             samples: samples.clone(),
             interpretation: index,
             strength_percent: 65,
-        });
+        }];
         fx.lut = Some(binding);
         let gpu = PreviewGpu::new();
         let output = gpu
@@ -1199,6 +1209,84 @@ fn lut_chain_gpu_matches_core_cube() {
             );
         }
         eprintln!("lut {interpretation}: max_abs={max_abs:.6}");
+    }
+}
+
+#[test]
+fn multi_lut_chain_gpu_matches_cpu_order() {
+    if !lumicraft_service::pointwise_metal::PointwiseGpu::available() {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let src = sample_image(96, 72);
+    let size = 5u32;
+    let samples = synthetic_cube(size);
+    let mut reversed_samples = samples.clone();
+    for chunk in reversed_samples.chunks_exact_mut(3) {
+        chunk.swap(0, 2);
+    }
+    let lut_a = ColorChainLut {
+        size,
+        samples: samples.clone(),
+        interpretation: 0,
+        strength_percent: 80,
+    };
+    let lut_b = ColorChainLut {
+        size,
+        samples: reversed_samples.clone(),
+        interpretation: 1,
+        strength_percent: 65,
+    };
+    let binding_a = LocalLutBinding::new(
+        VerifiedLut::new(
+            Arc::new(LutCube::new(size, Arc::from(samples)).expect("cube a")),
+            "1".repeat(64),
+            LOCAL_LUT_INTERPRETATION,
+            None,
+        )
+        .expect("verified a"),
+        80,
+    )
+    .expect("binding a");
+    let binding_b = LocalLutBinding::new(
+        VerifiedLut::new(
+            Arc::new(LutCube::new(size, Arc::from(reversed_samples)).expect("cube b")),
+            "2".repeat(64),
+            LUT_INTERPRETATION_SRGB_LINEAR,
+            None,
+        )
+        .expect("verified b"),
+        65,
+    )
+    .expect("binding b");
+    let mut fx = fixture(false);
+    fx.chain.local_luts = vec![lut_a.clone(), lut_b.clone()];
+    fx.luts = vec![binding_a.clone(), binding_b.clone()];
+    let mut swapped_fx = fixture(false);
+    swapped_fx.chain.local_luts = vec![lut_b, lut_a];
+    swapped_fx.luts = vec![binding_b, binding_a];
+    let gpu = PreviewGpu::new();
+    let output = gpu
+        .chain_on_image(None, &src, &fx.chain)
+        .expect("GPU multi-LUT chain");
+    let expected = cpu_reference(&fx, &src);
+    // 顺序敏感：换序结果必须不同。
+    let swapped_out = gpu
+        .chain_on_image(None, &src, &swapped_fx.chain)
+        .expect("GPU swapped chain");
+    let max_swap = output
+        .as_slice()
+        .iter()
+        .zip(swapped_out.as_slice().iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_swap > 1e-3, "A→B 与 B→A 应可辨: {max_swap}");
+    for (got, want) in output.as_slice().iter().zip(expected.iter()) {
+        let tolerance = 4.0e-4 * (1.0 + want.abs());
+        assert!(
+            (got - want).abs() <= tolerance,
+            "multi-LUT order mismatch: got {got}, want {want}"
+        );
     }
 }
 
@@ -1698,7 +1786,7 @@ fn hdr_highlight_gpu_matches_core_operator() {
         mono: None,
         locals: Vec::new(),
         neighborhood: None,
-        local_lut: None,
+        local_luts: Vec::new(),
         color_ops: Vec::new(),
         finish: None::<ColorChainFinish>,
     };

@@ -164,6 +164,40 @@ impl EditorService {
             TaskPriority::Normal,
             Duration::from_secs(2),
         )?;
+        self.render_document_work_permitted(permit, session, document, revision, target, staged)
+    }
+
+    /// V4-13：目录小图等后台只读渲染走交付类低优先级任务，不占用交互预览工作位。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_document_work_background(
+        &self,
+        key: &str,
+        session: &crate::Session,
+        document: &lumicraft_core::EditDocument,
+        revision: u64,
+        target: RenderTarget,
+        staged: &[crate::archive::StoredRangeObject],
+    ) -> Result<(RenderedWork, bool, crate::TaskPermit), ServiceError> {
+        let permit = self.admit_task(
+            TaskClass::Delivery,
+            key,
+            Vec::new(),
+            TaskPriority::Draft,
+            Duration::from_secs(10),
+        )?;
+        self.render_document_work_permitted(permit, session, document, revision, target, staged)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_document_work_permitted(
+        &self,
+        permit: crate::TaskPermit,
+        session: &crate::Session,
+        document: &lumicraft_core::EditDocument,
+        revision: u64,
+        target: RenderTarget,
+        staged: &[crate::archive::StoredRangeObject],
+    ) -> Result<(RenderedWork, bool, crate::TaskPermit), ServiceError> {
         let snapshot = self.capture_external(&lumicraft_io::snapshot_with_document(
             &session.source,
             document,

@@ -1319,6 +1319,16 @@ const styleController = createStyleController({
   readContext: readEditorContext,
   publishViewport: () => publishViewport(),
   requestPreview: () => requestPreview(),
+  applyStackGesture: (stack) =>
+    applyPatches([
+      {
+        kind: "lutStack",
+        clear: stack == null,
+        segmentJson: stack == null ? undefined : JSON.stringify(stack),
+      },
+    ]),
+  finishStackGesture: () => finishGesture(),
+  cancelStackGesture: () => cancelGesture(),
   status: (text) => status(text),
   clearError: () => clearError(),
   fail: (message) => fail(message),

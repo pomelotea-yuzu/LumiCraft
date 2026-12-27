@@ -2037,8 +2037,8 @@ pub struct ColorChain {
     pub locals: Vec<ColorChainLocal>,
     /// 邻域阶段（降噪/去雾/清晰度/纹理/锐化）；缺失或全中性为 `None`，执行顺序固定。
     pub neighborhood: Option<crate::neighborhood::NeighborhoodOps>,
-    /// 单段 3D LUT（整图作用域）；缺失或零强度为 `None`。
-    pub local_lut: Option<ColorChainLut>,
+    /// 有序 3D LUT 组（整图作用域，按确认顺序；GPU 链支持 1–4 条）。
+    pub local_luts: Vec<ColorChainLut>,
     /// V3-20 创意调色（源图，单 LUT 之后、混色之前；按稳定顺序）。
     pub color_ops: Vec<ColorChainColorOp>,
     /// C20/V3-20 胶片与构图后点光效（O 格，颜色/局部之后）；无有效分量时为 `None`。
@@ -2073,7 +2073,7 @@ impl ColorChain {
             || self.mono.is_some()
             || !self.locals.is_empty()
             || self.neighborhood.is_some()
-            || self.local_lut.is_some()
+            || !self.local_luts.is_empty()
             || !self.color_ops.is_empty()
             || self.finish.is_some()
     }

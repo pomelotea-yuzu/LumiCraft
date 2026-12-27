@@ -483,6 +483,7 @@ test("2.1 曲线/混色/光色/高光保持全局手势候选作用域，几何�
     { kind: "mix", band: "red", adjust: null },
     { kind: "lightColor", lightColor: { luma_curve: null } },
     { kind: "hdr", highlightEv: 100, enabled: true },
+    { kind: "lutStack", segmentJson: "{}" },
   ];
   for (const item of globalPatches) {
     const h = createHarness();

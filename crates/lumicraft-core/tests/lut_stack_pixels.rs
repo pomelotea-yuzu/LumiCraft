@@ -395,3 +395,83 @@ fn document_stack_schema_conflict_and_normalization() {
     assert!(empty.lut_stack.is_none());
     assert_eq!(empty.schema, lumicraft_core::DOCUMENT_SCHEMA_VERSION);
 }
+
+#[test]
+fn target_color_chain_maps_multi_lut_and_falls_back_when_unsupported() {
+    let luts: Vec<VerifiedLut> = ['a', 'b', 'c', 'd', 'e']
+        .iter()
+        .enumerate()
+        .map(|(index, digest)| verified((index + 1) as f32, *digest))
+        .collect();
+    let fit = RenderTarget::Fit {
+        width: 64,
+        height: 64,
+    };
+    let two = sorted_entries(vec![entry(1, 'b', 70, true), entry(2, 'a', 40, true)]);
+    let snap = snapshot(None, Some(two), Some(gradient_style()));
+    let plan = RenderPlan::compile_with_local_lut(&snap, fit, &[], Some(&luts[..2])).unwrap();
+    let chain = plan
+        .color_chain()
+        .expect("整图两条且锚点在最前时可走 GPU 颜色链");
+    assert_eq!(chain.local_luts.len(), 2);
+    assert_eq!(chain.local_luts[0].strength_percent, 70);
+    assert_eq!(chain.local_luts[1].strength_percent, 40);
+    assert_eq!(chain.local_luts[0].samples, luts[1].cube().samples.to_vec());
+    assert_eq!(chain.local_luts[1].samples, luts[0].cube().samples.to_vec());
+
+    let four = sorted_entries(vec![
+        entry(1, 'a', 100, true),
+        entry(2, 'b', 100, true),
+        entry(3, 'c', 100, true),
+        entry(4, 'd', 100, true),
+    ]);
+    let four_snap = snapshot(None, Some(four), None);
+    let four_plan =
+        RenderPlan::compile_with_local_lut(&four_snap, fit, &[], Some(&luts[..4])).unwrap();
+    assert_eq!(
+        four_plan
+            .color_chain()
+            .expect("四条整图 LUT 可走 GPU")
+            .local_luts
+            .len(),
+        4
+    );
+
+    let five = sorted_entries(vec![
+        entry(1, 'a', 100, true),
+        entry(2, 'b', 100, true),
+        entry(3, 'c', 100, true),
+        entry(4, 'd', 100, true),
+        entry(5, 'e', 100, true),
+    ]);
+    let five_snap = snapshot(None, Some(five), None);
+    let five_plan =
+        RenderPlan::compile_with_local_lut(&five_snap, fit, &[], Some(&luts[..5])).unwrap();
+    assert!(
+        five_plan.color_chain().is_none(),
+        "超过四条整图 LUT 回退完整 CPU 渲染"
+    );
+
+    // 锚点后移到染色之后：GPU 颜色链不表达，走 CPU 等义执行。
+    let mut after_style = gradient_style();
+    after_style.color_order = vec![
+        lumicraft_core::COLOR_MATCH_KEY.to_string(),
+        lumicraft_core::COLOR_GRADIENT_KEY.to_string(),
+        COLOR_LUT_KEY.to_string(),
+        lumicraft_core::COLOR_DUOTONE_KEY.to_string(),
+        lumicraft_core::COLOR_SELECTIVE_KEY.to_string(),
+        lumicraft_core::COLOR_SPLIT_TONE_KEY.to_string(),
+        lumicraft_core::COLOR_FILM_TONE_KEY.to_string(),
+    ];
+    let after_snap = snapshot(
+        None,
+        Some(sorted_entries(vec![entry(1, 'a', 100, true)])),
+        Some(after_style),
+    );
+    let after_plan =
+        RenderPlan::compile_with_local_lut(&after_snap, fit, &[], Some(&luts[..1])).unwrap();
+    assert!(
+        after_plan.color_chain().is_none(),
+        "锚点后移的 LUT 组由 CPU 等义执行"
+    );
+}

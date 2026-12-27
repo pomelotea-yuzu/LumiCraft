@@ -4385,6 +4385,7 @@ impl EditorService {
                         zero.generative = None;
                         zero.external_refs.clear();
                         zero.local_lut = None;
+                        zero.lut_stack = None;
                         zero.crop = None;
                         zero.framing = lumicraft_core::Framing::NEUTRAL;
                         zero.frame_extras = None;
