@@ -287,7 +287,7 @@
 
 **范围边界**　只调整照片内的光学和运动效果。通用蒙版编辑归 16，新增多帧摄影能力另行讨论。
 
-**相关规范与代码**　[景深与动态模糊规范](../../openspec/specs/depth-of-field-and-motion-blur/spec.md) · [模糊控制器](../../apps/desktop/src/photo_blur_controller.js) · [成像服务](../../crates/lumicraft-service/src/photo_blur.rs)
+**相关提案、规范与代码**　[活动提案](../../openspec/changes/2026-12-26-refine-depth-and-motion-blur/proposal.md) · [景深与动态模糊规范](../../openspec/specs/depth-of-field-and-motion-blur/spec.md) · [模糊控制器](../../apps/desktop/src/develop/photo_blur_controller.js) · [成像服务](../../crates/lumicraft-service/src/photo_blur.rs)
 
 ### V4-16 局部选择和修复
 
