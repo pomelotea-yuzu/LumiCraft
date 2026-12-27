@@ -46,7 +46,7 @@ impl EditorService {
             let state = crate::lock(&self.state)?;
             if req
                 .activation
-                .is_some_and(|expected| expected != state.analysis.activation)
+                .is_some_and(|expected| expected != state.activation_id)
             {
                 return Err(ServiceError::Stale("activation"));
             }

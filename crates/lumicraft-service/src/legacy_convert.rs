@@ -28,7 +28,7 @@ impl EditorService {
     ) -> Result<LayerComposition, ServiceError> {
         let (base, source_hex, source_size) = {
             let state = crate::lock(&self.state)?;
-            if req.activation != state.analysis.activation {
+            if req.activation != state.activation_id {
                 return Err(ServiceError::Stale("activation"));
             }
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;

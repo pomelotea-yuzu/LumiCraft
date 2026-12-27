@@ -101,7 +101,7 @@ impl EditorService {
     ) -> Result<AddPhotoLayerOut, ServiceError> {
         let base = {
             let state = crate::lock(&self.state)?;
-            if activation != state.analysis.activation {
+            if activation != state.activation_id {
                 return Err(ServiceError::Stale("activation"));
             }
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;

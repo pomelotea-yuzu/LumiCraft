@@ -39,7 +39,7 @@ impl EditorService {
     pub fn relink_layer_tree_source(&self, req: &RelinkLayerSourceReq) -> Result<(), ServiceError> {
         let mut doc = {
             let state = crate::lock(&self.state)?;
-            if req.activation != state.analysis.activation {
+            if req.activation != state.activation_id {
                 return Err(ServiceError::Stale("activation"));
             }
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
