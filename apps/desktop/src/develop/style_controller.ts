@@ -2004,7 +2004,7 @@ export function createStyleController(deps: any) {
     get("style-import-retry-all")?.addEventListener("click", () => void retryImport("all"));
     get("style-jump-reference")?.addEventListener("click", () => void locateEffect("reference"));
     get("style-jump-creative")?.addEventListener("click", () => void locateEffect("gradient"));
-    get("style-jump-blur")?.addEventListener("click", () => void locateEffect("lens-box"));
+    get("style-jump-blur")?.addEventListener("click", () => void locateEffect("dof-box"));
 
     // 目录浏览
     get("style-back")?.addEventListener("click", () => void closeStyleBrowser());

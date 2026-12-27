@@ -300,7 +300,7 @@ fn sync_depth_uses_target_points_and_freezes_shown_coverage() {
         .unwrap();
     attach_subject(&service, 0.9, &["深度"]);
     let mut segment = service.document().unwrap().manual_masks.unwrap();
-    let depth = service.request_depth().unwrap();
+    let depth = service.request_depth_band().unwrap();
     let source = service
         .confirm_depth_range_candidate(
             lumicraft_core::DepthBandRule {

@@ -9,7 +9,7 @@ export function createDepthBandController({ invoke, activation, status, refresh 
   let pendingPick;
   const current = (id, photo) => id === generation && photo === activation();
   const currentCandidate = () => state.candidate && state.candidateActivation === activation();
-  const state = { candidate: null, candidateActivation: null, near: null, far: null, band: null, busy: false, reason: "" };
+  const state = { candidate: null, candidateActivation: null, near: null, far: null, band: null, busy: false, reason: "", requestId: null };
 
   function hint() {
     if (state.reason) return state.reason;
@@ -22,7 +22,7 @@ export function createDepthBandController({ invoke, activation, status, refresh 
     return `已取近 ${state.band.high.toFixed(2)} / 远 ${state.band.low.toFixed(2)}。`;
   }
 
-  /** 取消：清候选与取点，让服务侧旧 seen 失效。 */
+  /** 取消：清候选与取点，让服务侧旧 seen 失效（只结算局部深度用途的原代次）。 */
   async function cancel() {
     ++generation;
     state.busy = false;
@@ -32,8 +32,12 @@ export function createDepthBandController({ invoke, activation, status, refresh 
     state.band = null;
     pendingPick = null;
     state.reason = "";
+    const requestId = state.requestId;
+    state.requestId = null;
     refresh?.();
-    const request = invoke("prod_lens_cancel").catch(() => {});
+    const request = invoke("prod_depth_band_cancel", {
+      req: { activation: activation(), requestId },
+    }).catch(() => {});
     pendingCancel = request;
     await request;
     if (pendingCancel === request) pendingCancel = null;
@@ -53,14 +57,20 @@ export function createDepthBandController({ invoke, activation, status, refresh 
     try {
       if (pendingCancel) await pendingCancel;
       if (!current(id, photo)) return null;
-      const result = await invoke("prod_lens_estimate", { req: { activation: photo } });
+      const result = await invoke("prod_depth_band_estimate", { req: { activation: photo } });
       if (!current(id, photo)) return null;
+      if (result?.status === "cancelled" || result?.status === "stale") {
+        // 已取消或被更新请求/版本取代：旧回执不呈现、不报旧错误。
+        state.candidate = null;
+        return null;
+      }
       if (result?.reason || !result?.key) {
         state.candidate = null;
         state.reason = `估计失败：${result?.reason || "depth.unavailable"}`;
       } else {
         state.candidate = result;
         state.candidateActivation = photo;
+        state.requestId = result.request_id ?? null;
         state.near = null;
         state.far = null;
       }

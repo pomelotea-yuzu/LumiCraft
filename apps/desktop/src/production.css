@@ -2242,3 +2242,16 @@ body[data-panning="1"] #view-canvas { cursor: grabbing !important; }
 .style-save-item[data-available="0"] { color: var(--muted); }
 .style-save-item small { flex: 1 1 100%; padding-left: 20px; }
 .style-error { color: var(--warn-text, #c77f3a); }
+
+/* ---- V4-15：景深与动态模糊参数行、状态与旧版镜头虚化标示 ---- */
+.blur-params { display: flex; flex-direction: column; gap: 2px; margin: 4px 0 6px; }
+.blur-params[hidden] { display: none !important; }
+.blur-state { color: var(--text-2); }
+.blur-tag {
+  margin-left: 4px; padding: 0 4px; border: 1px solid var(--line); border-radius: 3px;
+  font-size: 9px; color: var(--muted); vertical-align: middle;
+}
+.blur-tag[hidden] { display: none !important; }
+#motion-box .param-row[hidden], #dof-box .param-row[hidden], #motion-center-params .param-row[hidden] {
+  display: none !important;
+}

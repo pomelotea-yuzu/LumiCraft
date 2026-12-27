@@ -150,6 +150,21 @@ test("V3-21 景深/散景/方向与径向模糊只定位控件不应用效果", 
   assert.equal(Object.hasOwn(loc, "value"), false);
 });
 
+test("V4-15/1 旧镜头虚化独立入口，景深与动态模糊仍各自定位", () => {
+  const entries = toolEntries();
+  const lens = searchCatalog(entries, "镜头虚化").find((e) => e.key === "tool.lensBlur");
+  assert.ok(lens, "旧镜头虚化应有独立入口");
+  const lensLoc = locateResult(lens);
+  assert.deepEqual([lensLoc.tool, lensLoc.control], ["style", "lens-box"]);
+  assert.equal(Object.hasOwn(lensLoc, "value"), false);
+  // 景深入口不再抢「镜头虚化」别名。
+  const dof = entries.find((e) => e.key === "tool.depthOfField");
+  assert.ok(!dof.aliases.includes("镜头虚化"));
+  assert.equal(locateResult(dof).control, "dof-box");
+  const motion = entries.find((e) => e.key === "tool.motionBlur");
+  assert.equal(locateResult(motion).control, "motion-box");
+});
+
 test("V4-08 曲线与颜色混合项目可查，通道定位随结果携带", () => {
   const entries = toolEntries();
   const curve = searchCatalog(entries, "曲线");

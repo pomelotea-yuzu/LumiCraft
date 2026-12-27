@@ -761,6 +761,16 @@ const state = {
   // 只是送显观察配方，不改档库、不进历史；切工具/离面板时清空。
   portraitCompare: "",
   featureCompare: "",
+  // V4-15/10：景深/动态模糊「按住看调整前」的只读对照（空、dof、motion），不写编辑。
+  blurCompare: null,
+  // V4-15/4：候选景深预览开关；为真时预览用服务端候选段 + 临时深度附件。
+  blurCandidateActive: false,
+  // V4-15/5-7：景深/动态模糊的画布操作、覆盖预览与在途笔迹/中心拖动。
+  blurCanvasOp: null,
+  blurDepthOverlay: null,
+  blurPaint: null,
+  blurCenterDrag: null,
+  blurPreviewCenter: null,
   // 服务侧离页冻结的权威回显：取消离页只解这一成因，不顺手解开「前」。
   serviceFrozen: false,
   tool: "view",
@@ -996,6 +1006,10 @@ const {
     };
     state.presentationUpdating = false;
     syncColorStatus();
+    // V4-15/10：对照帧实际被接纳呈现后再把按钮旁状态切到「调整前」。
+    queueMicrotask(() => {
+      if (state.blurCompare) syncBlurHoldNote(state.blurCompare);
+    });
   },
   onDisplayEnvironmentChanged: (env) => {
     state.displayEnvironment = {
@@ -1566,11 +1580,60 @@ const lensController = createLensController({
   fix02,
 });
 
+// V4-15/10：按住看调整前的只读对照：只换观察配方旁路所选子效果，不改文档、不推历史。
+function setBlurHoldNote(which, text) {
+  const note = document.getElementById(which === "dof" ? "dof-hold-note" : "motion-hold-note");
+  if (!note) return;
+  note.textContent = text || "";
+  note.hidden = !text;
+}
+
+function syncBlurHoldNote(which) {
+  if (state.blurCompare !== which) return;
+  const seen = state.paintedEdit?.observe === `blur:${which}`;
+  setBlurHoldNote(which, seen ? "调整前（松开恢复）" : "正在显示调整前…");
+}
+
+function beginBlurHold(which) {
+  if (state.tool !== "style" || state.compare || state.serviceFrozen) return;
+  state.blurCompare = which;
+  setBlurHoldNote(which, "正在显示调整前…");
+  void requestPreview().then(() => syncBlurHoldNote(which)).catch(() => {});
+}
+
+function endBlurHold(which) {
+  if (state.blurCompare !== which) return;
+  state.blurCompare = null;
+  setBlurHoldNote(which, "");
+  void requestPreview();
+}
+
+// V4-15/4：采用凭据读取最近一次已呈现的非对照正常效果帧。
+function readPresentedFrameCredential() {
+  const painted = state.paintedEdit;
+  if (!painted || !painted.drawn) return null;
+  return {
+    planId: painted.planId ?? "",
+    seq: painted.frameSeq ?? 0,
+    revision: painted.revision ?? state.revision ?? 0,
+    editGeneration: painted.generation ?? 0,
+    observe: painted.observe ?? "",
+    activation: painted.activation ?? 0,
+  };
+}
+
+function setBlurCandidatePreview(active) {
+  const next = Boolean(active);
+  if (state.blurCandidateActive === next) return;
+  state.blurCandidateActive = next;
+  void requestPreview();
+}
+
 // V3-21 · 景深与动态模糊控制器：与胶片同样的试用互斥，段编辑走草稿链。
 const photoBlurController = createPhotoBlurController({
   document,
   invoke,
-  activation: () => readEditorContext()?.activation,
+  activation: () => readEditorContext()?.activationId,
   isTrialActive: () => Boolean(styleController.trialActive) || Boolean(styleController.trialToken),
   fail: (message) => fail(message),
   applyRevision: (out) => {
@@ -1581,6 +1644,33 @@ const photoBlurController = createPhotoBlurController({
     void refreshVariantIdentity();
   },
   requestPreview: () => requestPreview(),
+  status: (text) => status(text),
+  holdCompare: { begin: beginBlurHold, end: endBlurHold },
+  readPresentedFrame: readPresentedFrameCredential,
+  setCandidatePreview: setBlurCandidatePreview,
+  // V4-15/9：滑杆与中心拖动走统一意图手势（同一账本、合并草稿、可判别结算）。
+  sharedIntent: gestureController,
+  // V4-15/5：清晰区间/过渡/无深度覆盖预览（只读）。
+  setDepthOverlay: (overlay) => {
+    state.blurDepthOverlay = overlay;
+    scheduleOverlay();
+  },
+  // V4-15/7：当前明确的画布操作；切换时清理未完成的拖动/笔迹。
+  setCanvasOp: (op) => {
+    state.blurCanvasOp = op;
+    if (op !== "paint" && state.blurPaint) {
+      try { canvas.releasePointerCapture?.(state.blurPaint.pointerId); } catch { /* 无捕获 */ }
+      state.blurPaint = null;
+    }
+    if (op !== "center" && state.blurCenterDrag) {
+      try { canvas.releasePointerCapture?.(state.blurCenterDrag.pointerId); } catch { /* 无捕获 */ }
+      state.blurCenterDrag = null;
+      state.blurPreviewCenter = null;
+      photoBlurController.cancelCanvasDraft?.();
+    }
+    scheduleOverlay();
+  },
+  readMasks: () => state.doc?.manual_masks?.masks ?? [],
 });
 
 // FIX08 · 图层合成右栏：内部模型 ↔ 生产命令 wire 在此边界转换；无合成栈的照片不预写空档。
@@ -3352,6 +3442,18 @@ async function setTool(tool) {
   }
   state.creativeHandleDrag = null;
   state.creativeHandlePreview = null;
+  if (state.blurCompare) {
+    const held = state.blurCompare;
+    state.blurCompare = null;
+    setBlurHoldNote(held, "");
+  }
+  state.blurCandidateActive = false;
+  state.blurCanvasOp = null;
+  state.blurPaint = null;
+  state.blurCenterDrag = null;
+  state.blurPreviewCenter = null;
+  state.blurDepthOverlay = null;
+  photoBlurController?.clearCanvasOp?.();
   // V3-07：离开裁剪工具时，未完成的构图草稿按"放弃"处理（R1：切工具须先有草稿决策；
   // 这里先落定再让 invalidateContext 冻结上下文，避免旧守门把活跃手势直接清掉）。
   if (previous === "crop" && state.cropDraft) await abandonCropDraft();
@@ -4612,6 +4714,18 @@ async function invalidateContext() {
     if (state.cropDraft) return;
   }
   state.paintedEdit = null;
+  state.blurCandidateActive = false;
+  state.blurCanvasOp = null;
+  state.blurPaint = null;
+  state.blurCenterDrag = null;
+  state.blurPreviewCenter = null;
+  state.blurDepthOverlay = null;
+  photoBlurController?.clearCanvasOp?.();
+  if (state.blurCompare) {
+    const held = state.blurCompare;
+    state.blurCompare = null;
+    setBlurHoldNote(held, "");
+  }
   state.warpStroke = null;
   state.refineStroke = null;
   state.refineMarking = null;
@@ -6226,6 +6340,296 @@ function overlayPoint(point) {
   return geometrySourceToVisible(state.composition, point, state.compositionMode);
 }
 
+// ---- V4-15/5-7：景深/动态模糊的画布操作、命中、涂画与覆盖标记 ----
+// 照片层放置（含缩放/位移）：把 P 格坐标映射到最终画面 O' 坐标；中性时返回 null。
+function blurPhotoPlacement(composition = state.composition) {
+  const stack = (state.draft ?? state.doc)?.composition;
+  if (!stack?.enabled || !composition) return null;
+  const photo = (stack.layers ?? []).find((layer) => contentKind(layer) === "photo");
+  const t = photo?.transform;
+  if (!t) return null;
+  const cx = Number(t.center_x_permille ?? 500);
+  const cy = Number(t.center_y_permille ?? 500);
+  const scale = Number(t.scale_percent ?? 100) / 100;
+  if (!Number.isFinite(scale) || scale <= 0) return null;
+  if (cx === 500 && cy === 500 && scale === 1) return null;
+  const out = outputSize(composition);
+  return {
+    left: (cx / 1000) * out.width - (out.width * scale) / 2,
+    top: (cy / 1000) * out.height - (out.height * scale) / 2,
+    scale,
+  };
+}
+function photoToDisplayed(point, composition = state.composition) {
+  const placement = blurPhotoPlacement(composition);
+  if (!placement) return point;
+  return { x: placement.left + point.x * placement.scale, y: placement.top + point.y * placement.scale };
+}
+function displayedToPhoto(point, composition = state.composition) {
+  const placement = blurPhotoPlacement(composition);
+  if (!placement) return point;
+  return { x: (point.x - placement.left) / placement.scale, y: (point.y - placement.top) / placement.scale };
+}
+function blurSourceToDevice(source) {
+  const visible = overlayPoint(source);
+  return composedToDevice(state.mapping, photoToDisplayed(visible));
+}
+function blurPhotoNormToDevice(nx, ny) {
+  const out = outputSize(state.composition);
+  const displayed = photoToDisplayed({ x: nx * out.width, y: ny * out.height });
+  return composedToDevice(state.mapping, displayed);
+}
+function blurHandleDevicePoint() {
+  const view = photoBlurController?.overlayState?.();
+  const center = state.blurPreviewCenter ?? {
+    x: view?.motion?.center_x ?? 0.5,
+    y: view?.motion?.center_y ?? 0.5,
+  };
+  return blurPhotoNormToDevice(center.x, center.y);
+}
+function blurPointerSource(event) {
+  if (!state.composition || !state.mapping) return null;
+  const p = displayedToPhoto(pointerPoint(event), state.composition);
+  const w = visibleToSource(state.composition, p, state.compositionMode);
+  if (!Number.isFinite(w.x) || !Number.isFinite(w.y)) return null;
+  return w;
+}
+/** 画布指针 → 源图 S 像素坐标（逆转照片层放置、构图与形变）；留白或反投失效返回 null。 */
+async function blurSourcePixel(event) {
+  const w = blurPointerSource(event);
+  if (!w) return null;
+  const comp = state.composition;
+  const sw = comp?.source?.width ?? state.size?.width ?? 0;
+  const sh = comp?.source?.height ?? state.size?.height ?? 0;
+  if (!sw || !sh) return null;
+  let s = w;
+  const identity = toolWarpIdentity();
+  if (identity) {
+    const projected = await warpProjector.project([w], "toSource", identity, warpActive(current()?.warp));
+    s = projected?.[0] ?? w;
+  }
+  if (!(s.x >= 0 && s.y >= 0 && s.x < sw && s.y < sh)) return null;
+  return { x: s.x, y: s.y, nx: s.x / sw, ny: s.y / sh, sw, sh };
+}
+function blurHandleHit(event) {
+  if (!state.mapping) return false;
+  const handle = blurHandleDevicePoint();
+  const p = eventPoint(event);
+  const backing = state.mapping.backing || 1;
+  return Math.hypot(handle.x - p.x * backing, handle.y - p.y * backing) <= 14 * backing;
+}
+function applyBlurCenterFromPointer(event) {
+  if (!state.composition) return;
+  const p = displayedToPhoto(pointerPoint(event), state.composition);
+  const out = outputSize(state.composition);
+  const nx = Math.max(0, Math.min(1, p.x / Math.max(1, out.width)));
+  const ny = Math.max(0, Math.min(1, p.y / Math.max(1, out.height)));
+  state.blurPreviewCenter = { x: nx, y: ny };
+  photoBlurController.draftMotionCenter(nx, ny);
+  scheduleOverlay();
+}
+async function handleBlurPointerDown(event) {
+  if (!state.mapping || !state.composition) return false;
+  const op = state.blurCanvasOp;
+  const view = photoBlurController?.overlayState?.();
+  if (!view) return false;
+  // 1) 径向中心手柄命中，或当前操作是移动中心：优先拖中心，不触发点焦。
+  if (view.motion.mode === "radial" && (op === "center" || blurHandleHit(event))) {
+    event.preventDefault();
+    state.blurCenterDrag = { pointerId: event.pointerId, armed: op === "center" };
+    try { canvas.setPointerCapture?.(event.pointerId); } catch { /* 无捕获 */ }
+    if (op === "center") {
+      applyBlurCenterFromPointer(event);
+    } else {
+      state.blurPreviewCenter = { x: view.motion.center_x, y: view.motion.center_y };
+      scheduleOverlay();
+    }
+    return true;
+  }
+  // 2) 手工修正涂画。
+  if (op === "paint" && photoBlurController.brushKind) {
+    event.preventDefault();
+    state.blurPaint = {
+      pointerId: event.pointerId,
+      kind: photoBlurController.brushKind,
+      paths: [],
+      current: [],
+    };
+    try { canvas.setPointerCapture?.(event.pointerId); } catch { /* 无捕获 */ }
+    const src = await blurSourcePixel(event);
+    if (state.blurPaint && state.blurPaint.pointerId === event.pointerId && src) {
+      state.blurPaint.current.push({ x: src.x, y: src.y });
+    }
+    scheduleOverlay();
+    return true;
+  }
+  // 3) 点焦：只在明确的点焦操作下。
+  if (op === "focus") {
+    event.preventDefault();
+    const src = await blurSourcePixel(event);
+    if (!src) {
+      status("该处没有照片内容，无法点焦；保留上次焦点");
+      return true;
+    }
+    photoBlurController.setFocusFromCanvas(src.nx, src.ny);
+    return true;
+  }
+  return false;
+}
+async function handleBlurPointerMove(event) {
+  if (state.blurCenterDrag && state.blurCenterDrag.pointerId === event.pointerId) {
+    applyBlurCenterFromPointer(event);
+    return true;
+  }
+  if (state.blurPaint && state.blurPaint.pointerId === event.pointerId) {
+    const src = await blurSourcePixel(event);
+    const paint = state.blurPaint;
+    if (!paint || paint.pointerId !== event.pointerId) return true;
+    if (!src) {
+      // 反投失效或越出画面：断笔，重入画面另起一段。
+      if (paint.current.length) {
+        paint.paths.push(paint.current);
+        paint.current = [];
+      }
+      return true;
+    }
+    const last = paint.current.at(-1);
+    if (!last || Math.hypot(src.x - last.x, src.y - last.y) >= 1) {
+      paint.current.push({ x: src.x, y: src.y });
+      scheduleOverlay();
+    }
+    return true;
+  }
+  return false;
+}
+async function finishBlurPointer(event) {
+  if (state.blurCenterDrag && state.blurCenterDrag.pointerId === event.pointerId) {
+    state.blurCenterDrag = null;
+    state.blurPreviewCenter = null;
+    try { canvas.releasePointerCapture?.(event.pointerId); } catch { /* 无捕获 */ }
+    photoBlurController.finishCanvasDraft();
+    scheduleOverlay();
+    return true;
+  }
+  if (state.blurPaint && state.blurPaint.pointerId === event.pointerId) {
+    const paint = state.blurPaint;
+    state.blurPaint = null;
+    try { canvas.releasePointerCapture?.(event.pointerId); } catch { /* 无捕获 */ }
+    if (paint.current.length) paint.paths.push(paint.current);
+    const paths = paint.paths.filter((path) => path.length);
+    if (!paths.length) {
+      scheduleOverlay();
+      return true;
+    }
+    const out = outputSize(state.composition);
+    const radius = Math.max(4, Math.round(0.02 * Math.min(out.width, out.height)));
+    photoBlurController.commitCorrection(paint.kind, {
+      erase: paint.kind === "erase",
+      radius,
+      feather: 0.5,
+      paths,
+    });
+    scheduleOverlay();
+    return true;
+  }
+  return false;
+}
+function cancelBlurPointer() {
+  if (state.blurCenterDrag) {
+    const pointerId = state.blurCenterDrag.pointerId;
+    state.blurCenterDrag = null;
+    state.blurPreviewCenter = null;
+    try { canvas.releasePointerCapture?.(pointerId); } catch { /* 无捕获 */ }
+    photoBlurController.cancelCanvasDraft();
+  }
+  if (state.blurPaint) {
+    const pointerId = state.blurPaint.pointerId;
+    state.blurPaint = null;
+    try { canvas.releasePointerCapture?.(pointerId); } catch { /* 无捕获 */ }
+  }
+  scheduleOverlay();
+}
+function drawBlurToolOverlay(ctx) {
+  if (state.tool !== "style" || !state.mapping || !state.composition) return;
+  const view = photoBlurController?.overlayState?.();
+  if (!view) return;
+  const comp = state.composition;
+  const sw = comp.source?.width ?? 0;
+  const sh = comp.source?.height ?? 0;
+  // 清晰区间 / 过渡 / 无深度覆盖（服务只读网格，源图等比缩略）。
+  if (state.blurDepthOverlay && state.blurDepthOverlay.width && sw && sh) {
+    const overlay = state.blurDepthOverlay;
+    const mapPoint = (p) => blurSourceToDevice({
+      x: (p.x / overlay.width) * sw,
+      y: (p.y / overlay.height) * sh,
+    });
+    drawMaskOverlay(ctx, overlay, mapPoint, "color");
+  }
+  const dof = view.dof;
+  if (view.auto && sw && sh && (view.candidate || dof.enabled || dof.depth_ref)) {
+    const p = blurSourceToDevice({ x: dof.focus_x * sw, y: dof.focus_y * sh });
+    ctx.save();
+    ctx.strokeStyle = "#e3ae65";
+    ctx.lineWidth = 1.6;
+    const r = 10;
+    ctx.beginPath();
+    ctx.moveTo(p.x - r, p.y);
+    ctx.lineTo(p.x + r, p.y);
+    ctx.moveTo(p.x, p.y - r);
+    ctx.lineTo(p.x, p.y + r);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 5, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+  const motion = view.motion;
+  if (motion.mode === "radial") {
+    const p = blurHandleDevicePoint();
+    ctx.save();
+    ctx.strokeStyle = "#4ea8f2";
+    ctx.fillStyle = "rgba(78,168,242,0.25)";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = "#4ea8f2";
+    ctx.fill();
+    ctx.restore();
+  } else if (motion.enabled) {
+    const out = outputSize(comp);
+    const angle = (Number(motion.angle_degrees) || 0) * Math.PI / 180;
+    const axisLen = Math.min(out.width, out.height) * 0.18;
+    const dx = Math.cos(angle) * axisLen;
+    const dy = Math.sin(angle) * axisLen;
+    const a = composedToDevice(state.mapping, photoToDisplayed({
+      x: out.width / 2 - dx, y: out.height / 2 - dy,
+    }));
+    const b = composedToDevice(state.mapping, photoToDisplayed({
+      x: out.width / 2 + dx, y: out.height / 2 + dy,
+    }));
+    ctx.save();
+    ctx.strokeStyle = "#4ea8f2";
+    ctx.fillStyle = "#4ea8f2";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+    const theta = Math.atan2(b.y - a.y, b.x - a.x);
+    ctx.beginPath();
+    ctx.moveTo(b.x, b.y);
+    ctx.lineTo(b.x - 9 * Math.cos(theta - 0.4), b.y - 9 * Math.sin(theta - 0.4));
+    ctx.moveTo(b.x, b.y);
+    ctx.lineTo(b.x - 9 * Math.cos(theta + 0.4), b.y - 9 * Math.sin(theta + 0.4));
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
 function drawOverlay() {
   overlayRenderer.render({
     mapping: state.mapping,
@@ -6414,6 +6818,7 @@ function workDiagnosticOverlaySurface(diagnostics, selection) {
 
 function drawWorkDiagnosticOverlay(ctx) {
   if (!ctx || !state.mapping || state.compare || state.compareOverlay) return;
+  drawBlurToolOverlay(ctx);
   const selection = workDiagnosticSelection();
   const diagnostics = state.workDiagnostics;
   if (selectionAny(selection) && diagnostics
@@ -7252,19 +7657,8 @@ canvas.addEventListener("pointerdown", async (event) => {
       return;
     }
   }
-  // V3-21：景深自动来源时画布点选焦点、动态径向时拖中心；只在风格工具下接管。
-  const pbSegment = photoBlurController.segment;
-  if (state.tool === "style" && (pbSegment?.depth?.source === "auto" || pbSegment?.motion?.mode === "radial")) {
-    const point = pointerPoint(event);
-    const ow = Math.max(1, state.size.width);
-    const oh = Math.max(1, state.size.height);
-    if (pbSegment?.depth?.source === "auto" && photoBlurController.setFocusFromCanvas(point.x / ow, point.y / oh)) {
-      return;
-    }
-    if (pbSegment?.motion?.mode === "radial" && photoBlurController.setCenterFromCanvas(point.x / ow, point.y / oh)) {
-      return;
-    }
-  }
+  // V4-15/7：风格工具下由当前明确的画布操作（焦点/中心/涂画）决定命中；不拦截普通取景。
+  if (state.tool === "style" && await handleBlurPointerDown(event)) return;
   try {
     if (state.levelling && state.tool === "crop") {
       // 拉水平：一条两点线，松手时交给 Rust 求角度，预览中只画线
@@ -7454,6 +7848,9 @@ function scheduleOverlay() {
 }
 
 canvas.addEventListener("pointermove", async (event) => {
+  if (state.tool === "style" && (state.blurCenterDrag || state.blurPaint)) {
+    if (await handleBlurPointerMove(event)) return;
+  }
   if (state.levelLine) {
     state.levelLine.end = pointerPoint(event);
     scheduleOverlay();
@@ -7600,6 +7997,7 @@ async function endPointerDrag() {
 }
 
 canvas.addEventListener("pointerup", async (event) => {
+  if (await finishBlurPointer(event)) return;
   if (state.warpStroke) {
     const stroke = state.warpStroke;
     if (stroke.pointerId !== event.pointerId) return;
@@ -7671,6 +8069,7 @@ canvas.addEventListener("pointerleave", () => {
   scheduleOverlay();
 });
 canvas.addEventListener("pointercancel", async () => {
+  if (state.blurCenterDrag || state.blurPaint) cancelBlurPointer();
   // 捕获丢失＝未完成的手势整笔作废并推进上下文，迟到回执不再呈现
   const had = state.pendingPointer || state.warpStroke || state.refineStroke;
   state.pendingPointer = null;
@@ -10076,6 +10475,16 @@ rawDevelopController.bind();
 rawDevelopController.syncFromContext();
 lensController.bind();
 photoBlurController.bind();
+// V4-15/10：窗口失焦或 Esc 结束按住对照；切工具/切版已在上下文失效处清理临时帧。
+window.addEventListener("blur", () => {
+  if (state.blurCompare) photoBlurController.hold(state.blurCompare, false);
+});
+window.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && state.blurCompare) {
+    event.preventDefault();
+    photoBlurController.hold(state.blurCompare, false);
+  }
+});
 
 // FIX08 · 图层合成右栏事件
 if (layersEl.enabled) {

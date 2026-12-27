@@ -37,6 +37,8 @@ export interface PreviewRequestInput {
   edrHeadroom: number | null | undefined;
   /** V4-12/10：按需工作图曝光/色域诊断（默认关闭）。 */
   diagnostics?: { exposure: boolean; gamut: boolean } | null;
+  /** V4-15/4：候选预览——服务端候选段 + 临时深度附件替换确认配方。 */
+  blurCandidate?: boolean;
 }
 
 export interface PreviewRequestWire {
@@ -61,6 +63,8 @@ export interface PreviewRequestWire {
   /** 仅诊断开关启用时携带；关闭时不改变请求形状。 */
   diagnoseExposure?: boolean;
   diagnoseGamut?: boolean;
+  /** V4-15/4：候选预览开关；仅开启时携带。 */
+  blurCandidate?: boolean;
 }
 
 export function buildPreviewRequest(input: PreviewRequestInput): PreviewRequestWire {
@@ -99,6 +103,7 @@ export function buildPreviewRequest(input: PreviewRequestInput): PreviewRequestW
           diagnoseGamut: Boolean(input.diagnostics?.gamut),
         }
       : {}),
+    ...(input.blurCandidate ? { blurCandidate: true } : {}),
   };
   return request;
 }

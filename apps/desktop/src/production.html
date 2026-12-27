@@ -856,8 +856,9 @@
             <p id="creative-status" class="tool-hint" hidden></p>
           </fieldset>
           <fieldset id="lens-box" class="tool-group">
-            <legend>镜头虚化</legend>
+            <legend>镜头虚化 <span id="lens-layer-tag" class="blur-tag" hidden>旧版</span></legend>
             <p id="lens-hint" class="tool-hint" hidden></p>
+            <p id="lens-active-note" class="tool-hint blur-state" hidden></p>
             <div class="tool-row">
               <button id="lens-estimate" type="button">估计深度</button>
               <button id="lens-confirm" type="button" disabled>应用焦点</button>
@@ -871,7 +872,8 @@
             <p id="lens-status" class="tool-hint" hidden></p>
           </fieldset>
           <fieldset id="dof-box" class="tool-group">
-            <legend>景深</legend>
+            <legend>景深 <span id="dof-layer-tag" class="blur-tag" hidden>新版</span></legend>
+            <p id="dof-state" class="tool-hint blur-state" hidden></p>
             <p id="dof-hint" class="tool-hint" hidden></p>
             <div class="tool-row">
               <label><input id="dof-on" type="checkbox" /> 启用景深</label>
@@ -881,28 +883,40 @@
               </select></label>
             </div>
             <div class="tool-row">
-              <button id="dof-estimate" type="button" hidden>估计深度</button>
-              <button id="dof-cancel" type="button" hidden>取消</button>
-              <button id="dof-hold" type="button" disabled title="待接预览专用对照路径">按住看调整前</button>
+              <button id="dof-estimate" type="button">估计深度</button>
+              <button id="dof-cancel" type="button" hidden>取消估计</button>
+              <button id="dof-adopt" type="button" hidden>采用景深</button>
+              <button id="dof-discard" type="button" hidden>放弃候选</button>
+              <button id="dof-manual" type="button" hidden>改用手工范围</button>
+              <button id="dof-hold" type="button" disabled>按住看调整前</button>
+              <span id="dof-hold-note" class="tool-hint" hidden></span>
               <button class="dof-reset" type="button" disabled>复位</button>
             </div>
             <div class="tool-row" id="dof-focus-row" hidden>
-              <span>焦点：请点选照片</span>
+              <span id="dof-focus-text">焦点：在照片上点选</span>
+              <button id="dof-focus-pick" type="button">在照片上点选焦点</button>
             </div>
-            <div class="tool-row">
-              <label>远侧清晰 <input id="dof-far" type="range" min="0" max="100" step="1" value="15" /><output id="dof-far-out">15</output></label>
+            <div id="dof-params" class="blur-params"></div>
+            <div class="tool-row" id="dof-brush-row">
+              <span>手工修正</span>
+              <button type="button" class="dof-brush" data-dof-brush="foreground">前景</button>
+              <button type="button" class="dof-brush" data-dof-brush="background">背景</button>
+              <button type="button" class="dof-brush" data-dof-brush="clear">清晰</button>
+              <button type="button" class="dof-brush" data-dof-brush="erase">擦除</button>
+              <button type="button" id="dof-brush-clear">清除修正</button>
             </div>
-            <div class="tool-row">
-              <label>近侧清晰 <input id="dof-near" type="range" min="0" max="100" step="1" value="15" /><output id="dof-near-out">15</output></label>
-            </div>
-            <div class="tool-row">
-              <label>过渡 <input id="dof-transition" type="range" min="0" max="100" step="1" value="10" /><output id="dof-transition-out">10</output></label>
-            </div>
-            <div class="tool-row">
-              <label>前景强度 <input id="dof-fg" type="range" min="0" max="100" step="1" value="50" /><output id="dof-fg-out">50</output></label>
-            </div>
-            <div class="tool-row">
-              <label>背景强度 <input id="dof-bg" type="range" min="0" max="100" step="1" value="50" /><output id="dof-bg-out">50</output></label>
+            <div class="tool-row" id="dof-mask-row">
+              <label><select id="dof-mask-pick" aria-label="命名蒙版"></select></label>
+              <label><select id="dof-mask-target" aria-label="复制为">
+                <option value="range">景深范围</option>
+                <option value="protection">景深保护</option>
+                <option value="foreground">前景修正</option>
+                <option value="background">背景修正</option>
+                <option value="motion-range">动态范围</option>
+                <option value="motion-protection">动态保护</option>
+              </select></label>
+              <button id="dof-mask-apply" type="button">复制蒙版覆盖</button>
+              <button id="dof-copy-motion-protection" type="button">复制动态保护</button>
             </div>
             <div class="tool-row">
               <label><select id="dof-bokeh" aria-label="散景形状">
@@ -923,20 +937,18 @@
               </select></label>
             </div>
             <div class="tool-row">
-              <button id="motion-hold" type="button" disabled title="待接预览专用对照路径">按住看调整前</button>
+              <button id="motion-hold" type="button" disabled>按住看调整前</button>
+              <span id="motion-hold-note" class="tool-hint" hidden></span>
               <button class="motion-reset" type="button" disabled>复位</button>
             </div>
-            <div class="tool-row">
-              <label>角度 <input id="motion-angle" type="range" min="-180" max="180" step="1" value="0" /><output id="motion-angle-out">0</output></label>
-            </div>
+            <div id="motion-params" class="blur-params"></div>
             <div class="tool-row" id="motion-center-row" hidden>
-              <span>径向中心：请拖动画布手柄</span>
+              <span id="motion-center-text">径向中心：拖动画布手柄或输入精确位置</span>
+              <button id="motion-center-pick" type="button">在照片上拖动中心</button>
             </div>
-            <div class="tool-row">
-              <label>拖影长度 <input id="motion-length" type="range" min="0" max="100" step="1" value="0" /><output id="motion-length-out">0</output></label>
-            </div>
-            <div class="tool-row">
-              <label>衰减 <input id="motion-falloff" type="range" min="0" max="100" step="1" value="0" /><output id="motion-falloff-out">0</output></label>
+            <div id="motion-center-params" class="blur-params"></div>
+            <div class="tool-row" id="motion-mask-row">
+              <button id="motion-copy-dof-protection" type="button">复制景深保护</button>
             </div>
             <p id="motion-status" class="tool-hint" hidden></p>
           </fieldset>

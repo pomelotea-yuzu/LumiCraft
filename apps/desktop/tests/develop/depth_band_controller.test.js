@@ -6,10 +6,10 @@ function harness() {
   const calls = [];
   const invoke = async (name, args) => {
     calls.push({ name, args });
-    if (name === "prod_lens_estimate") return { key: "depth-key-1", p02: 0.2, p98: 0.9 };
+    if (name === "prod_depth_band_estimate") return { key: "depth-key-1", p02: 0.2, p98: 0.9 };
     if (name === "prod_depth_sample_point") return { depth: args.req.x >= 0.6 ? 0.9 : 0.2 };
     if (name === "prod_auto_depth_range") return { object_id: "auto-depth-1", develop_prefix: "dev" };
-    if (name === "prod_lens_cancel") return null;
+    if (name === "prod_depth_band_cancel") return null;
     return null;
   };
   const c = createDepthBandController({ invoke, activation: () => 5, status: () => {} });
@@ -67,11 +67,11 @@ test("V3-14/2.4 第三次取点从近端重来，取消清空候选", async () =
   assert.equal(c.state.far, null, "远端被清掉，须重新取");
   await c.cancel();
   assert.equal(c.state.candidate, null);
-  assert.ok(calls.some((x) => x.name === "prod_lens_cancel"));
+  assert.ok(calls.some((x) => x.name === "prod_depth_band_cancel"));
 });
 
 test("V3-14/2.4 估计失败原因展示且不进入取点", async () => {
-  const invoke = async (name) => name === "prod_lens_estimate" ? { reason: "depth.model_missing" } : null;
+  const invoke = async (name) => name === "prod_depth_band_estimate" ? { reason: "depth.model_missing" } : null;
   const c = createDepthBandController({ invoke, activation: () => 5, status: () => {} });
   await c.estimate();
   assert.equal(c.state.candidate, null);
@@ -81,7 +81,7 @@ test("V3-14/2.4 估计失败原因展示且不进入取点", async () => {
 
 test("V3-14/2.4 采样失败原因展示且不记录取点", async () => {
   const invoke = async (name) => {
-    if (name === "prod_lens_estimate") return { key: "k", p02: 0.2, p98: 0.9 };
+    if (name === "prod_depth_band_estimate") return { key: "k", p02: 0.2, p98: 0.9 };
     if (name === "prod_depth_sample_point") throw new Error("depth.focus_invalid");
     return null;
   };
@@ -96,7 +96,7 @@ test("取消时在途的深度估计回包不会恢复候选", async () => {
   let resolveEstimate;
   const controller = createDepthBandController({
     activation: () => 7,
-    invoke: (command) => command === "prod_lens_estimate"
+    invoke: (command) => command === "prod_depth_band_estimate"
       ? new Promise((resolve) => { resolveEstimate = resolve; })
       : Promise.resolve(),
   });

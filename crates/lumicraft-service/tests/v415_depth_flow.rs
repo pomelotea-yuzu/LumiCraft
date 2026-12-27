@@ -294,7 +294,7 @@ fn stale_or_failed_results_do_not_leak_across_activation_and_edits() {
 
 #[test]
 fn candidate_preview_adopt_is_one_step_and_idempotent() {
-    let (service, _d, _calls, _fail) = setup("candidate-adopt", None);
+    let (service, d, _calls, _fail) = setup("candidate-adopt", None);
     service.commit().unwrap();
     let revision0 = service.revision().unwrap();
     let ready = service.request_photo_blur_depth().unwrap();
@@ -505,8 +505,8 @@ fn candidate_preview_adopt_is_one_step_and_idempotent() {
     let _ = service.flush_saves(Duration::from_secs(5));
     let variant = service.variant_info().expect("采用后有当前版本身份");
     service.close_archive().unwrap();
-    let workspace = _d.join("workspace");
-    let source_path = _d.join("source.png");
+    let workspace = d.join("workspace");
+    let source_path = d.join("source.png");
     let reopened = EditorService::new();
     reopened.attach_archive(&workspace).unwrap();
     reopened

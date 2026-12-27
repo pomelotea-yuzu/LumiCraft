@@ -269,6 +269,31 @@ export function createCanvasPreview({
       }
       return { mode: "fit", observe, composition, grid: output, origin: { x: 0, y: 0 } };
     }
+    // V4-15/10 · 景深/动态模糊按住对照：沿用当前视图几何，只换观察配方旁路所选子效果。
+    if (state.tool === "style" && state.blurCompare) {
+      const observe = `blur:${state.blurCompare}`;
+      if (state.view === "full100") {
+        const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);
+        return {
+          mode: "full100", observe, composition,
+          grid: { width: region.width, height: region.height },
+          origin: { x: region.x, y: region.y },
+        };
+      }
+      if (state.view === "custom") {
+        const region = regionForZoom(output, vp, state.pan, state.zoom);
+        state.pan.x = region.x;
+        state.pan.y = region.y;
+        return {
+          mode: "scaled", observe, composition,
+          grid: { width: region.width, height: region.height },
+          origin: { x: region.x, y: region.y },
+          region: { width: region.width, height: region.height },
+          target: scaledTargetSize(region, vp, state.zoom),
+        };
+      }
+      return { mode: "fit", observe, composition, grid: output, origin: { x: 0, y: 0 } };
+    }
     if (state.tool === "crop" && !state.checkingFinal) {
       // 整图工具视图：显示当前全局与局部效果，但不应用裁剪；可见网格就是 G。
       // V4-08/2.2：改框同样可显式放大/100% 并用抓手平移，复用区域/缩放计划。
@@ -438,6 +463,8 @@ export function createCanvasPreview({
         gestureIntent,
         edrHeadroom,
         diagnostics: state.diagnostics ?? null,
+        // V4-15/4：候选景深预览——用服务端候选段 + 临时深度附件替换确认配方。
+        blurCandidate: Boolean(state.blurCandidateActive && !state.compare && plan.observe !== "before"),
       });
       const requestedDisplay = { ...displayReqFields() };
       const tSent = performance.now();
@@ -476,6 +503,9 @@ export function createCanvasPreview({
         const { meta, imageData } = decodeFrame(buf);
         const stillCurrent = () => !deadline.expired
           && !state.compareOverlay
+          // V4-15/10：松手/失焦/切工具后，迟到的对照帧不得覆盖恢复帧。
+          && !(plan.observe.startsWith("blur:")
+            && state.blurCompare !== plan.observe.slice("blur:".length))
           && requestedActivation === state.activationId
           && requestedView === state.viewGeneration
           && requestedDisplay.displayGeneration === state.displayMode.snapshot().generation
@@ -618,6 +648,8 @@ export function createCanvasPreview({
           // FIX08/R03：帧自证身份，修边落笔据此守卫（kind/层变换以帧为准，不用-plan 推断）。
           frameKind: meta.kind, frameActivation: meta.activation, frameRevision: meta.revision,
           hasLayerTransform: meta.hasLayerTransform, drawn: true,
+          // V4-15/4：采用凭据取自已呈现正常效果帧的计划身份与版本。
+          planId: meta.planId, frameSeq: meta.seq,
         };
         drawOverlay();
         const tDrawn = performance.now();

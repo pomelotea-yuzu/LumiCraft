@@ -112,7 +112,7 @@ fn near_rule() -> DepthBandRule {
 fn depth_range_confirm_produces_auto_depth_object() {
     let root = dir("confirm");
     let service = service(&root, false);
-    let req = service.request_depth().unwrap();
+    let req = service.request_depth_band().unwrap();
     assert_eq!(req.reason, "", "深度估计应成功");
     assert!((req.p98 - req.p02).abs() > 0.4, "应有可区分的远近跨度");
 
@@ -153,7 +153,7 @@ fn depth_range_confirm_produces_auto_depth_object() {
 fn far_rule_selects_opposite_side() {
     let root = dir("far");
     let service = service(&root, false);
-    let req = service.request_depth().unwrap();
+    let req = service.request_depth_band().unwrap();
     let far_rule = DepthBandRule {
         low: 0.2,
         high: 0.4,
@@ -187,7 +187,7 @@ fn far_rule_selects_opposite_side() {
 fn near_constant_depth_is_rejected() {
     let root = dir("flat");
     let service = service(&root, true);
-    let req = service.request_depth().unwrap();
+    let req = service.request_depth_band().unwrap();
     assert_eq!(req.reason, "", "供应者返回了常量栅格，估计本身成功");
     let err = service
         .confirm_depth_range_candidate(near_rule(), Some(&req.key))
@@ -202,7 +202,7 @@ fn near_constant_depth_is_rejected() {
 fn bad_rule_and_stale_seen_are_rejected() {
     let root = dir("guard");
     let service = service(&root, false);
-    let req = service.request_depth().unwrap();
+    let req = service.request_depth_band().unwrap();
     // 端点跨度不足的规则无效。
     let bad = DepthBandRule {
         low: 0.5,

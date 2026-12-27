@@ -107,8 +107,10 @@ export function toolEntries() {
     { key: "tool.style", label: "风格", aliases: ["预设", "胶片", "lut", "镜头虚化"], scope: "global", kind: "tool", tool: "style" },
     ...STYLE_EFFECT_ENTRIES,
     // V3-21：景深、散景与两类动态模糊的查找入口，只定位控件不应用效果。
-    { key: "tool.depthOfField", label: "景深", aliases: ["景深", "镜头虚化", "虚化", "对焦", "焦点", "散景", "circular", "bokeh", "背景虚化"], scope: "global", kind: "tool", tool: "style", control: "dof-box" },
+    { key: "tool.depthOfField", label: "景深", aliases: ["景深", "虚化", "对焦", "焦点", "散景", "circular", "bokeh", "背景虚化"], scope: "global", kind: "tool", tool: "style", control: "dof-box" },
     { key: "tool.motionBlur", label: "动态模糊", aliases: ["动态模糊", "方向模糊", "径向模糊", "拖影", "变焦", "motion blur"], scope: "global", kind: "tool", tool: "style", control: "motion-box" },
+    // V4-15/1：旧镜头虚化保留独立入口，与新版景深分开，已生效的旧版在面板明确标示。
+    { key: "tool.lensBlur", label: "镜头虚化", aliases: ["镜头虚化", "旧镜头虚化", "旧版虚化", "lens blur"], scope: "global", kind: "tool", tool: "style", control: "lens-box" },
     { key: "tool.colorInfo", label: "文件与色彩", aliases: ["色彩", "色域", "配置", "icc"], scope: "global", kind: "tool", tool: "colorInfo" },
     // V3-04：显影面板的基础项作为独立查找入口，与「额外降噪/锐化」全局滑杆同名不同类，
     // 查找「降噪」时两者都出现，用户能区分基础与额外并定位到各自控件。
