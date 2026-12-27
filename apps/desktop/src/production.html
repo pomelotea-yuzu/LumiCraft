@@ -318,6 +318,7 @@
       <section id="reference-pane" aria-label="参考图对照" hidden>
         <div class="tool-row">
           <strong id="reference-name"></strong>
+          <button id="reference-replace" type="button">替换参考…</button>
           <button id="reference-close" type="button">移除参考</button>
         </div>
         <p id="reference-note" class="tool-hint" hidden></p>
@@ -325,10 +326,23 @@
           <canvas id="reference-canvas" aria-label="参考图（只读）"></canvas>
           <p class="tool-hint">点击取色，或拖入本机照片替换参考图。</p>
         </div>
+        <div id="sample-assign" hidden>
+          <p id="sample-swatch" class="tool-hint" role="status"></p>
+          <label>赋色目标
+            <select id="sample-target" aria-label="取色赋色目标"></select>
+          </label>
+          <div class="tool-row">
+            <button id="sample-trial" type="button" disabled>试用到所选</button>
+            <button id="sample-adopt" type="button" disabled>采用赋色</button>
+            <button id="sample-cancel" type="button" disabled>取消赋色</button>
+          </div>
+        </div>
         <button id="match-run" type="button">匹配明暗、色调与饱和度…</button>
         <div id="match-panel" hidden>
           <div id="match-results"></div>
           <div class="tool-row">
+            <button id="match-trial" type="button">试用所选</button>
+            <button id="match-before" type="button" aria-pressed="false">按住看匹配前</button>
             <button id="match-adopt" type="button" disabled>采用所选</button>
             <button id="match-cancel" type="button">取消</button>
           </div>
@@ -743,6 +757,12 @@
           <fieldset id="creative-box" class="tool-group">
             <legend>创意调色</legend>
             <p id="creative-trial-hint" class="tool-hint" hidden>试用 LUT／预设时先「应用」或「取消」，再调创意风格。</p>
+            <div id="creative-order-actions" class="tool-row" hidden>
+              <span class="tool-hint">调色顺序已预览，确认后记一步历史</span>
+              <button id="creative-order-confirm" type="button">确认顺序</button>
+              <button id="creative-order-cancel" type="button">撤回换序</button>
+            </div>
+            <div id="creative-order-list" role="list">
             <div class="creative-row tool-row" data-creative="gradient">
               <label><input class="creative-on" type="checkbox" /> 渐变映射</label>
               <button class="creative-up" type="button" aria-label="渐变映射上移">↑</button>
@@ -782,6 +802,7 @@
               <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="胶片色调强度" />
               <output>0</output>
               <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
             </div>
             <legend>质感与光效</legend>
             <div class="creative-row tool-row" data-creative="fade">

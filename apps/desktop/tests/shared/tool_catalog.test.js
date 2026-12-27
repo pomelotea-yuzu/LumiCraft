@@ -164,3 +164,29 @@ test("V4-08 曲线与颜色混合项目可查，通道定位随结果携带", ()
   const mixLoc = locateResult(mix.find((e) => e.key === "light.mix"));
   assert.deepEqual([mixLoc.project, mixLoc.tool], ["mix", "view"]);
 });
+
+test("V4-14/1 风格 13 项与参考调色按稳定键可查且只定位不写值", () => {
+  const entries = toolEntries();
+  const effectKeys = [
+    "style.color.gradient", "style.color.duotone", "style.color.selective",
+    "style.color.split_tone", "style.color.film_tone", "style.fx.fade",
+    "style.fx.vignette", "style.fx.spot", "style.fx.leak", "style.fx.local_light",
+    "style.fx.soft_focus", "style.fx.glow_ext", "style.fx.grain_size",
+  ];
+  for (const key of effectKeys) {
+    const found = entries.find((e) => e.key === key);
+    assert.ok(found, `${key} 应有独立查找入口`);
+    const loc = locateResult(found);
+    assert.equal(loc.tool, "style");
+    assert.equal(loc.control, `effect:${key.split(".").pop()}`);
+    assert.equal(Object.hasOwn(loc, "value"), false, "定位不能携带参数值");
+    assert.equal(Object.hasOwn(loc, "patch"), false, "定位不能携带补丁");
+  }
+  const ref = locateResult(searchCatalog(entries, "参考调色")[0]);
+  assert.equal(ref.control, "reference-open");
+  assert.equal(Object.hasOwn(ref, "value"), false);
+  // 创意暗角与基础显影暗角保留为不同入口，均按各自别名命中。
+  const vignettes = searchCatalog([...buildCatalog(model), ...entries], "暗角");
+  assert.ok(vignettes.some((e) => e.key === "tool.rawDevelop"));
+  assert.ok(vignettes.some((e) => e.key === "style.fx.vignette"));
+});

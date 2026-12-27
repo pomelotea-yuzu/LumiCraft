@@ -223,6 +223,14 @@ import {
 import { createTaskController } from "./shell/task_controller.js";
 import { bindMigrationPanel } from "./shell/migration_panel.js";
 import { createOverlayRenderer } from "./shared/overlay_renderer.js";
+import { createColorAssignment, targetOptions } from "./develop/color_assignment.js";
+import { createMatchCandidate } from "./develop/match_candidate.js";
+import {
+  drawCreativeEffectHandles,
+  dragCreativeShape,
+  handleGeometry,
+  hitTestHandle,
+} from "./develop/creative_handles.js";
 import { createWorkspaceView } from "./culling/workspace_view.js";
 import { createPairView, resolveEditTarget } from "./culling/pairing_view.js";
 import { projectStrip } from "./culling/strip_projection.js";
@@ -1329,6 +1337,7 @@ const styleController = createStyleController({
     ]),
   finishStackGesture: () => finishGesture(),
   cancelStackGesture: () => cancelGesture(),
+  applyColorOrder: (order) => creativeStyleController.setColorOrder(order),
   status: (text) => status(text),
   clearError: () => clearError(),
   fail: (message) => fail(message),
@@ -1373,24 +1382,7 @@ const filmController = createFilmController({
   requestPreview: () => requestPreview(),
 });
 
-const creativeStyleController = createCreativeStyleController({
-  document,
-  invoke,
-  readContext: readEditorContext,
-  isTrialActive: () => Boolean(styleController.trialActive) || Boolean(styleController.trialToken),
-  status: (text) => status(text),
-  fail: (message) => fail(message),
-  applyRevision: (out) => {
-    state.doc = out.document;
-    state.revision = out.revision;
-    state.editGeneration = out.renderGeneration;
-    syncControlsFrom(state.doc);
-    void refreshVariantIdentity();
-  },
-  refreshStatus: () => refreshStatus(),
-  refreshPanel: () => refreshPanel(),
-  requestPreview: () => requestPreview(),
-});
+// V4-14/2：创意风格控制器在共享手势控制器之后装配（见下方），统一走 creativeStyle 补丁。
 
 // V3-20：参考图分栏视图（外部只读文件 + 取色）。
 // 取色赋色目标钩子：选中某个色标/染色区/光效颜色控件时由对应面板设置；未设置时色样仅显示。
@@ -1405,6 +1397,9 @@ const referenceView = createReferenceView({
   },
   onReferenceChanged: () => {
     clearReferenceMatch();
+    matchCandidate?.invalidate();
+    colorAssignment?.invalidate();
+    syncSampleAssignUi?.();
     scheduleViewportRefresh();
   },
 });
@@ -1414,6 +1409,8 @@ const matchEls = {
   panel: document.getElementById("match-panel"),
   run: document.getElementById("match-run"),
   results: document.getElementById("match-results"),
+  trial: document.getElementById("match-trial"),
+  before: document.getElementById("match-before"),
   adopt: document.getElementById("match-adopt"),
   cancel: document.getElementById("match-cancel"),
 };
@@ -1424,7 +1421,16 @@ function clearReferenceMatch() {
   matchRequest += 1;
   matchAnalysis = null;
   matchState = [];
-  matchEls.panel.hidden = true;
+  matchCandidate?.invalidate();
+  if (matchEls.panel) matchEls.panel.hidden = true;
+  syncMatchCandidateUi();
+}
+function syncMatchCandidateUi() {
+  if (matchEls.adopt) matchEls.adopt.disabled = !matchCandidate?.canAdopt;
+  if (matchEls.before) {
+    matchEls.before.disabled = !matchCandidate?.active;
+    matchEls.before.setAttribute("aria-pressed", String(Boolean(matchCandidate?.comparing)));
+  }
 }
 function renderMatchRows() {
   if (!matchEls.results) return;
@@ -1436,11 +1442,31 @@ function renderMatchRows() {
     box.checked = row.checked;
     box.disabled = !row.available;
     box.dataset.matchKey = row.key;
+    const strength = document.createElement("input");
+    strength.type = "range";
+    strength.min = "0";
+    strength.max = "100";
+    strength.step = "1";
+    strength.value = String(matchCandidate?.strengths?.[row.key] ?? 100);
+    strength.disabled = !row.available;
+    strength.setAttribute("aria-label", `${row.label}强度`);
+    const out = document.createElement("output");
+    out.textContent = `${strength.value}%`;
     box.addEventListener("change", () => {
       row.checked = box.checked;
-      if (matchEls.adopt) matchEls.adopt.disabled = !anyAvailable(matchState) || !Object.values(selectionOf(matchState)).some(Boolean);
+      matchCandidate.setSelected(row.key, box.checked);
+      if (matchCandidate.active) void matchCandidate.preview().then(syncMatchCandidateUi);
+      else syncMatchCandidateUi();
     });
-    label.append(box, ` ${row.label}`);
+    strength.addEventListener("input", () => {
+      out.textContent = `${strength.value}%`;
+      matchCandidate.setStrength(row.key, Number(strength.value));
+      syncMatchCandidateUi();
+    });
+    strength.addEventListener("change", () => {
+      if (matchCandidate.active) void matchCandidate.preview().then(syncMatchCandidateUi);
+    });
+    label.append(box, ` ${row.label}`, strength, out);
     if (row.reason) {
       const hint = document.createElement("span");
       hint.className = "tool-hint";
@@ -1450,7 +1476,7 @@ function renderMatchRows() {
     frag.append(label);
   }
   matchEls.results.replaceChildren(frag);
-  if (matchEls.adopt) matchEls.adopt.disabled = !anyAvailable(matchState);
+  syncMatchCandidateUi();
 }
 matchEls.run?.addEventListener("click", async () => {
   const sessionId = referenceView.sessionId;
@@ -1464,21 +1490,37 @@ matchEls.run?.addEventListener("click", async () => {
     if (request !== matchRequest || activation !== state.activationId || revision !== state.revision) return;
     matchAnalysis = { analysis, activation, revision };
     matchState = matchRows(analysis);
+    matchCandidate.start(analysis);
     if (matchEls.panel) matchEls.panel.hidden = false;
     renderMatchRows();
-    status("匹配建议已生成，可逐项勾选后采用");
-  } catch (error) { fail(error?.message || String(error)); }
+    status("匹配建议已生成，可逐项勾选、试用强度后采用");
+  } catch (error) {
+    fail(error?.message || String(error));
+    if (matchEls.panel) matchEls.panel.hidden = false;
+  }
 });
+matchEls.trial?.addEventListener("click", () => {
+  void matchCandidate.preview().then(syncMatchCandidateUi).catch((error) => fail(error?.message || String(error)));
+});
+matchEls.before?.addEventListener("pointerdown", (event) => {
+  event.preventDefault();
+  void matchCandidate.compareBefore().then(syncMatchCandidateUi).catch((error) => fail(error?.message || String(error)));
+});
+for (const name of ["pointerup", "pointerleave", "pointercancel"]) {
+  matchEls.before?.addEventListener(name, () => {
+    void matchCandidate.releaseCompare().then(syncMatchCandidateUi).catch((error) => fail(error?.message || String(error)));
+  });
+}
 matchEls.adopt?.addEventListener("click", async () => {
   if (!matchAnalysis) return;
-  const { analysis, activation, revision } = matchAnalysis;
+  const { activation, revision } = matchAnalysis;
   if (activation !== state.activationId || revision !== state.revision) {
     clearReferenceMatch();
     status("当前修法已变化，请重新匹配");
     return;
   }
   try {
-    await creativeStyleController.adoptReferenceMatch(analysis, selectionOf(matchState));
+    await matchCandidate.adopt();
     clearReferenceMatch();
   } catch (error) { fail(error?.message || String(error)); }
 });
@@ -2555,6 +2597,19 @@ const overlayRenderer = createOverlayRenderer({
   radialHandles,
   warpMarkPoint,
   fix02,
+  // V4-14/3：风格工具下绘制定位光效手柄（构图后归一坐标，翻转裁剪后与数值一致）。
+  drawDiagnosticOverlay: (ctx, fn) => {
+    if (fn) fn(ctx);
+    if (state.tool === "style" && state.mapping && state.composition && !state.compare) {
+      drawCreativeEffectHandles(
+        ctx,
+        creativeStyleController.shapeTargets(),
+        state.composition,
+        state.mapping,
+        state.creativeHandlePreview,
+      );
+    }
+  },
 });
 
 function fail(message) {
@@ -3280,6 +3335,23 @@ async function setTool(tool) {
   const previous = state.tool;
   const active = document.activeElement;
   if (styleController.isOpen) await styleController.closeStyleBrowser();
+  // V4-14/1：离开局部绘制进入风格等工具时，退出蒙版绘制、清理旧底栏提示与画布指针捕获。
+  if (state.maskDrawTarget != null && tool !== "gradient") {
+    state.maskDrawTarget = null;
+    state.refineMode = false;
+    state.paintProtection = false;
+    state.selectedRegionId = null;
+    syncMaskDrawButton();
+    renderMaskPanel();
+    drawOverlay();
+    status("已退出蒙版绘制，回到整张照片");
+  }
+  if (state.canvasPointerId != null) {
+    try { canvas.releasePointerCapture?.(state.canvasPointerId); } catch { /* 已释放/无捕获 */ }
+    state.canvasPointerId = null;
+  }
+  state.creativeHandleDrag = null;
+  state.creativeHandlePreview = null;
   // V3-07：离开裁剪工具时，未完成的构图草稿按"放弃"处理（R1：切工具须先有草稿决策；
   // 这里先落定再让 invalidateContext 冻结上下文，避免旧守门把活跃手势直接清掉）。
   if (previous === "crop" && state.cropDraft) await abandonCropDraft();
@@ -3317,6 +3389,7 @@ async function setTool(tool) {
   for (const btn of document.querySelectorAll("[data-view-tab]")) btn.disabled = false;
   syncControlsFrom(current());
   syncPanUi();
+  if (tool === "style") void creativeStyleController.refreshRangeOptions?.().catch(() => {});
   state.switchDiagnostics.markPanelReady(opId);
   // V4-08/5.2：面板可操作后即返回；预览异步请求并合并，不阻塞后续工具选择。
   void requestPreview()
@@ -4066,6 +4139,11 @@ async function locateTool(loc) {
       if (await selectToolCategory("develop")) document.getElementById("tool-develop").focus();
     } else {
       if (await selectToolCategory(loc.tool, loc.localTool)) {
+        if (loc.tool === "style" && loc.control) {
+          // V4-14/1：稳定效果键只定位到对应控件，不启用、不改写任何参数。
+          const key = loc.control.startsWith("effect:") ? loc.control.slice(7) : loc.control;
+          if (styleController.locateEffect?.(key)) return;
+        }
         const target = loc.localTool === "refineLiquify" ? document.querySelector('[data-refine-brush="push"]')
           : loc.localTool === "bodyShape" ? document.getElementById("refine-add-entry") : null;
         target?.scrollIntoView({ block: "nearest" });
@@ -5918,7 +5996,139 @@ const gestureController = createGestureController({
 // V3-01 / R1：松手确认在途时，上下文清理/导出先等它落档（可判别结果）。
 const settleGuard = createSettleGuard();
 
+// V4-14/2：13 项创意风格与参考匹配统一经共享意图手势写入（creativeStyle 补丁）。
+const creativeStyleController = createCreativeStyleController({
+  document,
+  invoke,
+  readContext: readEditorContext,
+  sharedIntent: gestureController,
+  readRangeOptions: async () => {
+    try { return (await invoke("prod_creative_range_options")) ?? []; } catch { return []; }
+  },
+  isTrialActive: () => Boolean(styleController.trialActive) || Boolean(styleController.trialToken),
+  status: (text) => status(text),
+  fail: (message) => fail(message),
+  applyRevision: (out) => {
+    if (out?.document) state.doc = out.document;
+    if (out?.revision != null) state.revision = out.revision;
+    if (out?.renderGeneration != null) state.editGeneration = out.renderGeneration;
+    syncControlsFrom(state.doc);
+    void refreshVariantIdentity();
+  },
+  refreshStatus: () => refreshStatus(),
+  refreshPanel: () => refreshPanel(),
+  requestPreview: () => requestPreview(),
+});
+
+// V4-14/12：参考取色 → 显式赋色目标（渐变指定色标 / 双色调暗亮部）的独立候选。
+const sampleAssignEls = {
+  box: document.getElementById("sample-assign"),
+  swatch: document.getElementById("sample-swatch"),
+  target: document.getElementById("sample-target"),
+  trial: document.getElementById("sample-trial"),
+  adopt: document.getElementById("sample-adopt"),
+  cancel: document.getElementById("sample-cancel"),
+};
+const colorAssignment = createColorAssignment({
+  readBaseline: () => ({ revision: state.revision, segment: state.doc?.creative_style ?? null }),
+  previewDraft: async (segment) => {
+    if (matchCandidate?.active) matchCandidate.invalidate();
+    await gestureController.apply([{
+      kind: "creativeStyle", clear: false, segmentJson: JSON.stringify(segment),
+    }]);
+    await requestPreview();
+  },
+  commitDraft: async () => {
+    const result = await gestureController.finish();
+    if (result && result.status !== "confirmed" && result.status !== "unchanged") {
+      throw new Error(result.reason || `gesture.${result.status}`);
+    }
+  },
+  cancelDraft: async () => { await gestureController.cancel(); await requestPreview(); },
+  status: (text) => status(text),
+});
+function syncSampleAssignUi() {
+  if (!sampleAssignEls.box) return;
+  const s = colorAssignment.sample;
+  sampleAssignEls.box.hidden = !s;
+  if (!s) return;
+  sampleAssignEls.swatch.textContent = `已取色 ${s.r},${s.g},${s.b}（${s.space}${s.converted ? " · 已转换" : ""}）`;
+  sampleAssignEls.swatch.style.background = `rgb(${s.r}, ${s.g}, ${s.b})`;
+  const options = targetOptions(state.doc?.creative_style);
+  sampleAssignEls.target.replaceChildren(
+    ...options.map((opt) => {
+      const node = document.createElement("option");
+      node.value = opt.value;
+      node.textContent = opt.label;
+      return node;
+    }),
+  );
+  if (!colorAssignment.target || !options.some((o) => o.value === (
+    colorAssignment.target.kind === "gradient"
+      ? `gradient:${colorAssignment.target.index}` : `duotone:${colorAssignment.target.part}`
+  ))) {
+    const first = options[0]?.value ?? "";
+    colorAssignment.chooseTarget(first);
+    sampleAssignEls.target.value = first;
+  } else {
+    sampleAssignEls.target.value = colorAssignment.target.kind === "gradient"
+      ? `gradient:${colorAssignment.target.index}` : `duotone:${colorAssignment.target.part}`;
+  }
+  sampleAssignEls.trial.disabled = !colorAssignment.canTrial && !colorAssignment.active;
+  sampleAssignEls.adopt.disabled = !colorAssignment.canAdopt;
+  sampleAssignEls.cancel.disabled = false;
+}
+applySampledColor = (sample) => {
+  colorAssignment.setSample(sample, state.revision);
+  syncSampleAssignUi();
+};
+sampleAssignEls.target?.addEventListener("change", (event) => {
+  colorAssignment.chooseTarget(event.target.value);
+  syncSampleAssignUi();
+});
+sampleAssignEls.trial?.addEventListener("click", () => {
+  void colorAssignment.trial().then(syncSampleAssignUi).catch((error) => fail(error?.message || String(error)));
+});
+sampleAssignEls.adopt?.addEventListener("click", () => {
+  void colorAssignment.adopt().then((ok) => {
+    if (ok) colorAssignment.setSample(null, state.revision);
+    syncSampleAssignUi();
+  }).catch((error) => fail(error?.message || String(error)));
+});
+sampleAssignEls.cancel?.addEventListener("click", () => {
+  void colorAssignment.cancel().then(syncSampleAssignUi).catch((error) => fail(error?.message || String(error)));
+});
+
+// V4-14/14：参考匹配独立候选（逐项试用/强度/临时对照/一步采用），与赋色候选互斥。
+const matchCandidate = createMatchCandidate({
+  readBaseline: () => ({
+    revision: state.revision,
+    segment: state.doc?.creative_style ?? null,
+    referenceId: referenceView.sessionId,
+  }),
+  previewDraft: async (segment) => {
+    if (colorAssignment.active) colorAssignment.invalidate();
+    await gestureController.apply([{
+      kind: "creativeStyle", clear: false, segmentJson: JSON.stringify(segment),
+    }]);
+    await requestPreview();
+  },
+  commitDraft: async () => {
+    const result = await gestureController.finish();
+    if (result && result.status !== "confirmed" && result.status !== "unchanged") {
+      throw new Error(result.reason || `gesture.${result.status}`);
+    }
+  },
+  cancelDraft: async () => { await gestureController.cancel(); await requestPreview(); },
+  status: (text) => status(text),
+});
+
 async function settleBeforeContextChange() {
+  // 切照片/版本/离页/导出前废弃未采纳的赋色与匹配候选（不写历史）。
+  colorAssignment.invalidate();
+  matchCandidate.invalidate();
+  syncSampleAssignUi();
+  syncMatchCandidateUi();
   // 等必要的确认结算；未明时按原结算返回，不无限阻塞上下文切换。
   return gestureController.awaitSettleDecision();
 }
@@ -7017,6 +7227,7 @@ function showSplitOverlay(candidate) {
 
 canvas.addEventListener("pointerdown", async (event) => {
   if (!state.sourceId || state.compare) return;
+  state.canvasPointerId = event.pointerId;
   // V4-12/11：工作图只读取色优先于曲线取样；只读像素，不写编辑/历史。
   if (state.workDiagnosticPick && state.tool === "view" && state.mapping && !state.compareOverlay) {
     event.preventDefault();
@@ -7648,7 +7859,30 @@ canvas.addEventListener("pointerdown", (event) => {
       || document.querySelector("dialog[open]")) return;
   if (event.button != null && event.button !== 0) return;
   if (event.isPrimary === false) return;
+  state.canvasPointerId = event.pointerId;
   if (state.panDrag) return;
+  // V4-14/3：风格工具下先命中光效定位手柄，命中即接管拖动，不改画布平移或其他工具。
+  if (state.tool === "style" && state.mapping && state.composition) {
+    const rect = canvas.getBoundingClientRect();
+    const point = {
+      x: (event.clientX - rect.left) * (canvas.width / (rect.width || canvas.width)),
+      y: (event.clientY - rect.top) * (canvas.height / (rect.height || canvas.height)),
+    };
+    for (const target of creativeStyleController.shapeTargets()) {
+      const geo = handleGeometry(target.shape, state.composition, state.mapping);
+      const mode = geo && hitTestHandle(geo, point);
+      if (!mode) continue;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      state.creativeHandleDrag = {
+        key: target.key, mode, pointerId: event.pointerId, from: point, shape: target.shape,
+      };
+      state.creativeHandlePreview = { key: target.key, shape: target.shape };
+      try { canvas.setPointerCapture(event.pointerId); } catch { /* 无捕获能力仍可拖动 */ }
+      drawOverlay();
+      return;
+    }
+  }
   if (canvasToolBusy()) return; // 进行中的笔迹/取样/变换不被中途接管
   const hand = tempHandActive();
   const direct = state.tool === "view" && !state.sampleMode;
@@ -7667,6 +7901,47 @@ canvas.addEventListener("pointerdown", (event) => {
     event.stopImmediatePropagation();
     status("当前整幅画面已放得下，先放大或切到 1:1 后再用抓手平移");
   }
+}, true);
+// V4-14/3：光效手柄的指针拖动——预览随指针更新，松手走同一段参数与撤销链。
+function creativeHandlePoint(event) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: (event.clientX - rect.left) * (canvas.width / (rect.width || canvas.width)),
+    y: (event.clientY - rect.top) * (canvas.height / (rect.height || canvas.height)),
+  };
+}
+canvas.addEventListener("pointermove", (event) => {
+  const drag = state.creativeHandleDrag;
+  if (!drag || drag.pointerId !== event.pointerId) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  const shape = dragCreativeShape(
+    drag.shape, drag.mode, drag.from, creativeHandlePoint(event), state.composition, state.mapping,
+  );
+  state.creativeHandlePreview = { key: drag.key, shape };
+  drawOverlay();
+}, true);
+canvas.addEventListener("pointerup", (event) => {
+  const drag = state.creativeHandleDrag;
+  if (!drag || drag.pointerId !== event.pointerId) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  const shape = dragCreativeShape(
+    drag.shape, drag.mode, drag.from, creativeHandlePoint(event), state.composition, state.mapping,
+  );
+  state.creativeHandleDrag = null;
+  state.creativeHandlePreview = null;
+  try { canvas.releasePointerCapture(event.pointerId); } catch { /* 已释放/无捕获 */ }
+  void creativeStyleController.updateShapeFromCanvas(drag.key, shape)
+    .catch((error) => fail(error?.message || String(error)));
+  drawOverlay();
+}, true);
+canvas.addEventListener("pointercancel", (event) => {
+  const drag = state.creativeHandleDrag;
+  if (!drag || drag.pointerId !== event.pointerId) return;
+  state.creativeHandleDrag = null;
+  state.creativeHandlePreview = null;
+  drawOverlay();
 }, true);
 canvas.addEventListener("pointermove", (event) => {
   const drag = state.panDrag;

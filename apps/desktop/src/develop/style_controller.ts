@@ -105,6 +105,8 @@ export function createStyleController(deps: any) {
     deps.finishStackGesture ?? (() => Promise.resolve(null));
   const cancelStackGesture: () => Promise<any> =
     deps.cancelStackGesture ?? (() => Promise.resolve());
+  // V4-14/2：LUT 整组锚点换序经创意风格的唯一写入控制器提交，与调色换序同一撤销链。
+  const applyColorOrder: (order: string[]) => Promise<any> = deps.applyColorOrder;
 
   const get = (id: string): any => doc.getElementById(id);
 
@@ -243,6 +245,25 @@ export function createStyleController(deps: any) {
       void refreshCatalogIfOpen();
     }
     onModeChange(mode);
+  }
+
+  // V4-14/1：按稳定效果键定位「风格」内控件。只展开、滚动和聚焦，绝不改写参数或启停。
+  function locateEffect(key: string): boolean {
+    showSubView("home");
+    const reference = key === "reference" || key === "reference-open" || key === "style.reference";
+    const isBox = key === "lens-box" || key === "dof-box" || key === "motion-box";
+    const el: any = reference ? get("reference-open")
+      : isBox ? get(key)
+        : doc.querySelector(`.creative-row[data-creative="${key}"]`);
+    if (!el) return false;
+    const fold = el.closest?.("details");
+    if (fold) fold.open = true;
+    el.scrollIntoView?.({ block: "nearest" });
+    const target: any = reference ? el
+      : isBox ? el.querySelector?.("input,button")
+        : el.querySelector?.(".creative-on, .creative-strength, button");
+    target?.focus?.({ preventScroll: true });
+    return true;
   }
 
   // ── 候选试用（预设按项 / LUT 追加或换表） ───────────────────────────────
@@ -1526,10 +1547,7 @@ export function createStyleController(deps: any) {
     nextOrder.splice(position, 0, lutKey);
     if (nextOrder.join(",") === order.join(",")) return;
     try {
-      const out = await invoke("prod_creative_style_set", {
-        req: { segment: { ...segment, color_order: nextOrder }, activation: context().activationId },
-      });
-      applyRevision(out);
+      await applyColorOrder(nextOrder);
       await refreshStatus();
       await refreshStack();
       await requestPreview();
@@ -1984,18 +2002,9 @@ export function createStyleController(deps: any) {
     get("style-import-retry-failed")?.addEventListener("click", () => void retryImport("failed"));
     get("style-import-retry-warnings")?.addEventListener("click", () => void retryImport("warnings"));
     get("style-import-retry-all")?.addEventListener("click", () => void retryImport("all"));
-    get("style-jump-reference")?.addEventListener("click", () => {
-      get("reference-open")?.scrollIntoView({ block: "nearest" });
-      get("reference-open")?.focus();
-    });
-    get("style-jump-creative")?.addEventListener("click", () => {
-      get("creative-box")?.scrollIntoView({ block: "nearest" });
-      get("creative-box")?.querySelector("input,button")?.focus();
-    });
-    get("style-jump-blur")?.addEventListener("click", () => {
-      get("lens-box")?.scrollIntoView({ block: "nearest" });
-      get("lens-box")?.querySelector("input,button")?.focus();
-    });
+    get("style-jump-reference")?.addEventListener("click", () => void locateEffect("reference"));
+    get("style-jump-creative")?.addEventListener("click", () => void locateEffect("gradient"));
+    get("style-jump-blur")?.addEventListener("click", () => void locateEffect("lens-box"));
 
     // 目录浏览
     get("style-back")?.addEventListener("click", () => void closeStyleBrowser());
@@ -2158,6 +2167,7 @@ export function createStyleController(deps: any) {
     bindDragDrop,
     refreshPresets,
     setPanelMode,
+    locateEffect,
     openStyleBrowser,
     closeStyleBrowser,
     startTrial,

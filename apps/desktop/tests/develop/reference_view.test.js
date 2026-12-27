@@ -50,14 +50,16 @@ test("参考会话打开/取色/关闭走命令且迟到回执丢弃", async () 
   let samples = [];
   const invoke = async (name, req) => {
     calls.push({ name, req });
-    if (name === "prod_reference_open") return { sessionId: 42, fileName: "ref.jpg", width: 100, height: 50, interpretationNote: "" };
+    if (name === "prod_reference_prepare") return { preparedId: 41, fileName: "ref.jpg", width: 100, height: 50, interpretationNote: "" };
+    if (name === "prod_reference_accept") return { sessionId: 42, fileName: "ref.jpg", width: 100, height: 50, interpretationNote: "" };
     if (name === "prod_reference_frame") return [0x89, 0x50, 0x4e, 0x47];
     if (name === "prod_reference_sample") return { r: 10, g: 20, b: 30, space: "sRGB", converted: false };
     return null;
   };
   globalThis.Blob = class { constructor() {} };
   globalThis.URL = { createObjectURL: () => "blob:x", revokeObjectURL() {} };
-  globalThis.Image = class { set src(v) { this.width = 100; this.height = 50; queueMicrotask(() => this.onload?.()); } };
+  // 呈现帧尺寸 60×30，与源尺寸 100×50 不同：取色必须绑定实际呈现帧。
+  globalThis.Image = class { set src(v) { this.width = 60; this.height = 30; queueMicrotask(() => this.onload?.()); } };
   const view = createReferenceView({
     document: doc, invoke, status() {}, fail(error) { throw new Error(error); },
     onColorSample: (s) => samples.push(s),
@@ -68,13 +70,124 @@ test("参考会话打开/取色/关闭走命令且迟到回执丢弃", async () 
   assert.equal(ids["reference-pane"].hidden, false);
   assert.ok(calls.some((c) => c.name === "prod_reference_frame"));
 
-  // 取色：点击画布中部（rect 200x100 → frame 100x50）
+  assert.deepEqual(view.frameSize, { width: 60, height: 30 }, "取色坐标绑定实际呈现帧");
+  // 取色：点击画布中部（rect 200x100 → 呈现帧 60x30 → x=30,y=15）
   ids["reference-canvas"].fire("click", { clientX: 110, clientY: 55 });
   await new Promise((r) => setImmediate(r));
   assert.equal(samples.length, 1);
   assert.equal(samples[0].b, 30);
+  const sampleReq = calls.find((c) => c.name === "prod_reference_sample").req.req;
+  assert.deepEqual([sampleReq.x, sampleReq.y], [33, 16], "点击换算到实际呈现帧 60x30");
+
+  assert.ok(calls.some((c) => c.name === "prod_reference_prepare"));
+  assert.ok(calls.some((c) => c.name === "prod_reference_accept"));
+  assert.equal(view.pendingId, 0, "接纳后临时租约已清空");
 
   await view.close();
   assert.equal(view.sessionId, 0);
   assert.equal(ids["reference-pane"].hidden, true);
+});
+
+test("坏图替换与取消保留旧参考，临时租约释放", async () => {
+  const ids = {
+    "reference-pane": el(), "reference-open": el(), "reference-close": el(),
+    "reference-canvas": el(), "reference-name": el(), "reference-note": el(),
+    "reference-status": el(), "reference-drop": el(),
+  };
+  const doc = {
+    getElementById: (id) => ids[id] ?? null,
+    createElement: () => ({ set src(v) { this._src = v; queueMicrotask(() => this.onload?.()); }, get src() { return this._src; } }),
+  };
+  const calls = [];
+  const errors = [];
+  let nextId = 100;
+  const invoke = async (name, req) => {
+    calls.push({ name, req });
+    if (name === "prod_reference_prepare") {
+      if (req.req.path.includes("bad")) throw new Error("decode failed");
+      nextId += 1;
+      return { preparedId: nextId, fileName: req.req.path, width: 80, height: 40 };
+    }
+    if (name === "prod_reference_frame") return [0x89, 0x50, 0x4e, 0x47];
+    if (name === "prod_reference_accept") return { sessionId: nextId, fileName: req.req.path, width: 80, height: 40 };
+    return null;
+  };
+  globalThis.Blob = class { constructor() {} };
+  globalThis.URL = { createObjectURL: () => "blob:x", revokeObjectURL() {} };
+  globalThis.Image = class { set src(v) { this.width = 80; this.height = 40; queueMicrotask(() => this.onload?.()); } };
+  const view = createReferenceView({
+    document: doc, invoke, status() {}, fail(e) { errors.push(e); },
+  });
+  await view.openPath("/tmp/good.png");
+  const good = view.sessionId;
+  assert.ok(good > 0);
+  await view.openPath("/tmp/bad.png");
+  assert.equal(view.sessionId, good, "坏图替换后旧参考仍在");
+  assert.equal(ids["reference-pane"].hidden, false);
+  assert.equal(errors.length, 1);
+  assert.equal(view.pendingId, 0);
+});
+
+test("快速替换按代次接纳，只有最新请求成为当前参考", async () => {
+  const ids = {
+    "reference-pane": el(), "reference-open": el(), "reference-close": el(),
+    "reference-canvas": el(), "reference-name": el(), "reference-note": el(),
+    "reference-status": el(), "reference-drop": el(),
+  };
+  const doc = { getElementById: (id) => ids[id] ?? null };
+  const calls = [];
+  const invoke = async (name, req) => {
+    calls.push({ name, req });
+    if (name === "prod_reference_prepare") {
+      const id = req.req.path.endsWith("a.png") ? 10 : 20;
+      await new Promise((r) => setTimeout(r, id === 10 ? 20 : 5));
+      return { preparedId: id, fileName: req.req.path, width: 80, height: 40 };
+    }
+    if (name === "prod_reference_frame") return [0x89, 0x50, 0x4e, 0x47];
+    if (name === "prod_reference_accept") return { sessionId: req.req.preparedId + 100, fileName: req.req.path, width: 80, height: 40 };
+    return null;
+  };
+  globalThis.Blob = class { constructor() {} };
+  globalThis.URL = { createObjectURL: () => "blob:x", revokeObjectURL() {} };
+  globalThis.Image = class { set src(v) { this.width = 80; this.height = 40; queueMicrotask(() => this.onload?.()); } };
+  const view = createReferenceView({ document: doc, invoke, status() {}, fail() {} });
+  await Promise.all([view.openPath("/tmp/a.png"), view.openPath("/tmp/b.png")]);
+  assert.equal(view.sessionId, 120, "只接纳最新的参考");
+  assert.ok(calls.some((c) => c.name === "prod_reference_discard" && c.req.req.preparedId === 10));
+});
+
+test("反序取色回执只保留最新色样", async () => {
+  const ids = {
+    "reference-pane": el(), "reference-open": el(), "reference-close": el(),
+    "reference-canvas": el(), "reference-name": el(), "reference-note": el(),
+    "reference-status": el(), "reference-drop": el(),
+  };
+  const doc = { getElementById: (id) => ids[id] ?? null };
+  const samples = [];
+  const invoke = async (name, req) => {
+    if (name === "prod_reference_prepare") return { preparedId: 1, fileName: "x.png", width: 100, height: 50 };
+    if (name === "prod_reference_frame") return [0x89, 0x50, 0x4e, 0x47];
+    if (name === "prod_reference_accept") return { sessionId: 2, fileName: "x.png", width: 100, height: 50 };
+    if (name === "prod_reference_sample") {
+      if (req.req.x < 30) {
+        await new Promise((r) => setTimeout(r, 25));
+        return { r: 10, g: 10, b: 10, space: "sRGB", converted: false };
+      }
+      return { r: 99, g: 88, b: 77, space: "sRGB", converted: false };
+    }
+    return null;
+  };
+  globalThis.Blob = class { constructor() {} };
+  globalThis.URL = { createObjectURL: () => "blob:x", revokeObjectURL() {} };
+  globalThis.Image = class { set src(v) { this.width = 60; this.height = 30; queueMicrotask(() => this.onload?.()); } };
+  const view = createReferenceView({
+    document: doc, invoke, status() {}, fail() {}, onColorSample: (s) => samples.push(s),
+  });
+  view.bind();
+  await view.openPath("/tmp/x.png");
+  ids["reference-canvas"].fire("click", { clientX: 30, clientY: 50 }); // x=9 旧请求
+  ids["reference-canvas"].fire("click", { clientX: 170, clientY: 50 }); // x=51 新请求
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(samples.length, 1, "旧回执不得覆盖最新色样");
+  assert.equal(samples[0].r, 99);
 });

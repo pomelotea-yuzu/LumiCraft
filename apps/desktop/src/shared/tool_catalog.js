@@ -70,6 +70,25 @@ export function buildCatalog(model) {
   return entries;
 }
 
+// V4-14/1：「风格」内的稳定效果键入口。只定位到对应参数行，查找不应用、不改写参数。
+// 键与 Core 的 CreativeStyleSegment 分项一致，color_order 换序后仍能按稳定键找到。
+export const STYLE_EFFECT_ENTRIES = [
+  { key: "style.reference", label: "参考调色", aliases: ["参考图", "取色", "赋色", "reference"], control: "reference-open" },
+  { key: "style.color.gradient", label: "渐变映射", aliases: ["渐变", "色标", "gradient"], control: "effect:gradient" },
+  { key: "style.color.duotone", label: "双色调", aliases: ["暗部亮部", "duotone"], control: "effect:duotone" },
+  { key: "style.color.selective", label: "选择性留色", aliases: ["留色", "色相中心", "selective"], control: "effect:selective" },
+  { key: "style.color.split_tone", label: "分区染色", aliases: ["暗部染色", "亮部染色", "split tone"], control: "effect:split_tone" },
+  { key: "style.color.film_tone", label: "胶片色调", aliases: ["冷暖", "film tone"], control: "effect:film_tone" },
+  { key: "style.fx.fade", label: "褪色", aliases: ["fade"], control: "effect:fade" },
+  { key: "style.fx.vignette", label: "创意暗角", aliases: ["暗角", "vignette"], control: "effect:vignette" },
+  { key: "style.fx.spot", label: "光斑", aliases: ["椭圆光斑", "spot"], control: "effect:spot" },
+  { key: "style.fx.leak", label: "漏光", aliases: ["light leak"], control: "effect:leak" },
+  { key: "style.fx.local_light", label: "局部光照", aliases: ["曝光量", "local light"], control: "effect:local_light" },
+  { key: "style.fx.soft_focus", label: "柔焦", aliases: ["柔化", "soft focus"], control: "effect:soft_focus" },
+  { key: "style.fx.glow_ext", label: "辉光扩展", aliases: ["辉光", "阈值", "glow"], control: "effect:glow_ext" },
+  { key: "style.fx.grain_size", label: "颗粒粗细", aliases: ["颗粒", "grain"], control: "effect:grain_size" },
+].map((entry) => ({ ...entry, scope: "global", kind: "tool", tool: "style", groupTitle: "风格" }));
+
 /** 专用工具入口（裁剪/局部/修补/风格…），控件位置是工具页签 id。 */
 export function toolEntries() {
   return [
@@ -86,6 +105,7 @@ export function toolEntries() {
     })),
     { key: "tool.repair", label: "修复", aliases: ["修补", "点修", "修复画笔", "仿制图章", "区域修补"], scope: "global", kind: "tool", tool: "repair" },
     { key: "tool.style", label: "风格", aliases: ["预设", "胶片", "lut", "镜头虚化"], scope: "global", kind: "tool", tool: "style" },
+    ...STYLE_EFFECT_ENTRIES,
     // V3-21：景深、散景与两类动态模糊的查找入口，只定位控件不应用效果。
     { key: "tool.depthOfField", label: "景深", aliases: ["景深", "镜头虚化", "虚化", "对焦", "焦点", "散景", "circular", "bokeh", "背景虚化"], scope: "global", kind: "tool", tool: "style", control: "dof-box" },
     { key: "tool.motionBlur", label: "动态模糊", aliases: ["动态模糊", "方向模糊", "径向模糊", "拖影", "变焦", "motion blur"], scope: "global", kind: "tool", tool: "style", control: "motion-box" },
