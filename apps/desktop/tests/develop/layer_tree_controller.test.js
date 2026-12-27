@@ -313,15 +313,16 @@ test("4.1 换底草稿：取消不写历史、采用只替换指定背景", asyn
   const msgs = [];
   const c = ctrl(() => current, (n) => { current = n; }, msgs);
   const bg = { id: 99, name: "街景", content: { kind: "solid", color: [0,0,0] }, visible: true, opacity: 100, blend: "Normal", children: [] };
-  // 建立已有背景关联
-  current.root.children.push({ ...bg, background_for: 2 });
+  // 建立已有背景关联（自底向上存储：背景紧贴主体下方）
+  current.root.children.unshift({ ...bg, background_for: 2 });
   const before = JSON.stringify(current);
   c.tryReplaceBackground(2, { ...bg, name: "新背景" });
   assert.equal(JSON.stringify(current), before, "草稿不改作品");
   c.cancelDraft();
   assert.equal(JSON.stringify(current), before, "取消不写历史");
   // 再次草稿并采用
-  c.tryReplaceBackground(2, { ...bg, name: "新背景" });
+  const draft = c.tryReplaceBackground(2, { ...bg, name: "新背景" });
+  c.confirmCandidateFrame(draft.candidateGen, true);
   await c.commitBackground();
   const subject = findNode(current, 2);
   const attached = current.root.children.find((n) => n.background_for === 2);
@@ -356,7 +357,8 @@ test("4.1 换底停用旧匹配：取消保留原状态，采用后停用且保�
   c.tryReplaceBackground(2, bg);
   c.cancelDraft();
   assert.equal(findNode(current, 9).visible, true, "取消换底恢复旧匹配状态");
-  c.tryReplaceBackground(2, bg);
+  const draft = c.tryReplaceBackground(2, bg);
+  c.confirmCandidateFrame(draft.candidateGen, true);
   await c.commitBackground();
   const row = findNode(current, 9);
   assert.equal(row.visible, false, "采用换底后旧匹配默认停用");
@@ -413,4 +415,130 @@ test("5.4 过期帧：代次变化后旧提交被丢弃", async () => {
   live = false;
   const result = await c.setOpacity(2, 30);
   assert.equal(result, null, "代次变化的回执不落到新选择");
+});
+
+test("V4-18/6 编组按原列表次序而不是 ID 次序", async () => {
+  let current = treeWith([2, 9, 5]);
+  const c = ctrl(() => current, (n) => { current = n; });
+  await c.group([2, 5, 9]);
+  assert.deepEqual(current.root.children[0].children.map((n) => n.id), [2, 9, 5]);
+});
+
+test("V4-18/6 剪贴关系被破坏时拒绝重排，保留原确认序", async () => {
+  let current = treeWith([2, 3, 4]);
+  current.root.children[1].clip_to = 2;
+  const msgs = [];
+  const c = ctrl(() => current, (n) => { current = n; }, msgs);
+  await c.reorder(4, 3);
+  assert.deepEqual(current.root.children.map((n) => n.id), [2, 3, 4], "拒绝破坏剪贴的重排");
+  assert.ok(msgs.some((m) => m.includes("剪贴")));
+});
+
+test("V4-18/6 有效关联背景与主体成对保护，跨组单独移动被拒", async () => {
+  let current = treeWith([2, 3, 4]);
+  current.root.children[0].background_for = 3;
+  current.root.children[1].mask = { object_id: "m1", content_id: "c1", enabled: true, inset: 0, smooth: 0, feather: 0 };
+  current.root.children.push({
+    id: 10, name: "组", content: { kind: "group" },
+    visible: true, opacity: 100, blend: "Normal", children: [],
+  });
+  const msgs = [];
+  const c = ctrl(() => current, (n) => { current = n; }, msgs);
+  await c.moveNode(2, { kind: "inside", targetId: 10 });
+  assert.equal(current.root.children[0].id, 2, "背景未单独跨组");
+  assert.ok(msgs.some((m) => m.includes("成对")));
+  await c.moveNode(3, { kind: "inside", targetId: 10 });
+  assert.equal(current.root.children.some((n) => n.id === 3), true, "主体未单独跨组");
+  await c.clearBackgroundFor(2);
+  assert.equal(findNode(current, 2).background_for, undefined, "解除关联后可单独移动");
+  await c.moveNode(2, { kind: "inside", targetId: 10 });
+  assert.equal(findNode(current, 2)?.id, 2);
+  assert.equal(findNode(current, 10).children[0].id, 2, "解除后可移入组");
+});
+
+test("V4-18/6 锁定祖先与带效果组拒绝结构变动", async () => {
+  let current = treeWith([2, 3]);
+  current.root.children.push({
+    id: 10, name: "组", content: { kind: "group" }, locked: true,
+    visible: true, opacity: 100, blend: "Normal", children: [
+      { id: 11, name: "子层", content: { kind: "photo", source: { CurrentPhoto: { instance: true, subject_cutout: false } } }, visible: true, opacity: 100, blend: "Normal", children: [] },
+    ],
+  });
+  const msgs = [];
+  const c = ctrl(() => current, (n) => { current = n; }, msgs);
+  await c.moveNode(11, { kind: "outside" });
+  assert.equal(current.root.children[2].children.length, 1, "锁定祖先下的子层未移出");
+  assert.ok(msgs.some((m) => m.includes("锁定")));
+
+  current.root.children[2].locked = false;
+  current.root.children[2].children.push({
+    id: 12, name: "调整", content: { kind: "adjustment", params: {} },
+    visible: true, opacity: 100, blend: "Normal", children: [],
+  });
+  msgs.length = 0;
+  await c.ungroup(10);
+  assert.equal(findNode(current, 10)?.id, 10, "带效果组未解组");
+  assert.ok(msgs.some((m) => m.includes("效果")));
+});
+
+test("V4-18/9 调整层作用对象显式切换与带蒙版范围核对", async () => {
+  let current = treeWith([2]);
+  current.root.children.push({
+    id: 10, name: "组", content: { kind: "group" },
+    visible: true, opacity: 100, blend: "Normal", children: [
+      { id: 11, name: "子照片", content: { kind: "photo", source: { CurrentPhoto: { instance: true, subject_cutout: false } } }, visible: true, opacity: 100, blend: "Normal", children: [] },
+    ],
+  });
+  const msgs = [];
+  const c = ctrl(() => current, (n) => { current = n; }, msgs);
+  await c.setAdjustmentTarget(2, 10);
+  assert.equal(findNode(current, 2).id, 2, "无调整层时拒绝");
+  c.select(2);
+  await c.addAdjustment({ exposure_ev: 0.5 });
+  const adj = findNode(current, 2).children[0];
+  assert.equal(findNode(current, 2).children.length, 1, "默认挂在选中内容层下");
+
+  await c.setMask(adj.id, { object_id: "m1", content_id: "c1", enabled: true, inset: 0, smooth: 0, feather: 0 });
+  await c.setAdjustmentTarget(adj.id, 10);
+  assert.equal(findNode(current, adj.id)?.id, adj.id, "带蒙版改目标被拦");
+  assert.ok(msgs.some((m) => m.includes("蒙版")));
+  await c.clearMask(adj.id);
+  await c.setAdjustmentTarget(adj.id, 10);
+  assert.equal(findNode(current, 10).children.some((n) => n.id === adj.id), true, "可改到组");
+  await c.setAdjustmentTarget(adj.id, 1);
+  assert.equal(current.root.children.some((n) => n.id === adj.id), true, "可改到整幅合成");
+  await c.setAdjustmentParams(adj.id, { exposure_ev: -0.5, saturation: 0.2 });
+  assert.equal(findNode(current, adj.id).content.params.exposure_ev, -0.5);
+  assert.equal(findNode(current, adj.id).content.params.saturation, 0.2);
+});
+
+test("V4-18/11 只有最新正常候选帧可解锁采用，检查底与失败回执不能解锁", async () => {
+  let current = treeWith([2]);
+  current.root.children[0].mask = { object_id: "m1", content_id: "c1", enabled: true, inset: 0, smooth: 0, feather: 0 };
+  const c = ctrl(() => current, (n) => { current = n; });
+  const bg = { id: 99, name: "街景", content: { kind: "solid", color: [0, 0, 0] }, visible: true, opacity: 100, blend: "Normal", children: [] };
+  const d1 = c.tryReplaceBackground(2, bg);
+  assert.equal(c.confirmCandidateFrame(d1.candidateGen - 1, true), false, "旧代次不能解锁");
+  await c.commitBackground();
+  assert.equal(current.root.children.length, 1, "未确认帧不采用");
+
+  c.setCandidateCheckBase("dark");
+  assert.equal(c.confirmCandidateFrame(d1.candidateGen, true), true);
+  await c.commitBackground();
+  assert.equal(current.root.children.length, 1, "检查底不能解锁采用");
+  c.setCandidateCheckBase("none");
+  await c.commitBackground();
+  assert.equal(current.root.children.length, 2, "返回正常合成帧后可一步采用");
+
+  const d2 = c.tryReplaceBackground(2, { ...bg, name: "海边" });
+  c.markCandidateFailed(d2.candidateGen, "候选帧失败");
+  await c.commitBackground();
+  assert.equal(current.root.children.find((n) => n.background_for === 2).name, "街景", "最新候选失败保留原底");
+  const oldBgId = current.root.children.find((n) => n.background_for === 2).id;
+  const d3 = c.tryReplaceBackground(2, { ...bg, name: "海边" });
+  c.confirmCandidateFrame(d3.candidateGen, true);
+  await c.commitBackground();
+  const adopted = current.root.children.find((n) => n.background_for === 2);
+  assert.equal(adopted.name, "海边", "重试后可确认最新候选");
+  assert.equal(adopted.id, oldBgId, "沿用已有背景层身份");
 });

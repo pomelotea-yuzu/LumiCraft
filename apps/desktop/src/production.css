@@ -2319,3 +2319,79 @@ body[data-panning="1"] #view-canvas { cursor: grabbing !important; }
   background: transparent; color: var(--text); text-align: left; cursor: pointer;
 }
 .mask-component-select[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--gold-text); }
+
+/* ---- V4-18：独立图层面板、常驻列表与所选对象条 ---- */
+#layer-tree-box { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+#layer-tree-list {
+  display: flex; flex-direction: column; gap: 2px; max-height: 34vh;
+  overflow-y: auto; overscroll-behavior: contain; padding-right: 2px;
+}
+#layer-tree-list:empty { display: none; }
+.layer-row {
+  display: flex; align-items: center; gap: 4px; min-width: 0; min-height: 28px;
+  padding: 2px 4px; border: 1px solid transparent; border-radius: 4px;
+  background: var(--surface); color: var(--text);
+}
+.layer-row[data-selected="1"] { border-color: var(--accent); background: var(--accent-soft); }
+.layer-row[data-hidden-layer="1"] { opacity: 0.55; }
+.layer-row:focus-within { outline: 1px solid var(--accent); outline-offset: -1px; }
+.layer-fold {
+  width: 16px; min-width: 16px; height: 20px; padding: 0; border: 0;
+  background: transparent; color: var(--text-2); font-size: 11px; cursor: pointer;
+}
+.layer-fold:disabled { cursor: default; opacity: 0; }
+.layer-visible { width: 14px; height: 14px; margin: 0; flex: none; cursor: pointer; }
+.layer-focus {
+  width: 26px; height: 26px; min-width: 26px; padding: 0; flex: none;
+  border: 1px solid var(--line); border-radius: 3px; background: var(--inset);
+  color: var(--text-2); font-size: 10px; cursor: pointer;
+}
+.layer-mask-focus { border-style: dashed; }
+.layer-mask-focus[data-has-mask="1"] { border-style: solid; background: var(--surface); }
+.layer-focus[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.layer-thumb-img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.layer-mask-focus .layer-thumb-img { background: #1c1c1c; }
+.layer-thumb-fallback { font-size: 10px; color: var(--muted); line-height: 24px; }
+.layer-focus[data-thumb-state="error"] { border-color: var(--danger, #d33); }
+.layer-focus[data-thumb-state="loading"] .layer-thumb-fallback { opacity: 0.5; }
+.layer-name {
+  flex: 1 1 auto; min-width: 0; padding: 2px 4px; border: 0; background: transparent;
+  color: var(--text); font-size: 12px; text-align: left; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; cursor: pointer;
+}
+.layer-lock {
+  padding: 1px 4px; border: 1px solid transparent; border-radius: 3px; background: transparent;
+  color: var(--muted); font-size: 10px; cursor: pointer; flex: none;
+}
+.layer-lock[aria-pressed="true"] { border-color: var(--line); color: var(--gold-text); }
+.layer-step {
+  padding: 0 3px; min-width: 16px; height: 20px; border: 1px solid transparent;
+  border-radius: 3px; background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; flex: none;
+}
+.layer-step:hover { border-color: var(--line); color: var(--text); }
+.layer-row[data-drop] { outline: 2px solid var(--accent); outline-offset: -2px; }
+.layer-row[data-drop="above"] { box-shadow: inset 0 2px 0 var(--accent); }
+.layer-row[data-drop="below"] { box-shadow: inset 0 -2px 0 var(--accent); }
+.layer-row[data-invalid-link="1"], .layer-row[data-source-error] { border-color: var(--danger, #d33); }
+#layer-tree-diagnostic { flex-wrap: wrap; }
+#layer-tree-diagnostic-text { flex: 1 1 100%; color: var(--danger, #d33); }
+.layer-kind { font-size: 10px; flex: none; }
+.layer-summary {
+  position: sticky; bottom: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center;
+  gap: 6px; padding: 5px 6px; border: 1px solid var(--line); border-radius: 5px;
+  background: var(--surface); font-size: 12px;
+}
+#layer-tree-summary-name { font-weight: 600; overflow-wrap: anywhere; }
+#layer-tree-summary-focus button {
+  padding: 1px 6px; border: 1px solid var(--line); border-radius: 3px;
+  background: transparent; color: var(--text-2); font-size: 11px; cursor: pointer;
+}
+#layer-tree-summary-focus button[aria-pressed="true"] {
+  border-color: var(--accent); background: var(--accent-soft); color: var(--gold-text);
+}
+#layer-tree-details { display: flex; flex-direction: column; gap: 4px; }
+#layers-legacy-box > summary { cursor: pointer; font-size: 12px; color: var(--text-2); padding: 3px 0; }
+@media (max-width: 700px) {
+  #layer-tree-list { max-height: 22vh; }
+  #layer-tree-details .tool-row { flex-wrap: wrap; }
+}

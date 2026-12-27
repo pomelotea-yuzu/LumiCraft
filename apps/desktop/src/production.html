@@ -526,86 +526,173 @@
           <button id="panel-mode-layers">图层</button>
         </div>
         <div id="panel-layers" hidden>
-          <fieldset id="layers-box" class="tool-group">
-            <legend>照片合成</legend>
-            <div class="tool-row">
-              <label><input id="layers-enabled" type="checkbox" /> 启用合成栈</label>
-              <button id="layers-diagnose" type="button">检查素材</button>
-            </div>
-            <div class="tool-row">
-              <button id="layers-template-photo-card" type="button">试用「照片卡片」</button>
-              <button id="layers-template-apply" type="button" disabled>应用模板</button>
-              <button id="layers-template-cancel" type="button" disabled>取消试用</button>
-            </div>
-            <div id="layers-list" role="list"></div>
-            <div class="tool-row">
-              <button id="layers-add-image" type="button" disabled>添加图片层…</button>
-              <button id="layers-import" type="button">导入本机素材…</button>
-            </div>
-            <p id="layers-status" class="tool-hint" hidden></p>
-          </fieldset>
-          <div class="tool-row" id="layer-tree-enter-row" hidden>
-            <button id="layer-tree-enter" type="button">开始图层合成</button>
-          </div>
-          <fieldset id="layer-tree-box" class="tool-group" hidden>
-            <legend>图层树</legend>
+          <fieldset id="layer-tree-box" class="tool-group">
+            <legend>图层</legend>
             <div class="tool-row">
               <button id="layer-tree-add-photo" type="button">添加照片…</button>
               <button id="layer-tree-add-solid" type="button">添加纯色</button>
               <button id="layer-tree-add-group" type="button">新建组</button>
-              <button id="layer-tree-add-adjust" type="button">添加调整</button>
-              <button id="layer-tree-add-repair" type="button">添加修复</button>
             </div>
-            <div id="layer-tree-bg" class="tool-row" hidden>
-              <button id="layer-tree-bg-try" type="button">试用换底</button>
-              <button id="layer-tree-bg-commit" type="button" disabled>采用</button>
-              <button id="layer-tree-bg-cancel" type="button" disabled>取消</button>
+            <div id="layer-add-photo-sources" class="tool-row" hidden>
+              <button id="layer-add-photo-file" type="button">本机文件…</button>
+              <button id="layer-add-photo-version" type="button">已保存版本…</button>
+              <button id="layer-add-photo-cancel" type="button">取消</button>
             </div>
-            <div class="tool-row">
-              <label>匹配EV <input id="layer-tree-match-ev" type="number" step="0.1" /></label>
-              <label>温度 <input id="layer-tree-match-temp" type="number" step="0.05" /></label>
-              <button id="layer-tree-match-adopt" type="button">采用匹配</button>
+            <div id="layer-add-photo-versions" class="tool-row" hidden>
+              <label>已保存版本 <select id="layer-add-photo-version-list"></select></label>
+              <button id="layer-add-photo-version-apply" type="button" disabled>放入</button>
+              <button id="layer-add-photo-version-cancel" type="button">取消</button>
+              <p id="layer-add-photo-hint" class="tool-hint" hidden></p>
             </div>
+            <div id="layer-add-solid-row" class="tool-row" hidden>
+              <label>纯色 <input id="layer-add-solid-color" type="color" value="#808080" /></label>
+              <button id="layer-add-solid-apply" type="button">确定</button>
+              <button id="layer-add-solid-cancel" type="button">取消</button>
+            </div>
+            <p id="layer-tree-empty" class="tool-hint" hidden>当前照片。首次添加照片、纯色或组后建立可编辑图层树。</p>
             <div id="layer-tree-list" role="list"></div>
-            <div id="layer-tree-props" class="tool-row" hidden>
-              <label>名称 <input id="layer-tree-name" type="text" maxlength="128" /></label>
-              <label>不透明度 <input id="layer-tree-opacity" type="number" min="0" max="100" /></label>
-              <label><input id="layer-tree-visible" type="checkbox" /> 显示</label>
-              <label><input id="layer-tree-locked" type="checkbox" /> 锁定</label>
+            <div id="layer-tree-summary" class="layer-summary" hidden>
+              <span id="layer-tree-summary-name"></span>
+              <span id="layer-tree-summary-target" class="tool-hint"></span>
+              <div id="layer-tree-summary-focus" class="tool-row" role="group" aria-label="编辑焦点">
+                <button id="layer-tree-summary-focus-content" type="button" aria-pressed="true">内容</button>
+                <button id="layer-tree-summary-focus-mask" type="button" aria-pressed="false">蒙版</button>
+              </div>
+              <label>不透明度 <input id="layer-tree-summary-opacity" type="number" min="0" max="100" /></label>
+              <label>混合模式 <select id="layer-tree-summary-blend">
+                <option value="Normal">正常</option>
+                <option value="Multiply">正片叠底</option>
+                <option value="Screen">滤色</option>
+              </select></label>
+              <button id="layer-tree-details-toggle" type="button" aria-expanded="false">详细属性</button>
             </div>
-            <div id="layer-tree-transform" class="tool-row" hidden>
-              <label>X <input id="layer-tree-cx" type="number" /></label>
-              <label>Y <input id="layer-tree-cy" type="number" /></label>
-              <label>缩放 <input id="layer-tree-scale" type="number" min="1" max="800" /></label>
-              <label>旋转° <input id="layer-tree-angle" type="number" step="0.1" /></label>
-              <label><input id="layer-tree-fliph" type="checkbox" /> 水平翻转</label>
-              <label><input id="layer-tree-flipv" type="checkbox" /> 垂直翻转</label>
+            <div id="layer-tree-details" hidden>
+              <div id="layer-tree-bg" class="tool-row" hidden>
+                <button id="layer-tree-bg-try" type="button">换背景…</button>
+                <button id="layer-tree-bg-copy-mask" type="button">复制主体蒙版</button>
+                <button id="layer-tree-bg-check-dark" type="button">深底检查</button>
+                <button id="layer-tree-bg-check-light" type="button">浅底检查</button>
+                <button id="layer-tree-bg-check-normal" type="button">正常合成</button>
+                <button id="layer-tree-bg-commit" type="button" disabled>采用</button>
+                <button id="layer-tree-bg-cancel" type="button" disabled>取消</button>
+                <p id="layer-tree-bg-hint" class="tool-hint" hidden></p>
+              </div>
+              <div id="layer-tree-bg-sources" class="tool-row" hidden>
+                <button id="layer-tree-bg-solid" type="button">纯色底</button>
+                <button id="layer-tree-bg-file" type="button">本机背景…</button>
+                <button id="layer-tree-bg-saved" type="button">已保存版本…</button>
+                <button id="layer-tree-bg-sources-cancel" type="button">取消</button>
+              </div>
+              <div class="tool-row">
+                <label>匹配EV <input id="layer-tree-match-ev" type="number" step="0.1" /></label>
+                <label>温度 <input id="layer-tree-match-temp" type="number" step="0.05" /></label>
+                <button id="layer-tree-match-adopt" type="button">采用匹配</button>
+              </div>
+              <div class="tool-row">
+                <button id="layer-tree-add-adjust" type="button">添加调整</button>
+                <button id="layer-tree-add-repair" type="button">添加修复</button>
+              </div>
+              <div id="layer-tree-adjustment" class="tool-row" hidden>
+                <label>作用对象 <select id="layer-tree-adjust-target"></select></label>
+                <label>曝光 <input id="layer-tree-adjust-exposure" type="number" step="0.1" min="-4" max="4" /></label>
+                <label>高光 <input id="layer-tree-adjust-highlights" type="number" step="0.05" min="-1" max="1" /></label>
+                <label>阴影 <input id="layer-tree-adjust-shadows" type="number" step="0.05" min="-1" max="1" /></label>
+                <label>色温 <input id="layer-tree-adjust-temperature" type="number" step="0.05" min="-1" max="1" /></label>
+                <label>色调 <input id="layer-tree-adjust-tint" type="number" step="0.05" min="-1" max="1" /></label>
+                <label>饱和 <input id="layer-tree-adjust-saturation" type="number" step="0.05" min="-1" max="1" /></label>
+                <label>柔化 <input id="layer-tree-adjust-soften" type="number" step="1" min="0" max="100" /></label>
+              </div>
+              <div id="layer-tree-props" class="tool-row" hidden>
+                <label>名称 <input id="layer-tree-name" type="text" maxlength="128" /></label>
+                <label>不透明度 <input id="layer-tree-opacity" type="number" min="0" max="100" /></label>
+                <label>混合模式 <select id="layer-tree-blend">
+                  <option value="Normal">正常</option>
+                  <option value="Multiply">正片叠底</option>
+                  <option value="Screen">滤色</option>
+                </select></label>
+                <label><input id="layer-tree-visible" type="checkbox" /> 显示</label>
+                <label><input id="layer-tree-locked" type="checkbox" /> 锁定</label>
+              </div>
+              <div id="layer-tree-transform" class="tool-row" hidden>
+                <label>X <input id="layer-tree-cx" type="number" /></label>
+                <label>Y <input id="layer-tree-cy" type="number" /></label>
+                <label>缩放 <input id="layer-tree-scale" type="number" min="1" max="800" /></label>
+                <label>旋转° <input id="layer-tree-angle" type="number" step="0.1" /></label>
+                <label><input id="layer-tree-fliph" type="checkbox" /> 水平翻转</label>
+                <label><input id="layer-tree-flipv" type="checkbox" /> 垂直翻转</label>
+              </div>
+              <div id="layer-tree-mask" class="tool-row" hidden>
+                <button id="layer-tree-mask-white" type="button">白色蒙版</button>
+                <button id="layer-tree-mask-black" type="button">黑色蒙版</button>
+                <button id="layer-tree-mask-clear" type="button">移除蒙版</button>
+                <button id="layer-tree-mask-copy-range" type="button">复制当前范围</button>
+                <button id="layer-tree-mask-paint" type="button">补擦 / 绘画</button>
+                <button id="layer-tree-mask-link" type="button">链接/解链</button>
+                <label>内缩 <input id="layer-tree-mask-inset" type="number" /></label>
+                <label>羽化 <input id="layer-tree-mask-feather" type="number" /></label>
+                <label>平滑 <input id="layer-tree-mask-smooth" type="number" /></label>
+                <label><input id="layer-tree-defringe" type="checkbox" /> 去边色</label>
+              </div>
+              <div class="tool-row">
+                <label><input id="layer-tree-shadow" type="checkbox" /> 投影</label>
+                <label>颜色 <input id="layer-tree-shadow-color" type="color" value="#000000" /></label>
+                <label>浓度 <input id="layer-tree-shadow-density" type="number" min="0" max="100" /></label>
+                <label>偏移X <input id="layer-tree-shadow-x" type="number" /></label>
+                <label>偏移Y <input id="layer-tree-shadow-y" type="number" /></label>
+                <label>柔化 <input id="layer-tree-shadow-blur" type="number" /></label>
+              </div>
+              <div class="tool-row">
+                <label><input id="layer-tree-stroke" type="checkbox" /> 外描边</label>
+                <label>颜色 <input id="layer-tree-stroke-color" type="color" value="#000000" /></label>
+                <label>宽度 <input id="layer-tree-stroke-width" type="number" min="0" max="200" /></label>
+                <label>透明度 <input id="layer-tree-stroke-opacity" type="number" min="0" max="100" /></label>
+              </div>
+              <div class="tool-row">
+                <button id="layer-tree-duplicate" type="button">复制</button>
+                <button id="layer-tree-clip" type="button">剪贴到下方</button>
+                <button id="layer-tree-background" type="button">设为背景</button>
+                <button id="layer-tree-remove" type="button">删除</button>
+                <button id="layer-tree-group" type="button">编组</button>
+                <button id="layer-tree-ungroup" type="button">解组</button>
+                <button id="layer-tree-move-up" type="button">上移</button>
+                <button id="layer-tree-move-down" type="button">下移</button>
+                <button id="layer-tree-move-into" type="button">移入组</button>
+                <button id="layer-tree-move-out" type="button">移出组</button>
+                <button id="layer-tree-clear-link" type="button">解除背景关联</button>
+              </div>
             </div>
-            <div id="layer-tree-mask" class="tool-row" hidden>
-              <button id="layer-tree-mask-white" type="button">白色蒙版</button>
-              <button id="layer-tree-mask-black" type="button">黑色蒙版</button>
-              <button id="layer-tree-mask-link" type="button">链接/解链</button>
-              <label>内缩 <input id="layer-tree-mask-inset" type="number" /></label>
-              <label>羽化 <input id="layer-tree-mask-feather" type="number" /></label>
-              <label>平滑 <input id="layer-tree-mask-smooth" type="number" /></label>
-              <label><input id="layer-tree-defringe" type="checkbox" /> 去边色</label>
-            </div>
-            <div class="tool-row">
-              <label><input id="layer-tree-shadow" type="checkbox" /> 投影</label>
-              <label>偏移X <input id="layer-tree-shadow-x" type="number" /></label>
-              <label>偏移Y <input id="layer-tree-shadow-y" type="number" /></label>
-              <label>柔化 <input id="layer-tree-shadow-blur" type="number" /></label>
-            </div>
-            <div class="tool-row">
-              <button id="layer-tree-duplicate" type="button">复制</button>
-              <button id="layer-tree-clip" type="button">剪贴到下方</button>
-              <button id="layer-tree-background" type="button">设为背景</button>
-              <button id="layer-tree-remove" type="button">删除</button>
-              <button id="layer-tree-group" type="button">编组</button>
-              <button id="layer-tree-ungroup" type="button">解组</button>
+            <div id="layer-tree-diagnostic" class="tool-row" hidden>
+              <p id="layer-tree-diagnostic-text" class="tool-hint"></p>
+              <button id="layer-tree-relink-source" type="button">重新定位…</button>
+              <button id="layer-tree-replace-source" type="button">显式替换…</button>
             </div>
             <p id="layer-tree-status" class="tool-hint" hidden></p>
           </fieldset>
+          <details id="layers-legacy-box" class="tool-group" hidden>
+            <summary>旧合成栈（兼容入口）</summary>
+            <fieldset id="layers-box" class="tool-group">
+              <legend>旧平铺合成</legend>
+              <p class="tool-hint">仅用于已有旧合成记录的编辑；新合成请使用上方图层面板。</p>
+              <div class="tool-row">
+                <button id="layers-diagnose" type="button">检查素材</button>
+                <button id="layers-convert-try" type="button">试用转换为图层树</button>
+                <button id="layers-convert-apply" type="button" disabled>确认转换</button>
+                <button id="layers-convert-cancel" type="button" disabled>取消</button>
+              </div>
+              <p id="layers-convert-hint" class="tool-hint" hidden></p>
+              <div class="tool-row">
+                <button id="layers-template-photo-card" type="button">试用「照片卡片」</button>
+                <button id="layers-template-apply" type="button" disabled>应用模板</button>
+                <button id="layers-template-cancel" type="button" disabled>取消试用</button>
+              </div>
+              <div id="layers-list" role="list"></div>
+              <div class="tool-row">
+                <button id="layers-add-image" type="button" disabled>添加图片层…</button>
+                <button id="layers-import" type="button">导入本机素材…</button>
+              </div>
+              <p id="layers-status" class="tool-hint" hidden></p>
+            </fieldset>
+          </details>
         </div>
         <div id="panel-adjust">
           <div id="hdr-view-bar" class="hdr-view-bar" hidden>
