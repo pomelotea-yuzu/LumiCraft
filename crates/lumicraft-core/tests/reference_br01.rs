@@ -154,6 +154,28 @@ fn samples(image: &WorkingImage) -> Vec<Vec<f32>> {
         .collect()
 }
 
+/// 冻结参考表由 Apple Silicon 生成；Intel 的 libm 超越函数（powf/exp/log2 等）
+/// 会有数个 ULP 差异，并在后续非线性阶段传播。沿用 `reference_c05` 的跨平台容差；
+/// 同机两条执行路径的逐位一致性由 `cpu_reference`、`tile_stitch` 等测试保障。
+fn tol(expected: f32) -> f32 {
+    3e-6 * expected.abs().max(1.0)
+}
+
+fn assert_pixels_match_reference(got: &[Vec<f32>], want: &[Vec<f32>], name: &str) {
+    assert_eq!(got.len(), want.len(), "{name} 像素数");
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert_eq!(g.len(), w.len(), "{name} 通道数 @px{i}");
+        for (c, (&actual, &expected)) in g.iter().zip(w).enumerate() {
+            let diff = (actual - expected).abs();
+            let limit = tol(expected);
+            assert!(
+                diff <= limit,
+                "{name} 像素与旧编排参考不一致 @px{i}/c{c}: {actual} vs {expected} (diff {diff}, tol {limit})"
+            );
+        }
+    }
+}
+
 #[test]
 fn composite_fixture_matches_the_frozen_old_orchestration() {
     let frozen = table();
@@ -231,7 +253,7 @@ fn composite_fixture_matches_the_frozen_old_orchestration() {
                     .collect()
             })
             .collect();
-        assert_eq!(samples(&rendered), want, "{name} 像素必须与旧编排逐位一致");
+        assert_pixels_match_reference(&samples(&rendered), &want, name);
     }
 }
 
