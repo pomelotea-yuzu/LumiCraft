@@ -1135,7 +1135,7 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     if (el.addGroup) {
       el.addGroup.addEventListener("click", () => {
         closePhotoSources();
-        void addContentLayer({ Group: {} }, "组", "已新建组，可继续往组内添加。");
+        void addContentLayer("Group", "组", "已新建组，可继续往组内添加。");
       });
     }
     if (el.addAdjust) el.addAdjust.addEventListener("click", () => void controller.addAdjustment());

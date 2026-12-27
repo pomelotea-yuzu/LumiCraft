@@ -91,7 +91,7 @@ function hostWith(doc, tree, overrides = {}) {
         const tree = structuredClone(docState.doc.layer_composition);
         const kind = cmd === "prod_layer_add_photo"
           ? { Photo: { ManagedImage: { asset: req.source.Managed.asset } } }
-          : (req.kind.Group ? "Group" : { Solid: { color: req.kind.Solid.color, interpretation: 1 } });
+          : (req.kind === "Group" ? "Group" : { Solid: { color: req.kind.Solid.color, interpretation: 1 } });
         const node = {
           id: 99, name: req.name, kind,
           visible: true, opacity: 100, blend: "Normal", children: [],
@@ -384,7 +384,7 @@ test("添加纯色与新建组：确认后选中新增项，取消与重复回�
   doc.elements.get("layer-tree-add-group").dispatchEvent({ type: "click" });
   await flush();
   assert.equal(calls.length, 1, "在途重复回执不增层");
-  assert.deepEqual(calls[0].req.kind, { Group: {} });
+  assert.equal(calls[0].req.kind, "Group");
   assert.equal(panel.controller.state.selected, 99, "确认后选中新组");
 });
 

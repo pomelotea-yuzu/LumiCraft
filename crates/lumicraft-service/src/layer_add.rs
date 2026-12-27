@@ -12,14 +12,12 @@ use serde::{Deserialize, Serialize};
 use crate::{EditorService, error::ServiceError};
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum AddPhotoSource {
     Managed { asset: CompositionAssetRef },
     Snapshot { snapshot: SnapshotRef },
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum LayerInsertTarget {
     /// 根的最上方（画面最前方）。
     RootTop,
@@ -159,7 +157,6 @@ impl EditorService {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum AddContentKind {
     Solid {
         color: [f32; 3],
@@ -319,5 +316,40 @@ mod tests {
         tree.root.locked = true;
         let locked = find(&tree.root, 1).unwrap().locked;
         assert!(locked);
+    }
+
+    #[test]
+    fn wire_accepts_pascal_case_insert_and_content_variants() {
+        let solid: AddContentLayerReq = serde_json::from_value(serde_json::json!({
+            "activation": 7,
+            "name": "纯色",
+            "kind": { "Solid": { "color": [0.5, 0.5, 0.5], "interpretation": 1 } },
+            "insert": { "Above": { "node_id": 2 } }
+        }))
+        .unwrap();
+        assert!(matches!(solid.kind, AddContentKind::Solid { .. }));
+        assert!(matches!(
+            solid.insert,
+            LayerInsertTarget::Above { node_id: 2 }
+        ));
+        let group: AddContentLayerReq = serde_json::from_value(serde_json::json!({
+            "activation": 7,
+            "name": "组",
+            "kind": "Group",
+            "insert": { "InsideGroup": { "group_id": 10 } }
+        }))
+        .unwrap();
+        assert!(matches!(
+            group.insert,
+            LayerInsertTarget::InsideGroup { group_id: 10 }
+        ));
+        let root: AddContentLayerReq = serde_json::from_value(serde_json::json!({
+            "activation": 7,
+            "name": "组",
+            "kind": "Group",
+            "insert": "RootTop"
+        }))
+        .unwrap();
+        assert!(matches!(root.insert, LayerInsertTarget::RootTop));
     }
 }
