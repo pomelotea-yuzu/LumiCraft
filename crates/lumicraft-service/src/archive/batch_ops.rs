@@ -149,6 +149,9 @@ pub struct QueueItem {
     pub binding_sha256: String,
     pub variant_id: Option<String>,
     pub revision_token: Option<String>,
+    /// 接纳时冻结的确认修订号；续跑/重启不再读当前档库修订。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_revision: Option<u64>,
     /// 计划文件名（单个合法分量，含扩展名）。
     pub file_name: String,
     pub format: String,
@@ -1178,6 +1181,7 @@ mod tests {
                 binding_sha256: "d".repeat(64),
                 variant_id: Some("v1".into()),
                 revision_token: Some("t1".into()),
+                frozen_revision: None,
                 file_name: "p1.jpg".into(),
                 format: "jpeg".into(),
                 size: "fit2048".into(),

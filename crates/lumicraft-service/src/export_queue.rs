@@ -369,10 +369,23 @@ impl EditorService {
         std::sync::Arc::get_mut(&mut prepared.session)
             .ok_or(ServiceError::Fault("queue.source_shared"))?
             .set_input_profile(document.input_profile);
-        let frozen_revision = archive
-            .stored_revision(&binding)
-            .map_err(|_| ServiceError::Fault("queue.revision"))?
-            .unwrap_or(0);
+        // 优先按票冻结的修订 token 还原接纳时的确切修订；旧队列行无 token 才回退当前存储修订。
+        let frozen_revision = item
+            .frozen_revision
+            .or_else(|| {
+                item.revision_token.as_deref().and_then(|token| {
+                    archive
+                        .revision_for_token(&binding, item.variant_id.as_deref(), token)
+                        .ok()
+                        .flatten()
+                })
+            })
+            .unwrap_or_else(|| {
+                archive
+                    .stored_revision(&binding)
+                    .unwrap_or(None)
+                    .unwrap_or(0)
+            });
         let mut snapshot = lumicraft_io::snapshot_with_document(
             &prepared.session.source,
             &document,
@@ -871,12 +884,20 @@ impl EditorService {
                     .unwrap_or_else(|| std::path::Path::new(""))
                     .to_path_buf();
             }
+            let frozen_revision = archive
+                .revision_for_token(
+                    &ticket.binding,
+                    ticket.variant_id.as_deref(),
+                    ticket.revision_token.as_deref().unwrap_or(""),
+                )
+                .map_err(|_| ServiceError::Fault("queue.revision"))?;
             items.push(QueueItem {
                 photo_id: ticket.photo_id.clone(),
                 row_id: ticket.row_id.clone(),
                 binding_sha256: ticket.binding.sha256.clone(),
                 variant_id: ticket.variant_id.clone(),
                 revision_token: ticket.revision_token.clone(),
+                frozen_revision,
                 file_name,
                 format: ticket.format.as_str().into(),
                 size: ticket.size.spec_string(),

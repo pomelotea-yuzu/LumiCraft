@@ -1284,6 +1284,39 @@ impl Archive {
         Ok(value.and_then(|v| u64::try_from(v).ok()))
     }
 
+    /// 按冻结方案与修订 token 精确查接纳时的修订号，不读当前档库最新修订。
+    ///
+    /// # Errors
+    ///
+    /// SQL 失败。
+    pub fn revision_for_token(
+        &self,
+        binding: &SourceBinding,
+        variant_id: Option<&str>,
+        token: &str,
+    ) -> Result<Option<u64>, ArchiveError> {
+        if token.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.connection()?;
+        let value: Option<i64> = conn
+            .query_row(
+                "SELECT revision FROM photo_edit
+                  WHERE source_path = ?1 AND source_sha256 = ?2
+                    AND COALESCE(variant_id, '') = ?3 AND revision_token = ?4",
+                params![
+                    binding.path_bytes(),
+                    binding.sha256,
+                    variant_id.unwrap_or(""),
+                    token
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("revision_token_probe"))?;
+        Ok(value.and_then(|v| u64::try_from(v).ok()))
+    }
+
     /// 该路径下的记录条数（用于"同路径被替换"取证）。
     ///
     /// # Errors

@@ -1898,6 +1898,7 @@ mod tests {
             binding_sha256: "sha-x".to_string(),
             variant_id: None,
             revision_token: None,
+            frozen_revision: None,
             file_name: format!("{}.png", row_id.unwrap_or("legacy")),
             format: "png".to_string(),
             size: "original".to_string(),
