@@ -4,9 +4,10 @@
 
 ## 活动提案
 
-- [FIX10 · 工程可靠性与源码拆分](2026-12-28-fix-engineering-reliability-and-split-modules/proposal.md) · 修复图层、保存历史、备份恢复、冻结出片、排版、输入与前端时序。同一 Change 拆分桌面入口、Rust 服务根及其他可拆大文件，覆盖正式安装版与成片回归。见[实施任务](2026-12-28-fix-engineering-reliability-and-split-modules/tasks.md)。
 
 ## 已归档
+
+- [FIX10 · 工程可靠性与源码拆分](archive/2026-12-28-fix-engineering-reliability-and-split-modules/proposal.md) · 已交付：图层缓冲/分带复用与预算、缩略图真实并发、排版取景与只读检查、CLI 参数/版本契约、桌面薄入口与显式启动销毁、壳/会话/观察/风格候选/同步/诊断等模块归位、HTML/CSS 模板装配、Tauri 与核心估算/出片分带拆分；全量 `./scripts/check.sh` 通过（1223 项 node 测试 / 182 份文件、全部 Rust 门禁）。限制：安装版 GUI 实屏/候选包走查、Intel/Gitee 远端门禁与真实双人 RAW 联测未在本轮执行，见[任务](archive/2026-12-28-fix-engineering-reliability-and-split-modules/tasks.md)。
 
 - [V4-18 · 图层与合成](archive/2026-12-27-refine-photo-layer-composition/proposal.md) · 已交付：修图「图层」独立常驻面板（严格 TS 模块、列表/所选对象条、缩略图与蒙版小图、内容手柄与数值变换、重排编组与关联保护、蒙版模式与相对残差、明示调整目标与根/层内/组内共享求值、描边与阴影独立控件、换底门禁与检查底、旧栈显式转换、备份快照归集、图层级来源诊断与重连/替换、冻结出片三路径绑定）；走查修复四处接线缺陷（Serde 变体、会话激活号、调整层选中、历史状态刷新）与范围采用保存等待。验证：正式候选 `artifacts/v4-18-verification/builds/20261228-013052-94752d88/app`（提交 `94752d88`）GUI 走查 11/11、双人样本联测 4/4 与实际 PNG 导出回读；全量 `./scripts/check.sh` 通过（1171 node + Rust 全套）；真实 JPEG/RAW 派生样片适窗逐层负载探针 `artifacts/v4-18-verification/layer-load-probe.json` 四档中位 4.3/8.8/47.6/52.2 ms。限制：已保存版本快照画面渲染、本机识别与主动光色匹配估计、双人 RAW 两版联测、上屏帧率与峰值内存、100%/自定倍率及窄窗/断网 GUI 核对未做；详见[任务](archive/2026-12-27-refine-photo-layer-composition/tasks.md)。
 

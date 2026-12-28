@@ -337,7 +337,7 @@
 
 ## 第四阶段
 
-[FIX10 · 工程可靠性与源码拆分](../../openspec/changes/2026-12-28-fix-engineering-reliability-and-split-modules/proposal.md)统一处理 V4-18 收尾、现有排版的正确性前置、持久化和正式源码拆分。V4-19 和 V4-20 沿用下列产品范围。
+[FIX10 · 工程可靠性与源码拆分](../../openspec/changes/archive/2026-12-28-fix-engineering-reliability-and-split-modules/proposal.md)统一处理 V4-18 收尾、现有排版的正确性前置、持久化和正式源码拆分。V4-19 和 V4-20 沿用下列产品范围。
 
 | Change | 依赖 | 本项交付 | 对应记录 |
 | --- | --- | --- | --- |

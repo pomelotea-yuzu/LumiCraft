@@ -6,7 +6,7 @@
 
 - [界面走查与讨论](product/v4-ui-walkthrough.md)按九个使用场景整理反馈和建议，可按图号对照本机截图。
 - [问题与需求随记](engineering/v4-issues-and-requirements.md)保留 47 条记录的复现条件、源码位置和验证范围。[工程问题汇总](product/v4-positioning.md#工程问题)按影响归类。
-- [工程审计与改进计划](engineering/v4-engineering-audit.md)记录 V4-18 前后的工程问题。[FIX10 · 工程可靠性与源码拆分](../openspec/changes/2026-12-28-fix-engineering-reliability-and-split-modules/proposal.md)收录现行基线复核和本次处理范围。
+- [工程审计与改进计划](engineering/v4-engineering-audit.md)记录 V4-18 前后的工程问题。[FIX10 · 工程可靠性与源码拆分](../openspec/changes/archive/2026-12-28-fix-engineering-reliability-and-split-modules/proposal.md)收录现行基线复核和本次处理范围。
 - [活动提案](../openspec/changes/README.md#活动提案)记录已进入具体设计的 Change。
 
 ## V3 产品与调研
