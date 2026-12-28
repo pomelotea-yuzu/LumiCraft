@@ -34,11 +34,25 @@ pub struct FrameTransformEdit {
     pub flip_v: Option<bool>,
 }
 
-/// 一次画框编辑：取景、变换、可见/锁定各自独立可选。换片走 `replace_frame_binding`。
+/// 边框样式的部分更新：只改显式给出的字段；`clear_shadow` 用于关闭投影。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FrameBorderEdit {
+    pub outer_pad_permille: Option<u16>,
+    pub inner_pad_permille: Option<u16>,
+    pub radius_permille: Option<u16>,
+    pub stroke_permille: Option<u16>,
+    pub stroke_color: Option<crate::LinearRgb>,
+    pub shadow: Option<LayoutShadow>,
+    pub clear_shadow: Option<bool>,
+}
+
+/// 一次画框编辑：取景、边框、变换、可见/锁定各自独立可选。换片走 `replace_frame_binding`。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct FrameEdit {
     pub framing: Option<FrameFramingEdit>,
+    pub border: Option<FrameBorderEdit>,
     pub transform: Option<FrameTransformEdit>,
     pub visible: Option<bool>,
     pub locked: Option<bool>,
@@ -57,20 +71,46 @@ pub fn edit_frame(
 ) -> Result<(), LayoutDocumentError> {
     let node =
         find_frame_mut(&mut document.root, node_id).ok_or(LayoutDocumentError::FrameNotFound)?;
-    if let LayoutNodeKind::Frame { framing, .. } = &mut node.kind
-        && let Some(f) = &edit.framing
+    if let LayoutNodeKind::Frame {
+        framing, border, ..
+    } = &mut node.kind
     {
-        if let Some(v) = f.fit {
-            framing.fit = v;
+        if let Some(f) = &edit.framing {
+            if let Some(v) = f.fit {
+                framing.fit = v;
+            }
+            if let Some(v) = f.scale_percent {
+                framing.scale_percent = v;
+            }
+            if let Some(v) = f.center_x_permille {
+                framing.center_x_permille = v;
+            }
+            if let Some(v) = f.center_y_permille {
+                framing.center_y_permille = v;
+            }
         }
-        if let Some(v) = f.scale_percent {
-            framing.scale_percent = v;
-        }
-        if let Some(v) = f.center_x_permille {
-            framing.center_x_permille = v;
-        }
-        if let Some(v) = f.center_y_permille {
-            framing.center_y_permille = v;
+        if let Some(b) = &edit.border {
+            if let Some(v) = b.outer_pad_permille {
+                border.outer_pad_permille = v;
+            }
+            if let Some(v) = b.inner_pad_permille {
+                border.inner_pad_permille = v;
+            }
+            if let Some(v) = b.radius_permille {
+                border.radius_permille = v;
+            }
+            if let Some(v) = b.stroke_permille {
+                border.stroke_permille = v;
+            }
+            if let Some(v) = b.stroke_color {
+                border.stroke_color = v;
+            }
+            if let Some(shadow) = b.shadow {
+                border.shadow = Some(shadow);
+            }
+            if b.clear_shadow == Some(true) {
+                border.shadow = None;
+            }
         }
     }
     if let Some(t) = &edit.transform {
@@ -373,6 +413,41 @@ mod tests {
         assert!(edit_frame(&mut doc, 2, &edit).is_err());
         // 内存副本已被改坏，但 identity 变化证明校验确实拦下；调用方丢弃该副本即可。
         assert_ne!(doc.identity(), before);
+    }
+
+    #[test]
+    fn border_edit_preserves_zero_values_and_validates_ranges() {
+        let mut doc = frame_doc();
+        let edit = FrameEdit {
+            border: Some(FrameBorderEdit {
+                radius_permille: Some(250),
+                stroke_permille: Some(0),
+                stroke_color: Some(crate::LinearRgb {
+                    r: 1.0,
+                    g: 0.5,
+                    b: 0.25,
+                }),
+                ..FrameBorderEdit::default()
+            }),
+            ..FrameEdit::default()
+        };
+        edit_frame(&mut doc, 2, &edit).unwrap();
+        let border = match &doc.root.children[0].kind {
+            LayoutNodeKind::Frame { border, .. } => *border,
+            _ => unreachable!(),
+        };
+        assert_eq!(border.radius_permille, 250);
+        assert_eq!(border.stroke_permille, 0, "合法零描边原样保存");
+        assert_eq!(border.stroke_color.r, 1.0);
+
+        let invalid = FrameEdit {
+            border: Some(FrameBorderEdit {
+                stroke_permille: Some(201),
+                ..FrameBorderEdit::default()
+            }),
+            ..FrameEdit::default()
+        };
+        assert!(edit_frame(&mut doc, 2, &invalid).is_err());
     }
 
     #[test]

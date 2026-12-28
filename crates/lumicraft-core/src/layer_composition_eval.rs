@@ -39,8 +39,8 @@ impl LayerTreeBinding {
     }
 }
 use crate::layer_composition_ops::{
-    blend_channel, clip_writeback, defringe_rgba, over_rgba_layers, shadow_only, soften_rgba,
-    source_over_rgba, stroke_only,
+    apply_stroke_over, blend_channel, clip_writeback, defringe_rgba, soften_rgba, source_over_rgba,
+    stroke_alpha,
 };
 
 /// 一个节点的已解码素材（非预乘线性 RGBA）。
@@ -103,6 +103,7 @@ pub fn compose_tree_on_o_grid(
         return Err("layer_eval.frame_length");
     }
     validate_inputs(inputs, pixels)?;
+    crate::lens_metrics::tree_compose();
     let mut out = eval_children(&tree.root, o_width, o_height, frame, inputs)?;
     // 根合成完成后执行整幅调整行：与层内/组内调整共用同一算子（设计 §4）。
     for effect in tree.root.children.iter().filter(|n| n.kind.is_effect()) {
@@ -110,6 +111,192 @@ pub fn compose_tree_on_o_grid(
     }
     frame.copy_from_slice(&out);
     Ok(())
+}
+
+/// 按真实活跃节点、蒙版与效果估算图层树求值新增的 O 网格工作缓冲峰值
+/// （不含上层已持有的输入 O 帧）。
+/// 隐藏、停用及未激活的受管背景不分配缓冲，也不计入估算；结果供服务层分配前预算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LayerTreeWorkEstimate {
+    pub active_layers: u32,
+    pub hidden_layers: u32,
+    pub active_masks: u32,
+    pub active_effects: u32,
+    pub bytes: u64,
+}
+
+#[must_use]
+pub fn layer_tree_work_estimate(
+    tree: &LayerComposition,
+    inputs: &TreeInputs,
+    ow: u32,
+    oh: u32,
+) -> Option<LayerTreeWorkEstimate> {
+    let pixels = u64::from(ow).checked_mul(u64::from(oh))?;
+    if pixels == 0 {
+        return Some(LayerTreeWorkEstimate::default());
+    }
+    let mut out = LayerTreeWorkEstimate::default();
+    let root_peak = tree_parent_peak(&tree.root, inputs, pixels, &mut out)?;
+    // 输入 O 帧由上层工作图持有并另行计账；这里只统计求值新增的根累计、活动层与瞬时缓冲。
+    out.bytes = pixels.checked_mul(root_peak)?;
+    Some(out)
+}
+
+fn active_effect_count(node: &LayerNode) -> u32 {
+    u32::try_from(
+        node.children
+            .iter()
+            .filter(|n| n.kind.is_effect() && n.visible && n.opacity > 0)
+            .count(),
+    )
+    .unwrap_or(u32::MAX)
+}
+
+/// 单个活跃层求值时的瞬时附加缓冲（字节/像素）：投影、描边、去边与调整柔化顺序执行，取最大者。
+fn layer_node_temps(node: &LayerNode) -> u64 {
+    let mut temps = 0u64;
+    let has_shadow = node
+        .shadow
+        .as_ref()
+        .is_some_and(|s| s.enabled && s.density_percent > 0);
+    let has_stroke = node
+        .stroke
+        .as_ref()
+        .is_some_and(|s| s.enabled && s.width_permille > 0 && s.opacity_percent > 0);
+    if has_shadow {
+        temps = temps.max(8);
+    }
+    if has_stroke {
+        temps = temps.max(8);
+    }
+    if has_stroke && has_shadow {
+        // 描边标量 alpha 保留到投影就地叠加完成后再合入。
+        temps = temps.max(12);
+    }
+    if node.mask.as_ref().is_some_and(|m| m.enabled && m.defringe) {
+        temps = temps.max(16);
+    }
+    if active_effect_count(node) > 0 {
+        temps = temps.max(56);
+    }
+    temps
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "逐节点核对受管背景、剪贴、蒙版与瞬时缓冲持有期"
+)]
+fn tree_parent_peak(
+    parent: &LayerNode,
+    inputs: &TreeInputs,
+    pixels: u64,
+    out: &mut LayerTreeWorkEstimate,
+) -> Option<u64> {
+    let mask_nonzero = |subject_id: u64| -> bool {
+        inputs.masks.iter().any(|mask| {
+            mask.node_id == subject_id
+                && mask.coverage.len() as u64 == pixels
+                && mask.coverage.iter().any(|weight| *weight > 0.0)
+        })
+    };
+    struct ChildDesc<'a> {
+        node: &'a LayerNode,
+        hidden: bool,
+        suppress_mask: bool,
+    }
+    let mut children = Vec::new();
+    for child in &parent.children {
+        if child.kind.is_effect() {
+            continue;
+        }
+        let is_managed_background = child.background_for.is_some();
+        let active_background = child.background_for.filter(|subject_id| {
+            parent
+                .children
+                .iter()
+                .any(|sibling| sibling.id == *subject_id && sibling.kind.is_content())
+                && mask_nonzero(*subject_id)
+        });
+        let has_any_background = parent
+            .children
+            .iter()
+            .any(|sibling| sibling.kind.is_content() && sibling.background_for == Some(child.id));
+        let suppress_mask = has_any_background && !mask_nonzero(child.id);
+        let hidden = !child.visible
+            || child.opacity == 0
+            || (is_managed_background && active_background.is_none());
+        children.push(ChildDesc {
+            node: child,
+            hidden,
+            suppress_mask,
+        });
+    }
+    // 有效剪贴层在底层活跃时随底层一起写回，不单独增加峰值。
+    let mut handled_clip = vec![false; children.len()];
+    for (index, child) in children.iter().enumerate() {
+        let Some(base_id) = child.node.clip_to else {
+            continue;
+        };
+        if children
+            .iter()
+            .position(|item| item.node.id == base_id)
+            .is_some_and(|base| base != index)
+        {
+            handled_clip[index] = true;
+        }
+    }
+    let mut max_child = 0u64;
+    for (index, child) in children.iter().enumerate() {
+        if child.hidden {
+            out.hidden_layers = out.hidden_layers.saturating_add(1);
+            continue;
+        }
+        out.active_layers = out.active_layers.saturating_add(1);
+        if !child.suppress_mask
+            && inputs
+                .masks
+                .iter()
+                .any(|mask| mask.node_id == child.node.id && mask.coverage.len() as u64 == pixels)
+        {
+            out.active_masks = out.active_masks.saturating_add(1);
+        }
+        let effects = active_effect_count(child.node);
+        out.active_effects = out.active_effects.saturating_add(effects);
+        let temps = layer_node_temps(child.node);
+        let own_peak = 16u64.checked_add(temps)?;
+        let child_peak = if matches!(child.node.kind, LayerKind::Group) {
+            let inner = tree_parent_peak(child.node, inputs, pixels, out)?;
+            inner.checked_add(if transform_is_identity(&child.node.transform) {
+                0
+            } else {
+                16
+            })?
+        } else {
+            own_peak
+        };
+        if handled_clip[index] {
+            // 已由底层消费，不单独占峰值（其缓冲和瞬时量已计入底层剪贴峰值）。
+            continue;
+        }
+        let mut peak_for = child_peak;
+        for (clip_index, clip) in children.iter().enumerate() {
+            if !handled_clip[clip_index] || clip.node.clip_to != Some(child.node.id) || clip.hidden
+            {
+                continue;
+            }
+            let clip_peak = 16u64.checked_add(layer_node_temps(clip.node))?;
+            // 底层缓冲保持到剪贴写回完成。
+            peak_for = peak_for.max(16u64.checked_add(clip_peak)?);
+        }
+        max_child = max_child.max(peak_for);
+    }
+    for effect in parent.children.iter().filter(|n| n.kind.is_effect()) {
+        if effect.visible && effect.opacity > 0 {
+            out.active_effects = out.active_effects.saturating_add(1);
+        }
+    }
+    16u64.checked_add(max_child)
 }
 
 fn validate_inputs(inputs: &TreeInputs, pixels: usize) -> Result<(), &'static str> {
@@ -135,9 +322,10 @@ fn validate_inputs(inputs: &TreeInputs, pixels: usize) -> Result<(), &'static st
 }
 
 /// 递归求值一个父节点的内容子层：透明底合成，返回 O 网格非预乘 RGBA。
+/// 按活跃节点流式求值：每层缓冲在合成或剪贴写回后立即释放，隐藏层不分配整屏缓冲。
 #[allow(
     clippy::too_many_lines,
-    reason = "子层求值、受管背景关系与剪贴合成分步骤集中展开"
+    reason = "子层求值、受管背景关系与剪贴流式合成集中展开"
 )]
 fn eval_children(
     parent: &LayerNode,
@@ -149,17 +337,14 @@ fn eval_children(
     let pixels = ow as usize * oh as usize;
     let mut acc = vec![0.0f32; pixels * SAMPLES];
 
-    // 第一遍：求每个可见内容层的 O 网格画面，顺序应用效果行与蒙版。
-    // 隐藏层保留一条全透明记录，使剪贴到它的层失去底层轮廓。
-    // V3-25/2.2：background_for 关联的受管背景只在主体有非空有效蒙版时参与合成；
-    // 空选、蒙版失联或覆盖全零时跳过该背景并保留主体原样，不把主体切空。
-    struct Layer {
-        id: u64,
-        buf: Vec<f32>,
+    struct LayerDesc<'a> {
+        node: &'a LayerNode,
         opacity: u8,
         blend: crate::layer_composition::LayerBlendMode,
         clip_to: Option<u64>,
         active_background: Option<u64>,
+        hidden: bool,
+        suppress_mask: bool,
     }
     let subject_mask_active = |subject_id: u64| -> bool {
         let Some(subject) = parent
@@ -178,7 +363,7 @@ fn eval_children(
                 && mask.coverage.iter().any(|weight| *weight > 0.0)
         })
     };
-    let mut layers: Vec<Layer> = Vec::new();
+    let mut layers: Vec<LayerDesc<'_>> = Vec::new();
     for child in &parent.children {
         if child.kind.is_effect() {
             continue;
@@ -196,53 +381,18 @@ fn eval_children(
             .iter()
             .any(|sibling| sibling.kind.is_content() && sibling.background_for == Some(child.id));
         // 作为背景的主体若没有非空有效蒙版：关系未生效，保留其原有不透明/普通蒙版行为。
-        let suppress_subject_mask = has_any_background && !subject_mask_active(child.id);
+        let suppress_mask = has_any_background && !subject_mask_active(child.id);
         let hidden = !child.visible
             || child.opacity == 0
             || (is_managed_background && active_background.is_none());
-        let mut buf = if hidden {
-            vec![0.0f32; pixels * SAMPLES]
-        } else {
-            eval_content(child, ow, oh, photo, inputs)?
-        };
-        if !buf.is_empty() {
-            for effect in child.children.iter().filter(|n| n.kind.is_effect()) {
-                apply_effect(&mut buf, effect, ow, oh, inputs);
-            }
-            if !suppress_subject_mask
-                && let Some(mask) = inputs.masks.iter().find(|m| m.node_id == child.id)
-            {
-                for (i, weight) in mask.coverage.iter().enumerate() {
-                    buf[i * SAMPLES + 3] *= weight.clamp(0.0, 1.0);
-                }
-            }
-            // 去边色：蒙版开启时只在半透明窄边向内色渐变（层蒙版从树节点读取）。
-            if child.mask.as_ref().is_some_and(|m| m.enabled && m.defringe) {
-                buf = defringe_rgba(&buf, ow, oh, 1.0, 3);
-            }
-            // 描边与投影都从含蒙版、去边色后的原内容覆盖派生，可独立启停。
-            let shadow_buf = child
-                .shadow
-                .as_ref()
-                .filter(|s| s.enabled)
-                .map(|s| shadow_only(&buf, ow, oh, s));
-            if let Some(stroke) = child.stroke.as_ref()
-                && stroke.enabled
-            {
-                let stroke_buf = stroke_only(&buf, ow, oh, stroke);
-                buf = over_rgba_layers(&stroke_buf, &buf, ow, oh);
-            }
-            if let Some(shadow_buf) = shadow_buf {
-                buf = over_rgba_layers(&shadow_buf, &buf, ow, oh);
-            }
-        }
-        layers.push(Layer {
-            id: child.id,
-            buf,
+        layers.push(LayerDesc {
+            node: child,
             opacity: child.opacity,
             blend: child.blend,
             clip_to: child.clip_to,
             active_background: active_background.filter(|_| !hidden),
+            hidden,
+            suppress_mask,
         });
     }
     // 生效的受管背景移到对应主体正下方：避免背景层位于主体上方遮住主体，
@@ -257,69 +407,152 @@ fn eval_children(
         background.active_background = None;
         let insert_at = layers
             .iter()
-            .position(|layer| layer.id == subject)
+            .position(|layer| layer.node.id == subject)
             .unwrap_or(cursor.min(layers.len()));
         layers.insert(insert_at, background);
         cursor = insert_at + 1;
     }
 
-    // 第二遍：剪贴层在底层自身颜色上按有效 alpha 插值到 F，保持底层轮廓；
-    // 剪贴层不再单独叠加，组合只按底层模式与有效 alpha 叠一次。
+    // 有效剪贴层在其底层求值时一并写回；无效/自引用的剪贴层按普通层参与合成。
+    let mut clip_targets: Vec<Vec<usize>> = vec![Vec::new(); layers.len()];
+    let mut handled_clip = vec![false; layers.len()];
+    for (index, layer) in layers.iter().enumerate() {
+        let Some(base_id) = layer.clip_to else {
+            continue;
+        };
+        if let Some(base_index) = layers.iter().position(|item| item.node.id == base_id)
+            && base_index != index
+        {
+            clip_targets[base_index].push(index);
+            handled_clip[index] = true;
+        }
+    }
     let mut consumed = vec![false; layers.len()];
     for index in 0..layers.len() {
-        let Some(base_id) = layers[index].clip_to else {
+        if consumed[index] || handled_clip[index] {
             continue;
+        }
+        let desc = &layers[index];
+        let mut buf = if desc.hidden {
+            Vec::new()
+        } else {
+            eval_layer_buffer(desc.node, desc.suppress_mask, ow, oh, photo, inputs)?
         };
-        let Some(base_index) = layers.iter().position(|layer| layer.id == base_id) else {
-            continue;
-        };
-        if base_index == index {
-            continue;
-        }
-        let opacity = f32::from(layers[index].opacity) / 100.0;
-        let mode = layers[index].blend;
-        for i in 0..pixels {
-            let w = layers[index].buf[i * SAMPLES + 3].clamp(0.0, 1.0) * opacity;
-            if w <= 0.0 {
-                continue;
+        if !clip_targets[index].is_empty() {
+            if buf.is_empty() {
+                // 隐藏或空底层没有轮廓：依赖它的剪贴层保持不可见。
+                for &clip_index in &clip_targets[index] {
+                    consumed[clip_index] = true;
+                }
+            } else {
+                for &clip_index in &clip_targets[index] {
+                    consumed[clip_index] = true;
+                    let clip_desc = &layers[clip_index];
+                    if clip_desc.hidden {
+                        continue;
+                    }
+                    let clip_buf = eval_layer_buffer(
+                        clip_desc.node,
+                        clip_desc.suppress_mask,
+                        ow,
+                        oh,
+                        photo,
+                        inputs,
+                    )?;
+                    if clip_buf.is_empty() {
+                        continue;
+                    }
+                    let opacity = f32::from(clip_desc.opacity) / 100.0;
+                    let mode = clip_desc.blend;
+                    for i in 0..pixels {
+                        let w = clip_buf[i * SAMPLES + 3].clamp(0.0, 1.0) * opacity;
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        for channel in 0..3 {
+                            let bottom = buf[i * SAMPLES + channel];
+                            let clip_color = clip_buf[i * SAMPLES + channel];
+                            buf[i * SAMPLES + channel] =
+                                clip_writeback(bottom, clip_color, w, mode);
+                        }
+                        // 底层 alpha 不变：保持底层轮廓，连续剪贴不越剪越薄。
+                    }
+                }
             }
-            for channel in 0..3 {
-                let bottom = layers[base_index].buf[i * SAMPLES + channel];
-                let clip_color = layers[index].buf[i * SAMPLES + channel];
-                layers[base_index].buf[i * SAMPLES + channel] =
-                    clip_writeback(bottom, clip_color, w, mode);
-            }
-            // 底层 alpha 不变：保持底层轮廓，连续剪贴不越剪越薄。
         }
-        consumed[index] = true;
-    }
-
-    // 第三遍：未被剪贴消费的层按各自模式与不透明度叠到父累计缓冲。
-    for (index, layer) in layers.iter().enumerate() {
-        if consumed[index] || layer.buf.is_empty() {
-            continue;
-        }
-        let opacity = f32::from(layer.opacity) / 100.0;
-        for i in 0..pixels {
-            let src_alpha = layer.buf[i * SAMPLES + 3].clamp(0.0, 1.0) * opacity;
-            if src_alpha <= 0.0 {
-                continue;
-            }
-            let below = [acc[i * SAMPLES], acc[i * SAMPLES + 1], acc[i * SAMPLES + 2]];
-            let above = [
-                layer.buf[i * SAMPLES],
-                layer.buf[i * SAMPLES + 1],
-                layer.buf[i * SAMPLES + 2],
-            ];
-            let (rgb, a) =
-                source_over_rgba(below, acc[i * SAMPLES + 3], above, src_alpha, layer.blend);
-            acc[i * SAMPLES] = rgb[0];
-            acc[i * SAMPLES + 1] = rgb[1];
-            acc[i * SAMPLES + 2] = rgb[2];
-            acc[i * SAMPLES + 3] = a;
+        if !buf.is_empty() {
+            composite_layer_into(&mut acc, &buf, pixels, desc.opacity, desc.blend);
         }
     }
     Ok(acc)
+}
+
+fn eval_layer_buffer(
+    child: &LayerNode,
+    suppress_mask: bool,
+    ow: u32,
+    oh: u32,
+    photo: &[f32],
+    inputs: &TreeInputs,
+) -> Result<Vec<f32>, &'static str> {
+    let mut buf = eval_content(child, ow, oh, photo, inputs)?;
+    if buf.is_empty() {
+        return Ok(buf);
+    }
+    for effect in child.children.iter().filter(|n| n.kind.is_effect()) {
+        apply_effect(&mut buf, effect, ow, oh, inputs);
+    }
+    if !suppress_mask && let Some(mask) = inputs.masks.iter().find(|m| m.node_id == child.id) {
+        for (i, weight) in mask.coverage.iter().enumerate() {
+            buf[i * SAMPLES + 3] *= weight.clamp(0.0, 1.0);
+        }
+    }
+    // 去边色：蒙版开启时只在半透明窄边向内色渐变（层蒙版从树节点读取）。
+    if child.mask.as_ref().is_some_and(|m| m.enabled && m.defringe) {
+        buf = defringe_rgba(&buf, ow, oh, 1.0, 3);
+    }
+    // 描边与投影都从含蒙版、去边色后的原内容覆盖派生，可独立启停。
+    // 描边只保留标量 alpha 场（不物化整屏 RGBA）；投影标量模糊后就地叠到对象下方；
+    // 最后描边叠在最上方，保证描边不受投影轮廓影响。
+    let stroke_alpha = child
+        .stroke
+        .as_ref()
+        .filter(|s| s.enabled && s.width_permille > 0 && s.opacity_percent > 0)
+        .map(|stroke| (stroke, stroke_alpha(&buf, ow, oh, stroke)));
+    if let Some(shadow) = child
+        .shadow
+        .as_ref()
+        .filter(|s| s.enabled && s.density_percent > 0)
+    {
+        crate::layer_composition_ops::apply_shadow_under(&mut buf, ow, oh, shadow);
+    }
+    if let Some((stroke, alpha)) = stroke_alpha {
+        apply_stroke_over(&mut buf, &alpha, ow, stroke);
+    }
+    Ok(buf)
+}
+
+fn composite_layer_into(
+    acc: &mut [f32],
+    buf: &[f32],
+    pixels: usize,
+    opacity: u8,
+    mode: crate::layer_composition::LayerBlendMode,
+) {
+    let opacity = f32::from(opacity) / 100.0;
+    for i in 0..pixels {
+        let src_alpha = buf[i * SAMPLES + 3].clamp(0.0, 1.0) * opacity;
+        if src_alpha <= 0.0 {
+            continue;
+        }
+        let below = [acc[i * SAMPLES], acc[i * SAMPLES + 1], acc[i * SAMPLES + 2]];
+        let above = [buf[i * SAMPLES], buf[i * SAMPLES + 1], buf[i * SAMPLES + 2]];
+        let (rgb, a) = source_over_rgba(below, acc[i * SAMPLES + 3], above, src_alpha, mode);
+        acc[i * SAMPLES] = rgb[0];
+        acc[i * SAMPLES + 1] = rgb[1];
+        acc[i * SAMPLES + 2] = rgb[2];
+        acc[i * SAMPLES + 3] = a;
+    }
 }
 
 /// 求值单个内容节点为 O 网格非预乘 RGBA。纯色铺满；照片采样当前照片工作图；
@@ -409,7 +642,7 @@ fn apply_effect(buf: &mut [f32], effect: &LayerNode, ow: u32, oh: u32, inputs: &
             }
             _ => 0,
         };
-        let processed: Vec<[f32; 3]> = if soften_px > 0 {
+        if soften_px > 0 {
             let mut tmp = vec![0.0f32; pixels * SAMPLES];
             for i in 0..pixels {
                 tmp[i * SAMPLES] = field.processed[i][0];
@@ -418,31 +651,59 @@ fn apply_effect(buf: &mut [f32], effect: &LayerNode, ow: u32, oh: u32, inputs: &
                 tmp[i * SAMPLES + 3] = field.coverage[i].clamp(0.0, 1.0);
             }
             let blurred = soften_rgba(&tmp, ow, oh, &field.coverage, soften_px);
-            (0..pixels)
-                .map(|i| {
-                    [
-                        blurred[i * SAMPLES],
-                        blurred[i * SAMPLES + 1],
-                        blurred[i * SAMPLES + 2],
-                    ]
-                })
-                .collect()
-        } else {
-            field.processed.clone()
-        };
-        for i in 0..pixels {
-            let w = field.coverage[i].clamp(0.0, 1.0) * opacity;
-            if w <= 0.0 {
-                continue;
+            drop(tmp);
+            for i in 0..pixels {
+                let w = field.coverage[i].clamp(0.0, 1.0) * opacity;
+                if w <= 0.0 {
+                    continue;
+                }
+                let b = [buf[i * SAMPLES], buf[i * SAMPLES + 1], buf[i * SAMPLES + 2]];
+                let s = [
+                    blurred[i * SAMPLES],
+                    blurred[i * SAMPLES + 1],
+                    blurred[i * SAMPLES + 2],
+                ];
+                for channel in 0..3 {
+                    let mapped = blend_channel(b[channel], s[channel], effect.blend);
+                    buf[i * SAMPLES + channel] = b[channel] + w * (mapped - b[channel]);
+                }
             }
-            let b = [buf[i * SAMPLES], buf[i * SAMPLES + 1], buf[i * SAMPLES + 2]];
-            let s = processed[i];
-            for channel in 0..3 {
-                let mapped = blend_channel(b[channel], s[channel], effect.blend);
-                buf[i * SAMPLES + channel] = b[channel] + w * (mapped - b[channel]);
+        } else {
+            for i in 0..pixels {
+                let w = field.coverage[i].clamp(0.0, 1.0) * opacity;
+                if w <= 0.0 {
+                    continue;
+                }
+                let b = [buf[i * SAMPLES], buf[i * SAMPLES + 1], buf[i * SAMPLES + 2]];
+                let s = field.processed[i];
+                for channel in 0..3 {
+                    let mapped = blend_channel(b[channel], s[channel], effect.blend);
+                    buf[i * SAMPLES + channel] = b[channel] + w * (mapped - b[channel]);
+                }
             }
         }
     }
+}
+
+/// 单像素调整映射（曝光、高光、阴影、色温、色调、饱和）。不分配缓冲，供整幅与层内共用。
+fn adjust_pixel(b: [f32; 3], params: &crate::AdjustmentParams) -> [f32; 3] {
+    let exposure = 2.0_f32.powf(params.exposure_ev);
+    let saturation = (1.0 + params.saturation).max(0.0);
+    let lum = 0.2126 * b[0] + 0.7152 * b[1] + 0.0722 * b[2];
+    let hi = (lum - 0.5).max(0.0) * 2.0;
+    let sh = (0.5 - lum).max(0.0) * 2.0;
+    let mut rgb = [b[0] * exposure, b[1] * exposure, b[2] * exposure];
+    for value in &mut rgb {
+        *value += params.highlights * 0.5 * hi + params.shadows * 0.5 * sh;
+    }
+    rgb[0] += params.temperature * 0.12 + params.tint * 0.04;
+    rgb[1] -= params.tint * 0.08;
+    rgb[2] -= params.temperature * 0.12 - params.tint * 0.04;
+    let gray = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+    for value in &mut rgb {
+        *value = gray + (*value - gray) * saturation;
+    }
+    rgb
 }
 
 /// 按调整参数在目标缓冲上求值：曝光、高光、阴影、色温、色调、饱和与柔化。
@@ -457,60 +718,63 @@ fn apply_adjustment(buf: &mut [f32], effect: &LayerNode, ow: u32, oh: u32, input
     }
     let pixels = ow as usize * oh as usize;
     let opacity = f32::from(effect.opacity) / 100.0;
-    let coverage: Vec<f32> = inputs
+    let coverage = inputs
         .masks
         .iter()
         .find(|m| m.node_id == effect.id)
-        .map_or_else(|| vec![1.0; pixels], |m| m.coverage.clone());
-    let exposure = 2.0_f32.powf(params.exposure_ev);
-    let saturation = (1.0 + params.saturation).max(0.0);
-    let mut processed: Vec<[f32; 3]> = Vec::with_capacity(pixels);
+        .map(|m| m.coverage.as_slice());
+    let radius = if params.soften_permille > 0 {
+        (ow.min(oh) as f32 * f32::from(params.soften_permille) / 1000.0).ceil() as u32
+    } else {
+        0
+    };
+    if radius == 0 {
+        // 无柔化时逐像素直接映射，不分配整幅 coverage/processed 全屏缓冲。
+        for i in 0..pixels {
+            let w = opacity
+                * coverage.map_or(1.0, |c| c.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0));
+            if w <= 0.0 || buf[i * SAMPLES + 3] <= 0.0 {
+                continue;
+            }
+            let b = [buf[i * SAMPLES], buf[i * SAMPLES + 1], buf[i * SAMPLES + 2]];
+            let processed = adjust_pixel(b, params);
+            for channel in 0..3 {
+                let mapped = blend_channel(b[channel], processed[channel], effect.blend);
+                buf[i * SAMPLES + channel] = b[channel] + w * (mapped - b[channel]);
+            }
+        }
+        return;
+    }
+    // 柔化需要邻域，按实际像素数一次性准备处理色与覆盖。
+    let mut tmp = vec![0.0_f32; pixels * SAMPLES];
     for i in 0..pixels {
         let b = [buf[i * SAMPLES], buf[i * SAMPLES + 1], buf[i * SAMPLES + 2]];
-        let lum = 0.2126 * b[0] + 0.7152 * b[1] + 0.0722 * b[2];
-        let hi = (lum - 0.5).max(0.0) * 2.0;
-        let sh = (0.5 - lum).max(0.0) * 2.0;
-        let mut rgb = [b[0] * exposure, b[1] * exposure, b[2] * exposure];
-        for value in &mut rgb {
-            *value += params.highlights * 0.5 * hi + params.shadows * 0.5 * sh;
-        }
-        rgb[0] += params.temperature * 0.12 + params.tint * 0.04;
-        rgb[1] -= params.tint * 0.08;
-        rgb[2] -= params.temperature * 0.12 - params.tint * 0.04;
-        let gray = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-        for value in &mut rgb {
-            *value = gray + (*value - gray) * saturation;
-        }
-        processed.push(rgb);
+        let processed = adjust_pixel(b, params);
+        tmp[i * SAMPLES] = processed[0];
+        tmp[i * SAMPLES + 1] = processed[1];
+        tmp[i * SAMPLES + 2] = processed[2];
+        tmp[i * SAMPLES + 3] =
+            coverage.map_or(1.0, |c| c.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0));
     }
-    if params.soften_permille > 0 {
-        let radius = (ow.min(oh) as f32 * f32::from(params.soften_permille) / 1000.0).ceil() as u32;
-        if radius > 0 {
-            let mut tmp = vec![0.0_f32; pixels * SAMPLES];
-            for i in 0..pixels {
-                tmp[i * SAMPLES] = processed[i][0];
-                tmp[i * SAMPLES + 1] = processed[i][1];
-                tmp[i * SAMPLES + 2] = processed[i][2];
-                tmp[i * SAMPLES + 3] = coverage[i].clamp(0.0, 1.0);
-            }
-            let blurred = soften_rgba(&tmp, ow, oh, &coverage, radius);
-            for i in 0..pixels {
-                processed[i] = [
-                    blurred[i * SAMPLES],
-                    blurred[i * SAMPLES + 1],
-                    blurred[i * SAMPLES + 2],
-                ];
-            }
-        }
-    }
+    let cov: Vec<f32> = coverage.map_or_else(
+        || vec![1.0; pixels],
+        |c| c.iter().map(|v| v.clamp(0.0, 1.0)).collect(),
+    );
+    let blurred = soften_rgba(&tmp, ow, oh, &cov, radius);
+    drop(tmp);
     for i in 0..pixels {
-        let w = opacity * coverage[i].clamp(0.0, 1.0);
+        let w = opacity * cov[i];
         if w <= 0.0 || buf[i * SAMPLES + 3] <= 0.0 {
             continue;
         }
         let b = [buf[i * SAMPLES], buf[i * SAMPLES + 1], buf[i * SAMPLES + 2]];
+        let processed = [
+            blurred[i * SAMPLES],
+            blurred[i * SAMPLES + 1],
+            blurred[i * SAMPLES + 2],
+        ];
         for channel in 0..3 {
-            let mapped = blend_channel(b[channel], processed[i][channel], effect.blend);
+            let mapped = blend_channel(b[channel], processed[channel], effect.blend);
             buf[i * SAMPLES + channel] = b[channel] + w * (mapped - b[channel]);
         }
     }
@@ -1354,5 +1618,79 @@ mod tests {
         );
         // 主体内部不被效果覆盖。
         assert_eq!(at(&both, 7, 7), [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn hidden_layers_do_not_allocate_or_inflate_work_estimate() {
+        let visible = solid_node(2, [1.0, 0.0, 0.0], 100);
+        let mut hidden = solid_node(3, [0.0, 1.0, 0.0], 100);
+        hidden.visible = false;
+        hidden.stroke = Some(StrokeParams {
+            enabled: true,
+            color: [0.0, 0.0, 1.0],
+            width_permille: 100,
+            opacity_percent: 100,
+        });
+        hidden.shadow = Some(ShadowParams {
+            enabled: true,
+            offset_x_permille: 20,
+            offset_y_permille: 0,
+            blur_permille: 100,
+            color: [0.0, 1.0, 0.0],
+            density_percent: 100,
+        });
+        let active_only = photo_tree(vec![visible.clone()]);
+        let with_hidden = photo_tree(vec![visible, hidden]);
+        let e_active =
+            layer_tree_work_estimate(&active_only, &TreeInputs::default(), 16, 16).unwrap();
+        let e_hidden =
+            layer_tree_work_estimate(&with_hidden, &TreeInputs::default(), 16, 16).unwrap();
+        assert_eq!(e_hidden.active_layers, 1);
+        assert_eq!(e_hidden.hidden_layers, 1);
+        assert_eq!(e_hidden.bytes, e_active.bytes, "隐藏层不分配整屏缓冲");
+        assert_eq!(e_active.bytes, 16 * 16 * 32);
+
+        // 隐藏层仍参与剪贴语义：隐藏底层使剪贴层失去轮廓并保持透明。
+        let mut clip = solid_node(4, [0.0, 0.0, 1.0], 100);
+        clip.clip_to = Some(3);
+        let mut tree = photo_tree(vec![solid_node(3, [0.0, 1.0, 0.0], 100), clip]);
+        tree.root.children[0].visible = false;
+        let mut frame = vec![1.0; 16 * 16 * 4];
+        compose_tree_on_o_grid(&mut frame, 16, 16, &tree, &TreeInputs::default()).unwrap();
+        assert!(
+            frame.iter().all(|v| *v == 0.0),
+            "隐藏底层上的剪贴层保持透明"
+        );
+    }
+
+    #[test]
+    fn work_estimate_tracks_active_masks_effects_and_looks() {
+        let mut node = solid_node(2, [1.0, 0.0, 0.0], 100);
+        node.stroke = Some(StrokeParams {
+            enabled: true,
+            color: [0.0, 0.0, 1.0],
+            width_permille: 100,
+            opacity_percent: 100,
+        });
+        node.shadow = Some(ShadowParams {
+            enabled: true,
+            offset_x_permille: 30,
+            offset_y_permille: 30,
+            blur_permille: 100,
+            color: [0.0, 0.0, 0.0],
+            density_percent: 50,
+        });
+        node.children.push(adjustment_node(3, 0.5));
+        let tree = photo_tree(vec![node]);
+        let mut inputs = TreeInputs::default();
+        inputs.masks.push(NodeMask {
+            node_id: 2,
+            coverage: vec![1.0; 16 * 16],
+        });
+        let e = layer_tree_work_estimate(&tree, &inputs, 16, 16).unwrap();
+        assert_eq!(e.active_layers, 1);
+        assert_eq!(e.active_masks, 1);
+        assert_eq!(e.active_effects, 1);
+        assert_eq!(e.bytes, 16 * 16 * 88);
     }
 }

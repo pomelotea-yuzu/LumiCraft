@@ -97,6 +97,11 @@
       <label>中心 X <input id="layout-center-x" type="number" value="500" min="0" max="1000" aria-label="取景中心 X"></label>
       <label>中心 Y <input id="layout-center-y" type="number" value="500" min="0" max="1000" aria-label="取景中心 Y"></label>
       <button id="layout-apply-framing" type="button" title="应用框内取景与框外位置">应用取景</button>
+      <label>圆角 <input id="layout-radius" type="number" value="0" min="0" max="500" aria-label="画框圆角"></label>
+      <label>描边 <input id="layout-stroke" type="number" value="0" min="0" max="200" aria-label="画框描边"></label>
+      <label>描边色 <input id="layout-stroke-color" type="color" value="#000000" aria-label="画框描边颜色"></label>
+      <button id="layout-apply-border" type="button" title="应用圆角、描边与留白（一步确认）">应用边框</button>
+      <button id="layout-inspect-frame" type="button" title="只读检查当前作品实际画面（与整幅出片同求值）">检查画面</button>
       <button id="layout-bind-current" type="button" title="用当前修图确认的照片换片">换片</button>
       <button id="layout-clear-binding" type="button" title="清空画框绑定（撤销换片）">清空绑定</button>
       <span id="layout-frame-note" role="status" aria-live="polite"></span>
@@ -118,6 +123,8 @@
       <aside id="layout-props" aria-label="排版属性">
         <div class="layout-list-title">当前作品</div>
         <div id="layout-current">尚未新建或打开作品</div>
+        <div class="layout-list-title">只读检查画面</div>
+        <img id="layout-inspect-image" alt="排版检查画面" hidden />
         <div class="layout-list-title">待放栏（按确认顺序）</div>
         <div id="layout-pending-list" role="list"></div>
         <div class="layout-list-title">排版出片任务</div>

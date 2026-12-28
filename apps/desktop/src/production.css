@@ -1901,6 +1901,8 @@
 .layout-canvas-surface .layout-frame.selected { border-color: #e8c877 !important; box-shadow: 0 0 0 2px rgba(232,200,119,0.35); }
 .layout-canvas-surface .layout-frame:focus-visible { outline: 2px solid #e8c877; outline-offset: 1px; }
 #layout-current { font-size: 0.9em; line-height: 1.5; }
+#layout-inspect-image { display: block; max-width: 100%; height: auto; background: #1f1f1f; margin-bottom: 6px; }
+#layout-inspect-image[hidden] { display: none !important; }
 @media (max-width: 900px) {
   .layout-body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr) auto; }
 }

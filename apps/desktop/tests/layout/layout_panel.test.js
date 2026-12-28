@@ -573,3 +573,103 @@ test("exportContinue 走正式续跑命令并回传最新票", async () => {
   assert.equal(h.calls[0].name, "prod_layout_export_continue");
   assert.equal(h.calls[0].args.batchId, "lt1");
 });
+
+test("重排层序仅在回执成功后更新确认文档，失败保留原层序", async () => {
+  const twoFrames = () => {
+    const r = frameDoc(2);
+    r.document.root.children.push({
+      ...structuredClone(r.document.root.children[0]),
+      node_id: 3,
+      name: "照片框 3",
+    });
+    return r;
+  };
+  let fail = true;
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return twoFrames();
+    if (name === "prod_layout_commit") {
+      if (fail) throw new Error("commit.failed");
+      return { revision: 3 };
+    }
+    return receipt();
+  });
+  await h.panel.createBlank(1000, 800, "作品");
+  assert.deepEqual(h.panel.state.document.root.children.map((n) => n.node_id), [2, 3]);
+  // 失败回执：不提前改确认文档，也不推进修订。
+  assert.equal(await h.panel.moveLayer(2, [3, 2]), false);
+  assert.deepEqual(h.panel.state.document.root.children.map((n) => n.node_id), [2, 3]);
+  assert.equal(h.panel.state.revision, 2);
+  assert.equal(h.panel.state.dirty, false);
+  // 成功回执：发送重排后的完整文档并采纳到正式文档。
+  fail = false;
+  assert.equal(await h.panel.moveLayer(2, [3, 2]), true);
+  const commit = h.calls.filter((c) => c.name === "prod_layout_commit").at(-1);
+  assert.deepEqual(commit.args.req.document.root.children.map((n) => n.node_id), [3, 2]);
+  assert.equal(commit.args.req.expectedRevision, 2);
+  assert.deepEqual(h.panel.state.document.root.children.map((n) => n.node_id), [3, 2]);
+  assert.equal(h.panel.state.revision, 3);
+  // 无变化不产生提交。
+  const callsBefore = h.calls.length;
+  assert.equal(await h.panel.moveLayer(2, [3, 2]), false);
+  assert.equal(h.calls.length, callsBefore);
+});
+
+test("添加文字回执失败保留确认文档，取景零值原样提交", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return frameDoc(2);
+    if (name === "prod_layout_glyphs") return { lineCount: 1, missingGlyphs: 0, fontsUsed: ["system"] };
+    if (name === "prod_layout_commit") throw new Error("layout.write_failed");
+    return receipt();
+  });
+  await h.panel.createBlank(800, 600, "作品");
+  const result = await h.panel.addTextLayer({ text: "标题", fontFamily: "system", fontSize: 24, width: 320, height: 40 });
+  assert.equal(result, null);
+  assert.equal(h.panel.state.document.root.children.length, 1, "失败不落文字层");
+  assert.equal(h.panel.state.revision, 2);
+
+  const h2 = harness((name) => {
+    if (name === "prod_layout_create_blank") return frameDoc(1);
+    if (name === "prod_layout_edit_frame") return { revision: 2 };
+    if (name === "prod_layout_open") return frameDoc(2);
+    return receipt();
+  });
+  await h2.panel.createBlank(1000, 800, "作品");
+  assert.equal(await h2.panel.editFrame(2, {
+    framing: { fit: "Adapt", center_x_permille: 0, center_y_permille: 0 },
+  }), true);
+  const edit = h2.calls.find((c) => c.name === "prod_layout_edit_frame");
+  assert.equal(edit.args.req.edit.framing.center_x_permille, 0, "取景零值原样提交");
+  assert.equal(edit.args.req.edit.framing.center_y_permille, 0);
+});
+
+test("编辑回执修订不符时报告冲突且不刷新状态", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return frameDoc(1);
+    if (name === "prod_layout_edit_frame") return { revision: 9 };
+    return receipt();
+  });
+  await h.panel.createBlank(1000, 800, "作品");
+  const before = JSON.stringify(h.panel.state.document);
+  assert.equal(await h.panel.editFrame(2, { transform: { x: 5 } }), false);
+  assert.equal(h.panel.state.revision, 1);
+  assert.equal(JSON.stringify(h.panel.state.document), before);
+  assert.ok(h.errors.length >= 1, "冲突有可读反馈");
+});
+
+test("inspectFrame 只读调用成像检查命令并返回字节", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return frameDoc(1);
+    if (name === "prod_layout_inspect_frame") return new Uint8Array([137, 80, 78, 71]);
+    return receipt();
+  });
+  await h.panel.createBlank(1000, 800, "作品");
+  const before = { revision: h.panel.state.revision, document: JSON.stringify(h.panel.state.document) };
+  const bytes = await h.panel.inspectFrame(2, 800);
+  assert.equal(bytes.length, 4);
+  const call = h.calls.find((c) => c.name === "prod_layout_inspect_frame");
+  assert.equal(call.args.req.assetId, "w1");
+  assert.equal(call.args.req.nodeId, 2);
+  assert.equal(call.args.req.longEdge, 800);
+  assert.equal(h.panel.state.revision, before.revision);
+  assert.equal(JSON.stringify(h.panel.state.document), before.document);
+});

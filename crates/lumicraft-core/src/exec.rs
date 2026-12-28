@@ -2117,6 +2117,7 @@ fn execute_tree_band(
     stages: Option<&SourceStages<'_>>,
 ) -> Result<WorkingImage, ExecError> {
     // 分带始终交付整幅成片行；即使调用方携带区域目标，也先按 Full 求值再按全局坐标裁带。
+    crate::lens_metrics::tree_full_recompute();
     let mut full_plan = plan.clone();
     full_plan.target = RenderTarget::Full;
     let full = execute_composed_plan(&full_plan, input, composition, u64::MAX, stages)?;

@@ -842,6 +842,7 @@ pub fn run() {
             production::layout::prod_layout_set_slices,
             production::layout::prod_layout_set_slice_order,
             production::layout::prod_layout_slice_plan,
+            production::layout::prod_layout_inspect_frame,
             production::layout::prod_layout_foreground_candidates,
             production::layout::prod_layout_adopt_foreground,
             production::layout::prod_layout_edit_foreground,

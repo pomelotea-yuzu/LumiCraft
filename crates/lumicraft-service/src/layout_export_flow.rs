@@ -323,6 +323,67 @@ impl EditorService {
         check_node_dependencies(self, archive, scene, &document.root.children)
     }
 
+    /// FIX10：只读检查当前作品的实际成像，不写档、不出票、不落盘。
+    /// 与整幅出片共用同一文档校验、素材装配、求值与 PNG 编码，供当前排版入口核对
+    /// 代表性画框的取景、透明边缘与边框效果。
+    ///
+    /// # Errors
+    /// 无存档、作品不存在、画框不存在、规格非法、节点暂不支持或来源/字形不可用时返回稳定错误。
+    pub fn layout_inspect_frame(
+        &self,
+        asset_id: &str,
+        node_id: Option<u64>,
+        long_edge: u32,
+    ) -> Result<Vec<u8>, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let document = record.document;
+        validate_export_support(&document)?;
+        if let Some(id) = node_id {
+            fn contains_frame(nodes: &[LayoutNode], id: u64) -> bool {
+                nodes.iter().any(|node| {
+                    (node.node_id == id && node.kind.is_frame())
+                        || contains_frame(&node.children, id)
+                })
+            }
+            if !contains_frame(&document.root.children, id) {
+                return Err(ServiceError::Fault("layout_inspect.frame_missing"));
+            }
+        }
+        let (width, height) = resolve_target_size(&document, long_edge)
+            .map_err(|_| ServiceError::Fault("layout_inspect.target"))?;
+        if document_has_text(&document) {
+            self.coretext_binary()?;
+        }
+        let mut source_refs = Vec::new();
+        collect_source_refs(&document, &mut source_refs);
+        let mut glyph_refs = Vec::new();
+        collect_glyph_refs(&document, &mut glyph_refs);
+        let document_json = serde_json::to_string(&document)
+            .map_err(|_| ServiceError::Fault("layout_inspect.serialize"))?;
+        let document_key = lumicraft_core::plan::digest(std::slice::from_ref(&document_json));
+        let scene = freeze_scene(
+            document_json,
+            document_key,
+            lumicraft_core::LAYOUT_ENGINE_VERSION,
+            source_refs,
+            glyph_refs,
+        );
+        let inputs = assemble_document_inputs(self, &archive, &scene, &document, width, height)?;
+        let spec = LayoutExportSpec {
+            width,
+            height,
+            format: LayoutExportFormat::Png,
+            quality: lumicraft_io::output::JPEG_QUALITY,
+        };
+        export_layout_bytes(&document, &inputs, &spec)
+    }
+
     /// V3-27：预检并冻结整幅出片；返回已持久化工作票（未写文件）。
     ///
     /// # Errors

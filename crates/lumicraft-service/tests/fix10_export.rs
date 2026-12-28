@@ -18,8 +18,8 @@ use std::time::Duration;
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use lumicraft_core::{
     AutoSelectKind, CompositionAssetRef, CoverageRect, LayerBlendMode, LayerComposition, LayerKind,
-    LayerMaskRef, LayerNode, NodeTransform, PhotoSource, RANGE_GEOMETRY_VERSION,
-    RANGE_OBJECT_SCHEMA_VERSION, RangeKind, RangeObjectRef, SolidColor,
+    LayerMaskRef, LayerNode, NodeTransform, PhotoSource, PixelRegion, RANGE_GEOMETRY_VERSION,
+    RANGE_OBJECT_SCHEMA_VERSION, RangeKind, RangeObjectRef, RenderTarget, SolidColor,
 };
 use lumicraft_io::{Background, ColorDepth, EncodeFormat, EncodeSpec, OutputColor};
 use lumicraft_service::archive::StoredRangeObject;
@@ -28,7 +28,8 @@ use lumicraft_service::batch_export::{BatchItemState, BatchStart, ExportScope, O
 use lumicraft_service::export_finish::OutputOptions;
 use lumicraft_service::export_preflight::PreviewView;
 use lumicraft_service::{
-    EditorService, ExportSpec, ExportStart, OutputFormat, ParamValue, VariantRequest,
+    EditorService, ExportSpec, ExportStart, OutputFormat, ParamValue, PreviewDecision,
+    VariantRequest, ViewportSignature,
 };
 
 #[path = "support/fix10.rs"]
@@ -1292,5 +1293,143 @@ fn single_export_dependency_failure_releases_export_slot() {
     confirm_tree(&service, tree(vec![primary_node(2)]));
     export_single(&service, &target, None);
     assert!(target.is_file());
+    service.close_archive().unwrap();
+}
+
+/// FIX10 · 任务23：图层树分带导出只完整求值一次，各带从共享整幅帧裁行，不再逐带重算。
+#[test]
+fn layer_tree_banded_export_reuses_one_full_evaluation() {
+    let root = Fix10Root::new("export-tree-bands");
+    let service = root.service();
+    let photo = root.write_rgba("tall.png", 64, 1100, |x, y| {
+        [
+            u8::try_from((x * 3) % 256).unwrap_or(0),
+            u8::try_from((y / 5) % 256).unwrap_or(0),
+            80,
+            255,
+        ]
+    });
+    root.open_group(&service, std::slice::from_ref(&photo));
+    confirm_tree(
+        &service,
+        tree(vec![primary_node(2), solid_node(3, [0.1, 0.2, 0.3], true)]),
+    );
+    flush(&service);
+    let preview = service.export_preview(true).unwrap();
+    let target = root.out().join("bands.png");
+    lumicraft_core::lens_metrics_reset();
+    lumicraft_core::lens_metrics_enable();
+    export_single(&service, &target, None);
+    let metrics = lumicraft_core::lens_metrics_snapshot();
+    lumicraft_core::lens_metrics_disable();
+    assert_eq!(metrics.tree_compose, 1, "图层树整幅只求值一次");
+    assert_eq!(metrics.tree_full_recompute, 0, "不得逐带重算整幅");
+    assert!(
+        metrics.tree_band_from_frame >= 2,
+        "多带应从共享整幅帧裁行: {}",
+        metrics.tree_band_from_frame
+    );
+    let decoded = image::open(&target).unwrap().to_rgba8();
+    assert_eq!(decoded.dimensions(), (64, 1100));
+    assert_eq!((preview.width, preview.height), (64, 1100));
+    assert_max_diff(&decoded, &preview.rgba, "banded-tree");
+    assert_eq!(rgba_at(&decoded, 32, 0), rgba_at(&decoded, 32, 550));
+    assert_eq!(rgba_at(&decoded, 32, 550), rgba_at(&decoded, 32, 1099));
+    assert_eq!(rgba_at(&decoded, 32, 550)[3], 255);
+    service.close_archive().unwrap();
+}
+
+fn preview_fit(service: &EditorService, edge: u32) -> lumicraft_io::Srgb8 {
+    let viewport = ViewportSignature {
+        width: edge,
+        height: edge,
+        dpr_milli: 1000,
+        pan_x: 0,
+        pan_y: 0,
+    };
+    let decision = service
+        .request_preview(
+            next_intent(),
+            viewport,
+            RenderTarget::Fit {
+                width: edge,
+                height: edge,
+            },
+        )
+        .unwrap();
+    let task = match decision {
+        PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
+    };
+    service.execute_preview(&task).unwrap().pixels
+}
+
+fn preview_pixel(image: &lumicraft_io::Srgb8, x: u32, y: u32) -> [u8; 4] {
+    let index = ((y * image.width + x) * 4) as usize;
+    [
+        image.rgba[index],
+        image.rgba[index + 1],
+        image.rgba[index + 2],
+        image.rgba[index + 3],
+    ]
+}
+
+/// FIX10 · 任务23：适窗快路不得绕过图层树，也不得把照片曝光施加在合成结果之后；
+/// 区域预览不得按块重算整幅图层树。
+#[test]
+fn layer_tree_fit_preview_keeps_tree_and_exposure_order() {
+    let root = Fix10Root::new("layer-preview-tree");
+    let service = root.service();
+    let photo = root.write_rgba("blue.png", 1024, 1024, |_, _| [20, 40, 200, 255]);
+    root.open_group(&service, std::slice::from_ref(&photo));
+    confirm_tree(
+        &service,
+        tree(vec![primary_node(2), solid_node(3, [0.2, 0.2, 0.2], true)]),
+    );
+    let first = preview_fit(&service, 1024);
+    let (cx, cy) = (first.width / 2, first.height / 2);
+    let before = preview_pixel(&first, cx, cy);
+    assert!(
+        before[0].abs_diff(before[2]) <= 3 && before[1].abs_diff(before[2]) <= 3,
+        "适窗预览必须包含图层树中的纯色覆盖: {before:?}"
+    );
+    service
+        .set_param("exposure.ev", ParamValue::F32(1.0))
+        .unwrap();
+    service.commit().unwrap();
+    let second = preview_fit(&service, 1024);
+    let after = preview_pixel(&second, second.width / 2, second.height / 2);
+    assert!(
+        after[0].abs_diff(before[0]) <= 1,
+        "照片曝光不得改变不透明纯色层: {before:?} -> {after:?}"
+    );
+
+    lumicraft_core::lens_metrics_reset();
+    lumicraft_core::lens_metrics_enable();
+    let decision = service
+        .request_preview(
+            next_intent(),
+            ViewportSignature {
+                width: 1024,
+                height: 1024,
+                dpr_milli: 1000,
+                pan_x: 0,
+                pan_y: 0,
+            },
+            RenderTarget::Region(PixelRegion {
+                x: 100,
+                y: 100,
+                width: 800,
+                height: 600,
+            }),
+        )
+        .unwrap();
+    let task = match decision {
+        PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
+    };
+    service.execute_preview(&task).unwrap();
+    let metrics = lumicraft_core::lens_metrics_snapshot();
+    lumicraft_core::lens_metrics_disable();
+    assert_eq!(metrics.tree_compose, 1, "区域预览只完整求值一次图层树");
+    assert_eq!(metrics.tree_full_recompute, 0);
     service.close_archive().unwrap();
 }

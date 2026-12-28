@@ -163,11 +163,12 @@ fn fill_background(
                 return;
             };
             let _ = soften_permille;
+            let aspect = w as f32 / h.max(1) as f32;
             for y in 0..h {
                 for x in 0..w {
                     let u = (x as f32 + 0.5) / w as f32;
                     let v = (y as f32 + 0.5) / h as f32;
-                    let sample = sample_cover(asset, u, v, *fit, 100, 500, 500);
+                    let sample = sample_cover(asset, u, v, aspect, *fit, 100, 500, 500);
                     // 背景用 source-over 铺在透明底上。
                     over(out, y as usize * w as usize + x as usize, sample, 1.0);
                 }
@@ -288,6 +289,7 @@ fn draw_foreground(
         return;
     }
     // 投影先用主体轮廓（覆盖 alpha）生成，落在主体之后。
+    let aspect = (x1 - x0) as f32 / (y1 - y0).max(1) as f32;
     if let Some(shadow) = fg.shadow.as_ref()
         && shadow.density_percent > 0
     {
@@ -299,7 +301,7 @@ fn draw_foreground(
             for px in x0.max(0)..x1.min(w as i32) {
                 let u = (px as f32 + 0.5 - x0 as f32) / (x1 - x0) as f32;
                 let v = (py as f32 + 0.5 - y0 as f32) / (y1 - y0) as f32;
-                let alpha = foreground_alpha(asset, mask, u, v, px, py, w, fg);
+                let alpha = foreground_alpha(asset, mask, u, v, px, py, w, aspect, fg);
                 if alpha <= 0.0 {
                     continue;
                 }
@@ -311,7 +313,7 @@ fn draw_foreground(
                 }
                 let su = (sx as f32 + 0.5 - x0 as f32) / (x1 - x0) as f32;
                 let sv = (sy as f32 + 0.5 - y0 as f32) / (y1 - y0) as f32;
-                let sa = foreground_alpha(asset, mask, su, sv, sx, sy, w, fg);
+                let sa = foreground_alpha(asset, mask, su, sv, sx, sy, w, aspect, fg);
                 let a = sa * density;
                 if a > 0.0 {
                     over(out, py as usize * w as usize + px as usize, sc, a);
@@ -328,12 +330,13 @@ fn draw_foreground(
                 asset,
                 u,
                 v,
+                aspect,
                 fg.framing.fit,
                 fg.framing.scale_percent,
                 fg.framing.center_x_permille,
                 fg.framing.center_y_permille,
             );
-            let cov = foreground_alpha(asset, mask, u, v, px, py, w, fg);
+            let cov = foreground_alpha(asset, mask, u, v, px, py, w, aspect, fg);
             let a = (sample[3] * cov).clamp(0.0, 1.0);
             // source_over 内部按 alpha 预乘：这里只调制有效透明度，不重复乘颜色，
             // 避免隐藏色（alpha=0 处的非零 RGB）在半透明边缘染出贡献。
@@ -344,6 +347,7 @@ fn draw_foreground(
 }
 
 /// 前景覆盖 alpha：优先逐像素覆盖场，否则用源透明度；两者相乘。
+#[allow(clippy::too_many_arguments)]
 fn foreground_alpha(
     asset: &LayoutNodeAsset,
     mask: Option<&LayoutMaskField>,
@@ -352,12 +356,14 @@ fn foreground_alpha(
     px: i32,
     py: i32,
     w: u32,
+    frame_aspect: f32,
     fg: &crate::ForegroundContent,
 ) -> f32 {
     let src = sample_cover(
         asset,
         u,
         v,
+        frame_aspect,
         fg.framing.fit,
         fg.framing.scale_percent,
         fg.framing.center_x_permille,
@@ -369,91 +375,9 @@ fn foreground_alpha(
     src * cov
 }
 
-/// 绘制一个画框：框内取景 → 内轮廓裁切 → 边框描边/投影 → 外部变换放置。
+/// 绘制一个画框：按外框变换逆映射到局部坐标，统一处理取景、圆角裁切、描边与翻转。
 #[allow(clippy::too_many_arguments)]
 fn draw_frame(
-    out: &mut [f32],
-    w: u32,
-    h: u32,
-    transform: &FrameTransform,
-    framing: &FrameFraming,
-    border: &FrameBorder,
-    asset: &LayoutNodeAsset,
-    mask: Option<&LayoutMaskField>,
-    scale_x: f32,
-    scale_y: f32,
-) {
-    let left = transform.x as f32 * scale_x;
-    let top = transform.y as f32 * scale_y;
-    let fw = transform.width as f32 * scale_x;
-    let fh = transform.height as f32 * scale_y;
-    let outer = (border.outer_pad_permille as f32 / 1000.0) * fw.min(fh);
-    let inner = (border.inner_pad_permille as f32 / 1000.0) * fw.min(fh);
-    let x0 = (left + outer + inner).round() as i32;
-    let y0 = (top + outer + inner).round() as i32;
-    let x1 = (left + fw - outer - inner).round() as i32;
-    let y1 = (top + fh - outer - inner).round() as i32;
-    if x1 <= x0 || y1 <= y0 {
-        return;
-    }
-    let radius = (border.radius_permille as f32 / 1000.0) * fw.min(fh) / 2.0;
-
-    // 需要新解释的编辑（旋转/翻转）：按外框变换的逆映射采样，保留同一取景口径。
-    if transform.angle_millideg != 0 || transform.flip_h || transform.flip_v {
-        draw_frame_transformed(
-            out, w, h, transform, framing, border, asset, mask, scale_x, scale_y,
-        );
-        return;
-    }
-
-    for py in y0.max(0)..y1.min(h as i32) {
-        for px in x0.max(0)..x1.min(w as i32) {
-            let idx = (py as usize * w as usize + px as usize) * SAMPLES;
-            if !inside_rounded_rect(
-                px as f32 + 0.5,
-                py as f32 + 0.5,
-                x0 as f32,
-                y0 as f32,
-                x1 as f32,
-                y1 as f32,
-                radius,
-            ) {
-                continue;
-            }
-            let u = (px as f32 + 0.5 - x0 as f32) / (x1 - x0) as f32;
-            let v = (py as f32 + 0.5 - y0 as f32) / (y1 - y0) as f32;
-            let mut sample = sample_cover(
-                asset,
-                u,
-                v,
-                framing.fit,
-                framing.scale_percent,
-                framing.center_x_permille,
-                framing.center_y_permille,
-            );
-            if let Some(mask) = mask {
-                let a = mask.coverage[idx / SAMPLES].clamp(0.0, 1.0);
-                sample[3] *= a;
-            }
-            over(out, py as usize * w as usize + px as usize, sample, 1.0);
-        }
-    }
-
-    // 描边沿外轮廓（宽度 > 0 时）。
-    if border.stroke_permille > 0 {
-        let stroke_w = (border.stroke_permille as f32 / 1000.0) * fw.min(fh);
-        let stroke = rgba(&border.stroke_color);
-        draw_stroke(
-            out, w, h, left, top, fw, fh, outer, radius, stroke_w, stroke,
-        );
-    }
-}
-
-/// 带外框旋转/翻转的画框求值：把目标像素反投到框内坐标，再走同一取景采样。
-///
-/// 输入为设计像素画布坐标，围绕框中心做逆旋转与逆翻转；落在框外返回透明。
-#[allow(clippy::too_many_arguments)]
-fn draw_frame_transformed(
     out: &mut [f32],
     w: u32,
     h: u32,
@@ -469,95 +393,134 @@ fn draw_frame_transformed(
     let cy = (transform.y as f32 + transform.height as f32 / 2.0) * scale_y;
     let fw = transform.width as f32 * scale_x;
     let fh = transform.height as f32 * scale_y;
-    let outer = (border.outer_pad_permille as f32 / 1000.0) * fw.min(fh);
-    let inner = (border.inner_pad_permille as f32 / 1000.0) * fw.min(fh);
-    let half_w = fw / 2.0 - outer - inner;
-    let half_h = fh / 2.0 - outer - inner;
-    if half_w <= 0.0 || half_h <= 0.0 {
+    if fw <= 0.0 || fh <= 0.0 {
         return;
     }
+    let outer_pad = (border.outer_pad_permille as f32 / 1000.0) * fw.min(fh);
+    let inner_pad = (border.inner_pad_permille as f32 / 1000.0) * fw.min(fh);
+    let outer_hw = fw / 2.0 - outer_pad;
+    let outer_hh = fh / 2.0 - outer_pad;
+    if outer_hw <= 0.0 || outer_hh <= 0.0 {
+        return;
+    }
+    let radius = ((border.radius_permille as f32 / 1000.0) * fw.min(fh) / 2.0)
+        .min(outer_hw)
+        .min(outer_hh);
+    let inner_hw = outer_hw - inner_pad;
+    let inner_hh = outer_hh - inner_pad;
+    let inner_radius = radius.min(inner_hw.max(0.0)).min(inner_hh.max(0.0));
+    let stroke_w = if border.stroke_permille > 0 {
+        (border.stroke_permille as f32 / 1000.0) * fw.min(fh)
+    } else {
+        0.0
+    };
+    let stroke = rgba(&border.stroke_color);
+    // 外框逆旋转与逆翻转：与取景、圆角及描边共用同一局部坐标。
     let rad = -(transform.angle_millideg as f32 / 1000.0) * std::f32::consts::PI / 180.0;
     let (cos, sin) = (rad.cos(), rad.sin());
-    // 旋转后的包围盒。
-    let extent = (half_w * cos.abs() + half_h * sin.abs()).ceil() as i32;
-    let extent_y = (half_w * sin.abs() + half_h * cos.abs()).ceil() as i32;
-    let min_x = (cx - extent as f32).floor() as i32;
-    let max_x = (cx + extent as f32).ceil() as i32;
-    let min_y = (cy - extent_y as f32).floor() as i32;
-    let max_y = (cy + extent_y as f32).ceil() as i32;
+    let extent_x = outer_hw * cos.abs() + outer_hh * sin.abs();
+    let extent_y = outer_hw * sin.abs() + outer_hh * cos.abs();
+    let min_x = (cx - extent_x).floor() as i32;
+    let max_x = (cx + extent_x).ceil() as i32;
+    let min_y = (cy - extent_y).floor() as i32;
+    let max_y = (cy + extent_y).ceil() as i32;
     for py in min_y.max(0)..max_y.min(h as i32) {
         for px in min_x.max(0)..max_x.min(w as i32) {
             let dx = px as f32 + 0.5 - cx;
             let dy = py as f32 + 0.5 - cy;
-            // 逆旋转到框局部坐标。
-            let lx = dx * cos - dy * sin;
-            let ly = dx * sin + dy * cos;
-            let lx = if transform.flip_h { -lx } else { lx };
-            let ly = if transform.flip_v { -ly } else { ly };
-            if lx < -half_w || lx > half_w || ly < -half_h || ly > half_h {
+            let mut lx = dx * cos - dy * sin;
+            let mut ly = dx * sin + dy * cos;
+            if transform.flip_h {
+                lx = -lx;
+            }
+            if transform.flip_v {
+                ly = -ly;
+            }
+            let d_outer = rounded_rect_distance(lx, ly, outer_hw, outer_hh, radius);
+            if d_outer > 0.0 {
                 continue;
             }
-            let u = (lx + half_w) / (2.0 * half_w);
-            let v = (ly + half_h) / (2.0 * half_h);
-            let sample = sample_cover(
-                asset,
-                u,
-                v,
-                framing.fit,
-                framing.scale_percent,
-                framing.center_x_permille,
-                framing.center_y_permille,
-            );
-            let idx = (py as usize * w as usize + px as usize) * SAMPLES;
-            if let Some(mask) = mask {
-                let mut sample = sample;
-                sample[3] *= mask.coverage[idx / SAMPLES].clamp(0.0, 1.0);
-                over(out, py as usize * w as usize + px as usize, sample, 1.0);
-            } else {
-                over(out, py as usize * w as usize + px as usize, sample, 1.0);
+            let pixel = py as usize * w as usize + px as usize;
+            if inner_hw > 0.0
+                && inner_hh > 0.0
+                && rounded_rect_distance(lx, ly, inner_hw, inner_hh, inner_radius) <= 0.0
+            {
+                let u = (lx + inner_hw) / (2.0 * inner_hw);
+                let v = (ly + inner_hh) / (2.0 * inner_hh);
+                let aspect = (2.0 * inner_hw) / (2.0 * inner_hh);
+                let mut sample = sample_cover(
+                    asset,
+                    u,
+                    v,
+                    aspect,
+                    framing.fit,
+                    framing.scale_percent,
+                    framing.center_x_permille,
+                    framing.center_y_permille,
+                );
+                if let Some(mask) = mask {
+                    sample[3] *= mask.coverage[pixel].clamp(0.0, 1.0);
+                }
+                over(out, pixel, sample, 1.0);
+            }
+            if stroke_w > 0.0 && d_outer > -stroke_w {
+                over(out, pixel, stroke, 1.0);
             }
         }
     }
 }
 
-/// 框内照片采样：填充/适应 + 相对缩放 + 归一化中心；域外返回透明。
+/// 圆角矩形有向距离：中心在原点，负值在内、零在边界、正值在外。
+fn rounded_rect_distance(x: f32, y: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
+    let r = radius.clamp(0.0, half_w.min(half_h));
+    let qx = x.abs() - (half_w - r);
+    let qy = y.abs() - (half_h - r);
+    let outside = (qx.max(0.0) * qx.max(0.0) + qy.max(0.0) * qy.max(0.0)).sqrt();
+    outside + qx.max(qy).min(0.0) - r
+}
+
+/// 框内照片采样：按框与素材宽高比做填充/适应 + 相对缩放 + 归一化取景中心。
+/// 填充始终覆盖框内并夹紧中心；适应保留完整可见，中心越界留透明。
+#[allow(clippy::too_many_arguments)]
 fn sample_cover(
     asset: &LayoutNodeAsset,
     u: f32,
     v: f32,
+    frame_aspect: f32,
     fit: FrameFit,
     scale_percent: u16,
     center_x_permille: u32,
     center_y_permille: u32,
 ) -> [f32; 4] {
-    let ar_asset = asset.width as f32 / asset.height as f32;
-    // 目标框在采样阶段视为正方形（u/v 已是归一化框内坐标），按填充/适应求基础比例。
-    let cover = match fit {
-        FrameFit::Fill => ar_asset, // 以宽为基准铺满，高度按资产比例导出
-        FrameFit::Adapt => ar_asset,
+    let fa = frame_aspect.max(1e-6);
+    let aa = asset.width as f32 / asset.height.max(1) as f32;
+    // 画框宽度为 1 单位时素材的基准显示宽度：填充取覆盖框高的较大值，适应取完整容纳的较小值。
+    let base_w = match fit {
+        FrameFit::Fill => (aa / fa).max(1.0),
+        FrameFit::Adapt => (aa / fa).min(1.0),
     };
-    let scale = scale_percent as f32 / 100.0;
-    let cx = center_x_permille as f32 / 1000.0;
-    let cy = center_y_permille as f32 / 1000.0;
-    // 归一化中心 → 资产像素中心。填充时反向映射保留覆盖；适应时保留完整可见。
-    let (ax, ay) = match fit {
-        FrameFit::Fill => {
-            // 以资产宽铺满框宽：可见高度窗口 = 1/cover（相对框高）。
-            let visible_h = (1.0 / cover).min(1.0) / scale;
-            let span_y = visible_h.max(1e-6);
-            let ay = cy + (v - 0.5) * span_y;
-            let span_x = 1.0 / scale;
-            let ax = cx + (u - 0.5) * span_x;
-            (ax, ay)
-        }
-        FrameFit::Adapt => {
-            let span = 1.0 / scale;
-            (cx + (u - 0.5) * span, cy + (v - 0.5) * span)
-        }
-    };
+    let mut user = scale_percent as f32 / 100.0;
+    if matches!(fit, FrameFit::Fill) {
+        user = user.max(1.0);
+    }
+    let scale_w = (base_w * user).max(1e-6);
+    // 素材显示高度（同为框宽单位）；一帧高度为 1/fa。
+    let scale_h = (scale_w / aa).max(1e-6);
+    let mut cx = center_x_permille as f32 / 1000.0;
+    let mut cy = center_y_permille as f32 / 1000.0;
+    if matches!(fit, FrameFit::Fill) {
+        let half_x = (0.5 / scale_w).min(0.5);
+        let half_y = (0.5 / (fa * scale_h)).min(0.5);
+        cx = cx.clamp(half_x, 1.0 - half_x);
+        cy = cy.clamp(half_y, 1.0 - half_y);
+    }
+    let ax = cx + (u - 0.5) / scale_w;
+    let ay = cy + ((v - 0.5) / fa) / scale_h;
     bilinear(asset, ax, ay)
 }
 
+/// 预乘 alpha 的双线性采样：隐藏像素（alpha=0）的非零 RGB 不参与插值，
+/// 输出恢复为非预乘线性 RGBA 供 source-over 合成。
 fn bilinear(asset: &LayoutNodeAsset, u: f32, v: f32) -> [f32; 4] {
     if u < 0.0 || v < 0.0 || u > 1.0 || v > 1.0 {
         return [0.0; 4];
@@ -570,17 +533,30 @@ fn bilinear(asset: &LayoutNodeAsset, u: f32, v: f32) -> [f32; 4] {
     let y1 = (y0 + 1).min(asset.height - 1);
     let fx = x - x0 as f32;
     let fy = y - y0 as f32;
-    let a = rgba_at(asset, x0, y0);
-    let b = rgba_at(asset, x1, y0);
-    let c = rgba_at(asset, x0, y1);
-    let d = rgba_at(asset, x1, y1);
-    let mut out = [0.0; 4];
-    for ch in 0..SAMPLES {
-        let top = a[ch] * (1.0 - fx) + b[ch] * fx;
-        let bottom = c[ch] * (1.0 - fx) + d[ch] * fx;
-        out[ch] = top * (1.0 - fy) + bottom * fy;
+    let samples = [
+        (rgba_at(asset, x0, y0), (1.0 - fx) * (1.0 - fy)),
+        (rgba_at(asset, x1, y0), fx * (1.0 - fy)),
+        (rgba_at(asset, x0, y1), (1.0 - fx) * fy),
+        (rgba_at(asset, x1, y1), fx * fy),
+    ];
+    let mut premul = [0.0_f32; 4];
+    for (sample, weight) in samples {
+        let a = sample[3];
+        premul[0] += sample[0] * a * weight;
+        premul[1] += sample[1] * a * weight;
+        premul[2] += sample[2] * a * weight;
+        premul[3] += a * weight;
     }
-    out
+    let alpha = premul[3];
+    if alpha <= 0.0 {
+        return [0.0; 4];
+    }
+    [
+        premul[0] / alpha,
+        premul[1] / alpha,
+        premul[2] / alpha,
+        alpha,
+    ]
 }
 
 fn rgba_at(asset: &LayoutNodeAsset, x: u32, y: u32) -> [f32; 4] {
@@ -617,81 +593,6 @@ fn draw_raster(
             let sample = bilinear(asset, u, v);
             over(out, gy as usize * w as usize + gx as usize, sample, 1.0);
         }
-    }
-}
-
-fn draw_stroke(
-    out: &mut [f32],
-    w: u32,
-    h: u32,
-    left: f32,
-    top: f32,
-    fw: f32,
-    fh: f32,
-    outer: f32,
-    radius: f32,
-    stroke_w: f32,
-    stroke: [f32; 4],
-) {
-    let half = stroke_w / 2.0;
-    let x0 = left + outer;
-    let y0 = top + outer;
-    let x1 = left + fw - outer;
-    let y1 = top + fh - outer;
-    for gy in 0..h {
-        for gx in 0..w {
-            let px = gx as f32 + 0.5;
-            let py = gy as f32 + 0.5;
-            let on_outer = inside_rounded_rect(px, py, x0, y0, x1, y1, radius)
-                && !inside_rounded_rect(
-                    px,
-                    py,
-                    x0 + stroke_w,
-                    y0 + stroke_w,
-                    x1 - stroke_w,
-                    y1 - stroke_w,
-                    (radius - stroke_w).max(0.0),
-                );
-            let on_inner =
-                border_band(px, py, x0 - half, y0 - half, x1 + half, y1 + half, stroke_w);
-            if !on_outer && !on_inner {
-                continue;
-            }
-            over(out, gy as usize * w as usize + gx as usize, stroke, 1.0);
-        }
-    }
-}
-
-fn border_band(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, t: f32) -> bool {
-    (px >= x0 && px <= x1 && py >= y0 && py <= y1)
-        && (px < x0 + t || px > x1 - t || py < y0 + t || py > y1 - t)
-}
-
-fn inside_rounded_rect(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32) -> bool {
-    if px < x0 || px > x1 || py < y0 || py > y1 {
-        return false;
-    }
-    if radius <= 0.0 {
-        return true;
-    }
-    let in_x_band = px < x0 + radius || px > x1 - radius;
-    let in_y_band = py < y0 + radius || py > y1 - radius;
-    if in_x_band && in_y_band {
-        let near_x = if px < x0 + radius {
-            x0 + radius
-        } else {
-            x1 - radius
-        };
-        let near_y = if py < y0 + radius {
-            y0 + radius
-        } else {
-            y1 - radius
-        };
-        let dx = px - near_x;
-        let dy = py - near_y;
-        dx * dx + dy * dy <= radius * radius
-    } else {
-        true
     }
 }
 
@@ -912,6 +813,321 @@ mod tests {
         let text = TextContent::default();
         assert!(text_glyph_key(&text).starts_with("glyph:"));
         assert_eq!(shape_key(&ShapeContent::default()), "shape:rect");
+    }
+
+    fn frame_node(
+        transform: FrameTransform,
+        framing: FrameFraming,
+        border: FrameBorder,
+    ) -> LayoutNode {
+        LayoutNode {
+            node_id: 2,
+            name: "框".to_string(),
+            kind: LayoutNodeKind::Frame {
+                framing,
+                border,
+                binding: Some(crate::PhotoBinding {
+                    content_id: "a".to_string(),
+                    variant_id: String::new(),
+                    revision: 1,
+                    crop_width: 4,
+                    crop_height: 2,
+                    input_interpretation: "4:2".to_string(),
+                    imaging_deps: "d".to_string(),
+                }),
+                mask: None,
+            },
+            transform,
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        }
+    }
+
+    fn two_tone_asset(node_id: u64, w: u32, h: u32) -> LayoutNodeAsset {
+        let mut samples = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if x < w / 2 {
+                    samples.extend_from_slice(&[1.0, 0.0, 0.0, 1.0]);
+                } else {
+                    samples.extend_from_slice(&[0.0, 0.0, 1.0, 1.0]);
+                }
+                let _ = y;
+            }
+        }
+        LayoutNodeAsset {
+            node_id,
+            width: w,
+            height: h,
+            samples,
+        }
+    }
+
+    fn pixel_at(out: &[f32], w: u32, x: u32, y: u32) -> [f32; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [out[i], out[i + 1], out[i + 2], out[i + 3]]
+    }
+
+    #[test]
+    fn framing_uses_frame_aspect_for_fill_and_adapt() {
+        // 40×20 横幅画框 + 4×2 横幅素材：填充与适应都完整匹配比例，不拉伸。
+        let mut doc = LayoutDocument::blank(40, 20);
+        doc.root.children.push(frame_node(
+            FrameTransform {
+                x: 0,
+                y: 0,
+                width: 40,
+                height: 20,
+                ..FrameTransform::default()
+            },
+            FrameFraming::default(),
+            FrameBorder::default(),
+        ));
+        let mut inputs = LayoutInputs {
+            assets: vec![two_tone_asset(2, 4, 2)],
+            masks: Vec::new(),
+        };
+        let mut out = vec![0.0; 40 * 20 * 4];
+        compose_layout(&mut out, 40, 20, &doc, &inputs).unwrap();
+        let left = pixel_at(&out, 40, 5, 10);
+        let right = pixel_at(&out, 40, 35, 10);
+        assert!(left[0] > 0.9 && left[2] < 0.1, "左半红: {left:?}");
+        assert!(right[2] > 0.9 && right[0] < 0.1, "右半蓝: {right:?}");
+        assert!(left[3] > 0.99, "left alpha {}", left[3]);
+        assert!(right[3] > 0.99, "right alpha {}", right[3]);
+
+        // 1×2 竖素材在横幅画框适应：完整可见、左右透明留白；旧实现会拉伸铺满。
+        let tall = LayoutNodeAsset {
+            node_id: 2,
+            width: 1,
+            height: 2,
+            samples: vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+        };
+        inputs.assets = vec![tall.clone()];
+        doc.root.children[0] = frame_node(
+            FrameTransform {
+                x: 0,
+                y: 0,
+                width: 40,
+                height: 20,
+                ..FrameTransform::default()
+            },
+            FrameFraming {
+                fit: FrameFit::Adapt,
+                ..FrameFraming::default()
+            },
+            FrameBorder::default(),
+        );
+        let mut out_adapt = vec![0.0; 40 * 20 * 4];
+        compose_layout(&mut out_adapt, 40, 20, &doc, &inputs).unwrap();
+        assert_eq!(pixel_at(&out_adapt, 40, 5, 10)[3], 0.0, "适应左侧留白");
+        assert_eq!(pixel_at(&out_adapt, 40, 35, 10)[3], 0.0, "适应右侧留白");
+        assert_eq!(
+            pixel_at(&out_adapt, 40, 20, 10)[3],
+            1.0,
+            "竖直照片居中完整可见"
+        );
+
+        // 同竖素材填充横幅：等比覆盖不露底，左右不透明。
+        doc.root.children[0] = frame_node(
+            FrameTransform {
+                x: 0,
+                y: 0,
+                width: 40,
+                height: 20,
+                ..FrameTransform::default()
+            },
+            FrameFraming::default(),
+            FrameBorder::default(),
+        );
+        let mut out_fill = vec![0.0; 40 * 20 * 4];
+        compose_layout(&mut out_fill, 40, 20, &doc, &inputs).unwrap();
+        assert_eq!(pixel_at(&out_fill, 40, 2, 2)[3], 1.0, "填充覆盖画框角");
+        assert_eq!(pixel_at(&out_fill, 40, 37, 17)[3], 1.0, "填充覆盖右下角");
+        let _ = &mut inputs;
+    }
+
+    #[test]
+    fn fill_center_clamps_to_cover_and_adapt_zero_endpoint_leaves_blank() {
+        let mut doc = LayoutDocument::blank(20, 20);
+        let mut inputs = LayoutInputs {
+            assets: vec![two_tone_asset(2, 4, 2)],
+            masks: Vec::new(),
+        };
+        // 宽素材填满方框：中心 0 夹到仍覆盖范围，画面不露出透明。
+        doc.root.children.push(frame_node(
+            FrameTransform {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: 20,
+                ..FrameTransform::default()
+            },
+            FrameFraming {
+                fit: FrameFit::Fill,
+                center_x_permille: 0,
+                ..FrameFraming::default()
+            },
+            FrameBorder::default(),
+        ));
+        let mut out = vec![0.0; 20 * 20 * 4];
+        compose_layout(&mut out, 20, 20, &doc, &inputs).unwrap();
+        assert_eq!(pixel_at(&out, 20, 1, 10)[3], 1.0, "填充零端点仍铺满");
+        let left = pixel_at(&out, 20, 1, 10);
+        assert!(left[0] > 0.8, "夹紧后显示素材左侧红区: {left:?}");
+
+        // 适应模式零中心是有效取景：照片向右偏移，左半留透明。
+        doc.root.children[0] = frame_node(
+            FrameTransform {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: 20,
+                ..FrameTransform::default()
+            },
+            FrameFraming {
+                fit: FrameFit::Adapt,
+                center_x_permille: 0,
+                ..FrameFraming::default()
+            },
+            FrameBorder::default(),
+        );
+        let mut adapt = vec![0.0; 20 * 20 * 4];
+        compose_layout(&mut adapt, 20, 20, &doc, &inputs).unwrap();
+        assert_eq!(pixel_at(&adapt, 20, 2, 10)[3], 0.0, "中心零左半留白");
+        assert!(pixel_at(&adapt, 20, 17, 10)[3] > 0.9, "右半显示照片");
+        let _ = &mut inputs;
+    }
+
+    #[test]
+    fn premultiplied_sampling_ignores_hidden_color_at_edges() {
+        let mut doc = LayoutDocument::blank(4, 2);
+        doc.root.children.push(frame_node(
+            FrameTransform {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 2,
+                ..FrameTransform::default()
+            },
+            FrameFraming::default(),
+            FrameBorder::default(),
+        ));
+        let samples = vec![
+            1.0, 0.0, 0.0, 1.0, // 左：不透明纯红
+            0.0, 1.0, 0.0, 0.0, // 右：alpha=0 的隐藏绿
+        ];
+        let inputs = LayoutInputs {
+            assets: vec![LayoutNodeAsset {
+                node_id: 2,
+                width: 2,
+                height: 1,
+                samples,
+            }],
+            masks: Vec::new(),
+        };
+        let mut out = vec![0.0; 4 * 2 * 4];
+        compose_layout(&mut out, 4, 2, &doc, &inputs).unwrap();
+        let edge = pixel_at(&out, 4, 0, 1);
+        assert!(edge[3] > 0.8, "半透明覆盖保持 alpha: {edge:?}");
+        assert!(edge[0] > 0.99, "边缘仍为纯红: {edge:?}");
+        assert!(edge[1] < 0.01, "隐藏绿色不得渗入边缘: {edge:?}");
+    }
+
+    #[test]
+    fn rotated_frame_applies_rounded_corners_and_inner_stroke() {
+        let border = FrameBorder {
+            radius_permille: 400,
+            stroke_permille: 100,
+            stroke_color: LinearRgb {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+            },
+            ..FrameBorder::default()
+        };
+        let mut doc = LayoutDocument::blank(40, 40);
+        doc.root.children.push(frame_node(
+            FrameTransform {
+                x: 5,
+                y: 10,
+                width: 30,
+                height: 20,
+                angle_millideg: 90_000,
+                ..FrameTransform::default()
+            },
+            FrameFraming::default(),
+            border,
+        ));
+        let inputs = LayoutInputs {
+            assets: vec![solid_asset(2, 30, 20, [0.0, 1.0, 0.0, 1.0])],
+            masks: Vec::new(),
+        };
+        let mut out = vec![0.0; 40 * 40 * 4];
+        compose_layout(&mut out, 40, 40, &doc, &inputs).unwrap();
+        let center = pixel_at(&out, 40, 20, 20);
+        assert!(
+            center[1] > 0.9 && center[3] > 0.9,
+            "旋转后中心仍为照片: {center:?}"
+        );
+        // 旋转后外框左上角位于 (约 29,5)，圆角内缩后该角应透明。
+        assert_eq!(pixel_at(&out, 40, 29, 5)[3], 0.0, "旋转框圆角裁掉尖角");
+        // 旋转后上边中点 (20,6) 落在 2px 描边带，应为白色。
+        let stroke = pixel_at(&out, 40, 20, 6);
+        assert!(
+            stroke[0] > 0.9 && stroke[1] > 0.9 && stroke[2] > 0.9 && stroke[3] > 0.9,
+            "旋转框描边沿外轮廓: {stroke:?}"
+        );
+    }
+
+    #[test]
+    fn flipped_frame_mirrors_photo_and_keeps_rounded_stroke() {
+        let border = FrameBorder {
+            radius_permille: 500,
+            stroke_permille: 100,
+            stroke_color: LinearRgb {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+            },
+            ..FrameBorder::default()
+        };
+        let mut doc = LayoutDocument::blank(20, 10);
+        doc.root.children.push(frame_node(
+            FrameTransform {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: 10,
+                flip_h: true,
+                ..FrameTransform::default()
+            },
+            FrameFraming::default(),
+            border,
+        ));
+        let inputs = LayoutInputs {
+            assets: vec![two_tone_asset(2, 4, 2)],
+            masks: Vec::new(),
+        };
+        let mut out = vec![0.0; 20 * 10 * 4];
+        compose_layout(&mut out, 20, 10, &doc, &inputs).unwrap();
+        let left = pixel_at(&out, 20, 4, 5);
+        let right = pixel_at(&out, 20, 15, 5);
+        assert!(
+            left[2] > 0.8 && left[0] < 0.2,
+            "水平翻转后左侧为蓝: {left:?}"
+        );
+        assert!(
+            right[0] > 0.8 && right[2] < 0.2,
+            "水平翻转后右侧为红: {right:?}"
+        );
+        assert_eq!(pixel_at(&out, 20, 0, 0)[3], 0.0, "翻转框圆角裁角");
+        let stroke = pixel_at(&out, 20, 10, 0);
+        assert!(
+            stroke[0] > 0.9 && stroke[2] > 0.9,
+            "翻转框描边可见: {stroke:?}"
+        );
     }
 
     #[test]

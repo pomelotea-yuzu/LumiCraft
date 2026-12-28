@@ -4,10 +4,10 @@
 // 所有命令只传版式意图与稳定 ID，不上传像素；迟到回执由状态机按意图/修订丢弃。
 
 import {
+  adoptCommit,
   beginCommit,
   commitRequest,
   createLayoutState,
-  editDocument,
   nextIntent,
   nextNodeId,
 } from "./layout_workspace.js";
@@ -91,18 +91,48 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     try {
       const req = commitRequest(state, name);
       const receipt = await invoke("prod_layout_commit", { req });
-      if (receipt && receipt.revision === state.revision + 1) {
-        state.revision = receipt.revision;
-        state.pending = null;
-        state.dirty = false;
-        return true;
-      }
-      // 修订冲突：作废本次意图，保留草稿供用户重试（不覆盖新画面）。
-      state.pending = null;
+      if (adoptCommit(state, intent, receipt)) return true;
+      // 修订冲突或空回执：作废本次意图，保留草稿供重试（不覆盖新画面）。
+      if (state.pending?.intent === intent) state.pending = null;
       fail("排版已由别处更新，请重新打开后再提交");
       return false;
     } catch (error) {
-      state.pending = null;
+      if (state.pending?.intent === intent) state.pending = null;
+      fail(error);
+      return false;
+    }
+  }
+
+  function cloneDoc(doc) {
+    if (typeof structuredClone === "function") return structuredClone(doc);
+    return JSON.parse(JSON.stringify(doc));
+  }
+
+  // 候选文档确认：不提前改正式文档；仅当回执修订匹配且作品未切换时采纳候选。
+  async function commitCandidate(nextDoc, name) {
+    if (!state.document || !state.assetId || !nextDoc) return false;
+    const assetId = state.assetId;
+    const intent = beginCommit(state);
+    if (intent === null) return false;
+    try {
+      const receipt = await invoke("prod_layout_commit", {
+        req: {
+          assetId,
+          expectedRevision: state.pending.revision,
+          name: name || state.displayName,
+          document: nextDoc,
+          viewState: state.viewState,
+        },
+      });
+      if (state.assetId !== assetId || adoptCommit(state, intent, receipt) === false) {
+        if (state.pending?.intent === intent) state.pending = null;
+        fail("排版已由别处更新，请重新打开后再提交");
+        return false;
+      }
+      state.document = cloneDoc(nextDoc);
+      return true;
+    } catch (error) {
+      if (state.pending?.intent === intent) state.pending = null;
       fail(error);
       return false;
     }
@@ -154,21 +184,25 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       fail("尚无画框可编辑");
       return false;
     }
+    const assetId = state.assetId;
+    const expected = state.revision;
     try {
       const receipt = await invoke("prod_layout_edit_frame", {
         req: {
-          assetId: state.assetId,
-          expectedRevision: state.revision,
+          assetId,
+          expectedRevision: expected,
           nodeId: target,
           edit,
           name: name || state.displayName,
         },
       });
-      if (receipt && receipt.revision === state.revision + 1) {
-        await open(state.assetId);
-        return true;
+      if (state.assetId !== assetId || state.revision !== expected || !receipt
+        || receipt.revision !== expected + 1) {
+        fail("排版已由别处更新，请重新打开后再试");
+        return false;
       }
-      return false;
+      await open(assetId);
+      return true;
     } catch (error) {
       fail(error);
       return false;
@@ -183,21 +217,25 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       fail("尚无画框可换片");
       return false;
     }
+    const assetId = state.assetId;
+    const expected = state.revision;
     try {
       const receipt = await invoke("prod_layout_replace_binding", {
         req: {
-          assetId: state.assetId,
-          expectedRevision: state.revision,
+          assetId,
+          expectedRevision: expected,
           nodeId: target,
           binding,
           name: name || state.displayName,
         },
       });
-      if (receipt && receipt.revision === state.revision + 1) {
-        await open(state.assetId);
-        return true;
+      if (state.assetId !== assetId || state.revision !== expected || !receipt
+        || receipt.revision !== expected + 1) {
+        fail("排版已由别处更新，请重新打开后再试");
+        return false;
       }
-      return false;
+      await open(assetId);
+      return true;
     } catch (error) {
       fail(error);
       return false;
@@ -504,6 +542,23 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     }
   }
 
+  // FIX10：只读检查当前作品/代表性画框的实际画面（与整幅出片同求值，不写档）。
+  async function inspectFrame(nodeId, longEdge = 800) {
+    if (!state.assetId) return null;
+    try {
+      return await invoke("prod_layout_inspect_frame", {
+        req: {
+          assetId: state.assetId,
+          nodeId: nodeId ?? null,
+          longEdge: Math.max(1, longEdge || 800),
+        },
+      });
+    } catch (error) {
+      fail(error);
+      return null;
+    }
+  }
+
   // 切片出片计划预检（只读）：返回目标尺寸、整数矩形、出片顺序与命名。
   async function slicePlan(longEdge, baseName) {
     if (!state.assetId) return null;
@@ -634,27 +689,35 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     }
   }
 
-  // 调整选中画框层序：一次重排形成一步历史。这里用本地可见顺序生成新的层序并提交。
+  // 调整选中画框层序：一次重排形成一步历史。先构造候选文档，确认成功后才更新正式文档。
   async function moveLayer(sourceId, orderedIds, name) {
     if (!state.document || !state.assetId || !orderedIds) return false;
-    editDocument(state, (doc) => {
-      const byId = new Map(doc.root.children.map((n) => [n.node_id ?? n.nodeId, n]));
-      doc.root.children = orderedIds.map((id) => byId.get(id)).filter(Boolean);
-    });
-    return commit(name || state.displayName);
+    const current = state.document.root?.children ?? [];
+    const currentIds = current.map((n) => n.node_id ?? n.nodeId);
+    if (orderedIds.length !== current.length) return false;
+    if (orderedIds.every((id, index) => id === currentIds[index])) return false;
+    const next = cloneDoc(state.document);
+    const byId = new Map(next.root.children.map((n) => [n.node_id ?? n.nodeId, n]));
+    const ordered = orderedIds.map((id) => byId.get(id)).filter(Boolean);
+    if (ordered.length !== current.length) return false;
+    next.root.children = ordered;
+    return commitCandidate(next, name || state.displayName);
   }
 
   // 撤销／重做一步：服务返回恢复后的完整作品快照；栈空返回 false（按钮应禁用）。
   async function navigate(direction, name) {
     if (!state.document || !state.assetId) return false;
+    const assetId = state.assetId;
+    const expected = state.revision;
     const intent = nextIntent(state);
     try {
       const receipt = await invoke("prod_layout_navigate", {
-        assetId: state.assetId,
-        expectedRevision: state.revision,
+        assetId,
+        expectedRevision: expected,
         direction,
       });
       if (intent !== state.intent) return false; // 切作品/重开：丢弃迟到回执
+      if (state.assetId !== assetId || state.revision !== expected) return false;
       if (!receipt) return false;
       adoptReceipt(intent, receipt);
       status(direction === "undo" ? "已撤销一步" : "已重做一步");
@@ -710,41 +773,38 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     // 缺字/装配器不可用时先返回给 UI 提示，不直接落一个错题签。
     if (layout.missingGlyphs > 0) return { ok: false, reason: "missingGlyphs", layout };
     const nodeId = nextNodeId(state.document);
-    let committed = false;
-    editDocument(state, (doc) => {
-      doc.root.children.push({
-        node_id: nodeId,
-        name: `文字 ${nodeId}`,
-        // 与 Core serde 同形：snake_case 字段 + 大写枚举变体名。
-        kind: {
-          Text: {
-            lines,
-            font_family: fontFamily || "system",
-            font_weight: 400,
-            font_size: fontSize || 24,
-            letter_spacing_permille: 0,
-            line_height_permille: 1200,
-            color: { r: 1, g: 1, b: 1 },
-            align: "Left",
-            wrap: true,
-          },
+    const next = cloneDoc(state.document);
+    next.root.children.push({
+      node_id: nodeId,
+      name: `文字 ${nodeId}`,
+      // 与 Core serde 同形：snake_case 字段 + 大写枚举变体名。
+      kind: {
+        Text: {
+          lines,
+          font_family: fontFamily || "system",
+          font_weight: 400,
+          font_size: fontSize || 24,
+          letter_spacing_permille: 0,
+          line_height_permille: 1200,
+          color: { r: 1, g: 1, b: 1 },
+          align: "Left",
+          wrap: true,
         },
-        transform: {
-          x: x || 0,
-          y: y || 0,
-          width: width || 640,
-          height: height || 80,
-          angle_millideg: 0,
-          flip_h: false,
-          flip_v: false,
-        },
-        visible: true,
-        locked: false,
-        children: [],
-      });
-      committed = true;
+      },
+      transform: {
+        x: x || 0,
+        y: y || 0,
+        width: width || 640,
+        height: height || 80,
+        angle_millideg: 0,
+        flip_h: false,
+        flip_v: false,
+      },
+      visible: true,
+      locked: false,
+      children: [],
     });
-    if (!committed || !(await commit(state.displayName))) return null;
+    if (!(await commitCandidate(next, state.displayName))) return null;
     return { ok: true, nodeId, layout };
   }
 
@@ -771,6 +831,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     setSliceOrder,
     setSlices,
     slicePlan,
+    inspectFrame,
     exportPrecheck,
     exportWhole,
     exportContinue,

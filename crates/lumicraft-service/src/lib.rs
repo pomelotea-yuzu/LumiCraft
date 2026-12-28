@@ -3068,6 +3068,10 @@ impl EditorService {
         if !expected_plan.is_empty() && plan.plan_id != expected_plan {
             return Err(ServiceError::Stale("plan"));
         }
+        let _tree_work = self.lease_layer_tree_work(
+            &plan,
+            Extent::new(source.effective_size.0, source.effective_size.1),
+        )?;
         lens::check_frozen_backend(lens)?;
         if plan.has_lens() {
             let (working, allowance) = self.prepare_lens_work(source, bytes, &plan, 0)?;
@@ -3660,7 +3664,12 @@ impl EditorService {
         };
         // V4-14/6：胶片与共享邻域按带 halo 的整块区域求值一次，逐块重算会把每个
         // 小块都变成整幅 O 格邻域；直接交给区域/分带路径。
-        if plan.film_ops().is_some() || plan.recipe().effect_ops().is_some() {
+        // FIX10：图层树同样在完整 O 格上合成，逐块执行会在每个块重算整幅树求值，
+        // 改为整幅求值一次后按目标取片。
+        if plan.film_ops().is_some()
+            || plan.recipe().effect_ops().is_some()
+            || plan.has_effective_layer_tree()
+        {
             return Ok(None);
         }
         let source = Extent::new(working.image.width(), working.image.height());
@@ -5229,7 +5238,7 @@ impl EditorService {
                 s,
                 PlanStep::NormalizeInput | PlanStep::WorkingLinearGain { .. }
             )
-        });
+        }) && !plan.has_effective_layer_tree();
         let pixels = u64::from(source.effective_size.0) * u64::from(source.effective_size.1);
         if !pure_exposure
             || source.source_kind() != lumicraft_core::SourceKind::Ordinary

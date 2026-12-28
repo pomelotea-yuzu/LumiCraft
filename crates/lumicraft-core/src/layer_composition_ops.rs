@@ -279,68 +279,148 @@ pub fn defringe_rgba(samples: &[f32], w: u32, h: u32, strength: f32, radius: u32
     out
 }
 
+const PARALLEL_MIN_PIXELS: usize = 256 * 1024;
+const MAX_WORKERS: usize = 8;
+
+fn row_workers(pixels: usize) -> usize {
+    if pixels < PARALLEL_MIN_PIXELS {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(MAX_WORKERS)
+}
+
+/// 按整行分块并行为每行调用 `f`：每行独立写入，结果与顺序执行逐位一致。
+fn for_each_row_mut<T: Send>(out: &mut [T], width: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    if width == 0 {
+        return;
+    }
+    let rows = out.len() / width;
+    if rows == 0 {
+        return;
+    }
+    let workers = row_workers(out.len()).min(rows);
+    if workers <= 1 {
+        for (y, row) in out.chunks_exact_mut(width).enumerate() {
+            f(y, row);
+        }
+        return;
+    }
+    let rows_per = rows.div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (chunk_index, chunk) in out.chunks_mut(rows_per * width).enumerate() {
+            let start = chunk_index * rows_per;
+            let f = &f;
+            scope.spawn(move || {
+                for (offset, row) in chunk.chunks_exact_mut(width).enumerate() {
+                    f(start + offset, row);
+                }
+            });
+        }
+    });
+}
+
 /// 从有效 alpha 生成外描边层（不含对象本身）：最大邻域扩张减去原覆盖，保留软过渡。
 #[must_use]
 pub fn stroke_only(object: &[f32], w: u32, h: u32, stroke: &crate::StrokeParams) -> Vec<f32> {
+    let pixels = w as usize * h as usize;
+    let alpha = stroke_alpha(object, w, h, stroke);
+    let mut out = vec![0.0; pixels * 4];
+    for i in 0..pixels {
+        if alpha[i] <= 0.0 {
+            continue;
+        }
+        out[i * 4] = stroke.color[0];
+        out[i * 4 + 1] = stroke.color[1];
+        out[i * 4 + 2] = stroke.color[2];
+        out[i * 4 + 3] = alpha[i];
+    }
+    out
+}
+
+/// 外描边标量 alpha 场：与原内容外轮廓同义，避免物化整屏 RGBA 描边缓冲。
+pub(crate) fn stroke_alpha(
+    object: &[f32],
+    w: u32,
+    h: u32,
+    stroke: &crate::StrokeParams,
+) -> Vec<f32> {
     let pixels = w as usize * h as usize;
     if !stroke.enabled
         || stroke.width_permille == 0
         || stroke.opacity_percent == 0
         || object.len() != pixels * 4
     {
-        return vec![0.0; object.len()];
+        return vec![0.0; pixels];
     }
     let radius = (w.min(h) as f32 * f32::from(stroke.width_permille) / 1000.0)
         .ceil()
         .clamp(0.0, 64.0) as usize;
-    let alpha: Vec<f32> = (0..pixels)
-        .map(|i| object[i * 4 + 3].clamp(0.0, 1.0))
-        .collect();
-    let dilated = dilate_alpha(&alpha, w as usize, h as usize, radius);
-    let opacity = f32::from(stroke.opacity_percent) / 100.0;
-    let mut out = vec![0.0; pixels * 4];
-    for i in 0..pixels {
-        let outer = (dilated[i] - alpha[i]).clamp(0.0, 1.0) * opacity;
-        if outer <= 0.0 {
-            continue;
+    let (wi, hi) = (w as usize, h as usize);
+    let reach = isize::try_from(radius).unwrap_or(isize::MAX);
+    let mut horizontal = vec![0.0_f32; pixels];
+    for_each_row_mut(&mut horizontal, wi, |y, row| {
+        let base = y * wi;
+        for (x, slot) in row.iter_mut().enumerate() {
+            let mut best = 0.0_f32;
+            for dx in -reach..=reach {
+                let xx = x.saturating_add_signed(dx).min(wi - 1);
+                best = best.max(object[(base + xx) * 4 + 3].clamp(0.0, 1.0));
+            }
+            *slot = best;
         }
-        out[i * 4] = stroke.color[0];
-        out[i * 4 + 1] = stroke.color[1];
-        out[i * 4 + 2] = stroke.color[2];
-        out[i * 4 + 3] = outer;
-    }
-    out
+    });
+    let opacity = f32::from(stroke.opacity_percent) / 100.0;
+    let mut outer = vec![0.0_f32; pixels];
+    for_each_row_mut(&mut outer, wi, |y, row| {
+        let base = y * wi;
+        for (x, slot) in row.iter_mut().enumerate() {
+            let mut best = 0.0_f32;
+            for dy in -reach..=reach {
+                let yy = y.saturating_add_signed(dy).min(hi - 1);
+                best = best.max(horizontal[yy * wi + x]);
+            }
+            let original = object[(base + x) * 4 + 3].clamp(0.0, 1.0);
+            let value = (best - original).clamp(0.0, 1.0) * opacity;
+            if value > 0.0 {
+                *slot = value;
+            }
+        }
+    });
+    outer
 }
 
-/// 可分离 1D 最大值滤波（形态学膨胀），越界按边缘钳制。
-fn dilate_alpha(alpha: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
-    if radius == 0 || w == 0 || h == 0 {
-        return alpha.to_vec();
-    }
-    let mut horizontal = vec![0.0_f32; alpha.len()];
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let mut best = 0.0_f32;
-            for dx in -(radius as isize)..=(radius as isize) {
-                let xx = x.saturating_add_signed(dx).min(w - 1);
-                best = best.max(alpha[row + xx]);
+/// 把标量外描边 alpha 就地叠到当前层之上（描边颜色固定、位于对象与投影之上）。
+pub(crate) fn apply_stroke_over(
+    target: &mut [f32],
+    alpha: &[f32],
+    w: u32,
+    stroke: &crate::StrokeParams,
+) {
+    let width = w as usize * 4;
+    let row_pixels = w as usize;
+    let color = [stroke.color[0], stroke.color[1], stroke.color[2]];
+    for_each_row_mut(target, width, |y, row| {
+        let alpha_row = &alpha[y * row_pixels..(y + 1) * row_pixels];
+        for (x, pair) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let above_alpha = alpha_row[x].clamp(0.0, 1.0);
+            if above_alpha <= 0.0 {
+                continue;
             }
-            horizontal[row + x] = best;
+            let (rgb, a) = source_over_rgba(
+                [pair[0], pair[1], pair[2]],
+                pair[3].clamp(0.0, 1.0),
+                color,
+                above_alpha,
+                crate::LayerBlendMode::Normal,
+            );
+            pair[0] = rgb[0];
+            pair[1] = rgb[1];
+            pair[2] = rgb[2];
+            pair[3] = a;
         }
-    }
-    let mut out = vec![0.0_f32; alpha.len()];
-    for x in 0..w {
-        for y in 0..h {
-            let mut best = 0.0_f32;
-            for dy in -(radius as isize)..=(radius as isize) {
-                let yy = y.saturating_add_signed(dy).min(h - 1);
-                best = best.max(horizontal[yy * w + x]);
-            }
-            out[y * w + x] = best;
-        }
-    }
-    out
+    });
 }
 
 /// 只生成投影层（不含对象本身），从原内容有效覆盖派生。
@@ -350,19 +430,86 @@ pub fn shadow_only(object: &[f32], w: u32, h: u32, shadow: &crate::ShadowParams)
     if !shadow.enabled || shadow.density_percent == 0 || object.len() != pixels * 4 {
         return vec![0.0; object.len()];
     }
-    let mut silhouette = vec![0.0f32; pixels * 4];
-    for i in 0..pixels {
-        silhouette[i * 4] = object[i * 4 + 3];
-        silhouette[i * 4 + 1] = object[i * 4 + 3];
-        silhouette[i * 4 + 2] = object[i * 4 + 3];
-        silhouette[i * 4 + 3] = object[i * 4 + 3];
-    }
+    let blurred = shadow_blurred_alpha(object, w, h, shadow);
+    let mut out = vec![0.0f32; pixels * 4];
+    paint_shadow(&mut out, &blurred, w, h, shadow);
+    out
+}
+
+/// 投影的标量 alpha 模糊：与 `soften_rgba` 同一高斯可分离口径，但只分配 alpha 分子/分母，
+/// 避免为投影构造第二份全屏 RGBA 轮廓与中间量。
+fn shadow_blurred_alpha(object: &[f32], w: u32, h: u32, shadow: &crate::ShadowParams) -> Vec<f32> {
+    let pixels = w as usize * h as usize;
     let radius = (w.min(h) as f32 * f32::from(shadow.blur_permille) / 1000.0).ceil() as u32;
-    let blurred = soften_rgba(&silhouette, w, h, &[], radius);
+    if radius == 0 {
+        return (0..pixels)
+            .map(|i| object[i * 4 + 3].clamp(0.0, 1.0))
+            .collect();
+    }
+    let sigma = radius as f32 * 0.5;
+    let reach = radius.max(1) as i32;
+    let denom = 2.0 * sigma * sigma;
+    let offsets: Vec<i32> = (-reach..=reach).collect();
+    let weights: Vec<f32> = offsets
+        .iter()
+        .map(|d| (-((*d * *d) as f32) / denom).exp())
+        .collect();
+    let row_pixels = w as usize;
+    let (wi, hi) = (w as i32, h as i32);
+    let mut horiz_num = vec![0.0f32; pixels];
+    let mut horiz_weight = vec![0.0f32; row_pixels];
+    for (x, row_weight) in horiz_weight.iter_mut().enumerate() {
+        let mut den = 0.0f32;
+        for (d, weight) in offsets.iter().zip(&weights) {
+            let px = x as i32 + *d;
+            if px >= 0 && px < wi {
+                den += weight;
+            }
+        }
+        *row_weight = den;
+    }
+    for_each_row_mut(&mut horiz_num, row_pixels, |y, row| {
+        let base = y * row_pixels;
+        for (x, slot) in row.iter_mut().enumerate() {
+            let mut num = 0.0f32;
+            for (d, weight) in offsets.iter().zip(&weights) {
+                let px = x as i32 + *d;
+                if px < 0 || px >= wi {
+                    continue;
+                }
+                let alpha = object[(base + px as usize) * 4 + 3].clamp(0.0, 1.0);
+                num += alpha * weight;
+            }
+            *slot = num;
+        }
+    });
+    let mut out = vec![0.0f32; pixels];
+    for_each_row_mut(&mut out, row_pixels, |y, row| {
+        for (x, slot) in row.iter_mut().enumerate() {
+            let mut num = 0.0f32;
+            let mut den_weight = 0.0f32;
+            for (d, weight) in offsets.iter().zip(&weights) {
+                let py = y as i32 + *d;
+                if py < 0 || py >= hi {
+                    continue;
+                }
+                let at = py as usize * row_pixels + x;
+                num += horiz_num[at] * weight;
+                den_weight += weight;
+            }
+            let den = den_weight * horiz_weight[x];
+            if den > 0.0 && num > 0.0 {
+                *slot = (num / den).min(1.0);
+            }
+        }
+    });
+    out
+}
+
+fn paint_shadow(target: &mut [f32], blurred: &[f32], w: u32, h: u32, shadow: &crate::ShadowParams) {
     let density = f32::from(shadow.density_percent) / 100.0;
     let ox = shadow.offset_x_permille as f32 / 1000.0 * w as f32;
     let oy = shadow.offset_y_permille as f32 / 1000.0 * h as f32;
-    let mut out = vec![0.0f32; pixels * 4];
     for y in 0..h {
         for x in 0..w {
             let si = (x as f32 - ox).round() as i32;
@@ -370,19 +517,58 @@ pub fn shadow_only(object: &[f32], w: u32, h: u32, shadow: &crate::ShadowParams)
             if si < 0 || sj < 0 || si >= w as i32 || sj >= h as i32 {
                 continue;
             }
-            let src = (sj as usize * w as usize + si as usize) * 4;
-            let a = blurred[src + 3].clamp(0.0, 1.0) * density;
+            let src = sj as usize * w as usize + si as usize;
+            let a = blurred[src].clamp(0.0, 1.0) * density;
             if a <= 0.0 {
                 continue;
             }
             let dst = (y as usize * w as usize + x as usize) * 4;
-            out[dst] = shadow.color[0];
-            out[dst + 1] = shadow.color[1];
-            out[dst + 2] = shadow.color[2];
-            out[dst + 3] = a;
+            target[dst] = shadow.color[0];
+            target[dst + 1] = shadow.color[1];
+            target[dst + 2] = shadow.color[2];
+            target[dst + 3] = a;
         }
     }
-    out
+}
+
+/// 把投影就地叠到对象下方（`object` 在上、投影在下），不物化第二份全屏 RGBA 投影缓冲。
+pub(crate) fn apply_shadow_under(object: &mut [f32], w: u32, h: u32, shadow: &crate::ShadowParams) {
+    let pixels = w as usize * h as usize;
+    if !shadow.enabled || shadow.density_percent == 0 || object.len() != pixels * 4 || pixels == 0 {
+        return;
+    }
+    let blurred = shadow_blurred_alpha(object, w, h, shadow);
+    let density = f32::from(shadow.density_percent) / 100.0;
+    let ox = shadow.offset_x_permille as f32 / 1000.0 * w as f32;
+    let oy = shadow.offset_y_permille as f32 / 1000.0 * h as f32;
+    let color = [shadow.color[0], shadow.color[1], shadow.color[2]];
+    let row_pixels = w as usize;
+    let (wi, hi) = (w as i32, h as i32);
+    for_each_row_mut(object, row_pixels * 4, |y, row| {
+        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let si = (x as f32 - ox).round() as i32;
+            let sj = (y as f32 - oy).round() as i32;
+            if si < 0 || sj < 0 || si >= wi || sj >= hi {
+                continue;
+            }
+            let blurred_at = sj as usize * row_pixels + si as usize;
+            let a = blurred[blurred_at].clamp(0.0, 1.0) * density;
+            if a <= 0.0 {
+                continue;
+            }
+            let (rgb, alpha) = source_over_rgba(
+                color,
+                a,
+                [pixel[0], pixel[1], pixel[2]],
+                pixel[3].clamp(0.0, 1.0),
+                crate::LayerBlendMode::Normal,
+            );
+            pixel[0] = rgb[0];
+            pixel[1] = rgb[1];
+            pixel[2] = rgb[2];
+            pixel[3] = alpha;
+        }
+    });
 }
 
 /// 两层非预乘 RGBA 的 Normal source-over：`above` 在上、`below` 在下。
@@ -422,55 +608,8 @@ pub fn shadow_layer(object: &[f32], w: u32, h: u32, shadow: &crate::ShadowParams
         return object.to_vec();
     }
     // 1) 轮廓 = 对象有效 alpha，作为灰度 RGBA 供柔化。
-    let mut silhouette = vec![0.0f32; pixels * 4];
-    for i in 0..pixels {
-        silhouette[i * 4] = object[i * 4 + 3];
-        silhouette[i * 4 + 1] = object[i * 4 + 3];
-        silhouette[i * 4 + 2] = object[i * 4 + 3];
-        silhouette[i * 4 + 3] = object[i * 4 + 3];
-    }
-    let radius = (w.min(h) as f32 * f32::from(shadow.blur_permille) / 1000.0).ceil() as u32;
-    let blurred = soften_rgba(&silhouette, w, h, &[], radius);
-    // 2) 平移 + 着色 + 浓度，得到投影层（预乘域）。
-    let density = f32::from(shadow.density_percent) / 100.0;
-    let ox = shadow.offset_x_permille as f32 / 1000.0 * w as f32;
-    let oy = shadow.offset_y_permille as f32 / 1000.0 * h as f32;
-    let mut out = vec![0.0f32; pixels * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let sx = x as f32 - ox;
-            let sy = y as f32 - oy;
-            let si = sx.round() as i32;
-            let sj = sy.round() as i32;
-            if si < 0 || sj < 0 || si >= w as i32 || sj >= h as i32 {
-                continue;
-            }
-            let src = (sj as usize * w as usize + si as usize) * 4;
-            let a = blurred[src + 3].clamp(0.0, 1.0) * density;
-            if a <= 0.0 {
-                continue;
-            }
-            let dst = (y as usize * w as usize + x as usize) * 4;
-            out[dst] = shadow.color[0];
-            out[dst + 1] = shadow.color[1];
-            out[dst + 2] = shadow.color[2];
-            out[dst + 3] = a;
-        }
-    }
-    // 3) 投影在下、对象在上：逐像素 source-over。
-    for i in 0..pixels {
-        let (rgb, a) = source_over_rgba(
-            [out[i * 4], out[i * 4 + 1], out[i * 4 + 2]],
-            out[i * 4 + 3],
-            [object[i * 4], object[i * 4 + 1], object[i * 4 + 2]],
-            object[i * 4 + 3].clamp(0.0, 1.0),
-            crate::LayerBlendMode::Normal,
-        );
-        out[i * 4] = rgb[0];
-        out[i * 4 + 1] = rgb[1];
-        out[i * 4 + 2] = rgb[2];
-        out[i * 4 + 3] = a;
-    }
+    let mut out = object.to_vec();
+    apply_shadow_under(&mut out, w, h, shadow);
     out
 }
 

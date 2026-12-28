@@ -589,6 +589,28 @@ pub fn prod_layout_slice_plan(
     serde_json::to_value(plan).map_err(|_| "layout.slice_plan".to_string())
 }
 
+/// FIX10：只读检查当前作品实际画面（与整幅出片同求值，不写档、不改历史）。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutInspectFrameReq {
+    pub asset_id: String,
+    #[serde(default)]
+    pub node_id: Option<u64>,
+    pub long_edge: u32,
+}
+
+#[tauri::command]
+pub fn prod_layout_inspect_frame(
+    state: State<'_, ProdState>,
+    req: LayoutInspectFrameReq,
+) -> Result<tauri::ipc::Response, String> {
+    let bytes = state
+        .service
+        .layout_inspect_frame(&req.asset_id, req.node_id, req.long_edge)
+        .map_err(|e| state.fail(e))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 /// 列出来源框可用的命名蒙版候选（只读）。
 #[tauri::command]
 pub fn prod_layout_foreground_candidates(

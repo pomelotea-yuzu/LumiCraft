@@ -94,7 +94,20 @@ test("cancelGesture 不写入任何变换", () => {
 
 test("reorderFrames 调层序且不碰锁定框", () => {
   const s = state();
+  const before = JSON.stringify(s.document.root.children.map((n) => n.node_id));
   const order = reorderFrames(s.document, 2, 3, "after");
   assert.deepEqual(order, [3, 2, 4]);
+  assert.equal(JSON.stringify(s.document.root.children.map((n) => n.node_id)), before, "重排只返回新层序，不提前改文档");
   assert.equal(reorderFrames(s.document, 4, 2, "before"), null, "锁定框不能移动");
+});
+
+test("原地点击或未移动不提交，也不标脏", () => {
+  const s = state();
+  const before = JSON.stringify(s.document.root.children[0].transform);
+  beginGesture(s, { nodeId: 2, mode: "move", point: { x: 10, y: 20 } });
+  const unchanged = previewGesture(s, { x: 10, y: 20 });
+  assert.equal(commitGesture(s, unchanged), false, "无变化不产生历史步骤");
+  assert.equal(JSON.stringify(s.document.root.children[0].transform), before);
+  assert.equal(s.dirty, false);
+  assert.equal(s.gesture, null);
 });

@@ -1187,6 +1187,10 @@ fn fit_plan(s: &ImagingSnapshot) -> RenderPlan {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "同一缩放显影快路逐项列出必须退避的后处理样例"
+)]
 fn v304_can_raw_fit_fast_only_for_pure_develop() {
     // 纯显影（含曝光/白平衡，都已在 DevelopRaw 按尺度表达）→ 可走快路径
     let base = snapshot(SourceKind::Raw, &[("exposure.ev", 0.5)]);
@@ -1268,6 +1272,31 @@ fn v304_can_raw_fit_fast_only_for_pure_develop() {
                 0.6,
             )];
             ("局部调整", s)
+        },
+        {
+            let mut s = snapshot(SourceKind::Raw, &[]);
+            let mut tree = crate::LayerComposition::new();
+            tree.root.children.push(crate::LayerNode {
+                id: 2,
+                name: "主图".into(),
+                kind: crate::LayerKind::Photo(crate::PhotoSource::CurrentPhoto {
+                    instance: false,
+                    subject_cutout: false,
+                }),
+                visible: true,
+                locked: false,
+                opacity: 100,
+                blend: crate::LayerBlendMode::Normal,
+                transform: crate::NodeTransform::default(),
+                mask: None,
+                shadow: None,
+                stroke: None,
+                clip_to: None,
+                background_for: None,
+                children: Vec::new(),
+            });
+            s.layer_composition = Some(tree);
+            ("图层树", s)
         },
     ];
     for (label, s) in cases {

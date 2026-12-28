@@ -14,7 +14,7 @@ use lumicraft_core::{
 };
 
 use crate::EditorService;
-use crate::budget::{BudgetKind, BudgetLease};
+use crate::budget::{BudgetKind, BudgetLease, ResourceBudget};
 use crate::compositing::{RawLayerAsset, canonical_rgba_bytes};
 use crate::error::ServiceError;
 
@@ -40,6 +40,38 @@ impl PartialEq for FrozenLayerTree {
 }
 
 impl EditorService {
+    /// 按本次计划里实际活跃的图层节点、蒙版与效果预估求值缓冲峰值；
+    /// 有生效图层树时先租后执行，隐藏节点不占额度。
+    pub(crate) fn lease_layer_tree_work(
+        &self,
+        plan: &lumicraft_core::RenderPlan,
+        source_extent: lumicraft_core::Extent,
+    ) -> Result<Option<BudgetLease>, ServiceError> {
+        let Some(binding) = plan
+            .recipe()
+            .layer_tree()
+            .filter(|binding| binding.is_effective())
+        else {
+            return Ok(None);
+        };
+        let output = plan
+            .output_extent(source_extent)
+            .map_err(|_| ServiceError::Budget("layer_tree.geometry"))?;
+        let estimate = lumicraft_core::layer_tree_work_estimate(
+            &binding.tree,
+            &binding.inputs,
+            output.width.max(1),
+            output.height.max(1),
+        )
+        .ok_or(ServiceError::Budget("layer_tree.work_overflow"))?;
+        if estimate.bytes == 0 {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.budget.try_acquire(BudgetKind::Work, estimate.bytes)?,
+        ))
+    }
+
     /// 把快照图层树里的本机素材装配成求值场。
     ///
     /// 每个 `ManagedImage` 节点按引用定位、解码、重算内容摘要并逐项核对，
@@ -141,6 +173,7 @@ impl EditorService {
             provider: provider.as_ref(),
             data_dir: &data_dir,
             archive: Some(archive.as_ref()),
+            budget: &self.budget,
             source_hex: &source_hex,
             source_size,
             geometry: &geometry,
@@ -222,6 +255,7 @@ struct InputCollector<'a> {
     provider: Option<&'a Arc<dyn crate::compositing::CompositionAssetProvider>>,
     data_dir: &'a Path,
     archive: Option<&'a crate::archive::Archive>,
+    budget: &'a Arc<ResourceBudget>,
     source_hex: &'a str,
     source_size: (u32, u32),
     geometry: &'a FrameGeometry,
@@ -295,8 +329,22 @@ impl InputCollector<'_> {
             return Ok(None);
         };
         if !self.loaded_masks.contains(&node.id) {
+            let pixels = u64::from(self.ow)
+                .checked_mul(u64::from(self.oh))
+                .ok_or(ServiceError::Budget("layer_tree.mask_overflow"))?;
+            let hold_bytes = pixels
+                .checked_mul(4)
+                .ok_or(ServiceError::Budget("layer_tree.mask_overflow"))?;
+            // 解析期间基数、变换与滤波各占临时缓冲，按峰值先租后分配；完成后只保留输出覆盖的持有租约。
+            let temp_bytes = pixels
+                .checked_mul(12)
+                .ok_or(ServiceError::Budget("layer_tree.mask_overflow"))?;
+            let temp_lease = self.budget.try_acquire(BudgetKind::Work, temp_bytes)?;
             let coverage = resolve_mask_for_target(mask, self.archive, target, self.ow, self.oh)
                 .map_err(LayerMaskError::into_service)?;
+            drop(temp_lease);
+            let hold = Arc::new(self.budget.try_acquire(BudgetKind::Work, hold_bytes)?);
+            self.leases.push(hold);
             self.masks.push(NodeMask {
                 node_id: node.id,
                 coverage,

@@ -39,7 +39,8 @@ pub use layer_composition::{
     RepairRef, ShadowParams, SnapshotRef, SolidColor, StrokeParams, VersionSnapshotSource,
 };
 pub use layer_composition_eval::{
-    LayerTreeBinding, NodeAsset, NodeField, NodeMask, TreeInputs, compose_tree_on_o_grid,
+    LayerTreeBinding, LayerTreeWorkEstimate, NodeAsset, NodeField, NodeMask, TreeInputs,
+    compose_tree_on_o_grid, layer_tree_work_estimate,
 };
 pub use layer_composition_ops::{
     blend_channel, clip_writeback, defringe_rgba, effect_writeback, repair_accumulate,
@@ -95,8 +96,8 @@ pub use layout_grid::{
     GridBuildReport, GridSpec, build_grid, rearrange_frames, restore_empty_frame,
 };
 pub use layout_ops::{
-    FrameEdit, FrameFramingEdit, FrameTransformEdit, adopt_foreground, edit_foreground_transform,
-    edit_frame, place_pending, replace_frame_binding,
+    FrameBorderEdit, FrameEdit, FrameFramingEdit, FrameTransformEdit, adopt_foreground,
+    edit_foreground_transform, edit_frame, place_pending, replace_frame_binding,
 };
 pub use layout_slice::{
     SliceConflict, SliceRect, order_slice_rects, resolve_slice_rects, resolve_target_size,
@@ -254,7 +255,8 @@ pub use lens_metrics::{
     disable as lens_metrics_disable, enable as lens_metrics_enable,
     full_recompute as lens_metrics_recompute, prefix_builds as lens_metrics_prefix,
     produce_calls as lens_metrics_produce, reset as lens_metrics_reset,
-    snapshot as lens_metrics_snapshot,
+    snapshot as lens_metrics_snapshot, tree_band_from_frame as lens_metrics_tree_band,
+    tree_compose as lens_metrics_tree_compose, tree_full_recompute as lens_metrics_tree_recompute,
 };
 pub use light_color::{
     BALANCE_LIMIT_MILLI, CENTER_HUE_MAX_DEG, COLOR_AXIS_LIMIT, ColorGrading, CustomSplit,

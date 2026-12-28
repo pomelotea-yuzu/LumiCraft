@@ -37,6 +37,11 @@ fn needs_shared_frame(plan: &RenderPlan) -> bool {
     plan.has_lens() || plan.has_photo_blur()
 }
 
+/// FIX10：有生效图层树且不走上列共享生产者时，分带编码同样复用一次完整求值结果。
+fn has_effective_layer_tree(plan: &RenderPlan) -> bool {
+    plan.has_effective_layer_tree()
+}
+
 /// Encoding reads either lazily produced original rows or a fully materialized lens frame.
 /// The second variant cannot borrow the developed source or its source-stage auxiliaries.
 enum ExportBands<'a> {
@@ -46,6 +51,8 @@ enum ExportBands<'a> {
         stages: Option<&'a SourceStages<'a>>,
     },
     Frame(&'a WorkingImage),
+    /// FIX10：一次图层树完整求值后的整幅成片，逐带只裁行不重算。
+    TreeFrame(&'a WorkingImage),
     Lens {
         frame: &'a LensSharedFrame,
         opaque: bool,
@@ -120,6 +127,19 @@ impl ExportBands<'_> {
                 }),
                 u64::MAX,
             )?,
+            Self::TreeFrame(frame) => {
+                lumicraft_core::lens_metrics_tree_band();
+                lumicraft_core::execute(
+                    frame,
+                    &RenderTarget::Region(lumicraft_core::PixelRegion {
+                        x: 0,
+                        y: row,
+                        width: frame.width(),
+                        height: rows,
+                    }),
+                    u64::MAX,
+                )?
+            }
         })
     }
 }
@@ -547,6 +567,10 @@ impl EditorService {
         if plan.plan_id != task.plan_id {
             return Err(ServiceError::Stale("plan"));
         }
+        let _tree_work = self.lease_layer_tree_work(
+            &plan,
+            lumicraft_core::Extent::new(task.source.effective_size.0, task.source.effective_size.1),
+        )?;
         crate::lens::check_frozen_backend(task.lens.as_ref())?;
         let (working, lens_work) = self.export_working(&task.source, &verified, &plan)?;
         let (width, height) = Self::frame_size(&plan, &working.image)?;
@@ -596,6 +620,17 @@ impl EditorService {
         let faults = self.faults.file_fault();
         let mut journal = OutcomeJournal::new();
         let mut target_file = Staged::stage(&task.spec.target, &format!("export{}", task.id))?;
+        // FIX10：图层树分带编码复用一次完整求值结果，不再逐带重算整幅。
+        let tree_frame = if lens_frame.is_none() && has_effective_layer_tree(&plan) {
+            Some(lumicraft_core::execute_plan_with_stages(
+                &plan,
+                &working.image,
+                self.budget.config().max_pixels,
+                stages.as_ref(),
+            )?)
+        } else {
+            None
+        };
         let source = if let Some(frame) = lens_frame.as_ref() {
             let opaque = task.spec.format == OutputFormat::Png
                 && Self::frame_is_opaque(&plan, &working.image);
@@ -607,6 +642,10 @@ impl EditorService {
                 frame: &frame.frame,
                 opaque,
             }
+        } else if let Some(image) = tree_frame.as_ref() {
+            drop(stages);
+            drop(working);
+            ExportBands::TreeFrame(image)
         } else {
             ExportBands::Source {
                 plan: &plan,
@@ -634,6 +673,7 @@ impl EditorService {
             }
         };
         drop(lens_frame);
+        drop(tree_frame);
         self.faults.pause(FaultPoint::BeforePublish);
         #[cfg(test)]
         self.probe_wait(ExportProbePoint::SingleBeforePublish);
@@ -819,6 +859,13 @@ impl EditorService {
         if plan.plan_id != frozen.plan_id {
             return Err(ServiceError::Stale("plan"));
         }
+        let _tree_work = self.lease_layer_tree_work(
+            &plan,
+            lumicraft_core::Extent::new(
+                frozen.source.effective_size.0,
+                frozen.source.effective_size.1,
+            ),
+        )?;
         let work_trace = self.observe_log();
         let content_start = work_trace.start_work();
         let identity = work_trace.enabled().then(ticket);
@@ -911,6 +958,17 @@ impl EditorService {
                 lens_work,
                 &stop_now,
             )?;
+            // FIX10：图层树分带编码复用一次完整求值结果，不再逐带重算整幅。
+            let tree_frame = if lens_frame.is_none() && has_effective_layer_tree(&plan) {
+                Some(lumicraft_core::execute_plan_with_stages(
+                    &plan,
+                    &working.image,
+                    self.budget.config().max_pixels,
+                    source_stages.as_ref(),
+                )?)
+            } else {
+                None
+            };
             let source = if let Some(frame) = lens_frame.as_ref() {
                 let opaque = frozen.format == OutputFormat::Png
                     && Self::frame_is_opaque(&plan, &working.image);
@@ -920,6 +978,10 @@ impl EditorService {
                     frame: &frame.frame,
                     opaque,
                 }
+            } else if let Some(image) = tree_frame.as_ref() {
+                drop(source_stages);
+                drop(working);
+                ExportBands::TreeFrame(image)
             } else {
                 ExportBands::Source {
                     plan: &plan,
@@ -1577,7 +1639,7 @@ impl EditorService {
             || match source {
                 ExportBands::Source { plan, image, .. } => Self::frame_is_opaque(plan, image),
                 ExportBands::Lens { opaque, .. } => *opaque,
-                ExportBands::Frame(image) => {
+                ExportBands::Frame(image) | ExportBands::TreeFrame(image) => {
                     image.as_slice().chunks_exact(image.stride()).all(|line| {
                         line[..image.width() as usize * 4]
                             .as_chunks::<4>()

@@ -1173,7 +1173,19 @@ impl RenderPlan {
     /// 出现都必须退避到完整计划，否则适窗会静默漏掉这些效果、与成片不一致。
     #[must_use]
     pub fn can_raw_fit_fast(&self) -> bool {
-        self.steps.len() == 1 && matches!(self.steps.first(), Some(PlanStep::DevelopRaw { .. }))
+        !self.has_effective_layer_tree()
+            && self.steps.len() == 1
+            && matches!(self.steps.first(), Some(PlanStep::DevelopRaw { .. }))
+    }
+
+    /// FIX10：计划是否带有生效图层树。图层树在完整 O 格上合成，任何跳过完整合成
+    /// 的快路（缩放显影、适窗曝光缓存）都必须先核对它。
+    #[must_use]
+    pub fn has_effective_layer_tree(&self) -> bool {
+        self.recipe
+            .layer_tree
+            .as_ref()
+            .is_some_and(crate::LayerTreeBinding::is_effective)
     }
 
     /// C33：是否有生效镜头虚化。正式分派据此在形变 Fit／块快路之前走统一散景生产者。

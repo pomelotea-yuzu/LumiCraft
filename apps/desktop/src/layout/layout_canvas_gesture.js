@@ -57,7 +57,7 @@ export function previewGesture(state, point, options = {}) {
   return next;
 }
 
-/** 提交手势：把预览变换写入文档（一次编辑），结束后清理手势。 */
+/** 提交手势：把预览变换写入文档（一次编辑），结束后清理手势。无变化不写历史。 */
 export function commitGesture(state, transform) {
   const g = state.gesture;
   if (!g || !g.active || !transform) return false;
@@ -66,7 +66,12 @@ export function commitGesture(state, transform) {
     state.gesture = null;
     return false;
   }
-  node.transform = { ...toTransform(transform) };
+  const next = toTransform(transform);
+  if (sameTransform(next, g.start)) {
+    state.gesture = null;
+    return false;
+  }
+  node.transform = next;
   state.gesture = null;
   state.dirty = true;
   return true;
@@ -80,7 +85,7 @@ export function cancelGesture(state) {
   return true;
 }
 
-/** 调整层序：把源节点移到目标位置（before/after 参照），返回新顺序的节点 ID 列表。 */
+/** 调整层序：把源节点移到目标位置（before/after 参照），返回新顺序的节点 ID 列表；不修改输入文档。 */
 export function reorderFrames(document, sourceId, targetId, position = "before") {
   const list = document?.root?.children;
   if (!Array.isArray(list)) return null;
@@ -88,11 +93,12 @@ export function reorderFrames(document, sourceId, targetId, position = "before")
   const to = list.findIndex((n) => (n.node_id ?? n.nodeId) === targetId);
   if (from < 0 || to < 0 || from === to) return null;
   if (list[from].locked) return null;
-  const [moved] = list.splice(from, 1);
+  const next = [...list];
+  const [moved] = next.splice(from, 1);
   const adjust = from < to ? -1 : 0;
   const insert = to + adjust + (position === "after" ? 1 : 0);
-  list.splice(Math.max(0, Math.min(list.length, insert)), 0, moved);
-  return list.map((n) => n.node_id ?? n.nodeId);
+  next.splice(Math.max(0, Math.min(next.length, insert)), 0, moved);
+  return next.map((n) => n.node_id ?? n.nodeId);
 }
 
 function resizeTransform(start, handle, dx, dy, minSide) {
@@ -126,6 +132,16 @@ function toTransform(t) {
     flip_h: t?.flip_h ?? t?.flipH ?? false,
     flip_v: t?.flip_v ?? t?.flipV ?? false,
   };
+}
+
+function sameTransform(a, b) {
+  return a.x === b.x
+    && a.y === b.y
+    && a.width === b.width
+    && a.height === b.height
+    && a.angle_millideg === b.angle_millideg
+    && a.flip_h === b.flip_h
+    && a.flip_v === b.flip_v;
 }
 
 function findNode(doc, nodeId) {

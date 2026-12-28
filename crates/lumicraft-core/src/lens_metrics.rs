@@ -25,6 +25,12 @@ pub struct LensMetrics {
     pub prefix_builds: u64,
     /// 上传/快照字节估计（只读 witness，非真实驱动字节）。
     pub uploaded_bytes: u64,
+    /// 图层树完整 O 网格求值次数（每次组合一次）。
+    pub tree_compose: u64,
+    /// 图层树分带旧回退的整幅重算次数。
+    pub tree_full_recompute: u64,
+    /// 图层树共享完整帧的逐带取行次数。
+    pub tree_band_from_frame: u64,
 }
 
 thread_local! {
@@ -35,6 +41,9 @@ thread_local! {
         core_evaluations: 0,
         prefix_builds: 0,
         uploaded_bytes: 0,
+        tree_compose: 0,
+        tree_full_recompute: 0,
+        tree_band_from_frame: 0,
     }) };
 }
 
@@ -80,6 +89,9 @@ record!(band_from_frame);
 record!(full_recompute);
 record!(core_evaluations);
 record!(prefix_builds);
+record!(tree_compose);
+record!(tree_full_recompute);
+record!(tree_band_from_frame);
 
 /// 累计上传/快照字节（诊断估计，非驱动真实字节）。
 #[inline]

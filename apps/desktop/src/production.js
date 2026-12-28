@@ -260,7 +260,7 @@ import {
 } from "./develop/auto_mask_controller.js";
 import { createSkinController } from "./develop/skin_controller.js";
 import { createPortraitController } from "./develop/portrait_controller.js";
-import { createPortraitFeaturesController } from "./develop/portrait_features_controller.js";
+import { createPortraitFeaturesController, hexToLinear, linearToHex } from "./develop/portrait_features_controller.js";
 import { createMakeupController } from "./develop/makeup_controller.js";
 import { createWarpController } from "./develop/warp_controller.js";
 import { createRefineController } from "./develop/refine_controller.js";
@@ -3680,12 +3680,47 @@ function syncLayoutBringSet() {
 let layoutSelectedFrame = null;
 let layoutSelectionAsset = null;
 let layoutCanvasDisposer = null;
+let layoutInspectUrl = null;
+function clearLayoutInspectImage() {
+  if (layoutInspectUrl) {
+    try { URL.revokeObjectURL(layoutInspectUrl); } catch { /* 无 URL 环境忽略 */ }
+    layoutInspectUrl = null;
+  }
+  const img = document.getElementById("layout-inspect-image");
+  if (img) {
+    img.hidden = true;
+    img.removeAttribute("src");
+  }
+}
+function findLayoutFrame(node, nodeId) {
+  if (!node) return null;
+  if ((node.node_id ?? node.nodeId) === nodeId) return node;
+  for (const child of node.children || []) {
+    const found = findLayoutFrame(child, nodeId);
+    if (found) return found;
+  }
+  return null;
+}
+function syncLayoutBorderInputs(nodeId) {
+  const frame = findLayoutFrame(layoutPanel.state.document?.root, nodeId);
+  const border = frame?.kind && typeof frame.kind === "object" && frame.kind.Frame ? frame.kind.Frame.border : null;
+  if (!border) return;
+  const radius = document.getElementById("layout-radius");
+  const stroke = document.getElementById("layout-stroke");
+  const color = document.getElementById("layout-stroke-color");
+  if (radius) radius.value = String(border.radius_permille ?? 0);
+  if (stroke) stroke.value = String(border.stroke_permille ?? 0);
+  if (color && border.stroke_color) {
+    color.value = linearToHex([border.stroke_color.r ?? 0, border.stroke_color.g ?? 0, border.stroke_color.b ?? 0]);
+  }
+}
 function layoutStatus(text) {
   layoutStatusEl.textContent = text;
   status(text);
 }
 function layoutRenderCurrent() {
   const s = layoutPanel.state;
+  clearLayoutInspectImage();
   if (layoutSelectionAsset !== s.assetId
       || !s.document?.root?.children?.some((node) => node.node_id === layoutSelectedFrame && node.kind?.Frame)) {
     layoutSelectedFrame = null;
@@ -3703,13 +3738,15 @@ function layoutRenderCurrent() {
       selectedId: layoutSelectedFrame,
       onSelect: (nodeId) => {
         layoutSelectedFrame = nodeId;
+        syncLayoutBorderInputs(nodeId);
         const note = document.getElementById("layout-frame-note");
         if (note) note.textContent = `已选画框 ${nodeId}`;
       },
       onCommit: (nodeId, transform) => {
-        void layoutPanel.editFrame(nodeId, { transform }).then((ok) => {
+        return layoutPanel.editFrame(nodeId, { transform }).then((ok) => {
           layoutStatus(ok ? `画框 ${nodeId} 已更新` : "变换提交失败");
           if (ok) layoutRenderCurrent();
+          return ok;
         });
       },
     });
@@ -3885,6 +3922,7 @@ function openLayoutPanel() {
 function closeLayoutPanel() {
   const pending = layoutSetHandoff;
   layoutSetHandoff = null;
+  clearLayoutInspectImage();
   syncLayoutBringSet();
   layoutPanelEl.hidden = true;
   delete document.body.dataset.layout;
@@ -4063,21 +4101,39 @@ function wireLayoutPanel() {
   document.getElementById("layout-add-foreground").addEventListener("click", () => {
     const note = document.getElementById("layout-grid-note");
     if (!layoutSelectedFrame) { note.textContent = "先在画布选中一个已绑定照片的画框"; return; }
+    const assetBefore = layoutPanel.state.assetId;
+    const revisionBefore = layoutPanel.state.revision;
+    const frameBefore = layoutSelectedFrame;
     const doc = layoutPanel.state.document;
-    const frame = (doc?.root?.children || []).find((n) => (n.node_id ?? n.nodeId) === layoutSelectedFrame);
+    const frame = (doc?.root?.children || []).find((n) => (n.node_id ?? n.nodeId) === frameBefore);
     const kindObj = frame?.kind;
     const binding = kindObj && typeof kindObj === "object" && kindObj.Frame ? kindObj.Frame.binding : null;
     if (!binding) { note.textContent = "选中画框还没有绑定照片"; return; }
-    void layoutPanel.foregroundCandidates(layoutSelectedFrame).then((candidates) => {
+    const bindingKey = JSON.stringify(binding);
+    const stillCurrent = () => {
+      if (layoutSelectedFrame !== frameBefore) return false;
+      if (layoutPanel.state.assetId !== assetBefore || layoutPanel.state.revision !== revisionBefore) return false;
+      const currentDoc = layoutPanel.state.document;
+      const currentFrame = (currentDoc?.root?.children || []).find((n) => (n.node_id ?? n.nodeId) === frameBefore);
+      const currentBinding = currentFrame?.kind && typeof currentFrame.kind === "object" && currentFrame.kind.Frame
+        ? currentFrame.kind.Frame.binding : null;
+      return JSON.stringify(currentBinding) === bindingKey;
+    };
+    void layoutPanel.foregroundCandidates(frameBefore).then((candidates) => {
+      if (!stillCurrent()) { note.textContent = "画框或作品已变化，请重新选择蒙版"; return; }
       if (!Array.isArray(candidates) || candidates.length === 0) {
         note.textContent = "来源照片暂无可用命名蒙版：请回「局部」画选区后再添加";
         return;
       }
       const names = candidates.map((c, i) => `${i + 1}. ${c.name || c.id}`).join("\n");
       const pick = window.prompt(`选择要采用的蒙版（输入序号）：\n${names}`, "1");
-      const idx = (Number(pick) || 1) - 1;
+      if (pick === null) { note.textContent = "已取消选择蒙版"; return; }
+      const trimmed = String(pick).trim();
+      if (!/^\d+$/.test(trimmed)) { note.textContent = "未选择有效蒙版"; return; }
+      const idx = Number(trimmed) - 1;
       const chosen = candidates[idx];
-      if (!chosen) { note.textContent = "未选择有效蒙版"; return; }
+      if (!Number.isInteger(idx) || !chosen) { note.textContent = "未选择有效蒙版"; return; }
+      if (!stillCurrent()) { note.textContent = "画框或作品已变化，请重新选择蒙版"; return; }
       // 覆盖对象引用用档库已核验的真实对象身份（objectId/contentId），不自行拼造。
       const mask = {
         object_id: chosen.objectId,
@@ -4086,7 +4142,7 @@ function wireLayoutPanel() {
         inset: 0,
         feather: 0,
       };
-      void layoutPanel.adoptForeground(layoutSelectedFrame, binding, mask, null).then((receipt) => {
+      void layoutPanel.adoptForeground(frameBefore, binding, mask, null).then((receipt) => {
         note.textContent = receipt ? "已添加跨格主体" : "添加失败：来源或覆盖未核验";
         if (receipt) layoutRenderCurrent();
       });
@@ -4168,8 +4224,16 @@ function wireLayoutPanel() {
   // 取景与换片：框内取景（fit/中心）、框外位置分开的部分更新；换片用当前确认修法冻结。
   document.getElementById("layout-apply-framing").addEventListener("click", () => {
     const fit = document.getElementById("layout-fit").value || "Fill";
-    const cx = Math.max(0, Math.min(1000, Number(document.getElementById("layout-center-x").value) || 500));
-    const cy = Math.max(0, Math.min(1000, Number(document.getElementById("layout-center-y").value) || 500));
+    // 取景端点零是有效输入：仅空白或非数字回落默认，不把 0 改成 500。
+    const centerEndpoint = (id) => {
+      const raw = String(document.getElementById(id).value ?? "").trim();
+      if (raw === "") return 500;
+      const value = Number(raw);
+      if (!Number.isFinite(value)) return 500;
+      return Math.max(0, Math.min(1000, Math.round(value)));
+    };
+    const cx = centerEndpoint("layout-center-x");
+    const cy = centerEndpoint("layout-center-y");
     const note = document.getElementById("layout-frame-note");
     void layoutPanel.editFrame(layoutSelectedFrame, {
       framing: { fit, center_x_permille: cx, center_y_permille: cy },
@@ -4178,8 +4242,46 @@ function wireLayoutPanel() {
       if (ok) layoutRenderCurrent();
     });
   });
-  document.getElementById("layout-bind-current").addEventListener("click", () => {
+  document.getElementById("layout-apply-border")?.addEventListener("click", () => {
     const note = document.getElementById("layout-frame-note");
+    const readInt = (id, min, max, fallback) => {
+      const raw = String(document.getElementById(id)?.value ?? "").trim();
+      if (raw === "") return fallback;
+      const value = Number(raw);
+      if (!Number.isFinite(value)) return fallback;
+      return Math.max(min, Math.min(max, Math.round(value)));
+    };
+    const radius = readInt("layout-radius", 0, 500, 0);
+    const stroke = readInt("layout-stroke", 0, 200, 0);
+    const [r, g, b] = hexToLinear(document.getElementById("layout-stroke-color")?.value || "#000000");
+    void layoutPanel.editFrame(layoutSelectedFrame, {
+      border: { radius_permille: radius, stroke_permille: stroke, stroke_color: { r, g, b } },
+    }).then((ok) => {
+      note.textContent = ok ? "边框已应用" : "边框未应用：先选中画框并确认修订";
+      if (ok) layoutRenderCurrent();
+    });
+  });
+  document.getElementById("layout-inspect-frame")?.addEventListener("click", () => {
+    const note = document.getElementById("layout-frame-note");
+    if (!layoutPanel.state.assetId) { note.textContent = "先新建或打开作品"; return; }
+    const assetId = layoutPanel.state.assetId;
+    const revision = layoutPanel.state.revision;
+    const edge = Math.max(1, Math.min(1600, Number(document.getElementById("layout-slice-edge")?.value) || 800));
+    void layoutPanel.inspectFrame(layoutSelectedFrame, edge).then((bytes) => {
+      if (assetId !== layoutPanel.state.assetId || revision !== layoutPanel.state.revision) return;
+      if (!bytes) { note.textContent = "检查画面失败：来源、字形或作品不可用"; return; }
+      const blob = new Blob([bytes], { type: "image/png" });
+      const url = URL.createObjectURL(blob);
+      const img = document.getElementById("layout-inspect-image");
+      if (!img) { URL.revokeObjectURL(url); return; }
+      if (layoutInspectUrl) URL.revokeObjectURL(layoutInspectUrl);
+      layoutInspectUrl = url;
+      img.src = url;
+      img.hidden = false;
+      note.textContent = "已生成只读检查画面（不写作品、不改历史）";
+    });
+  });
+  document.getElementById("layout-bind-current").addEventListener("click", () => {    const note = document.getElementById("layout-frame-note");
     const { assetId, revision } = layoutPanel.state;
     const frame = layoutSelectedFrame;
     // 从当前修图确认修法冻结确切来源；无会话时给出可处理提示。
@@ -4189,6 +4291,10 @@ function wireLayoutPanel() {
         return;
       }
       if (assetId !== layoutPanel.state.assetId || revision !== layoutPanel.state.revision) return;
+      if (layoutSelectedFrame !== frame) {
+        note.textContent = "选中画框已变化，请重新换片";
+        return;
+      }
       return layoutPanel.replaceBinding(frame, binding).then((ok) => {
         note.textContent = ok ? "已换片" : "换片未成功";
         if (ok) layoutRenderCurrent();
