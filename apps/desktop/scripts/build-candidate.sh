@@ -25,7 +25,7 @@ done
 [ -z "$(git -C "$ROOT" status --porcelain)" ] || die "工作树不洁净：候选必须从已提交状态构建"
 
 MASTER="$HERE/src-tauri/icons/icon.png"
-GLYPHS_SRC="$HERE/scripts/glyphs.swift"
+GLYPHS_SRC="$HERE/src-tauri/native/glyphs.swift"
 RES_SRC="$HERE/src-tauri/resources"
 INPUT_MISSING=()
 [ -f "$MASTER" ] || INPUT_MISSING+=("图标母版 $MASTER")

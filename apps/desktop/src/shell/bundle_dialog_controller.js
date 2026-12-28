@@ -34,7 +34,16 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     createPreflightBack: document.getElementById("bundle-create-preflight-back"),
     createPreflightApply: document.getElementById("bundle-create-preflight-apply"),
   };
-  if (!els.create || !els.restore) return;
+  const domAbort = new AbortController();
+  const domSignal = domAbort.signal;
+  const on = (target, event, fn, opts) => target?.addEventListener?.(event, fn, opts === undefined ? { signal: domSignal } : typeof opts === "boolean" ? { capture: opts, signal: domSignal } : { ...opts, signal: domSignal });
+  if (!els.create || !els.restore) {
+    return {
+      restoreFromPath: async () => null,
+      reconcileCreations: async () => [],
+      dispose() { domAbort.abort(); },
+    };
+  }
 
   async function restartAfterRestore() {
     try {
@@ -94,7 +103,7 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     onRestartRequired: () => void restartAfterRestore(),
   });
 
-  els.inventory?.addEventListener("click", async () => {
+  on(els.inventory, "click", async () => {
     els.note.textContent = "";
     els.inventoryMeta.textContent = "正在读取档库快照…";
     els.inventoryDialog.hidden = false;
@@ -113,7 +122,7 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
       els.inventoryMeta.textContent = error?.message || String(error);
     }
   });
-  els.inventoryClose?.addEventListener("click", () => {
+  on(els.inventoryClose, "click", () => {
     els.inventoryDialog.hidden = true;
     closeTopLayer(els.inventoryDialog);
   });
@@ -128,7 +137,7 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     els.createPreflightDialog.hidden = true;
     closeTopLayer(els.createPreflightDialog);
   }
-  els.create?.addEventListener("click", async () => {
+  on(els.create, "click", async () => {
     els.note.textContent = "";
     // V3-27：用显式勾选代替原生 confirm，界面明确可选且可自动化核对。
     const carry = Boolean(document.getElementById("bundle-carry-originals")?.checked);
@@ -159,11 +168,11 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     els.createPreflightDialog.hidden = false;
     openTopLayer(els.createPreflightDialog, els.createPreflightBack, () => els.createPreflightBack.click());
   });
-  els.createPreflightBack?.addEventListener("click", () => {
+  on(els.createPreflightBack, "click", () => {
     controller.cancelCreate();
     closeCreatePreflight();
   });
-  els.createPreflightApply?.addEventListener("click", async () => {
+  on(els.createPreflightApply, "click", async () => {
     els.createPreflightApply.disabled = true;
     if (els.createPreflightNote) els.createPreflightNote.textContent = "正在写入并校验…";
     try {
@@ -212,14 +221,14 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     els.confirm.hidden = false;
     openTopLayer(els.confirm, els.confirmCancel, () => els.confirmCancel.click());
   }
-  els.restore?.addEventListener("click", () => void openRestore());
+  on(els.restore, "click", () => void openRestore());
 
-  els.confirmCancel?.addEventListener("click", () => {
+  on(els.confirmCancel, "click", () => {
     controller.cancel();
     els.confirm.hidden = true;
     closeTopLayer(els.confirm);
   });
-  els.confirmApply?.addEventListener("click", async () => {
+  on(els.confirmApply, "click", async () => {
     els.confirmApply.disabled = true;
     try {
       const r = await controller.confirmRestore();
@@ -278,7 +287,7 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
         confirm.type = "button";
         confirm.textContent = "确认新目标并继续…";
         confirm.title = "补结算已核实发布的行，按新尝试身份续跑可续行；待核对行保持不动";
-        confirm.addEventListener("click", async () => {
+        on(confirm, "click", async () => {
           const dir = await pickMigrationDir();
           if (!dir) {
             if (els.migrationNote) els.migrationNote.textContent = "已取消：未选择输出目录";
@@ -309,7 +318,7 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     }
     await renderMigration(status);
   }
-  els.migrationCheck?.addEventListener("click", async () => {
+  on(els.migrationCheck, "click", async () => {
     if (openTaskMigration) {
       if (els.migrationNote) els.migrationNote.textContent = "恢复后的队列已在「任务」面板中展示。";
       openTaskMigration();
@@ -319,6 +328,12 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     await loadMigration();
   });
   return {
+    dispose() {
+      domAbort.abort();
+      closeCreatePreflight();
+      if (els.confirm) els.confirm.hidden = true;
+      if (els.inventoryDialog) els.inventoryDialog.hidden = true;
+    },
     restoreFromPath: (path) => openRestore(path),
     reconcileCreations: async () => {
       const records = await invoke("prod_bundle_reconcile_creations");

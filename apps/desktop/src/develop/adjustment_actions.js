@@ -4,7 +4,7 @@ import {
   presentTargets,
   syncFileType,
   syncUnavailableReason,
-} from "../shared/sync_confirm.js";
+} from "../sync/sync_confirm.js";
 import {
   allProjectItems,
   defaultCollapsedGroups,
@@ -15,11 +15,11 @@ import {
   projectRequestParts,
   syncProjectView,
   toggleProjectGroup,
-} from "../shared/sync_projects.js";
+} from "../sync/sync_projects.js";
 import {
   buildCullingSyncScope,
   buildSelectedSyncTargets,
-} from "../shared/sync_entry.js";
+} from "../sync/sync_entry.js";
 import {
   applyProjectCombo,
   comboApplyText,
@@ -31,9 +31,9 @@ import {
   loadProjectCombos,
   saveProjectCombos,
   upsertProjectCombo,
-} from "../shared/sync_project_combos.js";
-import { SyncRowLoader } from "../shared/sync_row_loader.js";
-import { syncResultSummary } from "../shared/sync_results.js";
+} from "../sync/sync_project_combos.js";
+import { SyncRowLoader } from "../sync/sync_row_loader.js";
+import { syncResultSummary } from "../sync/sync_results.js";
 import {
   buildSyncCompareRows,
   createSyncCompareState,
@@ -50,7 +50,7 @@ import {
   syncPortraitActionLabel,
   syncPortraitStrengthLabel,
   syncReasonLabel,
-} from "../shared/sync_compare.js";
+} from "../sync/sync_compare.js";
 import {
   createItemSelection,
   orderedTargets,

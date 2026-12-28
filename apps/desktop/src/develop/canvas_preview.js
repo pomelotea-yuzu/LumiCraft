@@ -7,14 +7,14 @@ import {
 import {
   acceptWorkDiagnostics,
   decodeDiagnosticsPacket,
-} from "./diagnostics_view.js";
+} from "../shared/diagnostics_view.js";
 import { contentKind } from "./layers_controller.js";
 import { isAutoKind } from "./auto_mask_controller.js";
 import { withFrameAck, withPreviewDeadline } from "../shared/frame_ack.js";
 import { regionForZoom, scaledTargetSize } from "../shared/zoom_view.js";
-import { compareTarget, frameMapping } from "../shared/region.js";
+import { compareTarget, frameMapping } from "../canvas/region.js";
 import { buildPreviewRequest, gestureScopeIntent } from "./preview_request.js";
-import { clampOutputRegion, outputSize, visibleGrid } from "../shared/geometry.js";
+import { clampOutputRegion, outputSize, visibleGrid } from "../canvas/geometry.js";
 import {
   decodeFrame as decodeFrameBuffer, frameDigest as digestFrame,
   recordFrontend as recordFrontendEvent, resizeSurfaces as resizeFrameSurfaces,

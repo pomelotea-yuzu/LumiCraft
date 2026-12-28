@@ -1,4 +1,4 @@
-import { createHistoryController, validPointName } from "../develop/history_controller.js";
+import { createHistoryController, validPointName } from "../history_controller.js";
 
 export function createVersionWorkspace({
   document, invoke, openTopLayer, closeTopLayer, readContext, adoptOpened,

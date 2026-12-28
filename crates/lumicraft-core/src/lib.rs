@@ -31,6 +31,7 @@ pub mod histogram;
 pub mod layer_composition;
 pub mod layer_composition_eval;
 pub mod layer_composition_ops;
+pub mod layer_composition_work;
 pub use layer_composition::{
     AdjustmentParams, LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION, LAYER_COMPOSITION_ENGINE_VERSION,
     LAYER_COMPOSITION_OPERATOR_VERSION, LAYER_COMPOSITION_SEGMENT_VERSION,
@@ -39,13 +40,13 @@ pub use layer_composition::{
     RepairRef, ShadowParams, SnapshotRef, SolidColor, StrokeParams, VersionSnapshotSource,
 };
 pub use layer_composition_eval::{
-    LayerTreeBinding, LayerTreeWorkEstimate, NodeAsset, NodeField, NodeMask, TreeInputs,
-    compose_tree_on_o_grid, layer_tree_work_estimate,
+    LayerTreeBinding, NodeAsset, NodeField, NodeMask, TreeInputs, compose_tree_on_o_grid,
 };
 pub use layer_composition_ops::{
     blend_channel, clip_writeback, defringe_rgba, effect_writeback, repair_accumulate,
     repair_processed_color, shadow_layer, soften_rgba, source_over_rgba,
 };
+pub use layer_composition_work::{LayerTreeWorkEstimate, layer_tree_work_estimate};
 pub mod layout_batch;
 pub mod layout_eval;
 pub mod layout_grid;

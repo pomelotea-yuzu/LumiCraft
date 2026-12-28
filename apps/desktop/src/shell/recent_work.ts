@@ -83,6 +83,7 @@ export type RecentWorkView = {
   refresh: () => Promise<RecentWorkResponse | null>;
   invalidate: () => void;
   thumbStats: () => { inflight: number; cached: number; generation: number };
+  dispose: () => void;
 };
 
 export function typeLabel(kind: string): string {
@@ -381,7 +382,22 @@ export function createRecentWork(deps: RecentWorkDeps): RecentWorkView {
     return data;
   }
 
-  retryEl?.addEventListener("click", () => void refresh());
+  const onRetry = () => {
+    void refresh();
+  };
+  retryEl?.addEventListener("click", onRetry);
+  let disposed = false;
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    generation += 1;
+    disconnectObserver();
+    loader.setGeneration(generation);
+    retryEl?.removeEventListener("click", onRetry);
+    listEl?.replaceChildren();
+    if (statusEl) statusEl.textContent = "";
+    if (retryEl) retryEl.hidden = true;
+  }
   return {
     refresh,
     invalidate: () => {
@@ -390,5 +406,6 @@ export function createRecentWork(deps: RecentWorkDeps): RecentWorkView {
       loader.setGeneration(generation);
     },
     thumbStats: loader.stats,
+    dispose,
   };
 }

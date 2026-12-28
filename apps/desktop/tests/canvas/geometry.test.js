@@ -22,7 +22,7 @@ import {
   sourceToVisible,
   visibleGrid,
   visibleToSource,
-} from "../../src/shared/geometry.js";
+} from "../../src/canvas/geometry.js";
 
 const near = (value, expected, eps = 1e-9) => {
   assert.ok(Math.abs(value - expected) <= eps, `${value} 应约等于 ${expected}`);

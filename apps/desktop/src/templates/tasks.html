@@ -1,0 +1,57 @@
+  <section id="task-panel" hidden aria-label="后台任务">
+    <header class="task-header">
+      <h2 class="task-panel-title">后台任务</h2>
+      <button id="task-close" type="button" class="icon-button" aria-label="收起任务" title="收起任务">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M4 12l8-8"/></svg>
+      </button>
+    </header>
+    <div class="task-content">
+      <button id="task-recent-export" type="button" hidden>查看最近导出结果</button>
+      <p id="task-empty" class="dlg-note">暂无后台任务</p>
+      <section id="task-export-view" hidden aria-label="照片导出结果">
+        <div class="task-batch-head task-export-head">
+          <div>
+            <strong id="task-export-title">导出结果</strong>
+            <p id="task-export-summary" class="dlg-note" role="status" aria-live="polite"></p>
+          </div>
+          <div class="task-export-actions">
+            <button id="task-export-stop" type="button" hidden>停止剩余</button>
+            <button id="task-export-continue" type="button" hidden>继续余项</button>
+            <button id="task-export-reconcile" type="button" hidden>核对发布</button>
+            <button id="task-export-back" type="button" hidden>打开任务列表</button>
+          </div>
+        </div>
+        <p id="task-export-paused" class="dlg-note task-export-paused" hidden></p>
+        <div id="task-export-rows" role="list" aria-label="逐张结果"></div>
+      </section>
+      <section id="task-batch" hidden aria-label="当前或最近的批次">
+        <div class="task-batch-head">
+          <div>
+            <strong id="task-batch-title"></strong>
+            <p id="task-batch-status" class="dlg-note" role="status"></p>
+          </div>
+          <button id="task-stop" hidden>停止剩余</button>
+          <button id="task-retry-sync" hidden>重试未完成</button>
+          <button id="task-undo" hidden>撤销本批</button>
+        </div>
+        <progress id="task-batch-progress" aria-label="批次已处理进度" hidden></progress>
+        <div id="task-rows" role="list" aria-label="批次明细"></div>
+      </section>
+      <div id="task-undo-preview" hidden aria-label="撤回前检查"></div>
+      <div id="task-aux" aria-label="辅助任务（检查与下载）"></div>
+      <button id="task-recent-sync-undo" type="button" hidden>撤销最近同步</button>
+      <div id="task-unfinished" hidden aria-label="未完成导出队列"></div>
+      <section id="task-migration" hidden aria-label="恢复后的出片队列">
+        <div class="task-migration-head">
+          <strong>恢复后的出片队列</strong>
+          <button id="task-migration-refresh" type="button">刷新</button>
+        </div>
+        <div id="task-migration-list" role="list"></div>
+        <p id="task-migration-note" class="dlg-note" role="status"></p>
+      </section>
+      <div id="export-reconcile" hidden>
+        <div id="export-reconcile-text" class="dlg-note"></div>
+        <button id="export-reconcile-run" hidden>核对并补回执</button>
+      </div>
+    </div>
+  </section>

@@ -36,6 +36,7 @@ export interface SettingsDeps {
 
 export interface SettingsDialog {
   sync: () => void;
+  dispose: () => void;
 }
 
 export function createSettingsDialog({
@@ -203,31 +204,39 @@ export function createSettingsDialog({
     if (shortcutHelp) shortcutHelp.textContent = "";
   }
 
+  const controller = new AbortController();
+  const { signal } = controller;
+  const on = (el: HTMLElement | null, event: string, fn: () => void) => {
+    el?.addEventListener(event, fn, { signal });
+  };
+
   for (const mode of ["light", "dark", "system"] as ThemeMode[]) {
-    get(`settings-theme-${mode}`)?.addEventListener("click", () => {
+    on(get(`settings-theme-${mode}`), "click", () => {
       theme.setMode(mode);
       renderAppearance();
     });
   }
 
-  get("settings-reset-layout")?.addEventListener("click", () => {
+  on(get("settings-reset-layout"), "click", () => {
     onResetLayout?.();
   });
 
-  autoAdvance?.addEventListener("change", () => {
+  on(autoAdvance, "change", () => {
+    if (!autoAdvance) return;
     const on = autoAdvance.checked;
     saveAutoAdvance(prefStorage(), on);
     readCuration()?.setAutoAdvance(on);
   });
 
-  thumbSize?.addEventListener("input", () => {
+  on(thumbSize, "input", () => {
+    if (!thumbSize) return;
     const size = Number(thumbSize.value) || THUMB_DEFAULT;
     saveThumbSize(prefStorage(), size);
     readWorkspaceView()?.setThumbSize(size);
     if (thumbValue) thumbValue.textContent = `${size} px`;
   });
 
-  get("settings-shortcut-apply")?.addEventListener("click", () => {
+  on(get("settings-shortcut-apply"), "click", () => {
     const toolId = shortcutTool?.value;
     const combo = shortcutInput?.value.trim() ?? "";
     if (!toolId || !combo) {
@@ -255,7 +264,7 @@ export function createSettingsDialog({
     renderShortcuts();
   });
 
-  get("settings-shortcut-clear")?.addEventListener("click", () => {
+  on(get("settings-shortcut-clear"), "click", () => {
     const toolId = shortcutTool?.value;
     if (!toolId) return;
     saveToolPrefs(clearShortcut(readToolPrefs(), toolId));
@@ -263,7 +272,13 @@ export function createSettingsDialog({
     renderShortcuts();
   });
 
+  function dispose() {
+    controller.abort();
+    shortcutList?.replaceChildren();
+    favoriteList?.replaceChildren();
+  }
+
   onOpen();
   sync();
-  return { sync };
+  return { sync, dispose };
 }

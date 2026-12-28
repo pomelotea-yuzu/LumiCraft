@@ -196,6 +196,36 @@ function rewriteSdkSpecifiers(content, fileRel) {
   return out;
 }
 
+
+// 正式 HTML/CSS 由入口文件中的 include 指令确定性装配；只允许 templates/ 与 styles/ 片段。
+async function assembleStaticEntry(rel, included) {
+  const entryPath = join(SRC, rel);
+  const text = await readFile(entryPath, "utf8");
+  const pattern = rel.endsWith(".html")
+    ? /^[ \t]*<!--@include ([^>\s]+)-->\r?\n/gm
+    : /^[ \t]*\/\*@include ([^*\s]+)\*\/\r?\n/gm;
+  const matches = [...text.matchAll(pattern)];
+  if (!matches.length) return text;
+  let out = "";
+  let cursor = 0;
+  for (const match of matches) {
+    out += text.slice(cursor, match.index);
+    const relInclude = match[1];
+    const allowed = rel.endsWith(".html") ? relInclude.startsWith("templates/") : relInclude.startsWith("styles/");
+    if (!allowed) die("未批准的模板引用：", `${rel} -> ${relInclude}`);
+    const target = join(SRC, relInclude);
+    if (!inside(SRC, target)) die("模板引用越出输入根：", `${rel} -> ${relInclude}`);
+    if (!existsSync(target)) die("模板片段缺失：", `${rel} -> ${relInclude}`);
+    const content = await readFile(target, "utf8");
+    if (!content.endsWith("\n")) die("模板片段缺少末尾换行：", relInclude);
+    out += content;
+    included.add(relInclude);
+    cursor = match.index + match[0].length;
+  }
+  out += text.slice(cursor);
+  return out;
+}
+
 function checkHtmlAndCss(frontendDir) {
   const reports = [];
   for (const rel of APPROVED_STATIC) {
@@ -326,17 +356,19 @@ async function main() {
         if (existsSync(map)) await cp(map, dst + ".map");
       }
     }
+    const includedStatic = new Set();
     for (const rel of APPROVED_STATIC) {
       const src = join(SRC, rel);
       if (!existsSync(src)) die("批准静态文件缺失：", rel);
-      await cp(src, join(frontend, rel));
+      const assembled = await assembleStaticEntry(rel, includedStatic);
+      await writeFile(join(frontend, rel), assembled);
     }
     const sdkFiles = await prepareSdkGraph(frontend);
     const references = checkHtmlAndCss(frontend);
     const testFiles = await copyTestTree(staging, graph.modules.map(compiledRel));
 
     const frontendFiles = await walkFiles(frontend);
-    const inputFiles = [...graph.modules, ...APPROVED_STATIC].sort();
+    const inputFiles = [...graph.modules, ...APPROVED_STATIC, ...includedStatic].sort();
     const digest = async (p) => sha256(await readFile(p));
     const manifest = {
       format: 1,

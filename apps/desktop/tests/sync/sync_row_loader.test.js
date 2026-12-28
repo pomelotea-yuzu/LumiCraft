@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   SyncRowLoader,
   syncFrameWindow,
-} from "../../src/shared/sync_row_loader.js";
+} from "../../src/sync/sync_row_loader.js";
 
 const settle = async () => {
   for (let i = 0; i < 4; i++) {

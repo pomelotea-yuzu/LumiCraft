@@ -1,7 +1,7 @@
 // V3-23 · 排版文字装配器：Core Text 在设计像素下统一解析字形/字重/回退/度量/换行，
 // 输出可复现的排版布局记录（每行字形的位置与字体），预览与出片消费同一份结果。
 //
-//   npm run glyphs   # swiftc scripts/glyphs.swift -o bin/glyphs
+//   npm run glyphs   # swiftc src-tauri/native/glyphs.swift -o bin/glyphs
 //   bin/glyphs --text "ISO 400 · 机身 中文" --size 24 --width 300 [--out layout.json]
 //
 // 由 prod_layout_glyphs 调用；未构建时该命令稳定降级，桌面显示缺字/替代提示。

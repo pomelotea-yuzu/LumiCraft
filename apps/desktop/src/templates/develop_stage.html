@@ -1,0 +1,241 @@
+  <section id="history-panel" hidden aria-label="历史">
+    <div id="history-resizer" class="panel-resizer" role="separator" aria-orientation="vertical" aria-label="调整历史区宽度" tabindex="0"></div>
+    <header>
+      <strong>历史与保存点</strong>
+      <button id="history-close" aria-label="关闭历史">关闭</button>
+    </header>
+    <div class="history-block">
+      <strong>命名保存点</strong>
+      <div id="history-save-points" role="list"></div>
+      <div class="history-new-point">
+        <input id="history-point-name" maxlength="64" aria-label="新保存点名称" placeholder="保存点名称" />
+        <button id="history-point-add">建立保存点</button>
+      </div>
+    </div>
+    <div class="history-block">
+      <strong>近期步骤</strong>
+      <div id="history-steps" role="list"></div>
+    </div>
+  </section>
+    <section id="variant-pair" data-open="0" aria-label="并排比较">
+      <div id="compare-toolbar">
+        <label>左 <select id="compare-left" aria-label="比较左侧方案"></select></label>
+        <label>右 <select id="compare-right" aria-label="比较右侧方案"></select></label>
+        <button id="compare-swap" title="交换左右两侧">换侧</button>
+        <button id="compare-view-mode" title="切换适窗/100%">适窗</button>
+        <button id="compare-close" title="关闭比较（Esc）">关闭</button>
+      </div>
+      <div id="compare-direct-banner" class="compare-direct-banner" role="status" hidden>
+        <span id="compare-direct-text"></span>
+        <button id="compare-direct-retry" type="button">重试直出</button>
+        <button id="compare-direct-return" type="button">返回修图</button>
+      </div>
+      <section id="variant-left-side" data-side="0" tabindex="-1"><header><strong id="variant-left-name">—</strong><span id="variant-left-mark" class="compare-mark-state" hidden></span><button id="variant-choose-left">用这侧续修</button></header><canvas id="variant-left-canvas"></canvas></section>
+      <section id="variant-right-side" data-side="1" tabindex="-1"><header><strong id="variant-right-name">—</strong><span id="variant-right-mark" class="compare-mark-state" hidden></span><button id="variant-choose-right">用这侧续修</button></header><canvas id="variant-right-canvas"></canvas></section>
+    </section>
+    <section id="stage-wrap" data-tool="view">
+      <div id="stage-header">
+        <span id="file-name" hidden><span class="saved-dot" id="file-saved-dot"></span><span id="file-title"></span></span>
+        <span id="editor-color-status" class="color-status" role="status" aria-live="polite"></span>
+        <button id="photo-set-return" type="button" hidden>返回组图</button>
+        <div id="variant-bar" hidden>
+          <select id="variant-select" aria-label="当前版本：选择接下来编辑的版本" title="版本：选择接下来编辑的版本"></select>
+          <details class="action-menu" id="version-actions" hidden>
+            <summary>版本 <span aria-hidden="true">▾</span></summary>
+            <div>
+              <button id="variant-save-as">另存版本…</button>
+              <button id="variant-hdr-source" hidden>从 HDR 原片新建版本…</button>
+              <button id="variant-sdr-base" hidden>从 SDR 基底新建版本…</button>
+            </div>
+          </details>
+          <button id="history-open" aria-pressed="false" title="查看当前版本的历史与命名保存点">历史</button>
+        </div>
+        <div class="stage-header-actions">
+          <button id="compare" data-active="0" title="查看原图">看原图</button>
+          <button id="view-direct" hidden title="临时查看配对 JPEG 的相机直出" aria-label="看直出">看直出</button>
+          <details class="action-menu" id="variant-actions" hidden>
+            <summary>对照 <span aria-hidden="true">▾</span></summary>
+            <div>
+              <button id="split-compare-open" aria-pressed="false">分割对照</button>
+              <button id="variant-compare" aria-pressed="false">并排比较</button>
+            </div>
+          </details>
+          <button id="focus-toggle" title="专注查看" aria-pressed="false" aria-label="专注查看" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path class="enter-focus" d="M6 2H2v4m8-4h4v4M2 10v4h4m8-4v4h-4"/><path class="exit-focus" d="M1 6h5V1m4 0v5h5M1 10h5v5m4 0v-5h5"/></svg></button>
+          <button id="panel-expand" class="icon-button" aria-controls="panel" aria-expanded="true" aria-label="收起调整" title="收起调整"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M10 3v10"/><path class="panel-chevron" d="m5 6 2 2-2 2"/></svg></button>
+        </div>
+      </div>
+      <div id="stage-main">
+      <div id="stage">
+        <canvas id="view-canvas" aria-label="照片画布"></canvas>
+        <canvas id="overlay"></canvas>
+        <!-- V3-03/2.2：同图分割对照——左基准右当前，可拖动分界线；按住 \ 临时查看单侧 -->
+        <div id="split-compare" data-open="0" aria-label="分割对照" hidden>
+          <div id="split-toolbar">
+            <span class="split-title">对照</span>
+            <button id="split-base-original" data-active="1" aria-pressed="true">原图</button>
+            <button id="split-base-before" aria-pressed="false" title="本次修改前">修改前</button>
+            <span id="split-status" class="split-status"></span>
+            <button id="split-close" aria-label="关闭分割对照">关闭</button>
+          </div>
+          <canvas id="split-canvas" aria-label="分割对照画面"></canvas>
+          <div id="split-divider" role="slider" tabindex="0" aria-label="对照分界线" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+            <span class="split-grip"></span>
+          </div>
+          <div id="split-hint">拖分界线比较 · 按住 \ 临时看当前，松开恢复</div>
+          <canvas id="split-base-canvas" hidden></canvas>
+          <canvas id="split-current-canvas" hidden></canvas>
+        </div>
+        <div id="blank" hidden>
+          <div class="start-brand" aria-label="LumiCraft">
+            <span class="brand-mark" aria-hidden="true">✦</span>
+            <span class="start-brand-name">lumi<span>craft</span></span>
+          </div>
+          <div class="start-head">
+            <h1 class="blank-title" id="start-title">打开照片，或从最近工作继续</h1>
+            <p class="blank-hint" id="start-subtitle">支持 JPEG、PNG、HEIC、TIFF、WebP、AVIF 和常见 RAW 格式</p>
+          </div>
+          <div id="boot-gate" class="blank-gate" role="alert" hidden>
+            <span id="boot-gate-text"></span>
+            <button id="boot-gate-retry" type="button" title="重新执行启动裁决与档库升级检查">重试启动检查</button>
+          </div>
+          <div class="blank-primary" role="group" aria-label="开始工作">
+            <button id="blank-open" type="button" title="选择一张照片开始修图">打开照片…</button>
+            <button id="blank-open-folder" type="button" title="打开文件夹进入选片">打开文件夹…</button>
+            <button id="blank-new-layout" type="button" title="从空白画布开始排版">新建排版…</button>
+            <button id="blank-settings" type="button" title="外观、选片、快捷键与工作区偏好">设置…</button>
+          </div>
+          <div id="recent-work" aria-label="最近工作" hidden>
+            <div class="recent-work-head">
+              <strong>最近工作</strong>
+              <span id="recent-work-status" role="status" aria-live="polite"></span>
+              <button id="recent-work-retry" type="button" hidden>重试读取</button>
+            </div>
+            <div id="recent-work-list" role="list"></div>
+            <p id="recent-work-empty" class="recent-work-empty" hidden>还没有最近工作。打开照片、文件夹或新建排版后会显示在这里。</p>
+            <div id="recent-open-list" hidden aria-label="最近使用">
+              <div class="recent-open-head">最近使用 <button id="recent-open-clear-hint" hidden>移除选中</button></div>
+              <div id="recent-open-items"></div>
+            </div>
+          </div>
+        </div>
+        <div id="color-info-panel" role="dialog" aria-label="文件与色彩" hidden>
+          <div class="color-info-head">
+            <strong>文件与色彩</strong>
+            <button id="color-info-close" aria-label="关闭文件与色彩">关闭</button>
+          </div>
+          <dl id="color-info-rows"></dl>
+          <div id="color-info-profile" hidden>
+            <p>为缺少可靠声明的 JPEG 指定输入配置（仅影响当前版本）：</p>
+            <div role="group" aria-label="输入配置">
+              <button data-input-profile="auto" data-active="1">自动</button>
+              <button data-input-profile="srgb">sRGB</button>
+              <button data-input-profile="p3">Display P3</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <!-- V4-13：风格目录全览（个人预设、LUT 与内置风格共用卡片与当前照片小图） -->
+      <section id="style-browser" aria-label="风格浏览" hidden>
+        <div class="style-head">
+          <div class="style-head-row">
+            <strong>风格 · 浏览</strong>
+            <input id="style-search" type="search" placeholder="搜索名称" aria-label="搜索风格名称" />
+            <button id="style-favorites-toggle" type="button" aria-pressed="false">只看收藏</button>
+            <button id="style-import-browse" type="button">导入…</button>
+            <button id="style-back" type="button">返回</button>
+          </div>
+          <div id="style-categories" role="group" aria-label="按分类筛选"></div>
+          <p id="style-browser-status" class="tool-hint" hidden></p>
+        </div>
+        <div id="style-browser-body">
+          <div id="style-grid-wrap">
+            <div id="style-grid" role="list" aria-label="风格列表"></div>
+            <p id="style-grid-empty" class="style-empty" hidden>没有匹配的风格。</p>
+            <div id="style-grid-more">
+              <button id="style-load-more" type="button" hidden>加载更多</button>
+              <span id="style-page-count" class="tool-hint"></span>
+            </div>
+          </div>
+          <aside id="style-candidate" aria-label="候选效果" hidden>
+            <div class="cand-head">
+              <strong id="style-candidate-name"></strong>
+              <span id="style-candidate-kind" class="tool-hint"></span>
+            </div>
+            <p id="style-candidate-action" class="tool-hint"></p>
+            <div id="style-candidate-preset" hidden>
+              <p class="tool-hint">勾选要试套的项目；近似项需主动选用。</p>
+              <div id="style-candidate-items" role="group" aria-label="预设项目"></div>
+            </div>
+            <div id="style-candidate-lut" hidden>
+              <label>输入解释
+                <select id="style-candidate-interpretation" aria-label="LUT 输入色彩条件">
+                  <option value="style.lut.srgb.v1">sRGB 色域 · sRGB 曲线 · 0–1</option>
+                  <option value="style.lut.srgb_linear.v1">sRGB 色域 · 线性</option>
+                  <option value="style.lut.p3_srgb.v1">Display P3 色域 · sRGB 曲线</option>
+                </select>
+              </label>
+              <div class="tool-row">
+                <label>强度 <input id="style-candidate-strength" type="range" min="0" max="100" step="1" value="100" aria-label="候选 LUT 强度" /></label>
+                <output id="style-candidate-strength-out">100%</output>
+              </div>
+            </div>
+            <p id="style-candidate-note" class="tool-hint" hidden></p>
+            <div class="cand-actions">
+              <button id="style-candidate-compare" type="button" title="按住临时查看确认效果，松开返回候选">按住看确认</button>
+              <button id="style-candidate-cancel" type="button">取消</button>
+              <button id="style-candidate-apply" type="button">应用</button>
+            </div>
+          </aside>
+        </div>
+      </section>
+      <section id="reference-pane" aria-label="参考图对照" hidden>
+        <div class="tool-row">
+          <strong id="reference-name"></strong>
+          <button id="reference-replace" type="button">替换参考…</button>
+          <button id="reference-close" type="button">移除参考</button>
+        </div>
+        <p id="reference-note" class="tool-hint" hidden></p>
+        <div id="reference-drop">
+          <canvas id="reference-canvas" aria-label="参考图（只读）"></canvas>
+          <p class="tool-hint">点击取色，或拖入本机照片替换参考图。</p>
+        </div>
+        <div id="sample-assign" hidden>
+          <p id="sample-swatch" class="tool-hint" role="status"></p>
+          <label>赋色目标
+            <select id="sample-target" aria-label="取色赋色目标"></select>
+          </label>
+          <div class="tool-row">
+            <button id="sample-trial" type="button" disabled>试用到所选</button>
+            <button id="sample-adopt" type="button" disabled>采用赋色</button>
+            <button id="sample-cancel" type="button" disabled>取消赋色</button>
+          </div>
+        </div>
+        <button id="match-run" type="button">匹配明暗、色调与饱和度…</button>
+        <div id="match-panel" hidden>
+          <div id="match-results"></div>
+          <div class="tool-row">
+            <button id="match-trial" type="button">试用所选</button>
+            <button id="match-before" type="button" aria-pressed="false">按住看匹配前</button>
+            <button id="match-adopt" type="button" disabled>采用所选</button>
+            <button id="match-cancel" type="button">取消</button>
+          </div>
+        </div>
+        <p id="reference-status" class="tool-hint" role="status"></p>
+      </section>
+      </div>
+      <div id="stage-footer">
+        <button id="strip-expand" aria-controls="workspace-bar" aria-expanded="true" hidden>收起照片带</button>
+        <div id="view-toggle" aria-label="画布视图">
+          <div class="zoom-control" role="group" aria-label="缩放">
+            <button id="view-fit" data-view-tab="fit" data-active="1" aria-pressed="true" aria-label="适窗视图">适窗</button>
+            <button id="view-100" data-view-tab="full100" aria-pressed="false" aria-label="100% 视图" title="实际像素（100%）">1:1</button>
+            <span class="zoom-divider" aria-hidden="true"></span>
+            <button id="view-out" title="缩小" aria-label="缩小视图" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10"/></svg></button>
+            <input id="zoom-input" class="zoom-input" type="text" inputmode="decimal" aria-label="缩放倍率" title="输入倍率，回车确认" />
+            <button id="view-in" title="放大" aria-label="放大视图" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M8 3v10"/></svg></button>
+          </div>
+          <button id="hand-toggle" type="button" aria-pressed="false" title="临时抓手：拖动平移查看（也可按住空格）">✋ 抓手</button>
+          <span id="pan-hint" class="tool-hint" role="status" aria-live="polite"></span>
+          <button id="color-info-open" title="查看文件声明与实际色彩解释" aria-label="文件与色彩">文件与色彩</button>
+        </div>
+      </div>

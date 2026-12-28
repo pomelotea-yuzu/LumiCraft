@@ -9,12 +9,15 @@ import {
   taskReasonLabel,
   exportTaskSummary,
 } from "./task_panel.js";
-import { syncRowResultText, syncUndoActionLabel, syncUndoReasonLabel } from "../shared/sync_results.js";
+import { syncRowResultText, syncUndoActionLabel, syncUndoReasonLabel } from "../sync/sync_results.js";
 
 export function createTaskController({
   document: doc, invoke, status, fail, onSyncUndo, onPanelOpen,
   readCurrentExportBatch = null, onNewExportRow = null, runReconcile = null,
 }) {
+  const domAbort = new AbortController();
+  const domSignal = domAbort.signal;
+  const on = (target, event, fn, opts) => target?.addEventListener?.(event, fn, opts === undefined ? { signal: domSignal } : typeof opts === "boolean" ? { capture: opts, signal: domSignal } : { ...opts, signal: domSignal });
   const panel = doc.getElementById("task-panel");
   const rowsEl = doc.getElementById("task-rows");
   const stopBtn = doc.getElementById("task-stop");
@@ -166,7 +169,7 @@ export function createTaskController({
       if (row.retryable) {
         const retry = doc.createElement("button");
         retry.textContent = "换目录重试";
-        retry.addEventListener("click", () => retryRow(row).catch((e) => fail(e?.message || String(e))));
+        on(retry, "click", () => retryRow(row).catch((e) => fail(e?.message || String(e))));
         line.append(retry);
       }
       rowsEl.append(line);
@@ -241,11 +244,11 @@ export function createTaskController({
       }
       const viewResult = doc.createElement("button");
       viewResult.textContent = "查看结果";
-      viewResult.addEventListener("click", () => openExportResult({ queueId: queue.batchId }));
+      on(viewResult, "click", () => openExportResult({ queueId: queue.batchId }));
       line.append(viewResult);
       const resume = doc.createElement("button");
       resume.textContent = "继续导出";
-      resume.addEventListener("click", () => {
+      on(resume, "click", () => {
         invoke("prod_export_continue", { batchId: queue.batchId })
           .then((result) => {
             status(`已继续导出批次 #${result?.batchId ?? ""}`);
@@ -296,7 +299,7 @@ export function createTaskController({
       box.disabled = !row.recoverable;
       const key = undoCredentialKey(row.credential);
       box.checked = undoPreview.checked.has(key);
-      box.addEventListener("change", () => {
+      on(box, "change", () => {
         if (!undoPreview) return;
         if (box.checked) undoPreview.checked.add(key);
         else undoPreview.checked.delete(key);
@@ -317,11 +320,11 @@ export function createTaskController({
     confirm.type = "button";
     confirm.textContent = `确认撤回 ${undoPreview.checked.size} 行`;
     confirm.disabled = undoPreview.checked.size === 0;
-    confirm.addEventListener("click", () => { void confirmUndo(confirm); });
+    on(confirm, "click", () => { void confirmUndo(confirm); });
     const cancel = doc.createElement("button");
     cancel.type = "button";
     cancel.textContent = "取消";
-    cancel.addEventListener("click", () => {
+    on(cancel, "click", () => {
       undoPreview = null;
       renderUndoPreview();
     });
@@ -391,10 +394,10 @@ export function createTaskController({
       button.disabled = false;
     }
   }
-  undoBtn.addEventListener("click", () => { void beginUndo(current?.undoBatchId, undoBtn); });
-  recentUndoBtn?.addEventListener("click", () => { void beginUndo(recentUndoId, recentUndoBtn); });
+  on(undoBtn, "click", () => { void beginUndo(current?.undoBatchId, undoBtn); });
+  on(recentUndoBtn, "click", () => { void beginUndo(recentUndoId, recentUndoBtn); });
 
-  retrySyncBtn.addEventListener("click", () => {
+  on(retrySyncBtn, "click", () => {
     if (current?.kind === "sync") openSyncRetry?.(current.batchId);
   });
 
@@ -430,24 +433,24 @@ export function createTaskController({
     }
     onPanelOpen?.();
   }
-  openBtn.addEventListener("click", () => setOpen(panel.hidden));
-  progressButton?.addEventListener("click", () => {
+  on(openBtn, "click", () => setOpen(panel.hidden));
+  on(progressButton, "click", () => {
     const batch = readCurrentExportBatch?.();
     if (batch?.batchId != null) openExportResult({ batchId: batch.batchId });
     else setOpen(true);
   });
-  recentExportBtn?.addEventListener("click", () => {
+  on(recentExportBtn, "click", () => {
     const batch = readCurrentExportBatch?.();
     if (batch?.batchId != null) openExportResult({ batchId: batch.batchId });
   });
-  closeBtn.addEventListener("click", () => setOpen(false));
-  panel.addEventListener("keydown", (event) => {
+  on(closeBtn, "click", () => setOpen(false));
+  on(panel, "keydown", (event) => {
     if (event.key === "Escape" && !event.isComposing) {
       event.stopPropagation();
       setOpen(false);
     }
   });
-  stopBtn.addEventListener("click", () => {
+  on(stopBtn, "click", () => {
     if (!current) return;
     const batch = current;
     const stop = batch.kind === "sync" ? invoke("prod_sync_stop", { id: batch.batchId })
@@ -582,7 +585,7 @@ export function createTaskController({
         button.textContent = label;
         button.dataset.action = action;
         button.dataset.rowKey = row.rowKey;
-        button.addEventListener("click", () => { void handler(); });
+        on(button, "click", () => { void handler(); });
         actions.append(button);
       };
       if (row.status === "published") {
@@ -705,7 +708,7 @@ export function createTaskController({
     void loadUnfinished().catch(reportError);
   }
 
-  exportStopBtn?.addEventListener("click", () => {
+  on(exportStopBtn, "click", () => {
     const batchId = viewed?.view?.batchId ?? viewed?.batchId;
     if (viewed?.view?.batchId == null && batchId == null) return;
     invoke("prod_export_stop", { batchId })
@@ -715,7 +718,7 @@ export function createTaskController({
       })
       .catch(reportError);
   });
-  exportContinueBtn?.addEventListener("click", () => {
+  on(exportContinueBtn, "click", () => {
     const queueId = viewed?.view?.queueId ?? viewed?.queueId;
     if (!queueId) return;
     invoke("prod_export_continue", { batchId: queueId })
@@ -731,8 +734,8 @@ export function createTaskController({
       })
       .catch(reportError);
   });
-  exportReconcileBtn?.addEventListener("click", () => { void reconcileExport(); });
-  exportBackBtn?.addEventListener("click", leaveExportView);
+  on(exportReconcileBtn, "click", () => { void reconcileExport(); });
+  on(exportBackBtn, "click", leaveExportView);
 
   /**
    * V3-13/3.6：辅助任务行（辅助选片检查、模型下载）按 kind + taskId 路由，
@@ -769,19 +772,19 @@ export function createTaskController({
       if (typeof controls.view === "function") {
         const view = doc.createElement("button");
         view.textContent = "查看";
-        view.addEventListener("click", () => controls.view());
+        on(view, "click", () => controls.view());
         line.append(view);
       }
       if (typeof controls.stop === "function" && info?.stoppable) {
         const stop = doc.createElement("button");
         stop.textContent = "停止";
-        stop.addEventListener("click", () => controls.stop());
+        on(stop, "click", () => controls.stop());
         line.append(stop);
       }
       if (typeof controls.retry === "function" && info?.retryable) {
         const retry = doc.createElement("button");
         retry.textContent = "重试";
-        retry.addEventListener("click", () => controls.retry());
+        on(retry, "click", () => controls.retry());
         line.append(retry);
       }
       auxEl.append(line);
@@ -818,6 +821,16 @@ export function createTaskController({
     openExportResult,
     nameOf(photoId, variantId) {
       return [names.get(photoId) ?? photoId, versionNames.get(variantId)].filter(Boolean).join(" · ");
+    },
+    dispose() {
+      domAbort.abort();
+      clearTimeout(timer);
+      clearTimeout(viewTimer);
+      timer = null;
+      viewTimer = null;
+      viewed = null;
+      panel.hidden = true;
+      auxEl.hidden = true;
     },
   };
 }

@@ -50,6 +50,7 @@ pub mod error;
 /// C22 D4 · 统一退出意图与出片/保存两道门。
 pub mod exit_flow;
 pub mod export;
+mod export_bands;
 mod export_exec;
 pub mod export_finish;
 /// C22 D4 · 默认关闭的领取前真机验证接缝。
@@ -6333,7 +6334,7 @@ impl EditorService {
         let save_ok = !self.queue.has_unresolved_failure()
             && self.queue.in_flight_revision().is_none()
             && self.queue.pending_count() == 0
-            && self.confirmed_head_persisted();
+            && (self.confirmed_head_persisted() || self.queue.abandoned_pending());
         let sync_ok = self.sync_quiesce(Duration::from_secs(5));
         // V4-03：保存队列已落定且绝对落盘头满足确认头时，历史失败位说明已按原修订重试成功
         // 或用户明确放弃；清除旧失败位后再排空，避免过期拒绝永久封门。

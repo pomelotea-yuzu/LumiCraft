@@ -20,6 +20,7 @@ export interface ThemeController {
   setSystemDark: (dark: boolean) => void;
   syncNative: () => void;
   refresh: () => void;
+  dispose: () => void;
 }
 
 export const THEME_STORAGE_WARNING =
@@ -114,14 +115,29 @@ export function createThemeController({
     else onNativeTheme?.(mode);
   }
 
+  let mediaQuery: MediaQueryList | null = null;
+  let mediaListener: ((event: MediaQueryListEvent) => void) | null = null;
   try {
-    const media = view?.matchMedia?.("(prefers-color-scheme: dark)");
-    media?.addEventListener?.("change", (event: MediaQueryListEvent) => {
+    mediaQuery = view?.matchMedia?.("(prefers-color-scheme: dark)") ?? null;
+    mediaListener = (event: MediaQueryListEvent) => {
       systemDark = event.matches;
       if (mode === "system") apply();
-    });
+    };
+    mediaQuery?.addEventListener?.("change", mediaListener);
   } catch {
     // WebView 不支持 matchMedia 时仍可由原生主题事件驱动。
+  }
+
+  function dispose() {
+    if (mediaQuery && mediaListener) {
+      try {
+        mediaQuery.removeEventListener?.("change", mediaListener);
+      } catch {
+        // 已卸载的媒体查询无需额外处理。
+      }
+    }
+    mediaQuery = null;
+    mediaListener = null;
   }
 
   apply();
@@ -134,5 +150,6 @@ export function createThemeController({
     setSystemDark,
     syncNative: () => onNativeTheme?.(mode),
     refresh: apply,
+    dispose,
   };
 }

@@ -11,7 +11,7 @@ import {
   syncProjectReason,
   syncProjectView,
   toggleProjectGroup,
-} from "../../src/shared/sync_projects.js";
+} from "../../src/sync/sync_projects.js";
 
 function item(key, patch = {}) {
   return {

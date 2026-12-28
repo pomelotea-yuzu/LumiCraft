@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createCurationQuery, toggleFacet } from "../../src/culling/curation_query.js";
-import { buildCullingSyncScope, buildSelectedSyncTargets } from "../../src/shared/sync_entry.js";
+import { buildCullingSyncScope, buildSelectedSyncTargets } from "../../src/sync/sync_entry.js";
 
 function member(photoId, name, primary, format = "jpeg") {
   return { photoId, name, format, device: null, edited: null, time: null, starred: false, primary };

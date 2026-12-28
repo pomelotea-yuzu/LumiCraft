@@ -1,0 +1,90 @@
+  <main>
+  <section id="layout-panel" hidden aria-label="排版工作区">
+    <header>
+      <strong>排版</strong>
+      <span id="layout-status" role="status" aria-live="polite"></span>
+      <button id="layout-close" aria-label="关闭排版工作区">关闭</button>
+    </header>
+    <div class="layout-toolbar">
+      <button id="layout-new" type="button" title="新建空白画布">新建空白</button>
+      <label>宽 <input id="layout-width" type="number" value="1920" min="1" aria-label="画布宽度"></label>
+      <label>高 <input id="layout-height" type="number" value="1080" min="1" aria-label="画布高度"></label>
+      <button id="layout-open" type="button" title="打开最近作品">打开作品</button>
+      <button id="layout-add-frame" type="button" title="加入空照片框">加画框</button>
+      <button id="layout-bring" type="button" title="从当前选片/组图范围按确认顺序带入待放栏">从选片带入</button>
+      <button id="layout-bring-set" type="button" title="把刚发起的组图按确认顺序与版本带入待放栏" hidden>带入组图…</button>
+      <button id="layout-add-text" type="button" title="加入文字（Core Text 装配）">加文字</button>
+      <button id="layout-undo" type="button" title="撤销一步（⌘Z）">撤销</button>
+      <button id="layout-redo" type="button" title="重做一步（⇧⌘Z）">重做</button>
+      <button id="layout-save-template" type="button" title="另存个人模板">另存模板</button>
+    </div>
+    <div class="layout-toolbar" id="layout-grid-tools">
+      <label>网格 <input id="layout-grid-rows" type="number" value="3" min="1" max="64" aria-label="网格行数" title="行数">×</label>
+      <input id="layout-grid-cols" type="number" value="3" min="1" max="64" aria-label="网格列数" title="列数">
+      <label>边距 <input id="layout-grid-margin" type="number" value="0" min="0" aria-label="画布边距"></label>
+      <label>间距 <input id="layout-grid-gutter" type="number" value="0" min="0" aria-label="格间距"></label>
+      <button id="layout-build-grid" type="button" title="用待放栏按确认顺序首建规则网格">生成网格</button>
+      <button id="layout-rearrange" type="button" title="按选中画框的中心位置重排落格">重排画框</button>
+      <button id="layout-layer-up" type="button" title="把选中画框上移一层">上移层</button>
+      <button id="layout-layer-down" type="button" title="把选中画框下移一层">下移层</button>
+      <button id="layout-add-foreground" type="button" title="从选中画框的命名蒙版生成跨格主体">添加跨格主体</button>
+      <span id="layout-grid-note" role="status" aria-live="polite"></span>
+    </div>
+    <div class="layout-toolbar" id="layout-slice-tools">
+      <label>切片 <input id="layout-slice-rows" type="number" value="3" min="1" max="64" aria-label="切片行数">×</label>
+      <input id="layout-slice-cols" type="number" value="3" min="1" max="64" aria-label="切片列数">
+      <label>留隙 <input id="layout-slice-gutter" type="number" value="0" min="0" aria-label="切片留隙"></label>
+      <label>长边 <input id="layout-slice-edge" type="number" value="1600" min="1" aria-label="整幅长边"></label>
+      <button id="layout-slice-apply" type="button" title="写入切片设置（一步历史）">设置切片</button>
+      <button id="layout-slice-plan" type="button" title="预检出片尺寸、顺序与命名">预检切片</button>
+      <span id="layout-slice-note" role="status" aria-live="polite"></span>
+      <label>整幅格式 <select id="layout-export-format" aria-label="整幅成片格式" title="整幅出片格式">
+        <option value="png">PNG</option>
+        <option value="jpeg">JPEG</option>
+      </select></label>
+      <button id="layout-export-whole" type="button" title="按当前作品快照出整幅成片（无覆盖发布）">整幅出片…</button>
+      <span id="layout-export-note" role="status" aria-live="polite"></span>
+    </div>
+    <div class="layout-toolbar" id="layout-frame-tools">
+      <label>取景 <select id="layout-fit" aria-label="框内取景方式">
+        <option value="Fill">填充</option>
+        <option value="Adapt">适应</option>
+      </select></label>
+      <label>中心 X <input id="layout-center-x" type="number" value="500" min="0" max="1000" aria-label="取景中心 X"></label>
+      <label>中心 Y <input id="layout-center-y" type="number" value="500" min="0" max="1000" aria-label="取景中心 Y"></label>
+      <button id="layout-apply-framing" type="button" title="应用框内取景与框外位置">应用取景</button>
+      <label>圆角 <input id="layout-radius" type="number" value="0" min="0" max="500" aria-label="画框圆角"></label>
+      <label>描边 <input id="layout-stroke" type="number" value="0" min="0" max="200" aria-label="画框描边"></label>
+      <label>描边色 <input id="layout-stroke-color" type="color" value="#000000" aria-label="画框描边颜色"></label>
+      <button id="layout-apply-border" type="button" title="应用圆角、描边与留白（一步确认）">应用边框</button>
+      <button id="layout-inspect-frame" type="button" title="只读检查当前作品实际画面（与整幅出片同求值）">检查画面</button>
+      <button id="layout-bind-current" type="button" title="用当前修图确认的照片换片">换片</button>
+      <button id="layout-clear-binding" type="button" title="清空画框绑定（撤销换片）">清空绑定</button>
+      <span id="layout-frame-note" role="status" aria-live="polite"></span>
+    </div>
+    <div class="layout-toolbar" id="layout-text-tools">
+      <label>文字 <input id="layout-text-input" type="text" value="ISO 400" aria-label="文字内容" size="28"></label>
+      <label>字体 <input id="layout-text-font" type="text" value="system" aria-label="字体" size="14"></label>
+      <label>字号 <input id="layout-text-size" type="number" value="24" min="1" aria-label="字号"></label>
+      <span id="layout-font-note" role="status" aria-live="polite"></span>
+    </div>
+    <div class="layout-body">
+      <aside id="layout-works" aria-label="作品与模板">
+        <div class="layout-list-title">最近作品</div>
+        <div id="layout-work-list" role="list"></div>
+        <div class="layout-list-title">个人模板</div>
+        <div id="layout-template-list" role="list"></div>
+      </aside>
+      <div id="layout-canvas" aria-label="排版画布" tabindex="0"></div>
+      <aside id="layout-props" aria-label="排版属性">
+        <div class="layout-list-title">当前作品</div>
+        <div id="layout-current">尚未新建或打开作品</div>
+        <div class="layout-list-title">只读检查画面</div>
+        <img id="layout-inspect-image" alt="排版检查画面" hidden />
+        <div class="layout-list-title">待放栏（按确认顺序）</div>
+        <div id="layout-pending-list" role="list"></div>
+        <div class="layout-list-title">排版出片任务</div>
+        <div id="layout-ticket-list" role="list"></div>
+      </aside>
+    </div>
+  </section>

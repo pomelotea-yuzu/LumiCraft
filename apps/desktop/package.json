@@ -8,7 +8,7 @@
     "prepare:dev": "npm run build:frontend -- --out build/dev --mode dev && node scripts/write-tauri-config.mjs build/dev tauri.dev.json",
     "prepare:release": "npm run build:frontend -- --out build/release --mode release && node scripts/write-tauri-config.mjs build/release tauri.release.json",
     "rawdev": "mkdir -p bin && swiftc scripts/rawdev.swift -o bin/rawdev",
-    "glyphs": "mkdir -p bin && swiftc scripts/glyphs.swift -o bin/glyphs",
+    "glyphs": "mkdir -p bin && swiftc src-tauri/native/glyphs.swift -o bin/glyphs",
     "tauri": "tauri",
     "dev": "npm run prepare:dev && tauri dev --no-dev-server --config build/dev/tauri.dev.json",
     "build:release": "npm run prepare:release && tauri build --no-bundle --config build/release/tauri.release.json",

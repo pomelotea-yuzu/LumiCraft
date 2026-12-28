@@ -82,11 +82,11 @@ import {
   overlayPixels,
   selectionAny,
   selectionKey,
-} from "../develop/diagnostics_view.js";
+} from "../shared/diagnostics_view.js";
 import type {
   DiagnosticSelectionView,
   DiagnosticsMetaView,
-} from "../develop/diagnostics_view.js";
+} from "../shared/diagnostics_view.js";
 
 type InvokeFn = (command: string, args?: Record<string, unknown>) => Promise<any>;
 type ListenFn = (event: string, handler: (event: { payload: any }) => void) => unknown;

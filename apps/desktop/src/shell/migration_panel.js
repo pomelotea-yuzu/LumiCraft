@@ -18,7 +18,7 @@ function makeButton(document, label, onClick) {
   const button = document.createElement("button");
   button.type = "button";
   button.textContent = label;
-  button.addEventListener("click", onClick);
+  on(button, "click", onClick);
   return button;
 }
 
@@ -30,6 +30,9 @@ export function bindMigrationPanel({
   status,
   openReconnect,
 }) {
+  const domAbort = new AbortController();
+  const domSignal = domAbort.signal;
+  const on = (target, event, fn, opts) => target?.addEventListener?.(event, fn, opts === undefined ? { signal: domSignal } : typeof opts === "boolean" ? { capture: opts, signal: domSignal } : { ...opts, signal: domSignal });
   const els = {
     section: document.getElementById("task-migration"),
     list: document.getElementById("task-migration-list"),
@@ -43,7 +46,7 @@ export function bindMigrationPanel({
     apply: document.getElementById("migration-target-apply"),
   };
   if (!els.section || !els.list) {
-    return { refresh: async () => ({ ok: false, reason: "unsupported" }), controller: null };
+    return { refresh: async () => ({ ok: false, reason: "unsupported" }), controller: null, dispose() { domAbort.abort(); } };
   }
 
   let dialogOpen = false;
@@ -290,18 +293,22 @@ export function bindMigrationPanel({
     renderPlanDialog(state);
   }
 
-  els.refresh?.addEventListener("click", () => {
+  on(els.refresh, "click", () => {
     void controller.refreshStatus();
   });
-  els.cancel?.addEventListener("click", () => {
+  on(els.cancel, "click", () => {
     controller.cancelPlan();
   });
-  els.apply?.addEventListener("click", () => {
+  on(els.apply, "click", () => {
     void controller.confirmPlan();
   });
 
   return {
     refresh: () => controller.refreshStatus(),
     controller,
+    dispose() {
+      domAbort.abort();
+      hideDialog();
+    },
   };
 }

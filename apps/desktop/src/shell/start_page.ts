@@ -15,6 +15,7 @@ export interface StartPage {
   openSettings: () => void;
   closeSettings: () => void;
   setHasRecent: (has: boolean, showEmpty?: boolean) => void;
+  dispose: () => void;
 }
 
 export function createStartPage({ document, openTopLayer, closeTopLayer, onOpenSettings }: StartPageDeps): StartPage {
@@ -44,11 +45,29 @@ export function createStartPage({ document, openTopLayer, closeTopLayer, onOpenS
     if (title) title.textContent = has ? ZH.brand.titleHasRecent : ZH.brand.titleEmpty;
   }
 
-  for (const id of ["blank-settings", "settings-open", "topbar-settings"]) {
-    get(id)?.addEventListener("click", openSettings);
-  }
-  get("settings-close")?.addEventListener("click", closeSettings);
-  get("settings-done")?.addEventListener("click", closeSettings);
+  const cleanups: Array<() => void> = [];
+  const on = (el: HTMLElement | null, event: string, fn: () => void) => {
+    if (!el) return;
+    el.addEventListener(event, fn);
+    cleanups.push(() => el.removeEventListener(event, fn));
+  };
+  const iconText = () => {
+    for (const id of ["blank-settings", "settings-open", "topbar-settings"]) {
+      on(get(id), "click", openSettings);
+    }
+    on(get("settings-close"), "click", closeSettings);
+    on(get("settings-done"), "click", closeSettings);
+  };
+  iconText();
 
-  return { openSettings, closeSettings, setHasRecent };
+  function dispose() {
+    closeSettings();
+    for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+    if (recentWork) recentWork.replaceChildren();
+    if (recentEmpty) recentEmpty.hidden = true;
+    if (title) title.textContent = "";
+    delete document.body.dataset.recent;
+  }
+
+  return { openSettings, closeSettings, setHasRecent, dispose };
 }

@@ -1,0 +1,595 @@
+  <!-- C26 方案另存：命名后走 prod_variant_save_as -->
+  <div id="variant-name-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="另存方案" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">另存方案</p>
+      <label>名称
+        <input id="variant-name-input" maxlength="64" aria-label="新方案名称" />
+      </label>
+      <div class="dlg-actions">
+        <button id="variant-name-cancel">取消</button>
+        <button id="variant-name-confirm">另存</button>
+      </div>
+    </div>
+  </div>
+  <!-- C10 共用项选择器：同步、命名保存与试用换项都走这一处 -->
+  <div id="mask-compare-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="覆盖对照" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">蒙版覆盖对照</p>
+      <p class="dlg-note">选择两个蒙版并排比较各自范围；只读，不改档。</p>
+      <div class="mask-compare-grid">
+        <div><select id="mask-compare-left" aria-label="左侧蒙版"></select><canvas id="mask-compare-left-canvas"></canvas></div>
+        <div><select id="mask-compare-right" aria-label="右侧蒙版"></select><canvas id="mask-compare-right-canvas"></canvas></div>
+      </div>
+      <p class="dlg-note" id="mask-compare-status"></p>
+      <div class="dlg-actions"><button id="mask-compare-close">关闭</button></div>
+    </div>
+  </div>
+  <div id="auto-coverage-dialog" class="dialog-shell" hidden>
+    <div class="dlg-card" role="dialog" aria-labelledby="auto-coverage-title">
+      <p class="dlg-title" id="auto-coverage-title">应用前查看覆盖</p>
+      <p class="dlg-note">白色表示满覆盖，黑色表示未覆盖。确认后保存右侧结果。</p>
+      <div class="mask-compare-grid">
+        <div><p>当前覆盖</p><canvas id="auto-coverage-before" aria-label="当前覆盖"></canvas></div>
+        <div><p>应用后的覆盖</p><canvas id="auto-coverage-after" aria-label="应用后的覆盖"></canvas></div>
+      </div>
+      <div class="dlg-actions">
+        <button id="auto-coverage-close" type="button">返回</button>
+        <button id="auto-coverage-adopt" type="button">应用选区</button>
+      </div>
+    </div>
+  </div>
+  <div id="sync-reference-dialog" class="dialog-shell" hidden>
+    <div class="dlg-card" role="dialog" aria-labelledby="sync-reference-title">
+      <p class="dlg-title" id="sync-reference-title">选择同步参考</p>
+      <div class="tool-row">
+        <label>参考照片 <select id="sync-reference-photo"></select></label>
+        <label>参考版本 <select id="sync-reference-version"></select></label>
+      </div>
+      <p class="dlg-note" id="sync-reference-note" role="status"></p>
+      <div class="dlg-actions">
+        <button id="sync-reference-close" type="button">取消</button>
+        <button id="sync-reference-next" type="button" disabled>继续选同步项目</button>
+      </div>
+    </div>
+  </div>
+  <div id="c10-dialog" class="dialog-shell" hidden>
+    <div class="dlg-card" role="dialog" aria-labelledby="c10-title">
+      <p class="dlg-title" id="c10-title">选择调整项</p>
+      <p class="dlg-note" id="c10-note"></p>
+      <div id="sync-scope" hidden aria-label="同步范围">
+        <div class="sync-scope-row" role="group" aria-label="目标范围">
+          <span>目标范围</span>
+          <button id="sync-scope-selected" type="button" aria-pressed="false">勾选 <span id="sync-scope-selected-count">0</span></button>
+          <button id="sync-scope-filtered" type="button" aria-pressed="false">当前筛选 <span id="sync-scope-filtered-count">0</span></button>
+        </div>
+        <label id="sync-scope-hidden-wrap" class="sync-scope-hidden" hidden>
+          <input id="sync-scope-include-hidden" type="checkbox" /> 带入被筛选隐藏的已勾选照片（<span id="sync-scope-hidden-count">0</span> 张）
+        </label>
+        <p id="sync-scope-note" class="dlg-note" role="status"></p>
+      </div>
+      <p id="sync-summary" class="dlg-note" role="status" hidden></p>
+      <div class="sync-pane-tabs" id="sync-pane-tabs" role="group" aria-label="对照与设置">
+        <button id="sync-pane-image" type="button" aria-pressed="true">画面</button>
+        <button id="sync-pane-settings" type="button" aria-pressed="false">目标与设置</button>
+      </div>
+      <div class="sync-body" id="sync-body" data-pane="image">
+        <section class="sync-compare-pane" id="sync-compare" aria-label="同步前后对照" tabindex="0" data-side="before">
+          <div class="sync-compare-head">
+            <span id="sync-compare-position" class="sync-compare-position">暂无对照</span>
+            <div class="sync-compare-sides" role="group" aria-label="查看同步前后">
+              <button id="sync-compare-before" type="button" aria-pressed="true">同步前</button>
+              <button id="sync-compare-after" type="button" aria-pressed="false">同步后</button>
+            </div>
+          </div>
+          <div id="sync-compare-frames" class="sync-compare-frames"></div>
+          <p id="sync-compare-empty" class="dlg-note" role="status">预览后在这里核对同一照片的同步前后完整画幅。</p>
+        </section>
+        <aside class="sync-side-pane" id="sync-side" aria-label="目标与设置">
+          <div id="sync-targets" hidden aria-label="同步目标确认" tabindex="0"></div>
+          <div id="sync-masks" hidden aria-label="同步自动蒙版"></div>
+          <div id="sync-projects" hidden aria-label="同步项目选择"></div>
+          <div id="sync-combos" hidden aria-label="同步项目组合">
+            <div class="sync-combos-row">
+              <label>项目组合 <select id="sync-combo-select"></select></label>
+              <button id="sync-combo-apply" type="button">套用组合</button>
+              <button id="sync-combo-delete" type="button">删除组合</button>
+            </div>
+            <div class="sync-combos-row">
+              <input id="sync-combo-name" maxlength="64" placeholder="组合名称（1–64 字）" aria-label="项目组合名称" />
+              <button id="sync-combo-save" type="button">保存组合</button>
+              <button id="sync-combo-overwrite" type="button">覆盖所选组合</button>
+            </div>
+            <p id="sync-combo-scope" class="dlg-note" role="status"></p>
+            <p id="sync-combo-note" class="dlg-note" role="status" hidden></p>
+          </div>
+          <p id="sync-preview-message" class="dlg-note" role="status" hidden></p>
+          <div id="sync-preview" aria-label="逐张同步预览" hidden></div>
+        </aside>
+      </div>
+      <div id="c10-items"></div>
+      <div class="dlg-actions sync-actions">
+        <button id="c10-cancel">取消</button>
+        <button id="c10-confirm">确认</button>
+      </div>
+    </div>
+  </div>
+  <!-- C27 项目列表：本机项目只读列表，打开／定位／保存 -->
+  <div id="photo-set-dialog" class="dialog-shell" hidden>
+    <div class="dlg-card ps-card" role="dialog" aria-modal="true" aria-labelledby="photo-set-title">
+      <p class="dlg-title" id="photo-set-title">命名组图</p>
+      <section id="photo-set-create-panel" aria-label="创建组图">
+        <div class="ps-create-head">
+          <label>名称 <input id="photo-set-name" maxlength="64" aria-label="组图名称" /></label>
+          <div class="ps-scope" role="group" aria-label="创建范围">
+            <button id="photo-set-scope-selected" type="button" aria-pressed="false">勾选 <span id="photo-set-selected-count">0</span></button>
+            <button id="photo-set-scope-starred" type="button" aria-pressed="false">精选 <span id="photo-set-starred-count">0</span></button>
+          </div>
+        </div>
+        <p class="dlg-note" id="photo-set-create-note" role="status"></p>
+        <div id="photo-set-create-preview" class="ps-create-preview" role="list" aria-label="将加入的照片"></div>
+        <p class="dlg-note" id="photo-set-create-count" aria-live="polite"></p>
+        <div class="ps-create-actions">
+          <button id="photo-set-create" type="button" class="ps-primary">创建组图</button>
+        </div>
+      </section>
+      <hr class="ps-sep" />
+      <section aria-label="已保存的组图">
+        <p class="dlg-subtitle">已保存的组图</p>
+        <div id="photo-set-list" role="list" aria-label="组图列表"></div>
+      </section>
+      <p class="dlg-note" id="photo-set-note" role="status"></p>
+      <div class="dlg-actions">
+        <button id="photo-set-close" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+  <div id="photo-set-edit-dialog" class="dialog-shell" hidden>
+    <div class="dlg-card ps-edit-card" role="dialog" aria-modal="true" aria-labelledby="photo-set-edit-title">
+      <div class="ps-edit-head">
+        <p class="dlg-title" id="photo-set-edit-title">编排组图</p>
+        <label>名称 <input id="photo-set-edit-name" maxlength="64" aria-label="组图名称" /></label>
+        <span id="photo-set-draft-state" class="ps-state" aria-live="polite"></span>
+      </div>
+      <div class="ps-edit-toolbar" role="toolbar" aria-label="组图预览与分页">
+        <div class="ps-modes" role="group" aria-label="预览模式">
+          <button id="set-preview-square" type="button" aria-pressed="false" title="小屏方形取景">小屏方形</button>
+          <button id="set-preview-original" type="button" aria-pressed="false" title="小屏原比例查看完整画幅">小屏原比例</button>
+          <button id="set-preview-pages" type="button" aria-pressed="false" title="既有分页与目标比例">分页预览</button>
+        </div>
+        <div class="ps-page-nav">
+          <button id="photo-set-edit-prev" type="button" aria-label="上一页">上一页</button>
+          <span id="photo-set-page" aria-live="polite"></span>
+          <button id="photo-set-edit-next" type="button" aria-label="下一页">下一页</button>
+        </div>
+        <div class="ps-pages-options" id="photo-set-pages-options" hidden>
+          <span>每页</span>
+          <button class="set-per-page" data-count="1" type="button">1</button>
+          <button class="set-per-page" data-count="4" type="button">4</button>
+          <button class="set-per-page" data-count="9" type="button">9</button>
+          <button class="set-per-page" data-count="16" type="button">16</button>
+          <button id="set-aspect" type="button">比例：原比例</button>
+        </div>
+      </div>
+      <div id="photo-set-grid-wrap" class="ps-grid-wrap">
+        <div id="photo-set-grid" class="ps-grid" role="list" aria-label="组图成员"></div>
+        <p id="photo-set-empty-hint" class="dlg-note" hidden>组图至少需要一张照片。</p>
+      </div>
+      <div id="photo-set-actions" class="ps-actions-bar" role="group" aria-label="选中成员操作"></div>
+      <div id="photo-set-inspect" class="ps-subpanel ps-inspect" hidden aria-label="取景检查">
+        <div class="ps-subpanel-head">
+          <strong id="photo-set-inspect-title">取景检查</strong>
+          <button id="photo-set-inspect-original" type="button" aria-pressed="false">原比例</button>
+          <button id="photo-set-inspect-reset" type="button">复位</button>
+          <button id="photo-set-inspect-close" type="button">取消</button>
+        </div>
+        <div class="ps-inspect-stage" id="photo-set-inspect-stage">
+          <img id="photo-set-inspect-img" alt="选中成员完整画幅" hidden />
+          <span id="photo-set-inspect-placeholder" class="thumb-placeholder"></span>
+          <div id="photo-set-inspect-frame" class="ps-square-frame" hidden></div>
+        </div>
+        <div class="ps-inspect-controls">
+          <label>水平 <input id="photo-set-inspect-x" type="range" min="0" max="1" step="0.001" /></label>
+          <label>垂直 <input id="photo-set-inspect-y" type="range" min="0" max="1" step="0.001" /></label>
+        </div>
+        <p id="photo-set-inspect-note" class="dlg-note" role="status"></p>
+        <p class="dlg-note">方形取景只用于组图预览，不改变照片原有构图与裁剪。</p>
+      </div>
+      <div id="photo-set-versions" class="ps-subpanel" hidden aria-label="选择版本">
+        <div class="ps-subpanel-head">
+          <strong id="photo-set-versions-title">选择版本</strong>
+          <button id="photo-set-versions-close" type="button">关闭</button>
+        </div>
+        <p id="photo-set-versions-note" class="dlg-note" role="status"></p>
+        <div id="photo-set-versions-list" role="list"></div>
+      </div>
+      <div id="photo-set-candidate-dialog" class="ps-subpanel" hidden aria-label="选择照片">
+        <div class="ps-subpanel-head">
+          <strong id="photo-set-candidate-title">选择照片</strong>
+          <button id="photo-set-candidate-cancel" type="button">取消</button>
+        </div>
+        <p id="photo-set-candidate-note" class="dlg-note" role="status"></p>
+        <div id="photo-set-candidate-list" role="list" aria-label="当前选片来源"></div>
+        <div class="ps-candidate-foot">
+          <button id="photo-set-candidate-pick" type="button">从其他目录选择文件…</button>
+          <button id="photo-set-candidate-confirm" type="button" class="ps-primary">确认选择</button>
+        </div>
+      </div>
+      <div id="photo-set-layout-panel" class="ps-subpanel" hidden aria-label="放入排版确认">
+        <div class="ps-subpanel-head">
+          <strong>放入排版</strong>
+          <button id="photo-set-layout-cancel" type="button">取消</button>
+        </div>
+        <p id="photo-set-layout-note" class="dlg-note" role="status"></p>
+        <div id="photo-set-layout-list" role="list" aria-label="全组核对清单"></div>
+        <div class="ps-candidate-foot">
+          <button id="photo-set-layout-confirm" type="button" class="ps-primary">带入所选到待放栏</button>
+        </div>
+      </div>
+      <div id="photo-set-original-panel" class="ps-subpanel" hidden aria-label="原片另建选择">
+        <p id="photo-set-original-text" class="dlg-note">这张原片已有其他修法。要从原片另建一个版本进入精修，还是先选择已有版本？</p>
+        <div class="ps-subpanel-actions">
+          <button id="photo-set-original-create" type="button" class="ps-primary">从原片另建版本</button>
+          <button id="photo-set-original-versions" type="button">先选已有版本…</button>
+          <button id="photo-set-original-cancel" type="button">取消</button>
+        </div>
+      </div>
+      <div id="photo-set-delete-panel" class="ps-subpanel ps-danger" hidden aria-label="删除组图确认">
+        <p id="photo-set-delete-text" class="dlg-note"></p>
+        <div class="ps-subpanel-actions">
+          <button id="photo-set-delete-cancel" type="button">保留组图</button>
+          <button id="photo-set-delete-confirm" type="button" class="ps-danger-btn">确认删除整组</button>
+        </div>
+      </div>
+      <div id="photo-set-leave-panel" class="ps-subpanel" hidden aria-label="未保存的修改">
+        <p id="photo-set-leave-text" class="dlg-note">组图有未保存的修改。保存后再继续，还是放弃本次修改？</p>
+        <div class="ps-subpanel-actions">
+          <button id="photo-set-leave-save" type="button" class="ps-primary">保存并继续</button>
+          <button id="photo-set-leave-discard" type="button">放弃修改</button>
+          <button id="photo-set-leave-stay" type="button">继续编排</button>
+        </div>
+      </div>
+      <p class="dlg-note" id="photo-set-edit-note" role="status"></p>
+      <div class="dlg-actions ps-edit-actions">
+        <button id="photo-set-save" type="button" class="ps-primary">保存</button>
+        <button id="photo-set-sync" type="button">同步组图…</button>
+        <button id="photo-set-export" type="button">导出组图…</button>
+        <button id="photo-set-view-result" type="button" hidden>查看导出结果</button>
+        <button id="photo-set-layout" type="button">放入排版…</button>
+        <button id="photo-set-reload" type="button" hidden>重新载入组图</button>
+        <button id="photo-set-edit-close" type="button">返回</button>
+        <button id="photo-set-delete" type="button" class="ps-danger-link">删除整组…</button>
+      </div>
+    </div>
+  </div>
+  <!-- V4-04/1.3：待确认候选的显式共享标记确认 -->
+  <div id="pair-confirm-dialog" class="dialog-shell" hidden>
+    <div class="dlg-card" role="dialog" aria-modal="true" aria-labelledby="pair-confirm-title">
+      <p class="dlg-title" id="pair-confirm-title">确认共享标记</p>
+      <p class="dlg-note" id="pair-confirm-summary" role="status"></p>
+      <div id="pair-confirm-sides" aria-label="两份文件与当前标记"></div>
+      <p class="dlg-note" id="pair-confirm-note"></p>
+      <div class="dlg-actions" id="pair-confirm-actions"></div>
+    </div>
+  </div>
+  <div id="project-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="本机项目" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">本机项目</p>
+      <div id="project-list" role="list" aria-label="项目列表"></div>
+      <p class="dlg-note" id="project-note"></p>
+      <div class="dlg-actions">
+        <button id="project-dialog-close" data-dialog-cancel>关闭</button>
+        <button id="project-save-here">保存当前组为项目…</button>
+      </div>
+    </div>
+  </div>
+  <!-- C27 项目命名 -->
+  <div id="project-name-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="保存为项目" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">保存为项目</p>
+      <label>名称
+        <input id="project-name-input" maxlength="64" aria-label="项目名称" />
+      </label>
+      <p class="dlg-note" id="project-name-note"></p>
+      <div class="dlg-actions">
+        <button id="project-name-cancel" data-dialog-cancel>取消</button>
+        <button id="project-name-confirm">保存</button>
+      </div>
+    </div>
+  </div>
+  <!-- C27 目录重定位结果 -->
+  <div id="project-relocate-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="定位项目文件夹" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title" id="project-relocate-title">项目文件夹定位结果</p>
+      <div id="project-relocate-rows" role="list" aria-label="定位匹配结果"></div>
+      <p class="dlg-note" id="project-relocate-note"></p>
+      <div class="dlg-actions">
+        <button id="project-relocate-cancel" data-dialog-cancel>取消</button>
+        <button id="project-relocate-confirm">确认定位</button>
+        <button id="project-relocate-open">打开项目</button>
+      </div>
+    </div>
+  </div>
+  <!-- C27 无项目旧档重连：选旧身份 → 原生选新文件 -->
+  <div id="reconnect-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="重连原片" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">重连原片</p>
+      <div id="reconnect-list" role="list" aria-label="已存编辑的原片"></div>
+      <p class="dlg-note" id="reconnect-note"></p>
+      <div class="dlg-actions">
+        <button id="reconnect-cancel" data-dialog-cancel>取消</button>
+      </div>
+    </div>
+  </div>
+  <!-- V3-02 最近保存：异常退出后辨认从哪一步继续 -->
+  <div id="recent-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="最近保存" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">最近保存</p>
+      <p class="dlg-note">列出本机实际写入过的修订；未保存的修改不在此列。</p>
+      <div id="recent-list" role="list" aria-label="最近保存的版本"></div>
+      <p class="dlg-note" id="recent-note"></p>
+      <div class="dlg-actions">
+        <button id="recent-cancel" data-dialog-cancel>关闭</button>
+      </div>
+    </div>
+  </div>
+  <!-- V4-06/3.1：统一设置，启动页与工作区共用；由正式对话框层管理焦点 -->
+  <div id="settings-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-labelledby="settings-title" hidden>
+    <div class="dlg-card settings-card">
+      <header class="settings-head">
+        <h2 id="settings-title">设置</h2>
+        <button id="settings-close" type="button" aria-label="关闭设置">关闭</button>
+      </header>
+      <p class="dlg-note" id="settings-note" role="status" aria-live="polite"></p>
+      <div class="settings-body">
+        <section class="settings-section" aria-labelledby="settings-appearance-title">
+          <h3 id="settings-appearance-title">外观</h3>
+          <div class="settings-row" role="radiogroup" aria-label="外观">
+            <button id="settings-theme-light" type="button" role="radio" aria-checked="false">浅色</button>
+            <button id="settings-theme-dark" type="button" role="radio" aria-checked="false">深色</button>
+            <button id="settings-theme-system" type="button" role="radio" aria-checked="false">跟随系统</button>
+          </div>
+          <p class="settings-help" id="settings-theme-help">跟随系统时，界面随 macOS 外观变化；选择浅色或深色则始终使用所选外观。</p>
+        </section>
+        <section class="settings-section" aria-labelledby="settings-culling-title">
+          <h3 id="settings-culling-title">选片</h3>
+          <label class="settings-check"><input id="settings-auto-advance" type="checkbox"> 打标后自动前进</label>
+          <label class="settings-range">缩略图大小 <input id="settings-thumb-size" type="range" min="120" max="320" step="20" value="180" aria-label="缩略图大小"><output id="settings-thumb-size-value" for="settings-thumb-size"></output></label>
+        </section>
+        <section class="settings-section" aria-labelledby="settings-shortcuts-title">
+          <h3 id="settings-shortcuts-title">快捷键</h3>
+          <p class="settings-help">常用浏览与选片键位固定可用；工具定位键可在这里修改或清除。</p>
+          <div id="settings-shortcut-list" class="settings-shortcut-list" role="list"></div>
+          <div class="settings-row">
+            <select id="settings-shortcut-tool" aria-label="选择要配置的工具定位键"></select>
+            <input id="settings-shortcut-input" type="text" aria-label="输入快捷键组合" placeholder="如 ⌥1" size="12">
+            <button id="settings-shortcut-apply" type="button">应用</button>
+            <button id="settings-shortcut-clear" type="button">清除</button>
+          </div>
+          <p class="settings-help" id="settings-shortcut-help" role="status" aria-live="polite"></p>
+        </section>
+        <section class="settings-section" aria-labelledby="settings-workspace-title">
+          <h3 id="settings-workspace-title">工作区</h3>
+          <p class="settings-help">常用工具固定在工具查找表中，便于快速定位。</p>
+          <div id="settings-favorite-list" class="settings-favorite-list" role="list"></div>
+          <div class="settings-row">
+            <button id="settings-reset-layout" type="button">恢复默认布局</button>
+            <span class="settings-help">重置栏宽、显隐与工具展开位置；已固定项目用各自的取消固定入口管理。</span>
+          </div>
+        </section>
+      </div>
+      <div class="dlg-actions">
+        <button id="settings-done" type="button">完成</button>
+      </div>
+    </div>
+  </div>
+  <!-- V4-06/2.4-2.5：最近工作重新定位的影响确认（原生可聚焦控件，不依赖浏览器 confirm） -->
+  <div id="recent-confirm-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-labelledby="recent-confirm-title" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title" id="recent-confirm-title">确认重新定位</p>
+      <p class="dlg-note" id="recent-confirm-message"></p>
+      <div class="dlg-actions">
+        <button id="recent-confirm-cancel" type="button">取消</button>
+        <button id="recent-confirm-ok" type="button">确认</button>
+      </div>
+    </div>
+  </div>
+  <div id="model-dialog" class="dialog-shell" hidden>
+    <div class="dlg-card" role="dialog" aria-modal="true" aria-labelledby="model-dialog-title">
+      <header class="model-header">
+        <div>
+          <h2 id="model-dialog-title">本机模型</h2>
+          <p class="dlg-note" id="model-note"></p>
+        </div>
+        <button id="model-dialog-close" type="button">关闭</button>
+      </header>
+      <div class="model-filters">
+        <input id="model-search" type="search" placeholder="按用途查找" aria-label="按用途查找模型" />
+        <button id="model-filter-ready" aria-pressed="false">已就绪</button>
+        <button id="model-filter-missing" aria-pressed="false">待准备</button>
+      </div>
+      <div id="model-list" role="list">
+        <div id="model-downloads" class="model-download-row" hidden>
+          <span id="model-sky-source"></span>
+          <div class="model-actions">
+            <button id="model-sky-prepare" hidden>备齐离线资源…</button>
+            <button id="model-sky-import" hidden>从本机安装…</button>
+            <button id="model-sky-remove" hidden>移除下载副本</button>
+          </div>
+          <p id="model-task-note" class="model-reason" role="status"></p>
+        </div>
+      </div>
+    </div>
+  </div>
+  <!-- V3-25 · 偏好 → 生成式处理：启停外部服务与钥匙串密钥 -->
+  <div id="generative-dialog" class="dialog-shell" hidden>
+    <div class="dlg-card" role="dialog" aria-modal="true" aria-labelledby="generative-dialog-title">
+      <header class="model-header">
+        <div>
+          <h2 id="generative-dialog-title">生成式处理</h2>
+          <p class="dlg-note" id="generative-status"></p>
+        </div>
+        <button id="generative-dialog-close" type="button">关闭</button>
+      </header>
+      <p class="dlg-note">外部服务默认停用。启用并配置密钥后，可在修复、图层与构图入口主动发起生成；每次发送前都会确认范围、费用、留存与数据用途。常规修复、本机换底、裁剪与离线交付不受影响。</p>
+      <div class="dlg-actions">
+        <button id="generative-enabled" type="button" aria-pressed="false">启用外部服务</button>
+        <button id="generative-key-remove" type="button">移除密钥</button>
+      </div>
+      <div class="model-filters">
+        <input id="generative-key" type="password" autocomplete="off" placeholder="粘贴 OpenAI API 密钥" aria-label="OpenAI API 密钥" />
+        <button id="generative-key-save" type="button">保存密钥</button>
+      </div>
+      <div id="generative-ops" role="list" aria-label="逐操作可用状态"></div>
+      <div id="generative-info"></div>
+      <p class="dlg-note" id="generative-note" role="status"></p>
+    </div>
+  </div>
+  <!-- V3-25 · 发送确认：实际编码输入、位置、蒙版、描述、费用与数据规则 -->
+  <div id="generative-confirm-dialog" class="dialog-shell" hidden>
+    <div class="dlg-card gc-card" role="dialog" aria-modal="true" aria-labelledby="gc-title">
+      <header class="model-header">
+        <div>
+          <h2 id="gc-title">核对本次发送</h2>
+          <p class="dlg-note" id="gc-note" role="status"></p>
+        </div>
+      </header>
+      <div class="gc-previews">
+        <figure id="gc-image-wrap" hidden>
+          <figcaption>发送图像（实际编码）</figcaption>
+          <img id="gc-image" alt="实际发送的图像预览" />
+        </figure>
+        <figure id="gc-mask-wrap" hidden>
+          <figcaption>发送蒙版（透明处为生成区）</figcaption>
+          <img id="gc-mask" alt="实际发送的蒙版预览" />
+        </figure>
+      </div>
+      <div id="gc-meta"></div>
+      <div class="dlg-actions">
+        <button id="gc-cancel" type="button">取消</button>
+        <button id="gc-confirm" type="button">确认并发送</button>
+        <button id="gc-close" type="button">暂不发送</button>
+      </div>
+    </div>
+  </div>
+  <!-- C29 备份与恢复：共用入口，含创建备份、候选摘要与整库覆盖确认 -->
+  <div id="backup-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="备份与恢复" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">备份与恢复</p>
+      <p class="dlg-note">备份只保存本机已保存的编辑档库，不包含原片与私有素材本体。</p>
+      <div class="dlg-actions">
+        <button id="backup-create">创建备份…</button>
+        <button id="backup-restore">从备份恢复…</button>
+        <button id="backup-import-copy">导入编辑副本（.lcedit）…</button>
+        <button id="backup-dialog-close">关闭</button>
+      </div>
+      <p class="dlg-note" id="backup-note"></p>
+      <div id="backup-boot" hidden>
+        <p class="dlg-note" id="backup-boot-status" role="alert"></p>
+        <div class="dlg-actions">
+          <button id="backup-boot-retry" type="button">重新检查</button>
+        </div>
+      </div>
+      <hr />
+      <p class="dlg-title">日常自动副本</p>
+      <p class="dlg-note" id="auto-backup-status">尚未生成自动副本</p>
+      <div class="dlg-actions">
+        <button id="auto-backup-retry" type="button">重试自动副本</button>
+      </div>
+      <div id="auto-backup-list" role="list"></div>
+      <p class="dlg-note" id="auto-backup-note"></p>
+      <hr />
+      <p class="dlg-title">完整备份（跨盘／换机）</p>
+      <p class="dlg-note">目录包可带走编辑档库、受管素材与可选原片，恢复到另一位置或另一台 Mac。</p>
+      <label class="dlg-check"><input id="bundle-carry-originals" type="checkbox" aria-label="携带关联原片"> 携带关联原片（复制到备份）</label>
+      <div class="dlg-actions">
+        <button id="bundle-inventory">查看将带走的内容…</button>
+        <button id="bundle-create">创建完整备份…</button>
+        <button id="bundle-restore">从完整备份恢复…</button>
+      </div>
+      <p class="dlg-note" id="bundle-note"></p>
+      <hr />
+      <p class="dlg-title">恢复后的队列核对（V3-27）</p>
+      <div class="dlg-actions">
+        <button id="bundle-migration-check">核对恢复后的队列</button>
+      </div>
+      <div id="bundle-migration-list" role="list"></div>
+      <p class="dlg-note" id="bundle-migration-note"></p>
+    </div>
+  </div>
+  <!-- V3-26 完整备份：清单预览与一次性确认 -->
+  <div id="bundle-inventory-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="完整备份内容" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">将带走的内容</p>
+      <p class="dlg-note" id="bundle-inventory-meta"></p>
+      <p class="dlg-note" id="bundle-inventory-hint">返回后可创建完整备份，按需勾选携带原片。</p>
+      <div class="dlg-actions">
+        <button id="bundle-inventory-close">返回</button>
+      </div>
+    </div>
+  </div>
+  <!-- V4-03 完整包创建前单次预检 -->
+  <div id="bundle-create-preflight-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="完整备份创建预检" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">创建完整备份 · 最后确认</p>
+      <p class="dlg-note" id="bundle-create-preflight-meta"></p>
+      <p class="dlg-note" id="bundle-create-preflight-note"></p>
+      <div class="dlg-actions">
+        <button id="bundle-create-preflight-back" type="button">取消／换位置</button>
+        <button id="bundle-create-preflight-apply" type="button">确认创建</button>
+      </div>
+    </div>
+  </div>
+  <div id="bundle-confirm-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="确认完整恢复" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">从完整备份恢复</p>
+      <p class="dlg-note" id="bundle-confirm-meta"></p>
+      <p class="dlg-note" id="bundle-confirm-state"></p>
+      <p class="dlg-note" id="bundle-confirm-impact"></p>
+      <p class="dlg-note" id="bundle-confirm-diff"></p>
+      <p class="dlg-note" id="bundle-confirm-dependencies"></p>
+      <p class="dlg-note" id="bundle-confirm-checks"></p>
+      <div class="dlg-actions">
+        <button id="bundle-confirm-cancel">取消</button>
+        <button id="bundle-confirm-apply">替换本机编辑档库并恢复</button>
+      </div>
+      <p class="dlg-note" id="bundle-confirm-note"></p>
+    </div>
+  </div>
+  <!-- V4-02 迁移目标预览与确认 -->
+  <div id="migration-target-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="确认迁移新目标" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title" id="migration-target-title">确认新目标</p>
+      <p class="dlg-note" id="migration-target-meta"></p>
+      <div id="migration-target-rows" role="list"></div>
+      <div class="dlg-actions">
+        <button id="migration-target-cancel" type="button">取消</button>
+        <button id="migration-target-apply" type="button">确认并继续</button>
+      </div>
+      <p class="dlg-note" id="migration-target-note" role="status"></p>
+    </div>
+  </div>
+  <!-- C29 恢复候选摘要与一次性确认 -->
+  <div id="backup-confirm-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="确认恢复" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">从备份恢复</p>
+      <p class="dlg-note" id="backup-confirm-meta"></p>
+      <p class="dlg-note" id="backup-confirm-impact"></p>
+      <div class="dlg-actions">
+        <button id="backup-confirm-cancel">取消</button>
+        <button id="backup-confirm-apply">替换本机编辑档库</button>
+      </div>
+      <p class="dlg-note" id="backup-confirm-note"></p>
+    </div>
+  </div>
+  <!-- V3-03/1.3：⌘K 工具查找——选结果只定位控件，不应用效果 -->
+  <div id="find-dialog" class="dialog-shell" hidden role="dialog" aria-modal="true" aria-label="查找工具或参数">
+    <div class="dlg-card find-card">
+      <p class="dlg-title">查找工具或参数</p>
+      <input id="find-input" type="search" placeholder="输入中文名或别名，如「曝光」「曲线」「色温」" aria-label="查找工具或参数" autocomplete="off" />
+      <div id="find-results" role="listbox" aria-label="工具结果"></div>
+      <p class="dlg-note" id="find-hint">↑↓ 选择 · 回车定位 · Esc 关闭 · 查找不会修改照片</p>
+    </div>
+  </div>
+  <script type="module" src="production.js"></script>
+</body>
+</html>

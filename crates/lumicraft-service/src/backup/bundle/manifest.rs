@@ -242,8 +242,10 @@ impl Collector {
         }
         // 本地 LUT 以内容寻址：文档只有内容摘要时并入 `local_lut` 已登记的位置条目，
         // 不因缺位置提示把同一对象重复记成缺件。
+        // 原片同样按内容寻址：排版确认文档只带内容身份，不改写 photo_source 已登记的位置；
+        // 缺位置提示的引用并入同内容的已定位条目，不重复记成缺件。
         let location = match (kind, &location) {
-            (DependencyKind::Lut, None) => self
+            (DependencyKind::Lut | DependencyKind::Original, None) => self
                 .entries
                 .keys()
                 .find(|(entry_kind, id, loc)| {

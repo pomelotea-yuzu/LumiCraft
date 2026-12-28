@@ -4,7 +4,7 @@ import {
   syncResultSummary,
   syncRowResults,
   syncRowResultText,
-} from "../../src/shared/sync_results.js";
+} from "../../src/sync/sync_results.js";
 
 const labels = { "exposure.ev": "曝光", "light.curve.rgb": "曲线" };
 const labelOf = (key) => labels[key] ?? key;

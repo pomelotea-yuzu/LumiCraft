@@ -2,7 +2,7 @@
 // 回归：320×192 普通图在 2560×1280 画布下切 100% 不得越界（C03 V21 手测缺陷）。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { clampRegion } from "../../src/shared/region.js";
+import { clampRegion } from "../../src/canvas/region.js";
 
 test("小图 100% 整图 1:1，不拿画布尺寸当裁片区域", () => {
   const r = clampRegion({ width: 2560, height: 1280 }, { width: 320, height: 192 }, 0, 0, "full100");
@@ -48,7 +48,7 @@ import {
   previewTarget,
   savePending,
   historyEnabled,
-} from "../../src/shared/region.js";
+} from "../../src/canvas/region.js";
 
 const near = (value, expected, eps = 1e-9) => {
   assert.ok(Math.abs(value - expected) <= eps, `${value} 应约等于 ${expected}`);

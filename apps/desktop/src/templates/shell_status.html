@@ -1,0 +1,32 @@
+  </main>
+  <footer id="statusbar">
+    <span id="save-slot">
+      <span id="save-chip" data-state="detached">未接入存档</span>
+      <span id="save-detail" hidden></span>
+      <button id="save-retry" hidden>重试保存</button>
+      <button id="save-copy" hidden title="把当前修法另存为 .lcedit 副本">另存副本…</button>
+    </span>
+    <span id="archive-note"></span>
+    <span id="status">尚未打开照片</span>
+    <span class="spacer"></span>
+    <span id="error"></span>
+    <button id="export-task" type="button" class="export-progress" data-open="0" aria-controls="task-panel">
+      <span id="export-task-text" role="status"></span>
+      <progress id="export-task-progress" aria-label="后台导出进度" hidden></progress>
+    </button>
+    <button id="refresh" data-dev hidden>诊断</button>
+    <span id="leave" data-open="0">
+      <span id="leave-text">有编辑尚未保存</span>
+      <button id="leave-retry">重试保存</button>
+      <button id="leave-stay">留下</button>
+      <button id="leave-giveup">放弃并继续</button>
+    </span>
+    <!-- C22 D4：有在办出片时的原生退出选择 -->
+    <div id="exit-dialog" data-open="0" role="dialog" aria-label="退出确认">
+      <strong id="exit-text">还有出片任务正在进行</strong>
+      <button id="exit-wait">等待完成后退出</button>
+      <button id="exit-stop">停止后退出</button>
+      <button id="exit-stay">留下</button>
+    </div>
+    <div id="diag" data-dev hidden></div>
+  </footer>

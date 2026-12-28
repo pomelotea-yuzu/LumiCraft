@@ -1,7 +1,7 @@
 // FIX10 · 任务 3：版本回执在较新开图/换版发起后不得接管旧会话。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createVersionWorkspace } from "../../src/shell/version_workspace.js";
+import { createVersionWorkspace } from "../../src/develop/session/version_workspace.js";
 
 function fakeDocument() {
   const elements = new Map();

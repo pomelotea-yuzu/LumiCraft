@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createSessionAdmission, mergeVariantHead } from "../../src/develop/session/receipts.js";
 import { confirmContextFrom } from "../../src/shared/confirm_context.js";
-import { captureSyncSource } from "../../src/shared/sync_confirm.js";
+import { captureSyncSource } from "../../src/sync/sync_confirm.js";
 import { openExportContext } from "../../src/export/export_ui.js";
 
 const baseSeed = {

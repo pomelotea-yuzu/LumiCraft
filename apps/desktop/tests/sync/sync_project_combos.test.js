@@ -14,7 +14,7 @@ import {
   saveProjectCombos,
   syncComboUnmatchedReason,
   upsertProjectCombo,
-} from "../../src/shared/sync_project_combos.js";
+} from "../../src/sync/sync_project_combos.js";
 
 function memoryStorage(initial = null) {
   const data = new Map();

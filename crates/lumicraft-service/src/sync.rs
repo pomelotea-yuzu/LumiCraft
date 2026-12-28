@@ -1242,12 +1242,18 @@ impl EditorService {
             }
             let variant_ok = if confirmed.no_record {
                 // 合法尚无已存身份：既可能是本会话未建档，也可能是首次保存后
-                // 仍是空方案头（旧默认行）。两者都以显式 no_record 分支证明，
-                // 不接受非空方案身份冒充。
+                // 同激活已建立默认方案头（显式 no_record 且不携带方案身份/修订令牌）；
+                // 来源仍绑定当前激活、原片、上下文与确切修订，不接受非空方案身份冒充。
                 state
                     .variant
                     .as_ref()
                     .is_none_or(|v| v.variant_id.is_empty() && v.revision_token.is_empty())
+                    || (confirmed.variant_id.as_deref().is_some_and(str::is_empty)
+                        && confirmed
+                            .revision_token
+                            .as_deref()
+                            .is_some_and(str::is_empty)
+                        && confirmed.revision == Some(ledger.revision()))
             } else {
                 let id_ok = confirmed
                     .variant_id
@@ -1419,6 +1425,9 @@ impl EditorService {
                     .variant
                     .as_ref()
                     .is_none_or(|v| v.variant_id.is_empty() && v.revision_token.is_empty())
+                    || (confirm.variant_id.as_deref().is_some_and(str::is_empty)
+                        && confirm.revision_token.as_deref().is_some_and(str::is_empty)
+                        && confirm.revision == Some(job.base_revision))
             } else {
                 state.variant.as_ref().is_some_and(|v| {
                     Some(v.variant_id.as_str()) == confirm.variant_id.as_deref()

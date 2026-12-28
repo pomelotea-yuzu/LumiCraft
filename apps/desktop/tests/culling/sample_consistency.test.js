@@ -6,7 +6,7 @@ import {
   createSampleCards,
   createSampleMarksServer,
   sampleCardModel,
-} from "../../src/culling/sample_app.js";
+} from "../fixtures/culling/sample_app.js";
 import { createMarkCoordinator } from "../../src/culling/mark_coordinator.js";
 import { createCurationQuery, runCurationQuery } from "../../src/culling/curation_query.js";
 import { projectCurationEntries } from "../../src/culling/curation_projection.js";
@@ -127,7 +127,8 @@ test("开发样例与真实目录共用键位、焦点步进与选中反馈", as
 test("正式入口与发行资源不携带样例，1–3 节迁移调用链在正式源码中", () => {
   const html = readFileSync(new URL("../../../../src/production.html", import.meta.url), "utf8");
   const css = readFileSync(new URL("../../../../src/production.css", import.meta.url), "utf8");
-  const js = readFileSync(new URL("../../../../src/production.js", import.meta.url), "utf8");
+  const js = readFileSync(new URL("../../../../src/app/desktop_workspace.js", import.meta.url), "utf8");
+  const compare = readFileSync(new URL("../../../../src/culling/compare_session.js", import.meta.url), "utf8");
   assert.match(html, /id="grid-thumb-size"/, "改用缩略图大小");
   assert.doesNotMatch(html, /id="grid-density"|几张\/屏/, "移除旧的几张/屏入口");
   assert.match(html, /id="auto-advance"/, "自动前进本机开关");
@@ -138,9 +139,11 @@ test("正式入口与发行资源不携带样例，1–3 节迁移调用链在�
   assert.match(css, /--thumb-size/);
   assert.match(js, /onMark: \(id\) => curation\.markPhoto\(id\)/);
   assert.match(js, /onViewLarge: \(id\) => curation\.openSingleReview\(id\)/);
-  assert.match(js, /curation\.markPhotoFlag\(id, flag\)/, "双图浮层共用改标入口");
+  assert.match(js + compare, /markPhotoFlag\(id, flag\)/, "双图浮层共用改标入口");
   assert.doesNotMatch(js, /injectMarkButtons|collectBatchTargets|gridDensity/);
   const manifest = JSON.parse(readFileSync(new URL("../../manifest.json", import.meta.url), "utf8"));
+  assert.ok(manifest.inputs.some((item) => item.path === "src/app/start_desktop.js"), "正式 ESM 图包含启动装配模块");
+  assert.ok(manifest.inputs.some((item) => item.path === "src/app/desktop_workspace.js"), "正式 ESM 图包含工作区模块");
   assert.deepEqual(manifest.runtimeAssets, [], "发行资源无样例数据或演示入口");
   assert.equal(manifest.inputs.some((item) => item.path.includes("culling/sample_app")), false, "正式输入不含样例模块");
   assert.equal(manifest.outputs.some((item) => item.path.includes("culling/sample_app")), false, "正式输出不含样例数据");

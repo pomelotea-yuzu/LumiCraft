@@ -34,6 +34,10 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
     autoNote: document.getElementById("auto-backup-note"),
   };
 
+  const domAbort = new AbortController();
+  const domSignal = domAbort.signal;
+  const on = (target, event, fn, opts) => target?.addEventListener?.(event, fn, opts === undefined ? { signal: domSignal } : typeof opts === "boolean" ? { capture: opts, signal: domSignal } : { ...opts, signal: domSignal });
+
   async function restartAfterRestore() {
     // 恢复成功后档库位已切换、写入线程已停；必须退出应用，下次从新档库继续。
     try {
@@ -90,7 +94,7 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
     backupEls.bootStatus.textContent = text;
     return st;
   }
-  backupEls.bootRetry?.addEventListener("click", async () => {
+  on(backupEls.bootRetry, "click", async () => {
     const result = await invoke("prod_boot_retry").catch((error) => ({ blocked: true, code: String(error) }));
     await refreshBackupBoot();
     status(result?.blocked ? `启动检查仍未通过：${result.code}` : "启动检查已通过，可以重新打开照片或继续操作");
@@ -138,7 +142,7 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
       const pick = document.createElement("button");
       pick.type = "button";
       pick.textContent = "选中恢复预检";
-      pick.addEventListener("click", async () => {
+      on(pick, "click", async () => {
         if (backupEls.autoNote) backupEls.autoNote.textContent = "";
         backupMenuClose();
         try {
@@ -157,7 +161,7 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
       backupEls.autoList.appendChild(row);
     }
   }
-  backupEls.autoRetry?.addEventListener("click", async () => {
+  on(backupEls.autoRetry, "click", async () => {
     if (backupEls.autoNote) backupEls.autoNote.textContent = "";
     try {
       const created = await invoke("prod_auto_backup_now");
@@ -190,9 +194,9 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
     closeTopLayer(backupEls.confirm);
   }
 
-  document.getElementById("backup-open")?.addEventListener("click", () => backupMenuOpen());
-  backupEls.close?.addEventListener("click", () => backupMenuClose());
-  backupEls.create?.addEventListener("click", async () => {
+  on(document.getElementById("backup-open"), "click", () => backupMenuOpen());
+  on(backupEls.close, "click", () => backupMenuClose());
+  on(backupEls.create, "click", async () => {
     try {
       const r = await backupController.createBackup();
       if (r.ok) backupEls.note.textContent = `备份已创建：${r.summary?.path || "已保存"}`;
@@ -211,8 +215,8 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
       backupEls.note.textContent = error?.message || String(error);
     }
   }
-  backupEls.restore?.addEventListener("click", () => void openLegacyRestore());
-  document.getElementById("backup-import-copy")?.addEventListener("click", () => void importEditCopy());
+  on(backupEls.restore, "click", () => void openLegacyRestore());
+  on(document.getElementById("backup-import-copy"), "click", () => void importEditCopy());
   async function importEditCopy() {
     try {
       const hint = await invoke("prod_boot_hint").catch(() => ({}));
@@ -240,11 +244,11 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
       backupEls.note.textContent = `${error?.message || error}：导入失败，来源保留`;
     }
   }
-  backupEls.confirmCancel?.addEventListener("click", () => {
+  on(backupEls.confirmCancel, "click", () => {
     backupController.cancel();
     backupConfirmClose();
   });
-  backupEls.confirmApply?.addEventListener("click", async () => {
+  on(backupEls.confirmApply, "click", async () => {
     backupEls.confirmApply.disabled = true;
     try {
       const r = await backupController.confirmRestore();
@@ -254,4 +258,5 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
       backupEls.confirmApply.disabled = false;
     }
   });
+  return { dispose() { domAbort.abort(); backupConfirmClose(); backupMenuClose(); } };
 }

@@ -1,0 +1,1192 @@
+    <aside id="panel" aria-label="调整" hidden>
+      <div id="panel-resizer" class="panel-resizer" role="separator" aria-orientation="vertical" aria-label="调整右栏宽度" tabindex="0"></div>
+      <!-- UI05/3.1：八类工具分类入口。id/data-tool-tab 保留原四个，新增四类映射既有
+           面板模式与局部子工具，不新拆控制器、不写值，只切换当前工具与作用对象。 -->
+      <div id="tool-tabs" role="group" aria-label="工具分类">
+        <button id="tool-view" data-label="光色" data-tool-tab="view" data-active="1"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M3 5h12M3 9h12M3 13h12M7 3v4M12 7v4M6 11v4"/></svg>光色</button>
+        <button id="tool-develop" data-label="显影" data-tool-action="develop"><svg viewBox="0 0 18 18" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="m4.5 12 3.5-4 2.5 3 2-2.5 2 3.5"/></svg>显影</button>
+        <button id="tool-crop" data-label="构图" data-tool-tab="crop"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M5 2v10a1 1 0 0 0 1 1h10M2 5h10a1 1 0 0 1 1 1v10"/></svg>构图</button>
+        <button id="tool-local" data-label="局部" data-tool-tab="gradient"><svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="6" stroke-dasharray="2 2"/><circle cx="9" cy="9" r="1.5"/></svg>局部</button>
+        <button id="tool-portrait" data-label="人像" data-tool-action="portrait"><svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="6" r="3"/><path d="M3.5 15.5a5.5 5.5 0 0 1 11 0"/></svg>人像</button>
+        <button id="tool-repair" data-label="修复" data-tool-tab="repair"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="m4 11 7-7a2.1 2.1 0 0 1 3 3l-7 7a2.1 2.1 0 0 1-3-3Zm3-3 3 3M3 4h3M4.5 2.5v3"/></svg>修复</button>
+        <button id="tool-style" data-label="风格" data-tool-action="style"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="m9 2 1.5 4.5L15 8l-4.5 1.5L9 14l-1.5-4.5L3 8l4.5-1.5L9 2Zm5 10v4m-2-2h4"/></svg>风格</button>
+        <button id="tool-layers" data-label="图层" data-tool-action="layers"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="m9 2 6.5 4L9 10 2.5 6 9 2ZM2.5 9.2 9 13l6.5-3.8M2.5 12.4 9 16l6.5-3.6"/></svg>图层</button>
+      </div>
+      <div id="panel-body">
+      <button id="tool-find" type="button" aria-label="查找工具或参数 · ⌘K" title="查找工具或参数 · ⌘K">查找工具或参数 <kbd>⌘K</kbd></button>
+      <h2 id="panel-title">光色 · 整张照片</h2>
+      <div id="panel-home">
+        <div id="panel-mode-tabs" hidden>
+          <button id="panel-mode-adjust" data-active="1">调整</button>
+          <button id="panel-mode-style">风格</button>
+          <button id="panel-mode-layers">图层</button>
+        </div>
+        <div id="panel-layers" hidden>
+          <fieldset id="layer-tree-box" class="tool-group">
+            <legend>图层</legend>
+            <div class="tool-row">
+              <button id="layer-tree-add-photo" type="button">添加照片…</button>
+              <button id="layer-tree-add-solid" type="button">添加纯色</button>
+              <button id="layer-tree-add-group" type="button">新建组</button>
+            </div>
+            <div id="layer-add-photo-sources" class="tool-row" hidden>
+              <button id="layer-add-photo-file" type="button">本机文件…</button>
+              <button id="layer-add-photo-version" type="button">已保存版本…</button>
+              <button id="layer-add-photo-cancel" type="button">取消</button>
+            </div>
+            <div id="layer-add-photo-versions" class="tool-row" hidden>
+              <label>已保存版本 <select id="layer-add-photo-version-list"></select></label>
+              <button id="layer-add-photo-version-apply" type="button" disabled>放入</button>
+              <button id="layer-add-photo-version-cancel" type="button">取消</button>
+              <p id="layer-add-photo-hint" class="tool-hint" hidden></p>
+            </div>
+            <div id="layer-add-solid-row" class="tool-row" hidden>
+              <label>纯色 <input id="layer-add-solid-color" type="color" value="#808080" /></label>
+              <button id="layer-add-solid-apply" type="button">确定</button>
+              <button id="layer-add-solid-cancel" type="button">取消</button>
+            </div>
+            <p id="layer-tree-empty" class="tool-hint" hidden>当前照片。首次添加照片、纯色或组后建立可编辑图层树。</p>
+            <div id="layer-tree-list" role="list"></div>
+            <div id="layer-tree-summary" class="layer-summary" hidden>
+              <span id="layer-tree-summary-name"></span>
+              <span id="layer-tree-summary-target" class="tool-hint"></span>
+              <div id="layer-tree-summary-focus" class="tool-row" role="group" aria-label="编辑焦点">
+                <button id="layer-tree-summary-focus-content" type="button" aria-pressed="true">内容</button>
+                <button id="layer-tree-summary-focus-mask" type="button" aria-pressed="false">蒙版</button>
+              </div>
+              <label>不透明度 <input id="layer-tree-summary-opacity" type="number" min="0" max="100" /></label>
+              <label>混合模式 <select id="layer-tree-summary-blend">
+                <option value="Normal">正常</option>
+                <option value="Multiply">正片叠底</option>
+                <option value="Screen">滤色</option>
+              </select></label>
+              <button id="layer-tree-details-toggle" type="button" aria-expanded="false">详细属性</button>
+            </div>
+            <div id="layer-tree-details" hidden>
+              <div id="layer-tree-bg" class="tool-row" hidden>
+                <button id="layer-tree-bg-try" type="button">换背景…</button>
+                <button id="layer-tree-bg-detect" type="button">识别主体</button>
+                <button id="layer-tree-bg-copy-mask" type="button">复制主体蒙版</button>
+                <button id="layer-tree-bg-check-dark" type="button">深底检查</button>
+                <button id="layer-tree-bg-check-light" type="button">浅底检查</button>
+                <button id="layer-tree-bg-check-normal" type="button">正常合成</button>
+                <button id="layer-tree-bg-commit" type="button" disabled>采用</button>
+                <button id="layer-tree-bg-cancel" type="button" disabled>取消</button>
+                <p id="layer-tree-bg-hint" class="tool-hint" hidden></p>
+              </div>
+              <div id="layer-tree-bg-sources" class="tool-row" hidden>
+                <button id="layer-tree-bg-solid" type="button">纯色底</button>
+                <button id="layer-tree-bg-file" type="button">本机背景…</button>
+                <button id="layer-tree-bg-saved" type="button">已保存版本…</button>
+                <button id="layer-tree-bg-sources-cancel" type="button">取消</button>
+              </div>
+              <div class="tool-row">
+                <label><input id="layer-tree-match-exposure" type="checkbox" checked /> 明暗</label>
+                <label><input id="layer-tree-match-color" type="checkbox" checked /> 色彩</label>
+                <label>强度 <input id="layer-tree-match-strength" type="number" min="0" max="100" step="5" value="100" />%</label>
+                <label>匹配EV <input id="layer-tree-match-ev" type="number" step="0.1" /></label>
+                <label>温度 <input id="layer-tree-match-temp" type="number" step="0.05" /></label>
+                <button id="layer-tree-match-estimate" type="button">估计匹配</button>
+                <button id="layer-tree-match-adopt" type="button">采用匹配</button>
+              </div>
+              <div class="tool-row">
+                <button id="layer-tree-add-adjust" type="button">添加调整</button>
+                <button id="layer-tree-add-repair" type="button">添加修复</button>
+              </div>
+              <div id="layer-tree-adjustment" class="tool-row" hidden>
+                <label>作用对象 <select id="layer-tree-adjust-target"></select></label>
+                <label>曝光 <input id="layer-tree-adjust-exposure" type="number" step="0.1" min="-4" max="4" /></label>
+                <label>高光 <input id="layer-tree-adjust-highlights" type="number" step="0.05" min="-1" max="1" /></label>
+                <label>阴影 <input id="layer-tree-adjust-shadows" type="number" step="0.05" min="-1" max="1" /></label>
+                <label>色温 <input id="layer-tree-adjust-temperature" type="number" step="0.05" min="-1" max="1" /></label>
+                <label>色调 <input id="layer-tree-adjust-tint" type="number" step="0.05" min="-1" max="1" /></label>
+                <label>饱和 <input id="layer-tree-adjust-saturation" type="number" step="0.05" min="-1" max="1" /></label>
+                <label>柔化 <input id="layer-tree-adjust-soften" type="number" step="1" min="0" max="100" /></label>
+              </div>
+              <div id="layer-tree-adjust-target-confirm" class="tool-row" hidden>
+                <span id="layer-tree-adjust-target-hint" class="tool-hint"></span>
+                <button id="layer-tree-adjust-target-project" type="button">投影原范围并改目标</button>
+                <button id="layer-tree-adjust-target-remove" type="button">移除蒙版并改目标</button>
+                <button id="layer-tree-adjust-target-cancel" type="button">取消</button>
+              </div>
+              <div id="layer-tree-props" class="tool-row" hidden>
+                <label>名称 <input id="layer-tree-name" type="text" maxlength="128" /></label>
+                <label>不透明度 <input id="layer-tree-opacity" type="number" min="0" max="100" /></label>
+                <label>混合模式 <select id="layer-tree-blend">
+                  <option value="Normal">正常</option>
+                  <option value="Multiply">正片叠底</option>
+                  <option value="Screen">滤色</option>
+                </select></label>
+                <label><input id="layer-tree-visible" type="checkbox" /> 显示</label>
+                <label><input id="layer-tree-locked" type="checkbox" /> 锁定</label>
+              </div>
+              <div id="layer-tree-transform" class="tool-row" hidden>
+                <label>X <input id="layer-tree-cx" type="number" /></label>
+                <label>Y <input id="layer-tree-cy" type="number" /></label>
+                <label>缩放 <input id="layer-tree-scale" type="number" min="1" max="800" /></label>
+                <label>旋转° <input id="layer-tree-angle" type="number" step="0.1" /></label>
+                <label><input id="layer-tree-fliph" type="checkbox" /> 水平翻转</label>
+                <label><input id="layer-tree-flipv" type="checkbox" /> 垂直翻转</label>
+              </div>
+              <div id="layer-tree-mask" class="tool-row" hidden>
+                <button id="layer-tree-mask-white" type="button">白色蒙版</button>
+                <button id="layer-tree-mask-black" type="button">黑色蒙版</button>
+                <button id="layer-tree-mask-clear" type="button">移除蒙版</button>
+                <button id="layer-tree-mask-copy-range" type="button">复制当前范围</button>
+                <button id="layer-tree-mask-paint" type="button">补擦 / 绘画</button>
+                <button id="layer-tree-mask-link" type="button">链接/解链</button>
+                <label>内缩 <input id="layer-tree-mask-inset" type="number" /></label>
+                <label>羽化 <input id="layer-tree-mask-feather" type="number" /></label>
+                <label>平滑 <input id="layer-tree-mask-smooth" type="number" /></label>
+                <label><input id="layer-tree-defringe" type="checkbox" /> 去边色</label>
+              </div>
+              <div class="tool-row">
+                <label><input id="layer-tree-shadow" type="checkbox" /> 投影</label>
+                <label>颜色 <input id="layer-tree-shadow-color" type="color" value="#000000" /></label>
+                <label>浓度 <input id="layer-tree-shadow-density" type="number" min="0" max="100" /></label>
+                <label>偏移X <input id="layer-tree-shadow-x" type="number" /></label>
+                <label>偏移Y <input id="layer-tree-shadow-y" type="number" /></label>
+                <label>柔化 <input id="layer-tree-shadow-blur" type="number" /></label>
+              </div>
+              <div class="tool-row">
+                <label><input id="layer-tree-stroke" type="checkbox" /> 外描边</label>
+                <label>颜色 <input id="layer-tree-stroke-color" type="color" value="#000000" /></label>
+                <label>宽度 <input id="layer-tree-stroke-width" type="number" min="0" max="200" /></label>
+                <label>透明度 <input id="layer-tree-stroke-opacity" type="number" min="0" max="100" /></label>
+              </div>
+              <div class="tool-row">
+                <button id="layer-tree-duplicate" type="button">复制</button>
+                <button id="layer-tree-clip" type="button">剪贴到下方</button>
+                <button id="layer-tree-background" type="button">设为背景</button>
+                <button id="layer-tree-remove" type="button">删除</button>
+                <button id="layer-tree-group" type="button">编组</button>
+                <button id="layer-tree-ungroup" type="button">解组</button>
+                <button id="layer-tree-move-up" type="button">上移</button>
+                <button id="layer-tree-move-down" type="button">下移</button>
+                <button id="layer-tree-move-into" type="button">移入组</button>
+                <button id="layer-tree-move-out" type="button">移出组</button>
+                <button id="layer-tree-clear-link" type="button">解除背景关联</button>
+              </div>
+            </div>
+            <div id="layer-tree-diagnostic" class="tool-row" hidden>
+              <p id="layer-tree-diagnostic-text" class="tool-hint"></p>
+              <button id="layer-tree-relink-source" type="button">重新定位…</button>
+              <button id="layer-tree-replace-source" type="button">显式替换…</button>
+            </div>
+            <p id="layer-tree-status" class="tool-hint" hidden></p>
+          </fieldset>
+          <details id="layers-legacy-box" class="tool-group" hidden>
+            <summary>旧合成栈（兼容入口）</summary>
+            <fieldset id="layers-box" class="tool-group">
+              <legend>旧平铺合成</legend>
+              <p class="tool-hint">仅用于已有旧合成记录的编辑；新合成请使用上方图层面板。</p>
+              <div class="tool-row">
+                <button id="layers-diagnose" type="button">检查素材</button>
+                <button id="layers-convert-try" type="button">试用转换为图层树</button>
+                <button id="layers-convert-apply" type="button" disabled>确认转换</button>
+                <button id="layers-convert-cancel" type="button" disabled>取消</button>
+              </div>
+              <p id="layers-convert-hint" class="tool-hint" hidden></p>
+              <div class="tool-row">
+                <button id="layers-template-photo-card" type="button">试用「照片卡片」</button>
+                <button id="layers-template-apply" type="button" disabled>应用模板</button>
+                <button id="layers-template-cancel" type="button" disabled>取消试用</button>
+              </div>
+              <div id="layers-list" role="list"></div>
+              <div class="tool-row">
+                <button id="layers-add-image" type="button" disabled>添加图片层…</button>
+                <button id="layers-import" type="button">导入本机素材…</button>
+              </div>
+              <p id="layers-status" class="tool-hint" hidden></p>
+            </fieldset>
+          </details>
+        </div>
+        <div id="panel-adjust">
+          <div id="hdr-view-bar" class="hdr-view-bar" hidden>
+            <span>查看</span>
+            <button id="hdr-view-sdr" type="button" aria-pressed="true" data-active="1">SDR</button>
+            <button id="hdr-view-hdr" type="button" aria-pressed="false">HDR</button>
+            <span id="hdr-view-note" class="tool-hint"></span>
+          </div>
+          <section id="histogram-box" aria-label="直方图与端点">
+            <div class="histogram-head">
+              <label><input id="histogram-toggle" type="checkbox" checked aria-label="显示直方图" />直方图</label>
+              <label><input id="endpoint-toggle" type="checkbox" aria-label="显示黑白端点提示" />黑白端点</label>
+              <button id="histogram-reset-height" type="button" title="恢复直方图默认高度" aria-label="恢复直方图默认高度">默认高度</button>
+            </div>
+            <div id="histogram-plot">
+              <canvas id="histogram-canvas" width="560" height="144" aria-label="亮度与 RGB 直方图，按平方根刻度显示"></canvas>
+              <div class="histogram-scale"><span>阴影</span><span title="柱高按归一化计数的平方根显示">平方根刻度</span><span>高光</span></div>
+            </div>
+            <div id="histogram-resize" role="separator" aria-orientation="horizontal" aria-label="调整直方图高度（拖动或方向键）" tabindex="0"></div>
+            <p id="histogram-note" class="tool-hint">工作图 sRGB SDR 参考</p>
+          </section>
+          <section id="work-diagnostics" class="diagnostics-box" aria-label="工作图曝光与色域检查">
+            <div class="diag-head">
+              <label><input id="diag-exposure" type="checkbox" /> 曝光警示</label>
+              <label><input id="diag-gamut" type="checkbox" /> 色域警示</label>
+              <button id="diag-pick" type="button" aria-pressed="false" title="只读查看工作图取色">取色</button>
+            </div>
+            <div id="diag-legend" class="diag-legend" hidden></div>
+            <p id="diag-stats" class="tool-hint" role="status" aria-live="polite"></p>
+            <p id="diag-sample" class="tool-hint"></p>
+          </section>
+          <div id="adjust-slot"></div>
+          <details class="fold" id="curve-fold">
+            <summary>曲线</summary>
+            <div class="sampling-bar" id="curve-sample-bar">
+              <label>取样定位
+                <select id="sample-channel" aria-label="取样通道">
+                  <option value="luma">明度 Y</option>
+                  <option value="red">红</option>
+                  <option value="green">绿</option>
+                  <option value="blue">蓝</option>
+                </select>
+              </label>
+              <button id="curve-sample-pick" type="button" aria-pressed="false">点画面取样</button>
+              <span id="curve-sample-hint" class="tool-hint">点画面取亮度值标在当前通道轴上，不修改曲线；再次点按钮或按 Esc 取消</span>
+            </div>
+            <div id="curve-slot"></div>
+          </details>
+          <details class="fold" id="mix-fold">
+            <summary>颜色混合</summary>
+            <div id="mix-slot"></div>
+          </details>
+          <details class="fold" id="light-color-fold">
+            <summary>分级与黑白</summary>
+            <div id="light-color-slot"></div>
+          </details>
+          <details class="fold" id="hdr-fold" hidden>
+            <summary>HDR 高光</summary>
+            <div id="hdr-slot"></div>
+          </details>
+        </div>
+        <div id="panel-style" hidden>
+          <div id="style-home-view">
+            <div class="tool-row" id="style-entry-row">
+              <button id="style-browse-open" type="button">浏览风格</button>
+              <button id="style-current-open" type="button">当前 LUT</button>
+              <button id="style-save-open" type="button">保存预设</button>
+            </div>
+            <div id="style-drop-zone" class="style-drop" role="group" aria-label="拖入 LUT 文件、目录或显影预设">
+              <p>把 LUT 文件、LUT 目录或显影预设拖到这里</p>
+              <div class="tool-row">
+                <button id="style-import-files" type="button">选择文件…</button>
+                <button id="style-import-dir" type="button">选择 LUT 目录…</button>
+                <button id="style-import-preset" type="button">导入显影预设…</button>
+              </div>
+            </div>
+            <div id="style-import-progress" hidden>
+              <div class="tool-row">
+                <span id="style-import-summary" class="tool-hint"></span>
+                <button id="style-import-stop" type="button">停止</button>
+              </div>
+              <div class="tool-row">
+                <button id="style-import-retry-failed" type="button" hidden>重试失败</button>
+                <button id="style-import-retry-warnings" type="button" hidden>重试未读目录</button>
+                <button id="style-import-retry-all" type="button" hidden>继续导入</button>
+              </div>
+              <div id="style-import-rows" role="list"></div>
+            </div>
+            <div class="tool-row" id="style-jump-row">
+              <button id="style-jump-reference" type="button">参考调色</button>
+              <button id="style-jump-creative" type="button">创意调色</button>
+              <button id="style-jump-blur" type="button">景深与模糊</button>
+            </div>
+            <p class="tool-hint" id="style-home-hint">先挑风格、看当前照片小图，再到大图比较确认；下方保留胶片、创意与模糊调整。</p>
+          </div>
+          <div id="style-current-view" hidden>
+            <div class="tool-row">
+              <button id="style-current-back" type="button">返回</button>
+              <strong>当前 LUT</strong>
+              <button id="style-current-add" type="button">添加 LUT…</button>
+              <button id="style-current-reconnect" type="button" hidden>重连缺失表…</button>
+            </div>
+            <p id="style-current-recovery" class="tool-hint" hidden>当前以缺件旁路预览：部分 LUT 未参与成像，正式导出前请重连或移除。</p>
+            <div id="style-current-list" role="list"></div>
+            <p id="style-current-empty" class="tool-hint" hidden>这个版本还没有 LUT。点「添加 LUT…」从目录挑选。</p>
+            <label id="style-current-anchor-row" hidden>整组位置
+              <select id="style-current-anchor" aria-label="LUT 整组在创意调色中的位置"></select>
+            </label>
+            <p id="style-current-hint" class="tool-hint" hidden></p>
+          </div>
+          <div id="style-save-view" hidden>
+            <div class="tool-row">
+              <button id="style-save-back" type="button">返回</button>
+              <strong>保存个人预设</strong>
+            </div>
+            <label>名称 <input id="style-save-name" type="text" placeholder="1–64 字" maxlength="64" aria-label="预设名称" /></label>
+            <p id="style-save-name-error" class="tool-hint style-error" role="alert" hidden></p>
+            <p class="tool-hint">已改项默认勾选；仍为默认值的项目可按需勾选。停用组与照片专属项不可保存。</p>
+            <div id="style-save-items" role="group" aria-label="保存项目"></div>
+            <div class="tool-row">
+              <button id="style-save-confirm" type="button">保存预设</button>
+              <span id="style-save-status" class="tool-hint" hidden></span>
+            </div>
+          </div>
+          <button id="reference-open" type="button">放入参考图…</button>
+          <fieldset id="film-box" class="tool-group">
+            <legend>胶片效果</legend>
+            <p id="film-trial-hint" class="tool-hint" hidden>试用 LUT／预设时先「应用」或「取消」，再调胶片效果。</p>
+            <div class="tool-row film-row" data-film="texture">
+              <label><input id="film-texture-on" class="film-on" type="checkbox" /> 胶片质感</label>
+              <input id="film-texture" class="film-strength" type="range" min="0" max="100" step="1" value="35" aria-label="胶片质感强度" />
+              <output id="film-texture-out">35</output>
+              <button id="film-texture-reset" class="film-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="tool-row film-row" data-film="grain">
+              <label><input id="film-grain-on" class="film-on" type="checkbox" /> 颗粒</label>
+              <input id="film-grain" class="film-strength" type="range" min="0" max="100" step="1" value="25" aria-label="颗粒强度" />
+              <output id="film-grain-out">25</output>
+              <button id="film-grain-reset" class="film-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="tool-row film-row" data-film="glow">
+              <label><input id="film-glow-on" class="film-on" type="checkbox" /> 辉光</label>
+              <input id="film-glow" class="film-strength" type="range" min="0" max="100" step="1" value="30" aria-label="辉光强度" />
+              <output id="film-glow-out">30</output>
+              <button id="film-glow-reset" class="film-reset" type="button" disabled>复位</button>
+            </div>
+            <p id="film-status" class="tool-hint" hidden></p>
+          </fieldset>
+          <fieldset id="creative-box" class="tool-group">
+            <legend>创意调色</legend>
+            <p id="creative-trial-hint" class="tool-hint" hidden>试用 LUT／预设时先「应用」或「取消」，再调创意风格。</p>
+            <div id="creative-order-actions" class="tool-row" hidden>
+              <span class="tool-hint">调色顺序已预览，确认后记一步历史</span>
+              <button id="creative-order-confirm" type="button">确认顺序</button>
+              <button id="creative-order-cancel" type="button">撤回换序</button>
+            </div>
+            <div id="creative-order-list" role="list">
+            <div class="creative-row tool-row" data-creative="gradient">
+              <label><input class="creative-on" type="checkbox" /> 渐变映射</label>
+              <button class="creative-up" type="button" aria-label="渐变映射上移">↑</button>
+              <button class="creative-down" type="button" aria-label="渐变映射下移">↓</button>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="渐变映射强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="duotone">
+              <label><input class="creative-on" type="checkbox" /> 双色调</label>
+              <button class="creative-up" type="button" aria-label="双色调上移">↑</button>
+              <button class="creative-down" type="button" aria-label="双色调下移">↓</button>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="双色调强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="selective">
+              <label><input class="creative-on" type="checkbox" /> 选择性留色</label>
+              <button class="creative-up" type="button" aria-label="选择性留色上移">↑</button>
+              <button class="creative-down" type="button" aria-label="选择性留色下移">↓</button>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="选择性留色强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="split_tone">
+              <label><input class="creative-on" type="checkbox" /> 分区染色</label>
+              <button class="creative-up" type="button" aria-label="分区染色上移">↑</button>
+              <button class="creative-down" type="button" aria-label="分区染色下移">↓</button>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="分区染色强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="film_tone">
+              <label><input class="creative-on" type="checkbox" /> 胶片色调</label>
+              <button class="creative-up" type="button" aria-label="胶片色调上移">↑</button>
+              <button class="creative-down" type="button" aria-label="胶片色调下移">↓</button>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="胶片色调强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            </div>
+            <legend>质感与光效</legend>
+            <div class="creative-row tool-row" data-creative="fade">
+              <label><input class="creative-on" type="checkbox" /> 褪色</label>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="褪色强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="vignette">
+              <label><input class="creative-on" type="checkbox" /> 暗角</label>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="暗角强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="spot">
+              <label><input class="creative-on" type="checkbox" /> 光斑</label>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="光斑强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="leak">
+              <label><input class="creative-on" type="checkbox" /> 漏光</label>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="漏光强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="local_light">
+              <label><input class="creative-on" type="checkbox" /> 局部光照</label>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="局部光照强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="soft_focus">
+              <label><input class="creative-on" type="checkbox" /> 柔焦</label>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="柔焦强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="glow_ext">
+              <label><input class="creative-on" type="checkbox" /> 辉光扩展</label>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="辉光扩展强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="grain_size">
+              <label><input class="creative-on" type="checkbox" /> 颗粒粗细</label>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="颗粒粗细强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <p id="creative-status" class="tool-hint" hidden></p>
+          </fieldset>
+          <fieldset id="lens-box" class="tool-group">
+            <legend>镜头虚化 <span id="lens-layer-tag" class="blur-tag" hidden>旧版</span></legend>
+            <p id="lens-hint" class="tool-hint" hidden></p>
+            <p id="lens-active-note" class="tool-hint blur-state" hidden></p>
+            <div class="tool-row">
+              <button id="lens-estimate" type="button">估计深度</button>
+              <button id="lens-confirm" type="button" disabled>应用焦点</button>
+              <button id="lens-cancel" type="button" disabled>取消</button>
+            </div>
+            <div class="tool-row">
+              <label><input id="lens-on" type="checkbox" /> 启用虚化</label>
+              <input id="lens-strength" type="range" min="0" max="100" step="1" value="50" aria-label="虚化强度" />
+              <output id="lens-output">50</output>
+            </div>
+            <p id="lens-status" class="tool-hint" hidden></p>
+          </fieldset>
+          <fieldset id="dof-box" class="tool-group">
+            <legend>景深 <span id="dof-layer-tag" class="blur-tag" hidden>新版</span></legend>
+            <p id="dof-state" class="tool-hint blur-state" hidden></p>
+            <p id="dof-hint" class="tool-hint" hidden></p>
+            <div class="tool-row">
+              <label><input id="dof-on" type="checkbox" /> 启用景深</label>
+              <label><select id="dof-source" aria-label="景深来源">
+                <option value="manual">手工指定</option>
+                <option value="auto">估计深度</option>
+              </select></label>
+            </div>
+            <div class="tool-row">
+              <button id="dof-estimate" type="button">估计深度</button>
+              <button id="dof-cancel" type="button" hidden>取消估计</button>
+              <button id="dof-adopt" type="button" hidden>采用景深</button>
+              <button id="dof-discard" type="button" hidden>放弃候选</button>
+              <button id="dof-manual" type="button" hidden>改用手工范围</button>
+              <button id="dof-hold" type="button" disabled>按住看调整前</button>
+              <span id="dof-hold-note" class="tool-hint" hidden></span>
+              <button class="dof-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="tool-row" id="dof-focus-row" hidden>
+              <span id="dof-focus-text">焦点：在照片上点选</span>
+              <button id="dof-focus-pick" type="button">在照片上点选焦点</button>
+            </div>
+            <div id="dof-params" class="blur-params"></div>
+            <div class="tool-row" id="dof-brush-row">
+              <span>手工修正</span>
+              <button type="button" class="dof-brush" data-dof-brush="foreground">前景</button>
+              <button type="button" class="dof-brush" data-dof-brush="background">背景</button>
+              <button type="button" class="dof-brush" data-dof-brush="clear">清晰</button>
+              <button type="button" class="dof-brush" data-dof-brush="erase">擦除</button>
+              <button type="button" id="dof-brush-clear">清除修正</button>
+            </div>
+            <div class="tool-row" id="dof-mask-row">
+              <label><select id="dof-mask-pick" aria-label="命名蒙版"></select></label>
+              <label><select id="dof-mask-target" aria-label="复制为">
+                <option value="range">景深范围</option>
+                <option value="protection">景深保护</option>
+                <option value="foreground">前景修正</option>
+                <option value="background">背景修正</option>
+                <option value="motion-range">动态范围</option>
+                <option value="motion-protection">动态保护</option>
+              </select></label>
+              <button id="dof-mask-apply" type="button">复制蒙版覆盖</button>
+              <button id="dof-copy-motion-protection" type="button">复制动态保护</button>
+            </div>
+            <div class="tool-row">
+              <label><select id="dof-bokeh" aria-label="散景形状">
+                <option value="circle">圆形散景</option>
+                <option value="hexagon">六边形散景</option>
+              </select></label>
+            </div>
+            <p id="dof-status" class="tool-hint" hidden></p>
+          </fieldset>
+          <fieldset id="motion-box" class="tool-group">
+            <legend>动态模糊</legend>
+            <p id="motion-hint" class="tool-hint" hidden></p>
+            <div class="tool-row">
+              <label><input id="motion-on" type="checkbox" /> 启用动态模糊</label>
+              <label><select id="motion-mode" aria-label="动态模糊模式">
+                <option value="directional">方向</option>
+                <option value="radial">径向</option>
+              </select></label>
+            </div>
+            <div class="tool-row">
+              <button id="motion-hold" type="button" disabled>按住看调整前</button>
+              <span id="motion-hold-note" class="tool-hint" hidden></span>
+              <button class="motion-reset" type="button" disabled>复位</button>
+            </div>
+            <div id="motion-params" class="blur-params"></div>
+            <div class="tool-row" id="motion-center-row" hidden>
+              <span id="motion-center-text">径向中心：拖动画布手柄或输入精确位置</span>
+              <button id="motion-center-pick" type="button">在照片上拖动中心</button>
+            </div>
+            <div id="motion-center-params" class="blur-params"></div>
+            <div class="tool-row" id="motion-mask-row">
+              <button id="motion-copy-dof-protection" type="button">复制景深保护</button>
+            </div>
+            <p id="motion-status" class="tool-hint" hidden></p>
+          </fieldset>
+        </div>
+      </div>
+      <div id="panel-develop" hidden>
+        <p id="develop-unavailable" class="tool-hint">只有 RAW 原片提供显影参数；这张照片的曝光、色彩、锐化与降噪可在「光色」中调整。<button id="develop-to-view" type="button" class="link-button">去光色调整</button></p>
+          <fieldset id="raw-develop-box" class="tool-group" hidden>
+            <legend>显影</legend>
+            <p class="develop-meta">白平衡 <span id="raw-develop-wb"></span> <button id="raw-develop-wb-go" type="button" class="link-button">前往光色</button> · <span id="raw-develop-style"></span></p>
+            <p class="develop-meta" id="raw-develop-basis"></p>
+            <p class="develop-meta" id="raw-develop-extra"></p>
+            <p class="tool-hint develop-limits" id="raw-develop-limits" hidden></p>
+            <div class="tool-row develop-row" data-develop="highlightRecovery">
+              <label><input type="checkbox" /> 高光恢复</label>
+              <button type="button" class="develop-reset" disabled>复位</button>
+              <p class="tool-hint develop-limit" hidden></p>
+            </div>
+            <div class="tool-row develop-row" data-develop="luminanceDenoise">
+              <label>亮度降噪</label>
+              <input type="range" min="0" max="100" step="1" value="0" aria-label="亮度降噪强度" />
+              <output>0</output>
+              <input type="number" class="develop-num" min="0" max="100" step="1" aria-label="数值输入" hidden />
+              <button type="button" class="develop-reset" disabled>复位</button>
+              <p class="tool-hint develop-limit" hidden></p>
+            </div>
+            <div class="tool-row develop-row" data-develop="colorDenoise">
+              <label>彩色降噪</label>
+              <input type="range" min="0" max="100" step="1" value="0" aria-label="彩色降噪强度" />
+              <output>0</output>
+              <input type="number" class="develop-num" min="0" max="100" step="1" aria-label="数值输入" hidden />
+              <button type="button" class="develop-reset" disabled>复位</button>
+              <p class="tool-hint develop-limit" hidden></p>
+            </div>
+            <div class="tool-row develop-row" data-develop="sharpen">
+              <label>基础锐化</label>
+              <input type="range" min="0" max="100" step="1" value="0" aria-label="基础锐化强度" />
+              <output>0</output>
+              <input type="number" class="develop-num" min="0" max="100" step="1" aria-label="数值输入" hidden />
+              <button type="button" class="develop-reset" disabled>复位</button>
+              <p class="tool-hint develop-limit" hidden></p>
+            </div>
+            <div class="tool-row develop-row" data-develop="distortionCorrection">
+              <label><input type="checkbox" /> 畸变校正</label>
+              <button type="button" class="develop-reset" disabled>复位</button>
+              <p class="tool-hint develop-limit" hidden></p>
+            </div>
+            <div class="tool-row develop-row" data-develop="lateralCa">
+              <label><input type="checkbox" /> 横向色差</label>
+              <button type="button" class="develop-reset" disabled>复位</button>
+              <p class="tool-hint develop-limit" hidden></p>
+            </div>
+            <div class="tool-row develop-row" data-develop="vignette">
+              <label>暗角提亮</label>
+              <input type="range" min="0" max="100" step="1" value="0" aria-label="暗角提亮强度" />
+              <output>0</output>
+              <input type="number" class="develop-num" min="0" max="100" step="1" aria-label="数值输入" hidden />
+              <button type="button" class="develop-reset" disabled>复位</button>
+              <p class="tool-hint develop-limit" hidden></p>
+            </div>
+            <div class="tool-row develop-row" data-develop="defringe">
+              <label>去紫边</label>
+              <input type="range" min="0" max="100" step="1" value="0" aria-label="去紫边强度" />
+              <output>0</output>
+              <input type="number" class="develop-num" min="0" max="100" step="1" aria-label="数值输入" hidden />
+              <button type="button" class="develop-reset" disabled>复位</button>
+              <p class="tool-hint develop-limit" hidden></p>
+            </div>
+          </fieldset>
+      </div>
+      <div id="panel-tool" hidden>
+        <button id="tool-back">← 返回调整</button>
+        <dialog id="crop-leave-dialog" aria-labelledby="crop-leave-title">
+          <p id="crop-leave-title">当前有未完成的构图草稿，离开前如何处理？</p>
+          <div class="dlg-actions">
+            <button id="crop-leave-finish" type="button">完成构图并继续</button>
+            <button id="crop-leave-discard" type="button">放弃并继续</button>
+            <button id="crop-leave-stay" type="button">继续编辑</button>
+          </div>
+        </dialog>
+        <fieldset id="crop-controls" class="tool-group" hidden>
+          <legend>裁剪构图</legend>
+          <div class="tool-row"><button type="button" data-shaping-tool="refineLiquify">自由液化</button></div>
+          <div class="tool-row">
+            <label>比例
+              <select id="aspect">
+                <option value="">自由</option>
+                <option value="1:1">1:1</option>
+                <option value="4:3">4:3</option>
+                <option value="3:2">3:2</option>
+                <option value="16:9">16:9</option>
+                <option value="3:4">3:4</option>
+                <option value="2:3">2:3</option>
+                <option value="9:16">9:16</option>
+              </select>
+            </label>
+            <button id="crop-reset">重置构图</button>
+          </div>
+          <div class="tool-row">
+            <button id="rotate-left" title="逆时针转 90°">↺ 左转</button>
+            <button id="rotate-right" title="顺时针转 90°">↻ 右转</button>
+            <button id="level" title="在画面上拉一条应当水平的线">拉水平</button>
+          </div>
+          <div id="crop-row-angle" class="crop-param-rows"></div>
+          <div class="tool-row">
+            <button id="flip-h" title="水平翻转">⇋ 水平翻转</button>
+            <button id="flip-v" title="垂直翻转">⇅ 垂直翻转</button>
+          </div>
+          <div id="crop-row-perspective" class="crop-param-rows"></div>
+          <div id="crop-row-scale" class="crop-param-rows"></div>
+          <div id="crop-row-offset" class="crop-param-rows"></div>
+          <div class="tool-row">
+            <label>空白
+              <select id="blank-policy">
+                <option value="crop">裁切空白</option>
+                <option value="keep">保留空白</option>
+              </select>
+            </label>
+          </div>
+          <div class="tool-row">
+            <button id="check-final" title="适窗/100% 检查裁后画面">检查成片</button>
+            <span id="crop-size">成片 — × —</span>
+          </div>
+          <div class="tool-row">
+            <button id="crop-done" title="确认整次构图">完成</button>
+            <button id="clear-crop">清除构图</button>
+            <button id="crop-cancel">取消</button>
+          </div>
+        </fieldset>
+        <fieldset id="local-controls" class="tool-group" hidden>
+          <legend>局部 · 选区</legend>
+          <div id="local-context" class="tool-context" role="status" aria-live="polite">
+            <div class="context-line">
+              <strong id="local-context-tool">局部 · 线性渐变</strong>
+              <span id="local-context-badge" class="context-badge">已确认</span>
+            </div>
+            <p id="local-context-target" class="context-target"></p>
+            <p id="local-context-action" class="context-step"></p>
+            <p id="local-context-exit" class="context-exit"></p>
+          </div>
+          <div class="tool-row" id="local-tools">
+            <button data-local-tool="linear">线性</button>
+            <button data-local-tool="radial">径向</button>
+            <button data-local-tool="brush">画笔</button>
+            <button data-local-tool="person">人物</button>
+            <button data-local-tool="subject">选择主体</button>
+            <button data-local-tool="background">选择背景</button>
+            <button data-local-tool="object">点选物体</button>
+            <button data-local-tool="depth">深度区间</button>
+            <button data-local-tool="sky">选择天空</button>
+            <button data-local-tool="skin">肤质</button>
+            <button data-local-tool="portrait">逐人精修</button>
+            <button data-local-tool="makeup">美妆</button>
+            <button data-local-tool="warp">自动几何</button>
+            <button data-local-tool="liquify">手动液化</button>
+            <button type="button" data-shaping-tool="refineLiquify">自由液化</button>
+            <button type="button" data-shaping-tool="bodyShape">脸形与身形</button>
+          </div>
+          <p class="tool-hint" id="local-hint">在画面上拖出一条渐变；已有选区时可拖动端点。</p>
+          <fieldset id="depth-band-box" class="tool-group" hidden>
+            <legend>深度区间选区</legend>
+            <p class="tool-hint" id="depth-band-hint"></p>
+            <div id="depth-band-rule" hidden>
+              <label>远端 <input type="range" min="0" max="1" step="0.001" data-depth-rule="low"><output></output></label>
+              <label>近端 <input type="range" min="0" max="1" step="0.001" data-depth-rule="high"><output></output></label>
+              <label>远端过渡 <input type="range" min="0" max="0.5" step="0.01" data-depth-rule="soft_low"><output></output></label>
+              <label>近端过渡 <input type="range" min="0" max="0.5" step="0.01" data-depth-rule="soft_high"><output></output></label>
+              <label>应用到
+                <select id="depth-band-action">
+                  <option value="new">新建蒙版</option>
+                  <option value="add">添加到所选蒙版</option>
+                  <option value="subtract">从所选蒙版减去</option>
+                  <option value="intersect">与所选蒙版相交</option>
+                  <option value="replace">重算所选深度组成区</option>
+                </select>
+              </label>
+            </div>
+            <div class="tool-row">
+              <button id="depth-band-estimate" type="button">估计深度</button>
+              <button id="depth-band-restore" type="button" hidden>载入所选区间</button>
+              <button id="depth-band-apply" type="button" disabled>预览区间</button>
+              <button id="depth-band-cancel" type="button" disabled>取消</button>
+            </div>
+            <p class="tool-hint">估计后在画面取近端、远端各一点；第三次从近端重取。</p>
+          </fieldset>
+          <fieldset id="manual-mask-box" class="tool-group">
+            <legend>命名蒙版</legend>
+            <div class="tool-row">
+              <button id="mask-new" type="button">新建蒙版</button>
+              <button id="mask-duplicate" type="button" disabled>复制</button>
+              <button id="mask-delete" type="button" disabled>删除</button>
+              <button id="mask-toggle" type="button" disabled>启停</button>
+              <button id="mask-invert" type="button" disabled>反选</button>
+            </div>
+            <div id="mask-list" role="listbox" aria-label="命名蒙版"></div>
+            <div id="mask-params" aria-label="蒙版局部光色"></div>
+            <div class="tool-row" id="mask-shared-row">
+              <label><input type="checkbox" id="mask-shared" /> 共同调节已勾选蒙版</label>
+            </div>
+            <div class="tool-row">
+              <button id="mask-draw" type="button" aria-pressed="false">在选中蒙版上绘制</button>
+              <button id="mask-refine" type="button" aria-pressed="false">补擦模式</button>
+              <button id="mask-boundary" type="button" disabled>设人物边界</button>
+              <button id="mask-protection" type="button" disabled>绘制保护</button>
+              <button id="mask-clear-protection" type="button" disabled>清除保护</button>
+              <span class="tool-hint" id="mask-draw-hint">开启后，画布的线性/径向/画笔绘制写入选中蒙版</span>
+            </div>
+            <div class="tool-row">
+              <span>覆盖</span>
+              <button data-overlay="color" data-active="1" type="button">彩色</button>
+              <button data-overlay="grayscale" type="button">黑白</button>
+              <button data-overlay="hidden" type="button">隐藏</button>
+            </div>
+            <div class="tool-row" id="mask-overlay-scope-row">
+              <label>显示范围
+                <select id="mask-overlay-scope" aria-label="覆盖显示范围">
+                  <option value="mask">整个命名蒙版</option>
+                  <option value="component">选中组成区</option>
+                </select>
+              </label>
+              <span id="mask-overlay-note" class="tool-hint" hidden></span>
+            </div>
+            <div class="tool-row" id="mask-compare-row">
+              <button id="mask-compare-open" type="button" disabled>覆盖对照</button>
+            </div>
+            <div class="tool-row" id="range-candidate-row">
+              <button id="range-sample-color" type="button">颜色范围</button>
+              <button id="range-sample-luma" type="button">亮度范围</button>
+              <button id="range-confirm" type="button" disabled>应用候选</button>
+              <button id="range-cancel" type="button" disabled>取消</button>
+            </div>
+            <div id="range-params" class="tool-params"></div>
+            <div class="tool-row" id="range-threshold-row">
+              <span id="range-sample-swatch" class="range-swatch" hidden></span>
+              <span id="range-sample-basis" class="tool-hint" hidden></span>
+              <button id="range-recompute" type="button" disabled>生成候选</button>
+            </div>
+            <p class="tool-hint" id="range-hint" hidden></p>
+            <div class="tool-row" id="mask-brush-row">
+              <label>笔刷半径 <output id="mask-brush-size">12</output>
+                <input id="mask-brush-radius" type="range" min="1" max="512" step="1" value="12" aria-label="蒙版笔刷半径" />
+              </label>
+              <select id="mask-brush-presets" aria-label="画笔预设"><option value="">预设…</option></select>
+              <button id="mask-brush-save" type="button">保存预设</button>
+              <button id="mask-brush-delete" type="button">删除预设</button>
+            </div>
+            <p class="tool-hint">按 [ ] 调整笔刷大小；空格临时平移。</p>
+          </fieldset>
+          <div id="region-list" role="listbox" aria-label="局部选区"></div>
+          <div class="tool-row" id="region-actions">
+            <button id="region-toggle" disabled>停用</button>
+            <button id="region-delete" disabled>删除</button>
+            <button id="region-reset" disabled>复位数值</button>
+          </div>
+          <div id="local-params"></div>
+          <div id="person-controls" hidden>
+            <div class="tool-row">
+              <button id="person-detect" type="button">检测人物</button>
+              <button id="person-apply" type="button" disabled>应用选择</button>
+            </div>
+            <div id="person-candidates" role="listbox" aria-label="人物候选"></div>
+            <!-- V3-14/2.6：逐人分区——选中人物后按部位建独立命名蒙版 -->
+            <div class="tool-row" id="person-part-row">
+              <label>部位
+                <select id="person-part" aria-label="人物部位">
+                  <option value="person">整人</option>
+                  <option value="face">面部</option>
+                  <option value="skin">皮肤</option>
+                  <option value="hair">头发</option>
+                  <option value="body">身体</option>
+                </select>
+              </label>
+              <button id="person-build-mask" type="button" disabled>建蒙版</button>
+            </div>
+            <p class="tool-hint" id="person-status">检测在设备上离线进行，浏览候选不会改动照片。</p>
+          </div>
+          <div id="auto-controls" hidden>
+            <div class="tool-row">
+              <button id="auto-detect" type="button">本机识别</button>
+              <button id="auto-apply" type="button" disabled>预览选区</button>
+              <select id="auto-mask-action" aria-label="自动选区的应用方式">
+                <option value="new">新建蒙版</option>
+                <option value="add">加入所选蒙版</option>
+                <option value="subtract">从所选蒙版减去</option>
+                <option value="intersect">与所选蒙版相交</option>
+                <option value="replace">重算所选蒙版的同类范围</option>
+              </select>
+              <button id="auto-replace" type="button" disabled>替换选区</button>
+              <button id="auto-cancel" type="button" disabled>取消候选</button>
+              <button id="auto-invert" type="button" disabled>反选</button>
+            </div>
+            <canvas id="auto-preview" width="128" height="128" aria-label="候选覆盖预览"></canvas>
+            <p class="tool-hint" id="auto-status"></p>
+          </div>
+          <div id="object-controls" hidden>
+            <div class="tool-row">
+              <button id="object-detect" type="button">分离前景实例</button>
+              <button id="object-apply" type="button" disabled>应用所选物体</button>
+              <button id="object-cancel" type="button" disabled>取消点选</button>
+            </div>
+            <p class="tool-hint" id="object-status">在画面点选物体；重复点同一处可改选重叠的另一件。</p>
+          </div>
+          <div id="skin-controls" hidden>
+            <div class="tool-row">
+              <button id="skin-detect" type="button">识别皮肤</button>
+              <button id="skin-apply" type="button" disabled>应用精修</button>
+              <button id="skin-disable" type="button" disabled>停用</button>
+            </div>
+            <div id="skin-candidates" role="listbox" aria-label="皮肤候选"></div>
+            <div class="tool-row">
+              <label>柔肤
+                <input id="skin-smooth" type="range" min="0" max="1" step="0.05" value="0" />
+                <output id="skin-smooth-out">0.00</output>
+              </label>
+              <label>冷暖
+                <input id="skin-warm" type="range" min="-1" max="1" step="0.05" value="0" />
+                <output id="skin-warm-out">0.00</output>
+              </label>
+              <label>减红
+                <input id="skin-red" type="range" min="0" max="1" step="0.05" value="0" />
+                <output id="skin-red-out">0.00</output>
+              </label>
+              <label>点半径
+                <input id="skin-radius" type="range" min="1" max="48" step="1" value="8" />
+                <output id="skin-radius-out">8</output>
+              </label>
+            </div>
+            <div id="skin-spots" role="listbox" aria-label="祛瑕点"></div>
+            <p class="tool-hint" id="skin-status">先确认人物范围，再离线识别皮肤；候选不会改动照片。</p>
+          </div>
+          <div id="portrait-controls" hidden>
+            <div id="portrait-entries" role="listbox" aria-label="逐人精修条目"></div>
+            <div class="tool-row">
+              <button id="portrait-toggle" type="button">停用</button>
+              <button id="portrait-quick" type="button">快速精修</button>
+              <button id="portrait-quick-apply" type="button" disabled>采用草稿</button>
+              <button id="portrait-quick-cancel" type="button" disabled>取消草稿</button>
+            </div>
+            <div class="tool-row">
+              <label>柔肤 <input id="portrait-smooth" type="range" min="0" max="1" step="0.05" value="0" /><output id="portrait-smooth-out">0.00</output></label>
+              <label>均匀 <input id="portrait-even" type="range" min="0" max="1" step="0.05" value="0" /><output id="portrait-even-out">0.00</output></label>
+              <label>减红 <input id="portrait-red" type="range" min="0" max="1" step="0.05" value="0" /><output id="portrait-red-out">0.00</output></label>
+              <label>冷暖 <input id="portrait-warm" type="range" min="-1" max="1" step="0.05" value="0" /><output id="portrait-warm-out">0.00</output></label>
+            </div>
+            <div class="tool-row">
+              <label>脸颈 <input id="portrait-neck" type="range" min="0" max="1" step="0.05" value="0" /><output id="portrait-neck-out">0.00</output></label>
+              <label>眼下 <input id="portrait-under-eye" type="range" min="0" max="1" step="0.05" value="0" /><output id="portrait-under-eye-out">0.00</output></label>
+              <label>油光 <input id="portrait-shine" type="range" min="0" max="1" step="0.05" value="0" /><output id="portrait-shine-out">0.00</output></label>
+              <label>明暗 <input id="portrait-detail" type="range" min="0" max="1" step="0.05" value="0" /><output id="portrait-detail-out">0.00</output></label>
+            </div>
+            <div class="tool-row">
+              <button id="portrait-reset-texture" type="button">复位肤质</button>
+              <button id="portrait-reset-tone" type="button">复位肤色</button>
+              <button id="portrait-reset-light" type="button">复位光影</button>
+            </div>
+            <div class="tool-row">
+              <button id="portrait-blemish-detect" type="button">检测瑕疵候选</button>
+              <span id="portrait-blemish-status" class="tool-hint"></span>
+            </div>
+            <div class="tool-row">
+              <button id="portrait-view-100" type="button">原尺寸检查</button>
+              <button id="portrait-compare-texture" type="button" aria-pressed="false">对照肤质</button>
+              <button id="portrait-compare-tone" type="button" aria-pressed="false">对照肤色</button>
+              <button id="portrait-compare-light" type="button" aria-pressed="false">对照光影</button>
+              <button id="portrait-compare-all" type="button" aria-pressed="false">对照整人</button>
+            </div>
+            <div id="portrait-blemish-list" role="listbox" aria-label="瑕疵候选，逐处勾选"></div>
+            <div id="v316-controls" hidden>
+              <hr />
+              <div class="tool-row"><strong>五官 · 头发 · 妆容</strong></div>
+              <div class="tool-row">
+                <label>部位 <select id="v316-part" aria-label="选择部位">
+                  <option value="">（未建档，先在「人物」确认范围）</option>
+                </select></label>
+                <button id="v316-suggest" type="button">识别候选</button>
+                <button id="v316-overlay" type="button">查看覆盖</button>
+                <button id="v316-diagnose" type="button">检查依赖</button>
+              </div>
+              <div id="v316-candidates" role="listbox" aria-label="五官妆容候选，勾选后建档"></div>
+              <div class="tool-row">
+                <label>提亮/不透明度 <input id="v316-primary" type="range" min="-1" max="1" step="0.05" value="0" /><output id="v316-primary-out">0.00</output></label>
+                <label>减偏/色相 <input id="v316-secondary" type="range" min="-1" max="1" step="0.05" value="0" /><output id="v316-secondary-out">0.00</output></label>
+              </div>
+              <div class="tool-row">
+                <label>细节/饱和 <input id="v316-detail" type="range" min="-1" max="1" step="0.05" value="0" /><output id="v316-detail-out">0.00</output></label>
+                <label>光泽 <input id="v316-gloss" type="range" min="0" max="1" step="0.05" value="0" /><output id="v316-gloss-out">0.00</output></label>
+              </div>
+              <div class="tool-row">
+                <label>颜色 <input id="v316-color" type="color" value="#b06a4a" aria-label="妆容或发色" /></label>
+                <button id="v316-toggle" type="button">停用</button>
+                <button id="v316-reset" type="button">复位该项</button>
+                <button id="v316-stray-hair" type="button">清理碎发</button>
+              </div>
+              <div class="tool-row">
+                <button id="v316-compare-facial" type="button" aria-pressed="false">对照五官</button>
+                <button id="v316-compare-hair" type="button" aria-pressed="false">对照头发</button>
+                <button id="v316-compare-cosmetic" type="button" aria-pressed="false">对照妆容</button>
+                <button id="v316-compare-all" type="button" aria-pressed="false">对照三组</button>
+              </div>
+              <p class="tool-hint" id="v316-status">为当前人物建档后可逐部位调整；未确认范围时该项待设置，不阻碍出片。</p>
+            </div>
+            <p class="tool-hint" id="portrait-status">在「人物」确认范围后，用逐人精修分别调整肤质、肤色与光影。快速精修需明确采用。瑕疵候选默认未勾选，勾选后才取样修复。</p>
+          </div>
+          <div id="makeup-controls" hidden>
+            <div class="tool-row">
+              <button id="makeup-detect" type="button">识别妆容部位</button>
+              <button id="makeup-apply" type="button" disabled>应用候选</button>
+              <button id="makeup-disable" type="button" disabled>移除美妆</button>
+            </div>
+            <div id="makeup-candidates" role="listbox" aria-label="妆容部位候选"></div>
+            <div class="tool-row">
+              <label>唇色
+                <input id="makeup-lip" type="range" min="0" max="100" step="1" value="0" />
+                <output id="makeup-lip-out">0</output>
+              </label>
+              <button id="makeup-reset-lip" type="button" disabled>复位唇色</button>
+              <label>腮红
+                <input id="makeup-blush" type="range" min="0" max="100" step="1" value="0" />
+                <output id="makeup-blush-out">0</output>
+              </label>
+              <button id="makeup-reset-blush" type="button" disabled>复位腮红</button>
+            </div>
+            <p class="tool-hint" id="makeup-status">先确认人物范围，再离线识别；候选不改动照片。</p>
+          </div>
+          <div id="warp-controls" hidden>
+            <div id="warp-automatic" hidden>
+            <div class="tool-row">
+              <button id="warp-detect" type="button">识别几何</button>
+              <button id="warp-apply" type="button" disabled>确认形变</button>
+              <button id="warp-disable" type="button" disabled>停用自动形变</button>
+            </div>
+            <div id="warp-candidates" role="listbox" aria-label="形变几何候选"></div>
+            <div class="tool-row">
+              <label>眼大小<input id="warp-eyeSize" type="range" min="-100" max="100" step="1" value="0" /><output id="warp-eyeSize-out">0</output></label>
+              <label>鼻宽<input id="warp-noseWidth" type="range" min="-100" max="100" step="1" value="0" /><output id="warp-noseWidth-out">0</output></label>
+              <label>嘴宽<input id="warp-mouthWidth" type="range" min="-100" max="100" step="1" value="0" /><output id="warp-mouthWidth-out">0</output></label>
+              <label>下颌宽<input id="warp-jawWidth" type="range" min="-100" max="100" step="1" value="0" /><output id="warp-jawWidth-out">0</output></label>
+              <label>腰身宽<input id="warp-waistWidth" type="range" min="-100" max="100" step="1" value="0" /><output id="warp-waistWidth-out">0</output></label>
+            </div>
+            <p class="tool-hint" id="warp-status">先确认人物范围，再离线识别五官与腰身；候选不会改动照片。</p>
+            </div>
+            <div id="warp-manual" hidden>
+            <div class="tool-row">
+              <label>手推半径<input id="warp-radius" type="range" min="1" max="256" step="1" value="32" /></label>
+              <label>手推强度<input id="warp-strength" type="range" min="0" max="1" step="0.05" value="0.5" /></label>
+              <button id="warp-clear-strokes" type="button">清空手推</button>
+            </div>
+            <div id="warp-strokes" role="listbox" aria-label="手推笔迹"></div>
+            <p class="tool-hint">直接在已绘制的照片上拖动；松手确认整笔，无需人物分析。</p>
+            </div>
+          </div>
+          <!-- V3-17：自由液化与脸形身形。两组独立开关，工具查找定位到各自控件。 -->
+          <div id="refine-controls" class="tool-group" hidden>
+            <legend>液化与形变</legend>
+            <div class="tool-row" id="refine-back-to-crop" hidden>
+              <button type="button" data-shaping-tool="crop">裁剪与几何</button>
+            </div>
+            <div id="refine-liquify" hidden>
+              <div class="tool-row">
+                <label class="check"><input id="refine-liquify-enabled" type="checkbox" checked /> 启用自由液化</label>
+              </div>
+              <div class="tool-row" role="tablist" aria-label="液化笔刷">
+                <button type="button" data-refine-brush="push" aria-pressed="true">推移</button>
+                <button type="button" data-refine-brush="inflate" aria-pressed="false">膨胀</button>
+                <button type="button" data-refine-brush="deflate" aria-pressed="false">收缩</button>
+                <button type="button" data-refine-brush="freeze" aria-pressed="false">冻结</button>
+                <button type="button" data-refine-brush="restore" aria-pressed="false">恢复</button>
+              </div>
+              <div class="tool-row">
+                <label>大小<input id="refine-size" type="range" min="1" max="200" step="1" value="40" /><output id="refine-size-out">40</output></label>
+                <label>强度<input id="refine-strength" type="range" min="0" max="1" step="0.05" value="0.5" /><output id="refine-strength-out">0.50</output></label>
+                <label>软硬<input id="refine-softness" type="range" min="0" max="1" step="0.05" value="0.5" /><output id="refine-softness-out">0.50</output></label>
+              </div>
+              <div class="tool-row">
+                <button id="refine-freeze-clear" type="button">清除冻结区</button>
+                <button id="refine-liquify-clear" type="button">清空本组笔迹</button>
+              </div>
+              <div id="refine-strokes" role="listbox" aria-label="液化笔迹"></div>
+              <p class="tool-hint" id="refine-liquify-hint">在照片上拖动落笔；冻结区保护后续笔迹，恢复笔减弱此前新增的位移。</p>
+            </div>
+            <div id="refine-shaping" hidden>
+              <div class="tool-row">
+                <label class="check"><input id="refine-shaping-enabled" type="checkbox" checked /> 启用人物形变</label>
+              </div>
+              <div id="refine-entries" role="listbox" aria-label="人物形变条目"></div>
+              <div class="tool-row">
+                <button id="refine-suggest" type="button">识别部位候选</button>
+                <button id="refine-add-entry" type="button">从候选选人</button>
+              </div>
+              <div id="refine-candidates" role="listbox" aria-label="可靠候选" hidden></div>
+              <div id="refine-parts" role="listbox" aria-label="部位微调"></div>
+              <p class="tool-hint" id="refine-shaping-hint">从人物候选、人物蒙版或手绘范围选人后标定部位；左右以人物自身为准。</p>
+            </div>
+            <div class="tool-row" id="refine-compare-row">
+              <span>临时对照</span>
+              <button type="button" data-refine-compare="liquify" aria-pressed="false">仅去液化</button>
+              <button type="button" data-refine-compare="shaping" aria-pressed="false">仅去形变</button>
+            </div>
+          </div>
+          <div id="radial-controls" class="tool-row" hidden>
+            <label>羽化
+              <input id="radial-feather" type="range" min="0" max="1" step="0.05" value="0.5" />
+              <output id="radial-feather-out">0.50</output>
+            </label>
+          </div>
+          <div id="brush-controls" hidden>
+            <div class="tool-row">
+              <label>大小
+                <input id="brush-size" type="range" min="1" max="200" step="1" value="40" />
+                <output id="brush-size-out">40</output>
+              </label>
+            </div>
+            <div class="tool-row">
+              <label>羽化
+                <input id="brush-feather" type="range" min="0" max="1" step="0.05" value="0.5" />
+                <output id="brush-feather-out">0.50</output>
+              </label>
+            </div>
+            <div class="tool-row">
+              <label class="check"><input id="brush-erase" type="checkbox" /> 擦除</label>
+            </div>
+          </div>
+        </fieldset>
+          <!-- V4-17：正式「人像」八类入口：肤质、肤色、祛瑕、五官、头发、妆容、脸形、身形。
+               人物、范围状态与下一步常驻上下文栏；蒙版精细设置按需展开。 -->
+          <fieldset id="portrait-workspace" class="tool-group" hidden>
+            <legend>人像精修</legend>
+            <div id="pw-context" class="tool-context" role="status" aria-live="polite">
+              <div class="context-line">
+                <strong id="pw-context-tool">人像 · 肤质</strong>
+                <span id="pw-context-badge" class="context-badge">待确认范围</span>
+              </div>
+              <p id="pw-context-target" class="context-target"></p>
+              <p id="pw-context-action" class="context-step"></p>
+              <p id="pw-context-exit" class="context-exit"></p>
+            </div>
+            <div id="pw-categories" class="tool-row portrait-categories" role="tablist" aria-label="人像精修类别">
+              <button type="button" data-portrait-category="texture" role="tab" aria-selected="true" aria-pressed="true" data-active="1" id="pw-category-texture">肤质</button>
+              <button type="button" data-portrait-category="tone" role="tab" aria-selected="false" id="pw-category-tone">肤色</button>
+              <button type="button" data-portrait-category="blemish" role="tab" aria-selected="false" id="pw-category-blemish">祛瑕</button>
+              <button type="button" data-portrait-category="facial" role="tab" aria-selected="false" id="pw-category-facial">五官</button>
+              <button type="button" data-portrait-category="hair" role="tab" aria-selected="false" id="pw-category-hair">头发</button>
+              <button type="button" data-portrait-category="makeup" role="tab" aria-selected="false" id="pw-category-makeup">妆容</button>
+              <button type="button" data-portrait-category="faceShape" role="tab" aria-selected="false" id="pw-category-faceShape">脸形</button>
+              <button type="button" data-portrait-category="bodyShape" role="tab" aria-selected="false" id="pw-category-bodyShape">身形</button>
+            </div>
+            <div id="pw-people" role="listbox" aria-label="当前照片的人物"></div>
+            <div class="tool-row" id="pw-people-row">
+              <button id="pw-people-multi" type="button" aria-pressed="false" disabled>多选</button>
+              <span id="pw-people-count" class="tool-hint"></span>
+            </div>
+            <p class="tool-hint" id="pw-people-status"></p>
+            <div id="pw-range" class="portrait-range">
+              <div class="tool-row">
+                <span id="pw-range-status" class="context-badge" data-status="idle">待确认范围</span>
+                <span id="pw-range-detail" class="tool-hint"></span>
+                <button id="pw-range-detect" type="button">识别当前人</button>
+                <button id="pw-range-adopt" type="button" disabled>采用范围</button>
+                <button id="pw-range-retry" type="button" hidden>重试</button>
+              </div>
+              <details id="pw-range-advanced" class="fold" hidden>
+                <summary>范围与蒙版设置</summary>
+                <p class="tool-hint">自动识别只在本机运行；核对覆盖后可补擦、保护或手绘，确认后写入当前版本，可撤销。</p>
+                <div class="tool-row" id="pw-coverage-row" role="group" aria-label="覆盖检查与重算">
+                  <button id="pw-coverage-view" type="button" aria-pressed="false">查看有效覆盖</button>
+                  <button id="pw-range-erase" type="button" aria-pressed="false">补擦/擦除</button>
+                  <button id="pw-range-protect-paint" type="button" aria-pressed="false">画保护</button>
+                  <button id="pw-range-recompute" type="button">重算范围</button>
+                </div>
+              </details>
+            </div>
+            <div id="pw-manual-row" class="tool-row" role="group" aria-label="手工建人">
+              <span>手工建人</span>
+              <button id="pw-manual-person" type="button" aria-pressed="false">画人物边界</button>
+              <button id="pw-manual-part" type="button" aria-pressed="false">画首个部位</button>
+              <button id="pw-manual-protection" type="button" aria-pressed="false">画保护</button>
+              <button id="pw-manual-stop" type="button" hidden>停止绘制</button>
+              <button id="pw-manual-cancel" type="button">取消手工</button>
+            </div>
+            <div id="pw-params" class="tool-params"></div>
+            <div class="tool-row" id="pw-compare-row">
+              <span>临时对照</span>
+              <button id="pw-compare-item" type="button" aria-pressed="false">对照单项</button>
+              <button id="pw-compare-person" type="button" aria-pressed="false">对照当前人</button>
+              <button id="pw-compare-all" type="button" aria-pressed="false">对照整图</button>
+              <button id="pw-view-100" type="button">原尺寸检查</button>
+            </div>
+            <p class="tool-hint" id="pw-status"></p>
+          </fieldset>
+          <div id="repair-controls" class="tool-group" hidden>
+            <legend>修复</legend>
+            <div id="repair-context" class="tool-context" role="status" aria-live="polite">
+              <div class="context-line">
+                <strong id="repair-context-tool">修复 · 点修</strong>
+                <span id="repair-context-badge" class="context-badge">已确认</span>
+              </div>
+              <p id="repair-context-target" class="context-target"></p>
+              <p id="repair-context-action" class="context-step"></p>
+              <p id="repair-context-exit" class="context-exit"></p>
+            </div>
+            <div id="repair-tools" class="tool-row" role="tablist" aria-label="修复工具">
+              <button type="button" data-repair-tool="point" aria-pressed="true">点修</button>
+              <button type="button" data-repair-tool="brush" aria-pressed="false">修复画笔</button>
+              <button type="button" data-repair-tool="clone" aria-pressed="false">仿制图章</button>
+              <button type="button" data-repair-tool="area" aria-pressed="false">区域修补</button>
+            </div>
+            <div id="repair-params" class="tool-params"></div>
+            <div class="tool-row">
+              <button id="sampled-source-btn" type="button">指定取样</button>
+              <button id="sampled-relocate-btn" type="button">重新查找</button>
+              <button id="sampled-protect-btn" type="button" aria-pressed="false">绘制保护</button>
+              <button id="sampled-markers-btn" type="button" aria-pressed="false">隐藏标记</button>
+              <!-- V3-14/3.4：从命名蒙版借用范围到当前修复项 -->
+              <select id="sampled-borrow-mode" aria-label="蒙版借用方式">
+                <option value="target">限定修复目标</option>
+                <option value="protection">保护所选范围</option>
+              </select>
+              <button id="sampled-borrow-btn" type="button" disabled>借用蒙版范围</button>
+            </div>
+            <div class="tool-row" id="repair-protect-tools" hidden>
+              <span>保护画笔</span>
+              <button type="button" data-protect-brush="paint" aria-pressed="true">补画保护</button>
+              <button type="button" data-protect-brush="erase" aria-pressed="false">擦除保护</button>
+              <span class="tool-hint" id="repair-protect-hint">全保护处保留该项之前像素</span>
+            </div>
+            <div class="tool-row" id="repair-candidate-row" hidden>
+              <span id="repair-candidate-text" class="tool-hint"></span>
+              <button id="repair-candidate-adopt" type="button">采用</button>
+              <button id="repair-candidate-cancel" type="button">取消</button>
+            </div>
+            <p class="tool-hint" id="repair-hint">在画面上点击瑕疵落点；点已有标记可选中并拖动。</p>
+            <div id="repair-list" role="listbox" aria-label="修补点"></div>
+            <div id="sampled-list" role="listbox" aria-label="修复列表"></div>
+            <div class="tool-row">
+              <button id="repair-delete" disabled>删除选中点</button>
+              <button id="sampled-toggle-btn" type="button" disabled>暂停／恢复</button>
+              <button id="sampled-delete-btn" type="button" disabled>删除选中修复</button>
+            </div>
+          </div>
+      </div>
+      <!-- V3-03/1.3：常驻 dock（原型 panel-dock），曲线/混色快捷入口，展开对应折叠面板 -->
+      <div id="panel-dock" class="panel-dock" aria-label="常用工具">
+        <button id="dock-curve" type="button" title="曲线" aria-label="曲线">曲线</button>
+        <button id="dock-mix" type="button" title="颜色混合" aria-label="颜色混合">混色</button>
+      </div>
+      </div><!-- /#panel-body -->
+    </aside>

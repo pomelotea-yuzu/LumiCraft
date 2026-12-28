@@ -18,7 +18,7 @@ import {
   syncPortraitActionLabel,
   syncPortraitStrengthLabel,
   syncReasonLabel,
-} from "../../src/shared/sync_compare.js";
+} from "../../src/sync/sync_compare.js";
 
 const variants = [
   { variantId: "v1", name: "默认方案", revision: 3, revisionToken: "t1", current: true },

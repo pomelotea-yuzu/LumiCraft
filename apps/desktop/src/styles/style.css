@@ -1,0 +1,134 @@
+    /* ---- UI02：同一右栏切「调整／风格」，全览只借用当前工作区 ---- */
+    #panel-mode-tabs:not([hidden]) { display: flex; gap: 4px; padding: 2px 0 6px; }
+    #panel-mode-tabs button { flex: 1; height: 26px; font-size: 12px; }
+    #panel-mode-tabs button[data-active="1"] {
+      background: var(--accent-soft); color: var(--gold-text); font-weight: 500;
+    }
+    #panel-style { display: flex; flex-direction: column; gap: 8px; padding: 4px 0; }
+    /* V4-14/1：创意/胶片参数行——名称、启停、数值和复位始终可读，窄窗整齐换行 */
+    .creative-row, .film-row { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+    .creative-row label, .film-row label { flex: 0 0 auto; white-space: nowrap; font-size: 12px; }
+    .creative-row .creative-strength, .film-row .film-strength {
+      flex: 1 1 96px; min-width: 84px; max-width: 180px; margin: 0;
+    }
+    .creative-row output, .film-row output {
+      flex: 0 0 34px; text-align: right; font-size: 12px; font-variant-numeric: tabular-nums;
+    }
+    .creative-row .creative-number {
+      flex: 0 0 52px; width: 52px; height: 22px; text-align: right;
+      font-size: 11px; font-variant-numeric: tabular-nums;
+    }
+    .creative-row :focus-visible, .film-row :focus-visible {
+      outline: 2px solid var(--accent); outline-offset: 1px;
+    }
+    .creative-detail {
+      margin: -2px 0 8px; padding: 4px 8px; border: 1px solid var(--line-soft);
+      border-radius: 5px; background: var(--inset); font-size: 11px;
+    }
+    .creative-detail > summary { cursor: pointer; color: var(--muted); }
+    .creative-detail-field { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
+    .creative-detail-field input {
+      width: 68px; height: 22px; text-align: right; font-variant-numeric: tabular-nums;
+    }
+    .creative-detail-field input[type="color"] { width: 44px; padding: 1px; }
+    .creative-stop-row { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
+    .creative-stop-row input[type="color"] { width: 44px; height: 22px; padding: 1px; }
+    .creative-stop-row input[type="number"] { width: 68px; height: 22px; text-align: right; }
+    .creative-stop-add, .creative-stop-row button { height: 22px; font-size: 11px; }
+    .creative-slot {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 4px 8px; margin-bottom: 6px; border: 1px dashed var(--line);
+      border-radius: 5px; font-size: 12px; color: var(--text-2);
+    }
+    .creative-slot-state { font-size: 11px; color: var(--muted); }
+    .creative-takeover { flex: 1 1 100%; font-size: 11px; color: var(--gold-text); }
+    #sample-swatch { padding: 3px 6px; border-radius: 4px; color: var(--text); }
+    #style-browse-open { width: 100%; }
+    #stage-main { flex: 1; min-height: 0; display: flex; flex-direction: row; }
+    #reference-pane {
+      flex: 0 0 min(38%, 360px); min-width: 0; overflow: auto;
+      padding: 10px; background: var(--surface); border-left: 1px solid var(--line);
+    }
+    #reference-name { overflow-wrap: anywhere; }
+    #reference-drop canvas { max-width: 100%; height: auto; cursor: crosshair; }
+    #match-results label { display: block; }
+    #style-browser {
+      width: 344px; flex: none; display: flex; flex-direction: column; min-height: 0;
+      background: var(--surface); border-left: 1px solid var(--line);
+    }
+    #style-browser[hidden] { display: none; }
+    .style-head { padding: 10px 12px 6px; display: flex; flex-direction: column; gap: 6px; }
+    .style-head strong { font-size: 13px; font-weight: 500; }
+    .style-head label { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+    .style-head input { flex: 1; min-width: 0; height: 26px; box-sizing: border-box; }
+    #style-categories { display: flex; flex-wrap: wrap; gap: 4px; }
+    #style-categories button { height: 22px; padding: 0 8px; font-size: 11px; }
+    #style-categories button[data-active="1"] {
+      background: var(--accent-soft); color: var(--gold-text);
+    }
+    #style-grid {
+      flex: 1; min-height: 0; overflow-y: auto; padding: 0 12px 8px;
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+      align-content: start;
+    }
+    .style-card {
+      display: flex; flex-direction: column; gap: 4px; width: 100%; box-sizing: border-box; min-width: 0; padding: 6px;
+      border: 1px solid var(--line); border-radius: 6px; background: var(--raised);
+      color: var(--text); text-align: left; font-size: 12px; cursor: pointer;
+    }
+    .style-card[data-active="1"] { border-color: var(--accent); }
+    .style-card[data-usable="0"] { color: var(--muted); cursor: default; }
+    .style-card img {
+      width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 4px;
+      background: var(--inset);
+    }
+    .style-card .style-fallback {
+      display: flex; align-items: center; justify-content: center; aspect-ratio: 1;
+      border-radius: 4px; background: var(--inset); color: var(--muted); font-size: 11px;
+    }
+    .style-card span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #style-actions {
+      flex: none; padding: 8px 12px; border-top: 1px solid var(--line);
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    }
+    #style-actions #style-hint { flex: 1 1 100%; font-size: 11px; color: var(--muted); }
+    #style-actions button { height: 26px; }
+    #export-start {
+      background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 500;
+    }
+
+    /* ---- 窄窗（基准 960×640）：压间距与次频操作，画布与右栏仍并排 ---- */
+    @media (max-width: 1060px) {
+      #topbar { gap: 6px; padding: 0 6px; }
+      #topbar button { padding: 0 7px; }
+      #workspace-nav button { min-width: 50px; padding: 0 9px; }
+      #tool-tabs { width: 48px; padding: 6px 2px; }
+      #tool-tabs button { height: 46px; font-size: 10px; gap: 2px; }
+      #tool-tabs svg { width: 16px; height: 16px; }
+      #file-name { max-width: 16ch; }
+      .tb-sep { display: none; }
+      #panel { width: min(310px, 52vw); }
+      #panel-body { padding: 4px 10px 14px; }
+      #statusbar { gap: 8px; padding: 0 8px; }
+      body[data-style-browse="1"] #stage-main { flex-direction: column; }
+      body[data-style-browse="1"] #style-browser {
+        width: auto; height: 44%; border-left: 0; border-top: 1px solid var(--line);
+      }
+    }
+
+    /* C27 · 项目列表／定位结果：轻量行，沿用对话框卡片样式 */
+    .project-card {
+      display: flex; align-items: center; gap: 8px;
+      padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; margin-bottom: 6px;
+    }
+    .project-card > span { flex: 1 1 auto; font-size: 12px; }
+    .project-card button, .relocate-row button { height: 26px; white-space: nowrap; }
+    .relocate-row {
+      display: flex; align-items: center; gap: 8px;
+      padding: 5px 8px; border-bottom: 1px solid var(--line); font-size: 12px;
+    }
+    .relocate-row > span { flex: 1 1 auto; }
+    #project-dialog .dlg-card, #project-relocate-dialog .dlg-card, #reconnect-dialog .dlg-card {
+      width: 440px; max-height: 80vh; overflow: auto;
+    }
+

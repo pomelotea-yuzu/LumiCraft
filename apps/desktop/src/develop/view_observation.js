@@ -1,7 +1,7 @@
 // V4-12/7 · 修图观察点：目标锚点、实际限位区域与会话内有界记忆（纯函数，可单测）。
 // 观察点使用当前视图网格坐标：成片 O（after）或改框 G（cropview）。
 // 用户目标锚点与视口夹紧后的实际区域分开保存；临时缩窗/倍率/限区只改实际区域。
-import { outputSize, sourceToVisible, visibleGrid, visibleToSource } from "../shared/geometry.js";
+import { outputSize, sourceToVisible, visibleGrid, visibleToSource } from "../canvas/geometry.js";
 import { anchorFromPan, panFromAnchor } from "../shared/viewport_anchor.js";
 import { regionForZoom } from "../shared/zoom_view.js";
 

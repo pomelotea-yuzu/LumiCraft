@@ -149,6 +149,8 @@ struct QueueInner {
     /// 当前挂接会话的目标（绑定, 版本）。换图/换版只切它，不清别的目标在途记录。
     current: Option<TargetKey>,
     sealed: bool,
+    /// 用户明确放弃过未落盘编辑（新入队保存会清除此标记）。
+    abandoned: bool,
 }
 
 impl QueueInner {
@@ -251,6 +253,7 @@ impl SaveQueue {
         {
             return false;
         }
+        q.abandoned = false;
         self.changed.notify_all();
         true
     }
@@ -854,8 +857,16 @@ impl SaveQueue {
             q.target_mut(&key).clear_failure();
         }
         let in_flight = q.in_flight.as_ref().map(|t| t.revision);
+        q.abandoned = true;
         self.changed.notify_all();
         AbandonOutcome { removed, in_flight }
+    }
+
+    /// 用户明确放弃未落盘编辑后、尚无新的待办时，维护门不得因确认头未落盘永久阻塞。
+    #[must_use]
+    pub fn abandoned_pending(&self) -> bool {
+        let q = self.lock();
+        q.abandoned && q.pending.is_empty()
     }
 
     #[must_use]

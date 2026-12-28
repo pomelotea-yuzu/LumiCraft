@@ -15,7 +15,7 @@ import {
   overlayPixels,
   pixelCategory,
   selectionKey,
-} from "../../src/develop/diagnostics_view.js";
+} from "../../src/shared/diagnostics_view.js";
 
 function packet(meta, mask) {
   const metaBytes = new TextEncoder().encode(JSON.stringify(meta));

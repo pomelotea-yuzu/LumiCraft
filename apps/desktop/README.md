@@ -46,7 +46,8 @@ isolated/           未接入正式入口的备用实现与其测试（见 isola
 prototype/          旧验证原型，已移出默认构建；复跑前先执行 npm run prepare:dev
 src-tauri/          Rust：lib.rs（命令与装配）、production.rs、production/、build.rs、tauri.conf.json
   build.rs          仅当 CoreML 模型缺失时合并 TAURI_CONFIG 的 bundle.resources，保留前端覆写
-scripts/            build-frontend.mjs、write-tauri-config.mjs、build-candidate.sh、rawdev.swift、glyphs.swift、make-icon.mjs
+scripts/            build-frontend.mjs、write-tauri-config.mjs、build-candidate.sh、rawdev.swift、make-icon.mjs
+src-tauri/native/   glyphs.swift（Core Text 原生辅助）
 ```
 
 ## 数据与产物（均不入库）

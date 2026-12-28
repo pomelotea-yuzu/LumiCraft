@@ -7,7 +7,7 @@ import {
   syncFileType,
   syncMaskCandidates,
   syncUnavailableReason,
-} from "../../src/shared/sync_confirm.js";
+} from "../../src/sync/sync_confirm.js";
 
 const context = {
   currentId: "p1",
