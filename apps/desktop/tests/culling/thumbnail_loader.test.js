@@ -135,20 +135,65 @@ test("换来源后迟到的慢回执不接管：不创建对象 URL、不计入�
   assert.equal(h.calls[0].workspaceId, "w1");
   h.setSource({ workspaceId: "w2", bindingGeneration: 0 });
   h.loader.setNeeds(["a"]);
-  assert.equal(h.calls.length, 2, "新来源重新请求");
-  assert.equal(h.calls[1].workspaceId, "w2");
-  // 旧来源慢回执先到：丢弃。
+  // 旧来源请求仍真实在途，继续占并发槽；新来源等待而不是同时超发。
+  assert.equal(h.calls.length, 1, "实际并发不因换来源突破上限");
+  assert.equal(h.loader.stats().inflight, 1, "统计反映真实在途");
+  assert.equal(h.loader.stateOf("a"), undefined, "新代不继承旧显示身份");
+  // 旧来源慢回执先到：丢弃并释放真实槽位，随后才调度新来源。
   h.resolve("a", new Uint8Array([9]));
   await h.flush();
   assert.equal(h.loader.stats().superseded, 1);
   assert.equal(h.created.length, 0, "旧回执不创建对象 URL");
-  assert.equal(h.loader.stateOf("a")?.status, "loading", "仍等待新来源结果");
+  assert.equal(h.calls.length, 2, "槽位释放后新来源发起请求");
+  assert.equal(h.calls[1].workspaceId, "w2");
+  assert.equal(h.loader.stateOf("a")?.status, "loading", "新来源正在等待自己的结果");
   // 新来源回执被接纳。
   h.resolve("a", new Uint8Array([7]));
   await h.flush();
   assert.equal(h.created.length, 1);
   assert.equal(h.loader.stateOf("a").status, "ready");
   assert.equal(h.loader.stats().inflight, 0);
+});
+
+test("反复换区只保留当前可见项，关窗后旧在途仍按真实槽位结算", async () => {
+  const h = createHarness({ maxConcurrent: 1 });
+  h.loader.setNeeds(["a", "b"]);
+  assert.deepEqual(h.calls.map((c) => c.photoId), ["a"]);
+  // 未开始的队列随换区取消，不调用旧项。
+  h.setSource({ workspaceId: "w2", bindingGeneration: 3 });
+  h.loader.setNeeds(["c"]);
+  for (let i = 0; i < 4; i += 1) {
+    h.setSource({ workspaceId: `w${i + 3}`, bindingGeneration: i + 4 });
+    h.loader.setNeeds([`p${i}`]);
+  }
+  assert.equal(h.calls.length, 1, "多次换区仍只有真实在途一单");
+  assert.equal(h.loader.stats().inflight, 1);
+  h.resolve("a");
+  await h.flush();
+  assert.equal(h.calls.length, 2, "旧请求结算后才开始最新一代");
+  assert.equal(h.calls[1].workspaceId, "w6");
+  assert.equal(h.calls[1].photoId, "p3");
+  h.resolve("p3");
+  await h.flush();
+  assert.equal(h.loader.stateOf("p3").status, "ready");
+  assert.equal(h.calls.some((c) => c.photoId === "b"), false, "未开始旧队列不发出");
+
+  // 关窗释放：在途真实槽位保留到返回，新回调不写资源。
+  const closing = createHarness({ maxConcurrent: 1 });
+  closing.loader.setNeeds(["x", "y"]);
+  closing.loader.releaseAll();
+  assert.equal(closing.loader.stats().inflight, 1);
+  closing.loader.setNeeds(["z"]);
+  assert.equal(closing.calls.length, 1, "关窗后新请求仍等真实在途结束");
+  closing.resolve("x", new Uint8Array([5]));
+  await closing.flush();
+  assert.equal(closing.created.length, 0, "迟到旧回执不创建对象 URL");
+  assert.equal(closing.calls.length, 2);
+  assert.equal(closing.loader.stats().superseded, 1);
+  closing.resolve("z");
+  await closing.flush();
+  assert.equal(closing.created.length, 1);
+  assert.equal(closing.loader.stateOf("z").status, "ready");
 });
 
 test("临时读失败可重试，先暂停预读；坏图与 RAW 缺图用占位继续使用", async () => {

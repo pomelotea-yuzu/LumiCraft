@@ -391,23 +391,29 @@ impl EditorService {
         req: &PhotoSetPreviewReq,
     ) -> Result<(PhotoSetPreviewMeta, Vec<u8>), ServiceError> {
         let target = self.resolve_preview_target(req)?;
-        let max_bytes = self.budget.config().max_source_bytes;
-        let still_current = || true;
-        let binding = match crate::verify::verify_source(
-            &target.binding.canonical_path,
-            None,
-            Some(&target.binding),
-            max_bytes,
-            &still_current,
-        ) {
-            Verification::Verified(binding) => binding,
-            Verification::Missing => return Err(ServiceError::Fault("photo_set.source_missing")),
-            Verification::Mismatch | Verification::Unverified(_) => {
+        // FIX10：只打开并读取原片一次；同一次读取同时完成摘要核对与源保留，
+        // 不再先单独核验再按路径重开。
+        let prepared = match self
+            .prepare_source_expected(&target.binding.canonical_path, Some(&target.binding))
+        {
+            Ok(prepared) => prepared,
+            Err(ServiceError::Fault("source.identity_mismatch")) => {
                 return Err(ServiceError::Stale("photo_set.source_mismatch"));
             }
-            Verification::Retryable(error) => return Err(error),
+            Err(ServiceError::Io(error)) => {
+                return Err(match error.code() {
+                    lumicraft_io::IoErrorCode::NotFound | lumicraft_io::IoErrorCode::ReadFailed => {
+                        ServiceError::Fault("photo_set.source_missing")
+                    }
+                    lumicraft_io::IoErrorCode::MemoryBudget => {
+                        ServiceError::Budget("verify.source.limit")
+                    }
+                    _ => ServiceError::Io(error),
+                });
+            }
+            Err(error) => return Err(error),
         };
-        let prepared = self.prepare_source_expected(&binding.canonical_path, Some(&binding))?;
+        let binding = prepared.binding.clone();
         let source_kind = prepared.info.source_kind;
         let source_extent = prepared.info.effective_size;
         let (document, revision, variant_name, revision_token, source) =

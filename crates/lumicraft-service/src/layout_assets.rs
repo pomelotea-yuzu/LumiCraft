@@ -139,6 +139,7 @@ mod tests {
             interpretation: lumicraft_core::COMPOSITION_INPUT_INTERPRETATION,
             operator_version: lumicraft_core::COMPOSITION_OPERATOR_VERSION,
             source_kind: crate::compositing::COMPOSITION_SOURCE_FILE.to_string(),
+            hold: None,
         }
     }
 

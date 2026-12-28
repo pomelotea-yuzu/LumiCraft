@@ -84,6 +84,8 @@ export function createThumbnailLoader(deps: ThumbnailLoaderDeps): ThumbnailLoade
   const queue: string[] = [];
   const queued = new Set<string>();
   const inflight = new Map<string, number>();
+  // 实际执行中的请求槽：换来源/销毁清空的是可见状态与逻辑去重表，真实在途仍占并发上限。
+  let activeRequests = 0;
   let requestSeq = 0;
   let primarySet = new Set<string>();
   let prefetchList: string[] = [];
@@ -169,7 +171,7 @@ export function createThumbnailLoader(deps: ThumbnailLoaderDeps): ThumbnailLoade
     const key = currentSourceKey();
     if (key === null) return;
     if (key !== sourceKey) resetForSource(key);
-    while (inflight.size < maxConcurrent) {
+    while (activeRequests < maxConcurrent) {
       let next: string | null = null;
       while (queue.length) {
         const candidate = queue.shift() as string;
@@ -193,7 +195,12 @@ export function createThumbnailLoader(deps: ThumbnailLoaderDeps): ThumbnailLoade
     if (!source?.workspaceId) return;
     const token = ++requestSeq;
     inflight.set(photoId, token);
+    activeRequests += 1;
+    let slotSettled = false;
     const settleInflight = () => {
+      if (slotSettled) return;
+      slotSettled = true;
+      activeRequests -= 1;
       if (inflight.get(photoId) === token) inflight.delete(photoId);
     };
     stats.requests += 1;
@@ -338,12 +345,12 @@ export function createThumbnailLoader(deps: ThumbnailLoaderDeps): ThumbnailLoade
       return {
         ...stats,
         cacheSize: cache.size,
-        inflight: inflight.size,
+        inflight: activeRequests,
         prefetchPaused,
       };
     },
     pendingCount() {
-      return queue.length + inflight.size;
+      return queue.length + activeRequests;
     },
   };
 }

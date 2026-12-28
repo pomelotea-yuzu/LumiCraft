@@ -78,6 +78,7 @@ impl CompositionAssetProvider for SyntheticProvider {
             interpretation: lumicraft_core::COMPOSITION_INPUT_INTERPRETATION,
             operator_version: lumicraft_core::COMPOSITION_OPERATOR_VERSION,
             source_kind: "file".to_string(),
+            hold: None,
         })
     }
 }

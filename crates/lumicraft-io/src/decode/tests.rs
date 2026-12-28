@@ -368,6 +368,81 @@ fn undecodable_content_is_corrupt_not_missing() {
 }
 
 #[test]
+fn png_dimension_limit_is_checked_before_metadata_scan() {
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+    ihdr.extend_from_slice(&4u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut png: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    // 截断的后续块链：先扫描块会报 corrupt，先查尺寸应先报预算拒绝。
+    png.extend_from_slice(&[0, 0, 0, 100, b'I', b'D', b'A', b'T', 1, 2]);
+    let e = inspect(&verified(png), &Limits::default()).unwrap_err();
+    assert_eq!(e.code(), IoErrorCode::MemoryBudget);
+}
+
+#[test]
+fn png_metadata_limit_boundary_and_idat_is_not_counted() {
+    let build = |exif_len: usize, idat_len: usize| {
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut png: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(&mut png, b"IHDR", &ihdr);
+        png_chunk(&mut png, b"eXIf", &vec![0u8; exif_len]);
+        // 像素数据不参与元数据限额，探测阶段也不复制/解压它。
+        png_chunk(&mut png, b"IDAT", &vec![0u8; idat_len]);
+        png_chunk(&mut png, b"IEND", &[]);
+        png
+    };
+    let fit = crate::declarations::MAX_METADATA_BYTES - 13;
+    let at_limit = build(fit, 1024 * 1024);
+    let ok = inspect(&verified(at_limit), &Limits::default()).unwrap();
+    assert_eq!(ok.stored_size, (2, 2));
+    assert_eq!(ok.color, ColorLabel::AssumedSrgb);
+    let over = build(fit + 1, 0);
+    let e = inspect(&verified(over), &Limits::default()).unwrap_err();
+    assert_eq!(e.code(), IoErrorCode::Corrupt);
+    assert!(e.to_string().contains("PNG 元数据超过上限"), "{e}");
+}
+
+#[test]
+fn truncated_png_chunk_chain_is_corrupt() {
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&2u32.to_be_bytes());
+    ihdr.extend_from_slice(&2u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut png: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    // 声明 4096 字节的 iCCP 块但文件在块内截断。
+    png.extend_from_slice(&4096u32.to_be_bytes());
+    png.extend_from_slice(b"iCCP");
+    png.extend_from_slice(b"truncated");
+    let e = inspect(&verified(png), &Limits::default()).unwrap_err();
+    assert_eq!(e.code(), IoErrorCode::Corrupt);
+    assert!(e.to_string().contains("PNG 块链不完整"), "{e}");
+}
+
+#[test]
+fn png_metadata_chunk_count_is_bounded_before_collecting_views() {
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&2u32.to_be_bytes());
+    ihdr.extend_from_slice(&2u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut png: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    // 零长 sRGB 块重复堆叠：字节数不越限，但块数上限必须先行拒绝。
+    for _ in 0..1100 {
+        png_chunk(&mut png, b"sRGB", &[]);
+    }
+    png_chunk(&mut png, b"IEND", &[]);
+    let e = inspect(&verified(png), &Limits::default()).unwrap_err();
+    assert_eq!(e.code(), IoErrorCode::Corrupt);
+    assert!(e.to_string().contains("PNG 元数据块过多"), "{e}");
+}
+
+#[test]
 fn oversized_image_is_rejected_before_allocating() {
     let limits = Limits {
         max_pixels: 4,

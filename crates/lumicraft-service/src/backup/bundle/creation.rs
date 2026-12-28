@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use super::BundleError;
 use super::collect::{CollectionPlan, PayloadStatus};
 use super::manifest::{BundleInventory, DependencyManifest};
-use super::package::{BundleManifest, MANIFEST_FILE};
+use super::package::{BundleManifest, MANIFEST_FILE, PAYLOAD_DIR, PREFERENCES_FILE, SNAPSHOT_FILE};
 
 const CREATIONS_DIR: &str = ".c29-bundle-creations";
 /// 目录包封装的固定开销上界（清单、快照头与目录项），空间估算保守计入。
@@ -291,7 +291,8 @@ pub fn records(workspace: &Path) -> Vec<CreationRecord> {
     out
 }
 
-/// 重开后核对所有待回执的创建：核验原卷、最终目录归属与包内容，匹配则补回结果。
+/// 重开后核对所有创建记录：完整核验原卷、最终目录归属与包内快照/偏好/载荷；
+/// 已发布但回执缺失时补回结果，未发布或核验失败时回收可确认归属的本次暂存。
 #[must_use]
 pub fn reconcile(workspace: &Path) -> Vec<CreationReconcile> {
     let canonical = workspace
@@ -305,16 +306,11 @@ pub fn reconcile(workspace: &Path) -> Vec<CreationReconcile> {
             continue;
         }
         let final_path = PathBuf::from(&record.parent_dir).join(&record.final_name);
-        let status = if record.published_at.is_some() {
-            "published".to_string()
-        } else {
-            "pending".to_string()
-        };
-        let mut reason = None;
         let mut published_at = record.published_at;
-        if status == "pending" {
-            match verify_published(&record, &final_path) {
-                Ok(()) => {
+        let mut reason = None;
+        match verify_published(&record, &final_path) {
+            Ok(()) => {
+                if published_at.is_none() {
                     let mut next = record.clone();
                     next.published_at = Some(super::super::flow::now_secs());
                     next.receipt = Some("reconciled".to_string());
@@ -323,29 +319,95 @@ pub fn reconcile(workspace: &Path) -> Vec<CreationReconcile> {
                     }
                     published_at = next.published_at;
                 }
-                Err(cause) => reason = Some(cause.to_string()),
+            }
+            Err(cause) => {
+                reason = Some(cause.to_string());
+                // 未发布或核验失败：仅回收可确认归属的本次暂存目录；目标文件与其他目录不动。
+                reclaim_owned_staging(&record);
             }
         }
+        let published = reason.is_none() && published_at.is_some();
         out.push(CreationReconcile {
             op_id: record.op_id,
             final_path: final_path.to_string_lossy().to_string(),
-            status: if published_at.is_some() {
+            status: if published {
                 "published".to_string()
             } else {
                 "pending".to_string()
             },
             reason,
-            published_at,
+            published_at: if published { published_at } else { None },
         });
     }
     out
 }
 
-/// 核验最终目录确实属于本次创建且包内容吻合；不改动目标文件。
+/// 回收可确认归本次创建的暂存目录：位于登记的父目录、名字与创建意图一致，
+/// 且只含发布器写出的包内布局；已写出清单时还须与创建意图的身份吻合。
+fn reclaim_owned_staging(record: &CreationRecord) {
+    if !record.staging_dir_name.starts_with(".lumicraft-stage-")
+        || record.staging_dir_name.len() <= ".lumicraft-stage-".len()
+        || record.staging_dir_name.contains('/')
+        || record.staging_dir_name.contains("..")
+    {
+        return;
+    }
+    let staging = PathBuf::from(&record.parent_dir).join(&record.staging_dir_name);
+    let Ok(meta) = std::fs::symlink_metadata(&staging) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    if staging.join(MANIFEST_FILE).exists() {
+        let Ok(text) = std::fs::read_to_string(staging.join(MANIFEST_FILE)) else {
+            return;
+        };
+        let Ok(manifest) = BundleManifest::from_json(&text) else {
+            return;
+        };
+        let identity_matches = manifest
+            .snapshot_digest
+            .eq_ignore_ascii_case(&record.snapshot_digest)
+            && (record.manifest_digest.is_empty()
+                || manifest_digest_from_bundle(&manifest)
+                    .eq_ignore_ascii_case(&record.manifest_digest));
+        if !identity_matches {
+            return;
+        }
+    } else if !staging_contents_are_bundle_shape(&staging) {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+}
+
+/// 未写出清单的暂存只可能是发布器写了一半的布局：未知条目一律不认领。
+fn staging_contents_are_bundle_shape(staging: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(staging) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        let known = matches!(
+            name,
+            MANIFEST_FILE | SNAPSHOT_FILE | PREFERENCES_FILE | PAYLOAD_DIR
+        ) || name.starts_with(".lumicraft-");
+        if !known {
+            return false;
+        }
+    }
+    true
+}
+
+/// 核验最终目录确实属于本次创建且包内容完整：卷与目录归属、清单身份，以及
+/// 快照、偏好与每个载荷的存在性和逐字节摘要；不改动目标文件。
 ///
 /// # Errors
 ///
-/// 卷离线、目录被换成其他包、清单损坏或摘要不符时返回具体原因。
+/// 卷离线、目录被换成其他包、清单缺失/损坏、快照或载荷缺失/损坏时返回具体原因。
 pub fn verify_published(record: &CreationRecord, final_path: &Path) -> Result<(), &'static str> {
     let parent = final_path.parent().ok_or("no_parent")?;
     let meta = std::fs::metadata(parent).map_err(|_| "volume_offline")?;
@@ -355,9 +417,7 @@ pub fn verify_published(record: &CreationRecord, final_path: &Path) -> Result<()
     if !final_path.is_dir() {
         return Err("target_missing");
     }
-    let text =
-        std::fs::read_to_string(final_path.join(MANIFEST_FILE)).map_err(|_| "manifest_missing")?;
-    let manifest = BundleManifest::from_json(&text).map_err(|_| "manifest_corrupt")?;
+    let manifest = super::package::verify_bundle_dir(final_path)?;
     let actual_digest = manifest_digest_from_bundle(&manifest);
     // 原卷、最终目录归属与包清单摘要都与创建意图吻合才算本次发布。
     if !manifest
@@ -397,6 +457,74 @@ mod tests {
         dir
     }
 
+    const SNAPSHOT_BYTES: &[u8] = b"consistent-snapshot-bytes";
+    const PAYLOAD_BYTES: &[u8] = b"payload-lut-bytes";
+    const PAYLOAD_PATH: &str = "payload/lut-0000";
+
+    /// 在 `dest` 写入一份完整可核验的目录包并登记创建记录，返回记录。
+    fn write_complete_bundle(
+        root: &Path,
+        dest: &Path,
+        preferences: bool,
+    ) -> (BundleManifest, CreationRecord) {
+        std::fs::create_dir_all(dest.join("payload")).unwrap();
+        std::fs::write(dest.join(SNAPSHOT_FILE), SNAPSHOT_BYTES).unwrap();
+        std::fs::write(dest.join(PAYLOAD_PATH), PAYLOAD_BYTES).unwrap();
+        if preferences {
+            std::fs::write(dest.join(PREFERENCES_FILE), b"{\"theme\":\"dark\"}").unwrap();
+        }
+        let snapshot_digest = super::super::super::file_sha256_from_bytes(SNAPSHOT_BYTES);
+        let payload_digest = super::super::super::file_sha256_from_bytes(PAYLOAD_BYTES);
+        let manifest = BundleManifest {
+            format: super::super::package::BUNDLE_FORMAT_VERSION,
+            created_at: 100,
+            snapshot_digest: snapshot_digest.clone(),
+            snapshot_bytes: SNAPSHOT_BYTES.len() as u64,
+            db_version: 1,
+            payload: vec![super::super::package::PayloadEntry {
+                path: PAYLOAD_PATH.to_string(),
+                bytes: PAYLOAD_BYTES.len() as u64,
+                sha256: payload_digest,
+            }],
+            external: vec![],
+            missing: vec![],
+            has_preferences: preferences,
+        };
+        std::fs::write(dest.join(MANIFEST_FILE), manifest.to_json().unwrap()).unwrap();
+        let manifest_digest = manifest_digest_from_bundle(&manifest);
+        let record = CreationRecord {
+            op_id: "op-1".into(),
+            workspace: root.canonicalize().unwrap().to_string_lossy().to_string(),
+            parent_dir: dest.parent().unwrap().to_string_lossy().to_string(),
+            volume_dev: std::fs::metadata(dest.parent().unwrap()).unwrap().dev(),
+            final_name: dest.file_name().unwrap().to_string_lossy().to_string(),
+            staging_dir_name: ".lumicraft-stage-op-1".into(),
+            snapshot_digest,
+            manifest_digest,
+            created_at: 100,
+            published_at: None,
+            receipt: None,
+        };
+        let dir = creations_dir(root);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            record_path(root, &record.op_id),
+            serde_json::to_string(&record).unwrap(),
+        )
+        .unwrap();
+        (manifest, record)
+    }
+
+    fn register_record(root: &Path, record: &CreationRecord) {
+        let dir = creations_dir(root);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            record_path(root, &record.op_id),
+            serde_json::to_string(record).unwrap(),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn preflight_reports_volume_space_and_name_status() {
         let root = temp("preflight");
@@ -431,46 +559,108 @@ mod tests {
     fn reconcile_fills_receipt_only_when_package_identity_matches() {
         let root = temp("reconcile");
         let dest = root.join("out/bundle-1");
-        std::fs::create_dir_all(&dest).unwrap();
-        let manifest = BundleManifest {
-            format: super::super::package::BUNDLE_FORMAT_VERSION,
-            created_at: 100,
-            snapshot_digest: "a".repeat(64),
-            snapshot_bytes: 10,
-            db_version: 1,
-            payload: vec![],
-            external: vec![],
-            missing: vec![],
-            has_preferences: false,
-        };
-        std::fs::write(dest.join(MANIFEST_FILE), manifest.to_json().unwrap()).unwrap();
+        let (_manifest, _record) = write_complete_bundle(&root, &dest, false);
+        let result = reconcile(&root);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].status, "published");
+        assert!(result[0].reason.is_none());
+        assert!(result[0].published_at.is_some());
+        // 重复核对幂等：仍报告同一已发布结果。
+        let again = reconcile(&root);
+        assert_eq!(again[0].status, "published");
+        assert_eq!(again[0].published_at, result[0].published_at);
+
+        // 清单被替换后核验失败：不冒充已发布并给出原因，不误删目标。
+        std::fs::write(dest.join(MANIFEST_FILE), "{}").unwrap();
+        let damaged = reconcile(&root);
+        assert_eq!(damaged[0].status, "pending");
+        assert_eq!(damaged[0].reason.as_deref(), Some("manifest_corrupt"));
+        assert!(damaged[0].published_at.is_none());
+        assert!(dest.join(MANIFEST_FILE).exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn verify_published_requires_intact_snapshot_preferences_and_payloads() {
+        let root = temp("intact");
+        let dest = root.join("out/bundle-1");
+        let (_manifest, record) = write_complete_bundle(&root, &dest, true);
+        assert!(verify_published(&record, &dest).is_ok());
+
+        // 缺偏好：已声明携带时必须存在。
+        std::fs::remove_file(dest.join(PREFERENCES_FILE)).unwrap();
+        assert_eq!(verify_published(&record, &dest), Err("preferences_missing"));
+        std::fs::write(dest.join(PREFERENCES_FILE), b"{}").unwrap();
+
+        // 缺快照与快照内容损坏分别标出。
+        std::fs::remove_file(dest.join(SNAPSHOT_FILE)).unwrap();
+        assert_eq!(verify_published(&record, &dest), Err("snapshot_missing"));
+        std::fs::write(dest.join(SNAPSHOT_FILE), b"tampered-snapshot").unwrap();
+        assert_eq!(verify_published(&record, &dest), Err("snapshot_corrupt"));
+        std::fs::write(dest.join(SNAPSHOT_FILE), SNAPSHOT_BYTES).unwrap();
+        assert!(verify_published(&record, &dest).is_ok());
+
+        // 缺载荷与载荷内容损坏分别标出。
+        std::fs::remove_file(dest.join(PAYLOAD_PATH)).unwrap();
+        assert_eq!(verify_published(&record, &dest), Err("payload_missing"));
+        std::fs::write(dest.join(PAYLOAD_PATH), b"tampered-payload").unwrap();
+        assert_eq!(verify_published(&record, &dest), Err("payload_corrupt"));
+        std::fs::write(dest.join(PAYLOAD_PATH), PAYLOAD_BYTES).unwrap();
+        assert!(verify_published(&record, &dest).is_ok());
+
+        // 身份不符（另一份包的摘要）不算本次发布。
+        let mut other = record.clone();
+        other.snapshot_digest = "b".repeat(64);
+        assert_eq!(verify_published(&other, &dest), Err("package_mismatch"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn reconcile_reclaims_owned_staging_and_rejects_foreign_contents() {
+        let root = temp("staging");
+        let out = root.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let canonical_out = out.canonicalize().unwrap();
         let record = CreationRecord {
-            op_id: "op-1".into(),
+            op_id: "op-stage".into(),
             workspace: root.canonicalize().unwrap().to_string_lossy().to_string(),
-            parent_dir: dest.parent().unwrap().to_string_lossy().to_string(),
-            volume_dev: std::fs::metadata(dest.parent().unwrap()).unwrap().dev(),
+            parent_dir: canonical_out.to_string_lossy().to_string(),
+            volume_dev: std::fs::metadata(&canonical_out).unwrap().dev(),
             final_name: "bundle-1".into(),
-            staging_dir_name: "stage-1".into(),
+            staging_dir_name: ".lumicraft-stage-op-stage".into(),
             snapshot_digest: "a".repeat(64),
             manifest_digest: String::new(),
             created_at: 100,
             published_at: None,
             receipt: None,
         };
-        let dir = creations_dir(&root);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            record_path(&root, &record.op_id),
-            serde_json::to_string(&record).unwrap(),
-        )
-        .unwrap();
+        register_record(&root, &record);
+        // 本次创建留下的半成品暂存（只含发布器布局）与其他目录。
+        let owned = out.join(".lumicraft-stage-op-stage");
+        std::fs::create_dir_all(owned.join("payload")).unwrap();
+        std::fs::write(owned.join(SNAPSHOT_FILE), b"partial").unwrap();
+        let foreign = out.join(".lumicraft-stage-other");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("keep.txt"), b"not ours").unwrap();
+
         let result = reconcile(&root);
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].status, "published");
-        assert!(result[0].reason.is_none());
-        // 换成另一份包后，已补回执的记录仍可说明历史成功，不误删目标。
-        std::fs::write(dest.join(MANIFEST_FILE), "{}").unwrap();
-        assert!(dest.join(MANIFEST_FILE).exists());
+        assert_eq!(result[0].status, "pending");
+        // 最终目录不存在：包未发布。
+        assert_eq!(result[0].reason.as_deref(), Some("target_missing"));
+        assert!(!owned.exists(), "可确认归属的本次暂存应被回收");
+        assert!(foreign.join("keep.txt").exists(), "未登记的目录不得触碰");
+
+        // 同名暂存若含未知内容或清单身份不符，不认领、不删除。
+        let suspicious = out.join(".lumicraft-stage-op-stage");
+        std::fs::create_dir_all(&suspicious).unwrap();
+        std::fs::write(suspicious.join("notes.txt"), b"user data").unwrap();
+        let _ = reconcile(&root);
+        assert!(suspicious.join("notes.txt").exists(), "未知内容不得删除");
+        std::fs::remove_file(suspicious.join("notes.txt")).unwrap();
+        std::fs::write(suspicious.join(MANIFEST_FILE), "{\"format\":1}").unwrap();
+        let _ = reconcile(&root);
+        assert!(suspicious.exists(), "清单身份不符不得删除");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

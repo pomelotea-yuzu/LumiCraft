@@ -238,3 +238,44 @@ test("同请求身份并发合并，重复页复用同一对象 URL", async () =
   loader.setNeeds([{ key: "card:m1", requestKey: shared, payload: {} }]);
   assert.equal(gates.length, 1, "重排/换页仍复用缓存");
 });
+
+test("失效立即结算旧等待者且旧在途仍占真实并发槽", async () => {
+  let active = 0;
+  let peak = 0;
+  let urls = 0;
+  const gates = [];
+  const states = new Map();
+  const loader = createPhotoSetPreviewLoader({
+    fetchFrame: (payload) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      const gate = deferred();
+      gates.push({ payload, gate });
+      return gate.promise.finally(() => { active -= 1; });
+    },
+    createObjectUrl: () => `blob:${++urls}`,
+    revokeObjectUrl: () => {},
+    onState: (key, state) => states.set(key, state),
+    maxConcurrent: 1,
+  });
+  const req = (key, rk) => ({ key, requestKey: rk, payload: { setId: "s1", memberId: key } });
+  loader.setNeeds([req("a", "ka"), req("b", "kb")]);
+  assert.equal(gates.length, 1);
+  assert.equal(states.get("a").status, "loading");
+  loader.invalidateAll();
+  assert.equal(states.get("a").status, "idle", "旧等待者立即结算");
+  assert.equal(loader.stats().inflight, 1, "统计仍反映真实在途");
+  loader.setNeeds([req("c", "kc")]);
+  assert.equal(gates.length, 1, "旧请求未结束不超发");
+  assert.equal(states.get("c")?.status ?? "idle", "idle");
+  gates[0].gate.resolve({ meta: meta(), bytes: new Uint8Array([1]) });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(loader.stats().superseded, 1);
+  assert.equal(urls, 0, "旧页迟到结果不创建对象 URL");
+  assert.equal(gates.length, 2, "真实槽位释放后才发新页");
+  gates[1].gate.resolve({ meta: meta({ sha256: "sha-c" }), bytes: new Uint8Array([2]) });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(states.get("c").status, "ready");
+  assert.equal(urls, 1);
+  assert.ok(peak <= 1, `实际峰值并发应为 1，实际 ${peak}`);
+});

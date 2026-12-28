@@ -7,6 +7,10 @@
 
 use crate::source::ColorLabel;
 
+/// 元数据（ICC profile 解压后与 JPEG 分片拼接）的独立上限：
+/// 超过即按声明损坏拒绝，不允许无界解压或无限累积。
+pub const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
+
 /// 声明本身的分类结果（比 [`ColorLabel`] 更贴近容器证据）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColorDeclaration {
@@ -194,23 +198,40 @@ fn is_srgb_profile(profile: &[u8]) -> bool {
 /// 扫描 PNG 块，收集色彩声明证据并给出分流结论。
 #[must_use]
 pub fn png_declarations(chunks: &[(Vec<u8>, Vec<u8>)]) -> (PngDeclarations, ColorDeclaration) {
+    let views: Vec<(&[u8], &[u8])> = chunks
+        .iter()
+        .map(|(tag, payload)| (tag.as_slice(), payload.as_slice()))
+        .collect();
+    png_declarations_slices(&views)
+}
+
+/// 借用切片版本的 PNG 声明扫描：探测与解码路径直接读取元数据块，不复制像素块数据。
+#[must_use]
+pub(crate) fn png_declarations_slices(
+    chunks: &[(&[u8], &[u8])],
+) -> (PngDeclarations, ColorDeclaration) {
     let mut d = PngDeclarations::default();
     for (tag, payload) in chunks {
-        match tag.as_slice() {
+        match *tag {
             b"iCCP" => {
                 d.has_iccp = true;
-                // name\0 method(1) compressed profile
-                if let Some(nul) = payload.iter().position(|b| *b == 0) {
-                    let method = payload.get(nul + 1).copied();
-                    let compressed = &payload[nul + 2..];
-                    d.iccp_state = Some(match method {
-                        Some(0) => classify_iccp_payload(compressed),
-                        Some(_) => ColorDeclaration::Unsupported("iCCP 使用了未覆盖的压缩方法"),
-                        None => ColorDeclaration::Corrupt("iCCP 缺少压缩方法字节"),
-                    });
-                } else {
-                    d.iccp_state = Some(ColorDeclaration::Corrupt("iCCP 缺少名字终止符"));
-                }
+                // name\0 method(1) compressed profile；截断的声明只归类为损坏，不切片越界。
+                d.iccp_state = Some(match payload.iter().position(|b| *b == 0) {
+                    None => ColorDeclaration::Corrupt("iCCP 缺少名字终止符"),
+                    Some(nul) => {
+                        let method = payload.get(nul + 1).copied();
+                        match (method, payload.get(nul + 2..)) {
+                            (Some(0), Some(compressed)) if !compressed.is_empty() => {
+                                classify_iccp_payload(compressed)
+                            }
+                            (Some(0), _) => ColorDeclaration::Corrupt("iCCP 缺少压缩数据"),
+                            (Some(_), _) => {
+                                ColorDeclaration::Unsupported("iCCP 使用了未覆盖的压缩方法")
+                            }
+                            (None, _) => ColorDeclaration::Corrupt("iCCP 缺少压缩方法字节"),
+                        }
+                    }
+                });
             }
             b"sRGB" => {
                 d.has_srgb_chunk = true;
@@ -227,23 +248,32 @@ pub fn png_declarations(chunks: &[(Vec<u8>, Vec<u8>)]) -> (PngDeclarations, Colo
 
 fn classify_iccp_payload(compressed: &[u8]) -> ColorDeclaration {
     // iCCP 的 profile 按 zlib 压缩（方法字节 0）；非 0 视为未覆盖
-    let Some(raw) = inflate_zlib(compressed) else {
-        return ColorDeclaration::Corrupt("iCCP 压缩流无法解出");
-    };
-    classify_profile(&raw)
+    match inflate_icc_profile(compressed) {
+        Ok(raw) => classify_profile(&raw),
+        Err(reason) => ColorDeclaration::Corrupt(reason),
+    }
 }
 
-/// 解出 iCCP 里的 profile。iCCP 规定 method 字节为 0（zlib/deflate）。
-fn inflate_zlib(data: &[u8]) -> Option<Vec<u8>> {
+/// 解出 iCCP 里的 profile（zlib/deflate），解压后大小受 [`MAX_METADATA_BYTES`] 独立限额。
+pub(crate) fn inflate_icc_profile(data: &[u8]) -> Result<Vec<u8>, &'static str> {
     use std::io::Read;
 
     use flate2::read::ZlibDecoder;
     if data.is_empty() {
-        return None;
+        return Err("iCCP 缺少压缩数据");
     }
     let mut out = Vec::new();
-    ZlibDecoder::new(data).read_to_end(&mut out).ok()?;
-    if out.is_empty() { None } else { Some(out) }
+    let mut limited = ZlibDecoder::new(data).take(MAX_METADATA_BYTES as u64 + 1);
+    limited
+        .read_to_end(&mut out)
+        .map_err(|_| "iCCP 压缩流无法解出")?;
+    if out.is_empty() {
+        return Err("iCCP 压缩流无法解出");
+    }
+    if out.len() > MAX_METADATA_BYTES {
+        return Err("iCCP profile 超过元数据上限");
+    }
+    Ok(out)
 }
 
 fn png_verdict(d: &PngDeclarations) -> ColorDeclaration {
@@ -286,6 +316,7 @@ fn png_verdict(d: &PngDeclarations) -> ColorDeclaration {
 pub fn jpeg_declarations(bytes: &[u8]) -> (JpegDeclarations, ColorDeclaration) {
     let mut d = JpegDeclarations::default();
     let mut assembled: Vec<u8> = Vec::new();
+    let mut overflow = false;
     let mut i = 2;
     while i + 4 <= bytes.len() {
         if bytes[i] != 0xFF {
@@ -306,15 +337,25 @@ pub fn jpeg_declarations(bytes: &[u8]) -> (JpegDeclarations, ColorDeclaration) {
         if marker == 0xE2 && body.starts_with(b"ICC_PROFILE\x00") {
             d.has_icc_app2 = true;
             d.icc_segments += 1;
-            // 标识(12) + seq(1) + count(1) 之后是 profile 分片
-            if body.len() > 14 {
-                assembled.extend_from_slice(&body[14..]);
+            // 标识(12) + seq(1) + count(1) 之后是 profile 分片；拼接总量受元数据上限约束。
+            if body.len() > 14 && !overflow {
+                let next = assembled.len().saturating_add(body.len() - 14);
+                if next > MAX_METADATA_BYTES {
+                    overflow = true;
+                    assembled.clear();
+                } else {
+                    assembled.extend_from_slice(&body[14..]);
+                }
             }
         }
         i += 2 + len;
     }
     d.icc_state = if d.has_icc_app2 {
-        Some(classify_profile(&assembled))
+        Some(if overflow {
+            ColorDeclaration::Corrupt("ICC 分片合计超过元数据上限")
+        } else {
+            classify_profile(&assembled)
+        })
     } else {
         None
     };
@@ -542,6 +583,70 @@ mod tests {
         let chunks = vec![chunk(b"iCCP", b"icc\0\x00not-zlib".to_vec())];
         let (_, v) = png_declarations(&chunks);
         assert!(matches!(v, ColorDeclaration::Corrupt(_)), "实际 {v:?}");
+    }
+
+    #[test]
+    fn png_truncated_iccp_payloads_are_corrupt_without_panicking() {
+        for (payload, expected) in [
+            (&b"icc"[..], "iCCP 缺少名字终止符"),
+            (&b"icc\0"[..], "iCCP 缺少压缩方法字节"),
+            (&b"icc\0\0"[..], "iCCP 缺少压缩数据"),
+        ] {
+            let (d, v) = png_declarations(&[chunk(b"iCCP", payload.to_vec())]);
+            assert!(d.has_iccp);
+            assert_eq!(
+                v,
+                ColorDeclaration::Corrupt(expected),
+                "payload {payload:?}"
+            );
+        }
+        let (_, v) = png_declarations(&[chunk(b"iCCP", b"icc\0\x01xx".to_vec())]);
+        assert!(matches!(v, ColorDeclaration::Unsupported(_)), "{v:?}");
+    }
+
+    #[test]
+    fn inflate_icc_profile_enforces_independent_output_limit() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write as _;
+
+        assert_eq!(inflate_icc_profile(&[]), Err("iCCP 缺少压缩数据"));
+        let mut ok = ZlibEncoder::new(Vec::new(), Compression::fast());
+        ok.write_all(&[0u8; 128]).unwrap();
+        assert_eq!(
+            inflate_icc_profile(&ok.finish().unwrap()).unwrap().len(),
+            128
+        );
+
+        let mut oversized = ZlibEncoder::new(Vec::new(), Compression::fast());
+        oversized
+            .write_all(&vec![0u8; MAX_METADATA_BYTES + 1])
+            .unwrap();
+        let compressed = oversized.finish().unwrap();
+        assert_eq!(
+            inflate_icc_profile(&compressed),
+            Err("iCCP profile 超过元数据上限")
+        );
+    }
+
+    #[test]
+    fn jpeg_icc_segments_over_metadata_limit_are_corrupt() {
+        let mut j = vec![0xFF, 0xD8];
+        // 单段最大长度 65535：2 长度 + 12 标识 + 2 序号/总数 + 65519 字节本体。
+        let payload_len = 65_535usize - 16;
+        let segments = MAX_METADATA_BYTES / payload_len + 2;
+        for index in 1..=segments {
+            j.extend_from_slice(&[0xFF, 0xE2]);
+            j.extend_from_slice(&65_535u16.to_be_bytes());
+            j.extend_from_slice(b"ICC_PROFILE\0");
+            j.push(u8::try_from(index % 256).unwrap());
+            j.push(u8::try_from(segments.min(255)).unwrap());
+            j.extend(std::iter::repeat_n(0u8, payload_len));
+        }
+        j.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00]);
+        let (d, v) = jpeg_declarations(&j);
+        assert!(d.has_icc_app2);
+        assert_eq!(v, ColorDeclaration::Corrupt("ICC 分片合计超过元数据上限"));
     }
 
     #[test]

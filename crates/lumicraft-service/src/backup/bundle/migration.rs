@@ -1896,6 +1896,7 @@ mod tests {
             photo_id: format!("photo-{}", row_id.unwrap_or("legacy")),
             row_id: row_id.map(str::to_string),
             binding_sha256: "sha-x".to_string(),
+            source_id: None,
             variant_id: None,
             revision_token: None,
             frozen_revision: None,

@@ -2763,6 +2763,9 @@ impl EditorService {
                 &ranges,
             )?
         };
+        // V3-22/FIX10：图层树执行绑定随票冻结；先解析后占槽，缺件不留在办票占据导出位。
+        let layer_tree =
+            self.resolve_export_layer_tree(&snapshot, session.source.effective_size)?;
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(
             spec,
@@ -2784,8 +2787,6 @@ impl EditorService {
                 gate.bind_lens(task.id, lens.clone());
                 // V3-21：自动景深深度随票移交，执行/重试不回查活态方案。
                 gate.bind_photo_blur_depth(task.id, photo_blur_depth.clone());
-                // V3-22：图层树执行绑定随票冻结，执行/重试/续跑按行内树，不回查当前编辑。
-                let layer_tree = self.resolve_export_layer_tree(&snapshot)?;
                 gate.bind_layer_tree(task.id, layer_tree.clone());
                 // V3-11：范围绑定随票移交，执行端不回查活态方案。
                 gate.bind_ranges(task.id, ranges.clone());
@@ -3046,7 +3047,13 @@ impl EditorService {
                     tree: binding.tree.clone(),
                     inputs: lumicraft_core::TreeInputs::default(),
                 });
-        let tree_inputs = self.resolve_layer_tree_inputs(snapshot)?;
+        // FIX10：素材与蒙版网格按本次渲染的源画幅装配，不读活动会话尺寸；
+        // 非活动照片的导出预览与排版求值不被当前会话的画幅覆盖。
+        // 装配返回的租约在本函数内持有到渲染结束，释放与样点归还同步。
+        let resolved_tree =
+            self.resolve_layer_tree_inputs_for_source(snapshot, source.effective_size)?;
+        let _tree_leases = resolved_tree.leases;
+        let tree_inputs = resolved_tree.inputs;
         if let Some(binding) = tree_binding.as_mut() {
             binding.inputs = tree_inputs;
         }
@@ -6481,11 +6488,13 @@ impl EditorService {
             .map(|text| backup::file_sha256_from_bytes(text.as_bytes()))
             .unwrap_or_default();
         let op_id = backup::flow::new_id("bundle-c-");
+        // 一次创建操作的身份贯穿登记、目标卷暂存与发布：暂存名以创建意图为准。
+        let staging_name = format!(".lumicraft-stage-{op_id}");
         let record = creation::record_pending(
             &workspace,
             &preflight,
             &op_id,
-            &format!(".lumicraft-stage-{op_id}"),
+            &staging_name,
             &expected_digest,
         )?;
         // 发布前复核预检绑定的源快照与目标目录身份。
@@ -6496,13 +6505,14 @@ impl EditorService {
             )));
         }
         // 目标卷上的应用专属暂存目录写完、校验后无覆盖原子发布；跨卷不再 EXDEV。
-        let result = package::publish(
+        let result = package::publish_with_staging(
             dest,
             parent,
             &inventory,
             &plan,
             prefs_ref,
             package::PublishOptions { created_at },
+            &staging_name,
         );
         // 快照是归集时复制的临时件，发布成功与否都由所有权登记清理。
         drop(stage);
@@ -7769,8 +7779,8 @@ pub struct FrozenExport {
     pub lens: Option<lens::LensAttachment>,
     /// V3-21：票内已冻结的自动景深 v2 深度附件；执行只认票内附件。
     pub photo_blur_depth: Option<lens::PhotoBlurDepthAttachment>,
-    /// V3-22：票内已冻结的图层树执行绑定；执行/续跑只认票内绑定，不回查活态方案。
-    pub layer_tree: Option<lumicraft_core::LayerTreeBinding>,
+    /// V3-22/FIX10：票内已冻结的图层树执行绑定及素材持有租约；执行/续跑只认票内绑定，不回查活态方案。
+    pub layer_tree: Option<layer_tree::FrozenLayerTree>,
     pub source: SourceRef,
     pub path: PathBuf,
     pub plan_id: String,

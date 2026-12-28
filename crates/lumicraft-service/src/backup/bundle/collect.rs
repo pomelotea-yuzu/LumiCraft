@@ -528,4 +528,58 @@ mod tests {
         .unwrap();
         assert_eq!(no.items[0].status, PayloadStatus::Missing);
     }
+
+    #[test]
+    fn legacy_v1_snapshot_and_corrupt_object_are_classified() {
+        let root = temp("legacy");
+        let dir = root.join("version-snapshots");
+        std::fs::create_dir_all(&dir).unwrap();
+        let samples = [0.4f32, 0.2, 0.1, 1.0];
+        let content_id =
+            lumicraft_core::digest_bytes(&crate::compositing::canonical_rgba_bytes(&samples));
+        let object_id: String = content_id.chars().take(32).collect();
+        // 旧 v1 对象头：魔数 + 版本 1 + 宽 + 高 + 修订，随后紧凑 f32 RGBA。
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"LC-V322SNAP");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&7u64.to_le_bytes());
+        for value in samples {
+            bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+        }
+        std::fs::write(dir.join(format!("{object_id}.bin")), &bytes).unwrap();
+        // 头部损坏/非快照字节：归类为不可核验，不冒充可恢复。
+        std::fs::write(dir.join("broken-object.bin"), b"not-a-snapshot").unwrap();
+
+        let manifest = DependencyManifest {
+            schema: super::super::manifest::MANIFEST_SCHEMA,
+            dependencies: vec![
+                dep(
+                    DependencyKind::VersionSnapshot,
+                    &content_id,
+                    Some(object_id.as_bytes()),
+                ),
+                dep(
+                    DependencyKind::VersionSnapshot,
+                    &content_id,
+                    Some(b"broken-object"),
+                ),
+            ],
+        };
+        let plan = plan(
+            &manifest,
+            &root,
+            CollectOptions {
+                include_originals: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(plan.items[0].status, PayloadStatus::Verified { .. }),
+            "旧 v1 快照应按兼容身份核验: {:?}",
+            plan.items[0].status
+        );
+        assert_eq!(plan.items[1].status, PayloadStatus::Changed);
+    }
 }

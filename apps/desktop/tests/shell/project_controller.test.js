@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   projectListModel,
   relocationModel,
+  relocationOutcomeLabel,
   reconnectListModel,
   projectIntent,
 } from "../../src/shell/project_controller.js";
@@ -25,12 +26,19 @@ test("relocation model only confirms matched members", () => {
     root: "/tmp/new",
     matches: [
       { memberId: "m1", outcome: "match" },
-      { memberId: "m2", outcome: "mismatch" },
+      { memberId: "m2", outcome: "mismatch", reason: "source.mismatch" },
       { memberId: "m3", outcome: "no_candidate" },
+      { memberId: "m4", outcome: "needs_identity", reason: "relocate.needs_identity" },
     ],
   });
   assert.deepEqual(model.matchedIds, ["m1"]);
-  assert.equal(model.rows.length, 3);
+  assert.equal(model.rows.length, 4);
+  assert.equal(model.rows[1].reason, "source.mismatch");
+  assert.equal(model.rows[3].outcome, "needs_identity");
+  assert.equal(relocationOutcomeLabel("match"), "可重连");
+  assert.equal(relocationOutcomeLabel("needs_identity"), "需建立身份");
+  assert.equal(relocationOutcomeLabel("moved"), "已重连");
+  assert.equal(relocationOutcomeLabel("mismatch"), "内容不符");
 });
 
 test("reconnect list and stale intent guard", () => {

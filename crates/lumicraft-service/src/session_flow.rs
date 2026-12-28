@@ -1015,19 +1015,20 @@ impl EditorService {
             (entry.path.clone(), entry.expected_binding.clone())
         };
         // C27 D2/R13：项目成员缩略图按预期身份核对实际源，失败项不展示替代图。
-        let max_bytes = self.budget.config().max_source_bytes;
-        if let Some(expected) = expected {
-            let yes = || true;
-            match verify::verify_source(&path, None, Some(&expected), max_bytes, &yes) {
-                verify::Verification::Verified(_) => {}
-                verify::Verification::Retryable(e) => return Err(e),
-                _ => return Err(ServiceError::Fault("source.identity_mismatch")),
-            }
-        }
+        // FIX10：核验与缩略图共享同一次读取的字节。
+        let had_expected = expected.is_some();
+        let (verified, binding, _source_lease) =
+            match self.read_thumbnail_source(&path, expected.as_ref()) {
+                Ok(read) => read,
+                Err(ServiceError::Io(error))
+                    if had_expected && error.code() == lumicraft_io::IoErrorCode::NotFound =>
+                {
+                    return Err(ServiceError::Fault("source.identity_mismatch"));
+                }
+                Err(error) => return Err(error),
+            };
         // V3-05/1.3：缩略图消费本轮已核对字节；WebP/AVIF 由 IO 层分流到 Apple 适配层。
-        let input = ReadOnlyInput::open(&path, max_bytes).map_err(ServiceError::Io)?;
-        let verified = VerifiedBytes::establish(input);
-        let bytes = lumicraft_io::thumbnail_png_from_verified(&verified, &path)?;
+        let bytes = lumicraft_io::thumbnail_png_from_verified(&verified, &binding.canonical_path)?;
         let lease = self.budget.try_acquire(
             BudgetKind::IpcCopy,
             u64::try_from(bytes.len()).unwrap_or(u64::MAX),
@@ -1046,33 +1047,74 @@ impl EditorService {
         path: &Path,
         expected_sha256: Option<&str>,
     ) -> Result<(Vec<u8>, BudgetLease), ServiceError> {
-        let max_bytes = self.budget.config().max_source_bytes;
+        let expected = expected_sha256
+            .filter(|s| !s.is_empty())
+            .map(|sha| SourceBinding {
+                canonical_path: path.to_path_buf(),
+                sha256: sha.to_ascii_lowercase(),
+            });
+        // FIX10：一次读取同时完成身份核对与缩略图解码，不再按路径重开。
+        let (verified, binding, _source_lease) =
+            self.read_thumbnail_source(path, expected.as_ref())?;
+        let bytes = lumicraft_io::thumbnail_png_from_verified(&verified, &binding.canonical_path)?;
+        let lease = self.budget.try_acquire(
+            BudgetKind::IpcCopy,
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        )?;
+        Ok((bytes, lease))
+    }
+
+    /// FIX10：缩略图读取与核验共用一次有界读取。先按源字节额度租下声明长度再读，
+    /// 同一份字节完成摘要核对后直接复用，消除重复 I/O 与核验后替换窗口。
+    fn read_thumbnail_source(
+        &self,
+        path: &Path,
+        expected: Option<&SourceBinding>,
+    ) -> Result<(VerifiedBytes, SourceBinding, BudgetLease), ServiceError> {
         let canonical = path.canonicalize().map_err(|_| {
             ServiceError::Io(lumicraft_io::IoError::new(
                 lumicraft_io::Stage::Open,
                 lumicraft_io::IoErrorCode::NotFound,
             ))
         })?;
-        if let Some(sha) = expected_sha256.filter(|s| !s.is_empty()) {
-            let expected = SourceBinding {
-                canonical_path: canonical.clone(),
-                sha256: sha.to_ascii_lowercase(),
-            };
-            let yes = || true;
-            match verify::verify_source(&canonical, None, Some(&expected), max_bytes, &yes) {
-                verify::Verification::Verified(_) => {}
-                verify::Verification::Retryable(e) => return Err(e),
-                _ => return Err(ServiceError::Fault("source.identity_mismatch")),
-            }
+        let config_limit = self.budget.config().max_source_bytes;
+        let declared = std::fs::metadata(&canonical)
+            .map_err(|_| {
+                ServiceError::Io(lumicraft_io::IoError::new(
+                    lumicraft_io::Stage::Open,
+                    lumicraft_io::IoErrorCode::NotFound,
+                ))
+            })?
+            .len();
+        if declared > config_limit {
+            return Err(ServiceError::Budget("verify.source.limit"));
         }
-        let input = ReadOnlyInput::open(&canonical, max_bytes).map_err(ServiceError::Io)?;
-        let verified = VerifiedBytes::establish(input);
-        let bytes = lumicraft_io::thumbnail_png_from_verified(&verified, &canonical)?;
-        let lease = self.budget.try_acquire(
-            BudgetKind::IpcCopy,
-            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-        )?;
-        Ok((bytes, lease))
+        let source_lease = self
+            .budget
+            .try_acquire(BudgetKind::Source, declared.max(1))?;
+        let yes = || true;
+        let (verification, bytes) =
+            verify::verify_source_with_bytes(&canonical, None, expected, declared, &yes);
+        let binding = match verification {
+            verify::Verification::Verified(b) | verify::Verification::Unverified(b) => b,
+            verify::Verification::Missing => {
+                return Err(ServiceError::Io(lumicraft_io::IoError::new(
+                    lumicraft_io::Stage::Open,
+                    lumicraft_io::IoErrorCode::NotFound,
+                )));
+            }
+            verify::Verification::Mismatch => {
+                return Err(ServiceError::Fault("source.identity_mismatch"));
+            }
+            verify::Verification::Retryable(error) => return Err(error),
+        };
+        let input = lumicraft_io::ReadOnlyInput::from_digest(bytes, &binding.sha256)
+            .map_err(ServiceError::Io)?;
+        Ok((
+            lumicraft_io::VerifiedBytes::establish(input),
+            binding,
+            source_lease,
+        ))
     }
 
     /// 查档并建立账本：四种结果都必须可区分，且任何一种都不写库（W04）。

@@ -138,8 +138,8 @@ pub struct ExportTask {
     pub lens: Option<crate::lens::LensAttachment>,
     /// V3-21：入场时冻结的自动景深 v2 深度附件；执行与重试只认票内附件。
     pub photo_blur_depth: Option<crate::lens::PhotoBlurDepthAttachment>,
-    /// V3-22：入场时冻结的图层树执行绑定；树本体进身份，逐像素场随票，执行不回查活态方案。
-    pub layer_tree: Option<lumicraft_core::LayerTreeBinding>,
+    /// V3-22/FIX10：入场时冻结的图层树执行绑定及素材持有租约；树本体进身份，逐像素场随票，执行不回查活态方案。
+    pub layer_tree: Option<crate::layer_tree::FrozenLayerTree>,
     /// V3-11：入场时冻结的固定范围对象；执行只认票内绑定，与接纳端同身份。
     pub ranges: Vec<lumicraft_core::RangeBinding>,
 }
@@ -256,8 +256,8 @@ impl ExportGate {
         }
     }
 
-    /// V3-22：由服务在计划编译后挂上冻结的图层树绑定；只按任务 ID 匹配。
-    pub fn bind_layer_tree(&mut self, id: u64, tree: Option<lumicraft_core::LayerTreeBinding>) {
+    /// V3-22/FIX10：由服务在计划编译后挂上冻结的图层树绑定及持有租约；只按任务 ID 匹配。
+    pub fn bind_layer_tree(&mut self, id: u64, tree: Option<crate::layer_tree::FrozenLayerTree>) {
         if let Some(task) = self.in_flight.as_mut()
             && task.id == id
         {

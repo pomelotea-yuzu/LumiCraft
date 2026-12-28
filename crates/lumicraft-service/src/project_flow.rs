@@ -13,7 +13,10 @@ use std::sync::atomic::Ordering;
 use super::{
     EditorService, OpenInfo, ServiceError, SourceBinding, Workspace, WorkspaceEntry, lock, verify,
 };
-use crate::archive::{NewProjectMember, ProjectListEntry, ProjectRecord, ProjectState, Relocation};
+use crate::archive::{
+    NewProjectMember, ProjectListEntry, ProjectMemberRecord, ProjectRecord, ProjectState,
+    Relocation,
+};
 
 /// 项目操作的统一回执：工作区线 + 列表项，前端只拿稳定 ID 与展示字段。
 #[derive(Debug, Clone)]
@@ -79,6 +82,88 @@ fn shared_root(entries: &[WorkspaceEntry]) -> Option<PathBuf> {
         }
     }
     Some(first)
+}
+
+/// 单个成员在新根下的重连判定；预检与提交共用同一规则、结果码与原因。
+struct RelocationCheck {
+    member_id: String,
+    display_name: String,
+    relative_path: Option<String>,
+    /// `match`（可迁移） / `needs_identity`（缺旧身份摘要，需另行建立）/
+    /// `mismatch`（同名异内容）/ `no_candidate`（缺相对路径或文件不可读）。
+    outcome: &'static str,
+    reason: Option<String>,
+    new_binding: Option<SourceBinding>,
+}
+
+fn check_relocation_member(
+    member: &ProjectMemberRecord,
+    root: &Path,
+    max_bytes: u64,
+) -> RelocationCheck {
+    let relative_path = member
+        .rel_path
+        .as_ref()
+        .map(|path| path.to_string_lossy().to_string());
+    let base = |outcome: &'static str,
+                reason: Option<String>,
+                new_binding: Option<SourceBinding>| RelocationCheck {
+        member_id: member.member_id.clone(),
+        display_name: member.display_name.clone(),
+        relative_path: relative_path.clone(),
+        outcome,
+        reason,
+        new_binding,
+    };
+    let Some(rel) = member.rel_path.as_deref() else {
+        return base("no_candidate", Some("relocate.no_candidate".into()), None);
+    };
+    let candidate = root.join(rel);
+    let expected = member.expected_binding();
+    let verification = verify::verify_source(
+        &candidate,
+        Some(root),
+        expected.as_ref(),
+        max_bytes,
+        &|| true,
+    );
+    let has_expected = expected.is_some();
+    match verification {
+        verify::Verification::Verified(new_binding) if has_expected => {
+            base("match", None, Some(new_binding))
+        }
+        // 缺旧身份摘要的成员只能建立身份，不能当作已核验匹配被提交吞掉。
+        verify::Verification::Verified(_) | verify::Verification::Unverified(_)
+            if !has_expected =>
+        {
+            base(
+                "needs_identity",
+                Some("relocate.needs_identity".into()),
+                None,
+            )
+        }
+        verify::Verification::Verified(_) | verify::Verification::Unverified(_) => {
+            base("mismatch", Some("relocate.verify".into()), None)
+        }
+        verify::Verification::Mismatch => base("mismatch", Some("source.mismatch".into()), None),
+        verify::Verification::Missing => base("no_candidate", Some("source.missing".into()), None),
+        verify::Verification::Retryable(error) => {
+            base("no_candidate", Some(error.stable_code()), None)
+        }
+    }
+}
+
+/// 重连预检的判定明细（含原因），供界面逐条展示并选择要提交的成员。
+impl RelocationCheck {
+    fn plan_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "memberId": self.member_id,
+            "displayName": self.display_name,
+            "relativePath": self.relative_path,
+            "outcome": self.outcome,
+            "reason": self.reason,
+        })
+    }
 }
 
 impl EditorService {
@@ -393,7 +478,8 @@ impl EditorService {
     }
 
     /// C27-03：项目目录重定位。准备可匹配清单（只按相对候选、不递归），确认后由
-    /// `commit_relocation` 在同一事务迁移精确绑定。返回逐成员结果供界面确认。
+    /// `commit_relocation` 在同一事务迁移精确绑定。逐成员区分已核验匹配、需建立身份、
+    /// 同名异内容与无法重连；提交与预检共用同一判定规则。
     pub fn plan_directory_relocation(
         &self,
         project_id: &str,
@@ -404,45 +490,11 @@ impl EditorService {
             .canonicalize()
             .map_err(|_| ServiceError::Fault("relocate.root"))?;
         let max_bytes = self.budget.config().max_source_bytes;
-        let still_current = || true;
-        let mut matches = Vec::new();
-        for member in &record.members {
-            let outcome = match member.rel_path.as_deref() {
-                None => "no_candidate",
-                Some(rel) => {
-                    let candidate = root.join(rel);
-                    match member.expected_binding() {
-                        None => match verify::verify_source(
-                            &candidate,
-                            Some(&root),
-                            None,
-                            max_bytes,
-                            &still_current,
-                        ) {
-                            verify::Verification::Verified(_)
-                            | verify::Verification::Unverified(_) => "match",
-                            _ => "mismatch",
-                        },
-                        Some(expected) => match verify::verify_source(
-                            &candidate,
-                            Some(&root),
-                            Some(&expected),
-                            max_bytes,
-                            &still_current,
-                        ) {
-                            verify::Verification::Verified(_) => "match",
-                            _ => "mismatch",
-                        },
-                    }
-                }
-            };
-            matches.push(serde_json::json!({
-                "memberId": member.member_id,
-                "displayName": member.display_name,
-                "relativePath": member.rel_path.as_ref().map(|p| p.to_string_lossy().to_string()),
-                "outcome": outcome,
-            }));
-        }
+        let matches: Vec<serde_json::Value> = record
+            .members
+            .iter()
+            .map(|member| check_relocation_member(member, &root, max_bytes).plan_json())
+            .collect();
         Ok(serde_json::json!({
             "projectId": project_id,
             "root": root.to_string_lossy().to_string(),
@@ -450,7 +502,9 @@ impl EditorService {
         }))
     }
 
-    /// C27-03：提交目录重定位。只迁移计划里已核验的精确旧绑定，一次事务全成全退。
+    /// C27-03：提交目录重定位。只迁移计划里已核验的精确旧绑定，一次事务全成全退；
+    /// 逐条返回实际迁移项、未选入项与仍需核验项及原因。选中缺身份或内容不符的成员时
+    /// 整次拒绝且不产生部分迁移。
     pub fn commit_directory_relocation(
         &self,
         project_id: &str,
@@ -465,37 +519,44 @@ impl EditorService {
             .canonicalize()
             .map_err(|_| ServiceError::Fault("relocate.root"))?;
         let max_bytes = self.budget.config().max_source_bytes;
-        let still_current = || true;
+        let checks: Vec<RelocationCheck> = record
+            .members
+            .iter()
+            .map(|member| check_relocation_member(member, &root, max_bytes))
+            .collect();
         let mut relocations = Vec::new();
-        for member in &record.members {
-            if !member_ids.contains(&member.member_id) {
+        let mut moved_ids: Vec<String> = Vec::new();
+        let mut selected_any = false;
+        for check in &checks {
+            if !member_ids.contains(&check.member_id) {
                 continue;
             }
-            let Some(rel) = member.rel_path.as_deref() else {
-                continue;
-            };
-            let Some(expected) = member.expected_binding() else {
-                continue;
-            };
-            let candidate = root.join(rel);
-            let verified = verify::verify_source(
-                &candidate,
-                Some(&root),
-                Some(&expected),
-                max_bytes,
-                &still_current,
-            );
-            let verify::Verification::Verified(new_binding) = verified else {
-                return Err(ServiceError::Fault("relocate.verify"));
-            };
-            let source_id = archive.source_id_for(&expected)?;
-            relocations.push(Relocation {
-                old_binding: expected,
-                source_id,
-                new_binding,
-            });
+            selected_any = true;
+            match check.outcome {
+                "match" => {
+                    let expected = record
+                        .members
+                        .iter()
+                        .find(|member| member.member_id == check.member_id)
+                        .and_then(ProjectMemberRecord::expected_binding)
+                        .ok_or(ServiceError::Fault("relocate.verify"))?;
+                    let new_binding = check
+                        .new_binding
+                        .clone()
+                        .ok_or(ServiceError::Fault("relocate.verify"))?;
+                    let source_id = archive.source_id_for(&expected)?;
+                    relocations.push(Relocation {
+                        old_binding: expected,
+                        source_id,
+                        new_binding,
+                    });
+                    moved_ids.push(check.member_id.clone());
+                }
+                "needs_identity" => return Err(ServiceError::Fault("relocate.needs_identity")),
+                _ => return Err(ServiceError::Fault("relocate.verify")),
+            }
         }
-        if relocations.is_empty() {
+        if !selected_any || relocations.is_empty() {
             return Err(ServiceError::Fault("relocate.empty"));
         }
         let generation = {
@@ -505,10 +566,38 @@ impl EditorService {
             self.refresh_workspace_after_relocation(project_id, &root, &relocations, generation)?;
             generation
         };
+        let mut results = Vec::with_capacity(checks.len());
+        let mut pending = Vec::new();
+        for check in &checks {
+            let moved = moved_ids.contains(&check.member_id);
+            let outcome = if moved {
+                "moved"
+            } else if check.outcome == "match" {
+                "unselected"
+            } else {
+                check.outcome
+            };
+            results.push(serde_json::json!({
+                "memberId": check.member_id,
+                "displayName": check.display_name,
+                "relativePath": check.relative_path,
+                "outcome": outcome,
+                "reason": check.reason,
+            }));
+            if !moved && check.outcome != "match" {
+                pending.push(serde_json::json!({
+                    "memberId": check.member_id,
+                    "outcome": check.outcome,
+                    "reason": check.reason,
+                }));
+            }
+        }
         Ok(serde_json::json!({
             "projectId": project_id,
             "moved": relocations.len(),
             "bindingGeneration": generation,
+            "results": results,
+            "pending": pending,
         }))
     }
 
@@ -530,7 +619,7 @@ impl EditorService {
             .ok_or(ServiceError::Fault("relocate.member"))?;
         let expected = member
             .expected_binding()
-            .ok_or(ServiceError::Fault("relocate.unverified"))?;
+            .ok_or(ServiceError::Fault("relocate.needs_identity"))?;
         let max_bytes = self.budget.config().max_source_bytes;
         let still_current = || true;
         let verified =

@@ -207,7 +207,8 @@ fn publish(
     Ok(Some(entry))
 }
 
-/// 保留最近 [`KEEP_LATEST`] 份，删除多余的自动副本。只动本模块前缀的文件。
+/// 保留最近 [`KEEP_LATEST`] 份可验证的自动副本，删除多余的旧副本与已损坏的目录包。
+/// 只动本模块前缀的文件；目录包按完整核验结果计数，损坏副本不得挤掉现有可验证副本。
 ///
 /// # Errors
 ///
@@ -228,14 +229,23 @@ pub fn rotate(dir: &Path) -> Result<(), BackupError> {
             continue;
         }
         // 用已发布清单或封装头里的创建时间排序，而非文件 mtime（拷贝／同步会改写 mtime）。
-        let created = if path.is_dir() {
-            bundle_entry(&path, &name).map_or(0, |e| e.created_at)
-        } else if path.is_file() && name.ends_with(".lcbackup") {
-            format::peek_header(&path).map_or(0, |h| h.created_at)
-        } else {
+        if path.is_dir() {
+            // V4-03/FIX10：目录包以完整核验为准（清单、快照、偏好与全部载荷）；
+            // 核验失败的自动副本直接清理，不参与保留也不参与淘汰排序。
+            match super::bundle::package::verify_bundle_dir(&path) {
+                Ok(manifest) => files.push((path, manifest.created_at, name)),
+                Err(_) => {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
             continue;
-        };
-        files.push((path, created, name));
+        }
+        if path.is_file()
+            && name.ends_with(".lcbackup")
+            && let Some(header) = format::peek_header(&path)
+        {
+            files.push((path, header.created_at, name));
+        }
     }
     files.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
     for (path, _, _) in files.into_iter().skip(KEEP_LATEST) {
@@ -334,6 +344,59 @@ mod tests {
         envelope(&snap, &manual, 0);
         rotate(&dir).unwrap();
         assert!(manual.exists(), "手动命名的副本不得被轮换删除");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn bundle_fixture(path: &Path, created_at: i64, damaged: bool) {
+        std::fs::create_dir_all(path.join("payload")).unwrap();
+        let snapshot = format!("snapshot-{created_at}").into_bytes();
+        let payload = format!("payload-{created_at}").into_bytes();
+        std::fs::write(path.join("snapshot.sqlite3"), &snapshot).unwrap();
+        std::fs::write(path.join("payload/original-x"), &payload).unwrap();
+        let manifest = super::super::bundle::package::BundleManifest {
+            format: super::super::bundle::package::BUNDLE_FORMAT_VERSION,
+            created_at,
+            snapshot_digest: super::super::file_sha256_from_bytes(&snapshot),
+            snapshot_bytes: snapshot.len() as u64,
+            db_version: crate::archive::ARCHIVE_USER_VERSION as u32,
+            payload: vec![super::super::bundle::package::PayloadEntry {
+                path: "payload/original-x".into(),
+                bytes: payload.len() as u64,
+                sha256: super::super::file_sha256_from_bytes(&payload),
+            }],
+            external: vec![],
+            missing: vec![],
+            has_preferences: false,
+        };
+        std::fs::write(path.join("manifest.json"), manifest.to_json().unwrap()).unwrap();
+        if damaged {
+            std::fs::remove_file(path.join("payload/original-x")).unwrap();
+        }
+    }
+
+    #[test]
+    fn rotate_drops_damaged_bundles_and_keeps_latest_verified() {
+        let root = std::env::temp_dir().join(format!("rot-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = auto_backup_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        for day in 1..=8 {
+            bundle_fixture(&dir.join(format!("auto-{day}000")), day * 1_000, false);
+        }
+        // 最新但载荷缺失的自动目录包不得挤掉现有可验证副本。
+        bundle_fixture(&dir.join("auto-9000"), 9_000, true);
+        rotate(&dir).unwrap();
+        assert!(!dir.join("auto-9000").exists(), "损坏的自动目录包应被清理");
+        assert!(
+            !dir.join("auto-1000").exists(),
+            "最旧可验证副本超出份数被淘汰"
+        );
+        for day in 2..=8 {
+            assert!(
+                dir.join(format!("auto-{day}000")).exists(),
+                "可验证副本 day {day} 应保留"
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

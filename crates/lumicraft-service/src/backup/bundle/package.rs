@@ -240,6 +240,43 @@ pub fn validate_payload_path(path: &str) -> Result<(), BundleError> {
     Ok(())
 }
 
+/// 完整核验已发布的目录包：清单可解析且格式合法，快照、偏好与全部载荷存在且逐字节吻合。
+///
+/// 返回解析出的清单供调用方继续核对操作身份；不改动目标文件。
+///
+/// # Errors
+///
+/// 清单缺失/损坏、快照或载荷缺失/损坏、偏好缺失时返回稳定原因码。
+pub fn verify_bundle_dir(path: &Path) -> Result<BundleManifest, &'static str> {
+    let text = std::fs::read_to_string(path.join(MANIFEST_FILE)).map_err(|_| "manifest_missing")?;
+    let manifest = BundleManifest::from_json(&text).map_err(|_| "manifest_corrupt")?;
+    let snapshot = path.join(SNAPSHOT_FILE);
+    let meta = std::fs::metadata(&snapshot).map_err(|_| "snapshot_missing")?;
+    if meta.len() != manifest.snapshot_bytes {
+        return Err("snapshot_corrupt");
+    }
+    let digest = super::super::file_sha256(&snapshot).map_err(|_| "snapshot_corrupt")?;
+    if !digest.eq_ignore_ascii_case(&manifest.snapshot_digest) {
+        return Err("snapshot_corrupt");
+    }
+    if manifest.has_preferences && !path.join(PREFERENCES_FILE).is_file() {
+        return Err("preferences_missing");
+    }
+    for entry in &manifest.payload {
+        validate_payload_path(&entry.path).map_err(|_| "payload_corrupt")?;
+        let file = path.join(&entry.path);
+        let meta = std::fs::metadata(&file).map_err(|_| "payload_missing")?;
+        if meta.len() != entry.bytes {
+            return Err("payload_corrupt");
+        }
+        let digest = super::super::file_sha256(&file).map_err(|_| "payload_corrupt")?;
+        if !digest.eq_ignore_ascii_case(&entry.sha256) {
+            return Err("payload_corrupt");
+        }
+    }
+    Ok(manifest)
+}
+
 /// 发布选项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublishOptions {
@@ -365,8 +402,45 @@ pub fn publish(
     preferences: Option<&MigratablePreferences>,
     options: PublishOptions,
 ) -> Result<PublishedBundle, BundleError> {
+    let staging_name = format!(
+        ".lumicraft-stage-{}",
+        super::super::flow::new_id("bundle-pub-")
+    );
+    publish_with_staging(
+        dest,
+        staging_root,
+        inventory,
+        plan,
+        preferences,
+        options,
+        &staging_name,
+    )
+}
+
+/// 以调用方持有的操作身份（暂存目录名）完成同卷暂存与发布：创建记录登记的暂存名
+/// 与实际暂存目录一致，中断后可凭同一身份核对与回收本次暂存。
+///
+/// # Errors
+///
+/// 暂存名非法、目标已存在、落在应用数据内部、清单/载荷校验失败或写出失败。
+pub fn publish_with_staging(
+    dest: &Path,
+    staging_root: &Path,
+    inventory: &BundleInventory,
+    plan: &CollectionPlan,
+    preferences: Option<&MigratablePreferences>,
+    options: PublishOptions,
+    staging_dir_name: &str,
+) -> Result<PublishedBundle, BundleError> {
     if dest.exists() {
         return Err(BundleError::Scan("publish_exists"));
+    }
+    if !staging_dir_name.starts_with(".lumicraft-stage-")
+        || staging_dir_name.len() <= ".lumicraft-stage-".len()
+        || staging_dir_name.contains('/')
+        || staging_dir_name.contains("..")
+    {
+        return Err(BundleError::Scan("publish_stage_name"));
     }
     let parent = dest
         .parent()
@@ -375,11 +449,7 @@ pub fn publish(
         return Err(BundleError::Scan("publish_no_parent"));
     }
     std::fs::create_dir_all(staging_root).map_err(|_| BundleError::Scan("publish_stage"))?;
-    let op_id = format!(
-        ".lumicraft-stage-{}",
-        super::super::flow::new_id("bundle-pub-")
-    );
-    let staging = staging_root.join(&op_id);
+    let staging = staging_root.join(staging_dir_name);
     if staging.exists() {
         return Err(BundleError::Scan("publish_stage_exists"));
     }
@@ -438,19 +508,17 @@ fn publish_into(
     )?;
     snapshot_bytes(&mut manifest, &snapshot_dest)?;
 
-    // 载荷：只复制 Verified 项，按规划落点写入并核对。
-    for item in &plan.items {
-        if let PayloadStatus::Verified { source, .. } = &item.status {
-            validate_payload_path(&item.package_path)?;
-            let dest = staging.join(&item.package_path);
-            let entry = manifest
-                .payload
-                .iter()
-                .find(|e| e.path == item.package_path)
-                .ok_or(BundleError::Scan("payload_entry"))?;
-            let bytes = copy_verified(source, &dest, &entry.sha256)?;
-            debug_assert_eq!(bytes, entry.bytes);
-        }
+    // 载荷：按去重后的复制计划每份只写一次；同字节多引用的绑定仍各自留在清单与档库。
+    for (source, package_path) in &plan.copies {
+        validate_payload_path(package_path)?;
+        let dest = staging.join(package_path);
+        let entry = manifest
+            .payload
+            .iter()
+            .find(|e| e.path == *package_path)
+            .ok_or(BundleError::Scan("payload_entry"))?;
+        let bytes = copy_verified(source, &dest, &entry.sha256)?;
+        debug_assert_eq!(bytes, entry.bytes);
     }
 
     // 偏好。
@@ -472,7 +540,8 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::backup::bundle::manifest::{DependencyKind, DependencyManifest};
+    use crate::backup::bundle::manifest::{Dependency, DependencyKind, DependencyManifest};
+    use std::os::unix::ffi::OsStrExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp(tag: &str) -> PathBuf {
@@ -617,6 +686,71 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn publish_deduplicates_shared_payload_path_for_twin_originals() {
+        let dir = temp("twin-publish");
+        let (inv, digest) = inventory(&dir);
+        // 两颗同字节原片位于不同路径：归集把它们归到同一包内落点。
+        let src_a = dir.join("origin-a.png");
+        let src_b = dir.join("origin-b.png");
+        std::fs::write(&src_a, b"twin-original-bytes").unwrap();
+        std::fs::write(&src_b, b"twin-original-bytes").unwrap();
+        let sha = super::super::super::file_sha256(&src_a).unwrap();
+        let manifest = DependencyManifest {
+            schema: 1,
+            dependencies: vec![
+                Dependency {
+                    kind: DependencyKind::Original,
+                    identity: sha.clone(),
+                    location_hint: Some(src_a.as_os_str().as_bytes().to_vec()),
+                    referenced_by: vec![],
+                },
+                Dependency {
+                    kind: DependencyKind::Original,
+                    identity: sha.clone(),
+                    location_hint: Some(src_b.as_os_str().as_bytes().to_vec()),
+                    referenced_by: vec![],
+                },
+            ],
+        };
+        let plan = super::super::collect::plan(
+            &manifest,
+            &dir,
+            super::super::collect::CollectOptions {
+                include_originals: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.items.len(), 2, "两条原片绑定各自保留");
+        assert_eq!(plan.items[0].package_path, plan.items[1].package_path);
+        assert_eq!(plan.copies.len(), 1, "同字节只复制一次");
+
+        let dest = dir.join("twin-backup");
+        let staging = dir.join("twin-staging");
+        let published = publish(
+            &dest,
+            &staging,
+            &inv,
+            &plan,
+            None,
+            PublishOptions { created_at: 1 },
+        )
+        .expect("同字节两条引用共享包内落点时不得重复写出");
+        let originals: Vec<_> = published
+            .manifest
+            .payload
+            .iter()
+            .filter(|entry| entry.path.starts_with("payload/original-"))
+            .collect();
+        assert_eq!(originals.len(), 1);
+        assert_eq!(originals[0].sha256, sha);
+        assert_eq!(
+            std::fs::read(dest.join(&originals[0].path)).unwrap(),
+            b"twin-original-bytes"
+        );
+        assert_eq!(published.manifest.snapshot_digest, digest);
     }
 
     #[test]

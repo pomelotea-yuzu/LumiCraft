@@ -344,6 +344,9 @@ impl EditorService {
         }
         let still_current =
             || lock(&self.manifest).is_ok_and(|state| state.preparing_intent == Some(req.intent));
+        // FIX10：表头方案身份与 `variant_info()` 同一口径（含首次保存后的回填与已保存令牌），
+        // 避免接纳端比对时因原始状态尚未回填而误报 manifest.header。
+        let resolved_variant = self.variant_info();
         let (group, current, activation, revision, variant_id, token, current_sha, star_generation) = {
             let state = lock(&self.state)?;
             let group = state
@@ -374,8 +377,8 @@ impl EditorService {
                 current,
                 state.activation_id,
                 ledger.revision(),
-                state.variant.as_ref().map(|v| v.variant_id.clone()),
-                state.variant.as_ref().map(|v| v.revision_token.clone()),
+                resolved_variant.as_ref().map(|v| v.variant_id.clone()),
+                resolved_variant.as_ref().map(|v| v.revision_token.clone()),
                 state.binding.as_ref().map(|b| b.sha256.clone()),
                 star_generation,
             )

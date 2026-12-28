@@ -195,7 +195,7 @@ export function createRecentWork(deps: RecentWorkDeps): RecentWorkView {
     const img = doc.createElement("img");
     img.alt = `${card.name} ${ZH.recent.thumbnailAlt}`;
     img.hidden = true;
-    const cached = loader.cached(card.key);
+    const cached = loader.cached(card.key, card.primaryPath, card.sourceSha256);
     if (cached) {
       img.src = cached;
       img.hidden = false;

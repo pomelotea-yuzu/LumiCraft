@@ -65,6 +65,92 @@ fn parse_format(spec: &str) -> Result<crate::OutputFormat, ServiceError> {
     })
 }
 
+/// 迁移授权行本轮核对后的处置：跳过（已发布/待核对）、可派工或需重新规划。
+#[derive(Clone, Copy)]
+enum AuthStep {
+    Skip,
+    Dispatch,
+    Replan(&'static str),
+}
+
+/// 一行发布日志证据的核对结论：可证明已发布 / 可证明未发布 / 保持待核对。
+enum JournalRowVerdict {
+    Published { bytes: u64 },
+    NotPublished,
+    NeedsReconcile(&'static str),
+}
+
+/// 比较日志记录的目标与当前计划目标：先比字面路径，再比规范化父目录下的同名文件。
+fn same_queue_target(recorded: &std::path::Path, expected: &std::path::Path) -> bool {
+    if recorded == expected {
+        return true;
+    }
+    if recorded.file_name() != expected.file_name() {
+        return false;
+    }
+    match (recorded.parent(), expected.parent()) {
+        (Some(left), Some(right)) => {
+            match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+                (Ok(left), Ok(right)) => left == right,
+                _ => left == right,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// 已有已发布终态时 `settle` 的幂等冲突视作成功；只有写入失败才算待补回执。
+fn settle_published(journal: &lumicraft_io::PublishJournal, key: &str) -> bool {
+    journal
+        .settle(key, &lumicraft_io::PublishSettlement::Published)
+        .is_ok()
+        || matches!(
+            journal.terminal(key),
+            Some(lumicraft_io::PublishSettlement::Published)
+        )
+}
+
+/// 只读核对一行尝试键对应的发布日志：已发布（目标字节吻合）、可信未发布，或证据不足待核对。
+/// 待核对的行不得再次派工；目标路径与当前计划不符也算证据不足。
+fn inspect_journal_row(
+    journal: &lumicraft_io::PublishJournal,
+    key: &str,
+    expected_target: Option<&std::path::Path>,
+) -> JournalRowVerdict {
+    let Ok(intent) = journal.intent(key) else {
+        return JournalRowVerdict::NeedsReconcile("queue.publish_needs_check");
+    };
+    let terminal = journal.terminal(key);
+    if matches!(
+        terminal,
+        Some(lumicraft_io::PublishSettlement::NotPublished(_))
+    ) {
+        return JournalRowVerdict::NotPublished;
+    }
+    let Some(intent) = intent else {
+        // 结算记录缺失：无法证明旧尝试是否已发布，保持待核对，不再次派工。
+        return JournalRowVerdict::NeedsReconcile("queue.publish_needs_check");
+    };
+    if let Some(expected) = expected_target
+        && !same_queue_target(&intent.target, expected)
+    {
+        return JournalRowVerdict::NeedsReconcile("queue.publish_needs_check");
+    }
+    if journal.verify_target(&intent) {
+        return JournalRowVerdict::Published {
+            bytes: intent.bytes,
+        };
+    }
+    if !matches!(terminal, Some(lumicraft_io::PublishSettlement::Published))
+        && std::fs::symlink_metadata(&intent.target)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        && intent.target.parent().is_some_and(std::path::Path::is_dir)
+    {
+        return JournalRowVerdict::NotPublished;
+    }
+    JournalRowVerdict::NeedsReconcile("queue.publish_needs_check")
+}
+
 impl EditorService {
     /// 结算后把每项终态写回队列，并标记批次结束（或停止以便续跑）。
     /// 发布/失败原因以稳定码记录，不携带用户数值。
@@ -335,29 +421,9 @@ impl EditorService {
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;
-        // 按冻结摘要反解规范路径；摘要对应多路径时（如相同夹具多张），用当前工作区
-        // 按 photo_id 定位路径，但**仍以冻结摘要核对字节**，绝不因路径一致就放松身份。
-        let binding = match archive
-            .binding_by_sha(&item.binding_sha256)
-            .map_err(|_| ServiceError::Fault("queue.binding"))?
-        {
-            Some(binding) => binding,
-            None if item.source_path.is_some() => SourceBinding::new(
-                item.source_path
-                    .clone()
-                    .ok_or(ServiceError::Stale("queue.source_missing"))?,
-                item.binding_sha256.clone(),
-            ),
-            None => {
-                let ws = self
-                    .workspace_snapshot()
-                    .ok_or(ServiceError::Fault("queue.workspace"))?;
-                let entry = ws
-                    .find(&item.photo_id)
-                    .ok_or(ServiceError::Stale("queue.source_missing"))?;
-                SourceBinding::new(entry.path.clone(), item.binding_sha256.clone())
-            }
-        };
+        // FIX10：按队列行自身的原绑定解析当前源定位（稳定身份优先），再核验字节；
+        // 同摘要多条路径不拿其他照片顶替，身份不完整的行受阻保留原票。
+        let binding = self.resolve_queue_source_binding(&archive, item)?;
         let mut prepared = self.prepare_source_expected(&binding.canonical_path, Some(&binding))?;
         let document_json = item
             .frozen_document
@@ -369,23 +435,27 @@ impl EditorService {
         std::sync::Arc::get_mut(&mut prepared.session)
             .ok_or(ServiceError::Fault("queue.source_shared"))?
             .set_input_profile(document.input_profile);
-        // 优先按票冻结的修订 token 还原接纳时的确切修订；旧队列行无 token 才回退当前存储修订。
-        let frozen_revision = item
-            .frozen_revision
-            .or_else(|| {
-                item.revision_token.as_deref().and_then(|token| {
-                    archive
-                        .revision_for_token(&binding, item.variant_id.as_deref(), token)
-                        .ok()
-                        .flatten()
-                })
-            })
-            .unwrap_or_else(|| {
-                archive
-                    .stored_revision(&binding)
-                    .unwrap_or(None)
-                    .unwrap_or(0)
-            });
+        // FIX10：三档证据——票内冻结修订；带令牌旧票按令牌还原原修订；无令牌旧票才沿当前存储修订。
+        // 令牌查不到或读失败时该行受阻，禁止以当前版本或数字修订顶替原画面。
+        let frozen_revision = if let Some(revision) = item.frozen_revision {
+            revision
+        } else if let Some(token) = item
+            .revision_token
+            .as_deref()
+            .filter(|token| !token.is_empty())
+        {
+            match archive.revision_for_token(&binding, item.variant_id.as_deref(), token) {
+                Ok(Some(revision)) => revision,
+                Ok(None) => return Err(ServiceError::Stale("queue.revision_unverifiable")),
+                Err(_) => return Err(ServiceError::Fault("queue.revision")),
+            }
+        } else {
+            match archive.stored_revision(&binding) {
+                Ok(Some(revision)) => revision,
+                Ok(None) => 0,
+                Err(_) => return Err(ServiceError::Fault("queue.revision")),
+            }
+        };
         let mut snapshot = lumicraft_io::snapshot_with_document(
             &prepared.session.source,
             &document,
@@ -539,7 +609,7 @@ impl EditorService {
         let lens = self.resolve_lens_attachment(&snapshot)?;
         // V3-21：自动景深 v2 深度随票冻结；坏档 fail closed。
         let photo_blur_depth = self.resolve_photo_blur_depth(&snapshot)?;
-        let layer_tree = self.resolve_export_layer_tree(&snapshot)?;
+        let layer_tree = self.resolve_export_layer_tree(&snapshot, source.effective_size)?;
         let ranges = crate::manual_mask_range::resolve_range_bindings(
             self,
             &snapshot,
@@ -654,13 +724,18 @@ impl EditorService {
                     continue;
                 }
                 let item = &mut record.items[index];
-                if let Some(key) = &item.journal_key
-                    && journal
-                        .intent(key)?
-                        .is_none_or(|intent| !journal.verify_target(&intent))
-                {
-                    item.state = QueueItemState::NeedsReconcile;
-                    item.reason = Some("queue.published_changed".into());
+                if let Some(key) = item.journal_key.clone() {
+                    let expected = item
+                        .destination
+                        .clone()
+                        .unwrap_or_else(|| record.target_dir.join(&item.file_name));
+                    if !matches!(
+                        inspect_journal_row(&journal, &key, Some(&expected)),
+                        JournalRowVerdict::Published { .. }
+                    ) {
+                        item.state = QueueItemState::NeedsReconcile;
+                        item.reason = Some("queue.published_changed".into());
+                    }
                 }
                 continue;
             }
@@ -686,6 +761,96 @@ impl EditorService {
                 let Some(dir_identity) = batch.dir_identity.clone() else {
                     continue;
                 };
+                let planned_path = std::path::PathBuf::from(&planned_target);
+                let step = {
+                    let item = &mut record.items[index];
+                    // 确认的新目标目录必须仍是同一目录；被替换时停住该行等待重新核对。
+                    let dir_current = batch
+                        .target_dir
+                        .as_deref()
+                        .and_then(|dir| crate::directory_identity(std::path::Path::new(dir)).ok())
+                        .is_some_and(|(_, current)| current == dir_identity);
+                    if !dir_current {
+                        item.state = QueueItemState::NeedsReconcile;
+                        item.reason = Some("migration.target_changed".into());
+                        AuthStep::Replan("migration.target_changed")
+                    } else if let Some(key) = item.journal_key.clone() {
+                        // 授权迁移后按新目标与本次发布键核对原尝试：已发布只补记回执、不重写；
+                        // 证据不足或目标不符保持待核对、不派工；只有可证明未发布才重新派工。
+                        match inspect_journal_row(&journal, &key, Some(&planned_path)) {
+                            JournalRowVerdict::Published { bytes } => {
+                                let settled = settle_published(&journal, &key);
+                                if let Some(parent) = planned_path.parent() {
+                                    let _ = lumicraft_io::publish::cleanup_task_temps(parent, &key);
+                                }
+                                item.bytes = Some(bytes);
+                                if settled {
+                                    item.state = QueueItemState::Published;
+                                    item.reason = None;
+                                } else {
+                                    item.state = QueueItemState::NeedsReconcile;
+                                    item.reason = Some("queue.publish_receipt_pending".into());
+                                }
+                                AuthStep::Skip
+                            }
+                            JournalRowVerdict::NeedsReconcile(reason) => {
+                                item.state = QueueItemState::NeedsReconcile;
+                                item.reason = Some(reason.into());
+                                AuthStep::Skip
+                            }
+                            JournalRowVerdict::NotPublished => {
+                                if planned_path.symlink_metadata().is_ok() {
+                                    // 确认后新目标出现同名文件（即使同内容）：不覆盖不复用。
+                                    item.state = QueueItemState::NeedsReconcile;
+                                    item.reason = Some("migration.target_exists".into());
+                                    AuthStep::Replan("migration.target_exists")
+                                } else {
+                                    let cleanup_ok = planned_path.parent().is_some_and(|parent| {
+                                        key.starts_with("pub-")
+                                            && key
+                                                .bytes()
+                                                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                                            && lumicraft_io::publish::cleanup_task_temps(
+                                                parent, &key,
+                                            )
+                                            .is_ok()
+                                    });
+                                    if cleanup_ok {
+                                        item.journal_key = None;
+                                        AuthStep::Dispatch
+                                    } else {
+                                        item.state = QueueItemState::Failed;
+                                        item.reason = Some("queue.staging_cleanup".into());
+                                        AuthStep::Skip
+                                    }
+                                }
+                            }
+                        }
+                    } else if item.state == QueueItemState::NeedsReconcile {
+                        // 待核对且没有发布日志：不再次派工。
+                        AuthStep::Skip
+                    } else if planned_path.symlink_metadata().is_ok() {
+                        item.state = QueueItemState::NeedsReconcile;
+                        item.reason = Some("migration.target_exists".into());
+                        AuthStep::Replan("migration.target_exists")
+                    } else {
+                        AuthStep::Dispatch
+                    }
+                };
+                match step {
+                    AuthStep::Skip => continue,
+                    AuthStep::Replan(reason) => {
+                        let _ = migration::mark_row_requires_replan(
+                            archive.as_ref(),
+                            "photo",
+                            &record.batch_id,
+                            &identity,
+                            reason,
+                        );
+                        continue;
+                    }
+                    AuthStep::Dispatch => {}
+                }
                 match self.rebuild_frozen_ticket(record, &record.items[index]) {
                     Ok(mut ticket) if ticket.target.to_string_lossy() == planned_target => {
                         ticket.migration_guard = Some(crate::batch_export::MigrationPublishGuard {
@@ -706,46 +871,32 @@ impl EditorService {
                 continue;
             }
             let item = &mut record.items[index];
-            if let Some(key) = &item.journal_key {
-                match journal.intent(key) {
-                    Ok(Some(intent))
-                        if !matches!(
-                            journal.terminal(key),
-                            Some(lumicraft_io::PublishSettlement::NotPublished(_))
-                        ) && journal.verify_target(&intent) =>
-                    {
-                        let settled =
-                            journal.settle(key, &lumicraft_io::PublishSettlement::Published);
-                        if let Some(parent) = intent.target.parent() {
-                            let _ = lumicraft_io::publish::cleanup_task_temps(parent, key);
+            if let Some(key) = item.journal_key.clone() {
+                let expected = item
+                    .destination
+                    .clone()
+                    .unwrap_or_else(|| record.target_dir.join(&item.file_name));
+                match inspect_journal_row(&journal, &key, Some(&expected)) {
+                    JournalRowVerdict::Published { bytes } => {
+                        let settled = settle_published(&journal, &key);
+                        if let Some(parent) = expected.parent() {
+                            let _ = lumicraft_io::publish::cleanup_task_temps(parent, &key);
                         }
-                        item.bytes = Some(intent.bytes);
-                        if settled.is_err() {
+                        item.bytes = Some(bytes);
+                        if settled {
+                            item.state = QueueItemState::Published;
+                            item.reason = None;
+                        } else {
                             // V4-03：成片证据吻合但回执未落盘，保留成片并等待补记。
                             item.state = QueueItemState::NeedsReconcile;
                             item.reason = Some("queue.publish_receipt_pending".into());
-                        } else {
-                            item.state = QueueItemState::Published;
-                            item.reason = None;
                         }
                         continue;
                     }
-                    Ok(None) if journal.terminal(key).is_none() => {}
-                    Ok(Some(intent))
-                        if journal.terminal(key)
-                            != Some(lumicraft_io::PublishSettlement::Published)
-                            && std::fs::symlink_metadata(&intent.target).is_err_and(|error| {
-                                error.kind() == std::io::ErrorKind::NotFound
-                            })
-                            && intent.target.parent().is_some_and(std::path::Path::is_dir) => {}
-                    Ok(_)
-                        if matches!(
-                            journal.terminal(key),
-                            Some(lumicraft_io::PublishSettlement::NotPublished(_))
-                        ) => {}
-                    _ => {
+                    JournalRowVerdict::NotPublished => {}
+                    JournalRowVerdict::NeedsReconcile(reason) => {
                         item.state = QueueItemState::NeedsReconcile;
-                        item.reason = Some("queue.publish_needs_check".into());
+                        item.reason = Some(reason.into());
                         continue;
                     }
                 }
@@ -843,15 +994,68 @@ impl EditorService {
         Ok(id)
     }
 
-    /// 按冻结项的原片摘要解析绑定，并读取该原片当前档库身份，供续跑前核对。
+    /// 按队列行自身记录的原绑定解析当前源定位：稳定照片身份优先，其次票内原路径、
+    /// 摘要唯一路径与工作区定位；同摘要多条路径不拿其他照片顶替。
+    fn resolve_queue_source_binding(
+        &self,
+        archive: &crate::archive::Archive,
+        item: &QueueItem,
+    ) -> Result<SourceBinding, ServiceError> {
+        // 1. source_id 是跨重连/恢复重绑保留的稳定身份；行仍在即以它的当前定位为准。
+        if let Some(source_id) = item.source_id
+            && let Some(binding) = archive
+                .source_binding_for_id(source_id, item.variant_id.as_deref())
+                .map_err(|_| ServiceError::Fault("queue.binding"))?
+        {
+            if binding.sha256.eq_ignore_ascii_case(&item.binding_sha256) {
+                return Ok(binding);
+            }
+            return Err(ServiceError::Stale("queue.source_changed"));
+        }
+        // 2. 原票定位仍在时优先沿用；同摘要的其他路径不改变原照片身份。
+        if let Some(path) = item.source_path.clone()
+            && path.symlink_metadata().is_ok()
+        {
+            return Ok(SourceBinding::new(path, item.binding_sha256.clone()));
+        }
+        // 3. 原路径失联时只接受档库中该摘要的唯一路径；有冻结令牌时须能对上原修订。
+        if let Some(binding) = archive
+            .binding_by_sha(&item.binding_sha256)
+            .map_err(|_| ServiceError::Fault("queue.binding"))?
+        {
+            let token_matches = item
+                .revision_token
+                .as_deref()
+                .filter(|token| !token.is_empty())
+                .is_none_or(|token| {
+                    matches!(
+                        archive.revision_for_token(&binding, item.variant_id.as_deref(), token),
+                        Ok(Some(_))
+                    )
+                });
+            if token_matches {
+                return Ok(binding);
+            }
+        }
+        // 4. 旧票无路径时按当前工作区同 photo_id 条目定位；字节身份由随后验源核对。
+        if let Some(ws) = self.workspace_snapshot()
+            && let Some(entry) = ws.find(&item.photo_id)
+        {
+            return Ok(SourceBinding::new(
+                entry.path.clone(),
+                item.binding_sha256.clone(),
+            ));
+        }
+        Err(ServiceError::Stale("queue.source_missing"))
+    }
+
+    /// 按冻结项的原绑定解析当前源定位，供续跑前核对。
     #[must_use]
     pub fn export_queue_binding_ready(&self, item: &QueueItem) -> bool {
         let Some(archive) = self.archive_handle() else {
             return false;
         };
-        archive
-            .binding_by_sha(&item.binding_sha256)
-            .is_ok_and(|binding: Option<SourceBinding>| binding.is_some())
+        self.resolve_queue_source_binding(&archive, item).is_ok()
     }
 
     /// Freeze new queues before reporting acceptance. Resumed workers reuse their original ID.
@@ -891,10 +1095,14 @@ impl EditorService {
                     ticket.revision_token.as_deref().unwrap_or(""),
                 )
                 .map_err(|_| ServiceError::Fault("queue.revision"))?;
+            // FIX10：随票记录归档稳定照片身份，恢复重绑或重连后仍按原照片定位；
+            // 无档照片（未保存过）没有 source_id，重建时走旧票定位规则。
+            let source_id = archive.source_id_for(&ticket.binding).ok().flatten();
             items.push(QueueItem {
                 photo_id: ticket.photo_id.clone(),
                 row_id: ticket.row_id.clone(),
                 binding_sha256: ticket.binding.sha256.clone(),
+                source_id,
                 variant_id: ticket.variant_id.clone(),
                 revision_token: ticket.revision_token.clone(),
                 frozen_revision,
@@ -1383,12 +1591,12 @@ impl EditorService {
                 .clone()
                 .unwrap_or_else(|| record.target_dir.join(&item.file_name));
             let published = item.state == QueueItemState::Published;
-            let published_path = if published {
+            let mut published_path = if published {
                 Some(planned.to_string_lossy().to_string())
             } else {
                 None
             };
-            let location_confirmed = published && std::fs::symlink_metadata(&planned).is_ok();
+            let mut location_confirmed = published && std::fs::symlink_metadata(&planned).is_ok();
             let input_available = if item.row_id.is_some() && item.binding_sha256.is_empty() {
                 true
             } else {
@@ -1402,7 +1610,7 @@ impl EditorService {
                     None => !item.binding_sha256.is_empty(),
                 }
             };
-            let (resumable, note) = if let Some(reason) = &paused {
+            let (mut resumable, mut note) = if let Some(reason) = &paused {
                 if matches!(
                     item.state,
                     QueueItemState::Published | QueueItemState::Skipped
@@ -1440,13 +1648,43 @@ impl EditorService {
                     }
                 }
             };
+            // 重开后先按发布日志投影：成片已核对的待补回执与证据不足的待核对都要准确可见，
+            // 不把终态写失败的行显示成可再次派工。
+            let mut status = queue_status_label(item.state);
+            let mut reason = item.reason.clone();
+            if paused.is_none()
+                && matches!(
+                    item.state,
+                    QueueItemState::Pending | QueueItemState::Failed | QueueItemState::NotRun
+                )
+                && let Some(key) = item.journal_key.as_deref()
+                && let Some(journal) = self.publish_journal()
+            {
+                match inspect_journal_row(&journal, key, Some(&planned)) {
+                    JournalRowVerdict::Published { .. } => {
+                        status = "receiptPending";
+                        reason = Some("queue.publish_receipt_pending".to_string());
+                        published_path = Some(planned.to_string_lossy().to_string());
+                        location_confirmed = std::fs::symlink_metadata(&planned).is_ok();
+                        resumable = true;
+                        note = Some("成片已核对，可继续补记发布回执".to_string());
+                    }
+                    JournalRowVerdict::NeedsReconcile(code) => {
+                        status = "receiptPending";
+                        reason = Some(code.to_string());
+                        resumable = false;
+                        note = Some("发布结果待核对，可只读核对后补记回执".to_string());
+                    }
+                    JournalRowVerdict::NotPublished => {}
+                }
+            }
             rows.push(ExportTaskRowView {
                 row_key: item.identity().to_string(),
                 photo_id: item.photo_id.clone(),
                 name: Some(item.file_name.clone()),
                 file_name: Some(item.file_name.clone()),
-                status: queue_status_label(item.state),
-                reason: item.reason.clone(),
+                status,
+                reason,
                 attempt: None,
                 retryable: false,
                 variant_id: item.variant_id.clone(),

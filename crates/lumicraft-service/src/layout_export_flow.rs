@@ -537,6 +537,26 @@ fn reconcile_rows(ticket: &mut LayoutTicket, target_dir: &Path) {
     }
 }
 
+/// 解析排版照片绑定对应的当前来源：版本身份（`variant_id` + 内容身份）优先，
+/// 恢复重绑后仍各自定位原照片与版本；旧绑定无版本身份时才按摘要唯一路径解析。
+/// 同摘要的多条路径不能替代照片身份，身份不完整的行明确受阻。
+fn resolve_layout_source(
+    archive: &Archive,
+    binding: &lumicraft_core::PhotoBinding,
+) -> Result<SourceBinding, ServiceError> {
+    if !binding.variant_id.is_empty()
+        && let Some(source) = archive
+            .binding_for_variant(&binding.variant_id, &binding.content_id)
+            .map_err(|_| ServiceError::Fault("layout_export.archive"))?
+    {
+        return Ok(source);
+    }
+    archive
+        .binding_by_sha(&binding.content_id)
+        .map_err(|_| ServiceError::Fault("layout_export.archive"))?
+        .ok_or(ServiceError::Fault("layout_export.source_missing"))
+}
+
 fn check_node_dependencies(
     service: &EditorService,
     archive: &Archive,
@@ -555,10 +575,7 @@ fn check_node_dependencies(
                 let Some(binding) = binding else {
                     continue;
                 };
-                let source = archive
-                    .binding_by_sha(&binding.content_id)
-                    .map_err(|_| ServiceError::Fault("layout_export.archive"))?
-                    .ok_or(ServiceError::Fault("layout_export.source_missing"))?;
+                let source = resolve_layout_source(archive, binding)?;
                 let prepared =
                     service.prepare_source_expected(&source.canonical_path, Some(&source))?;
                 let extent = prepared.info.effective_size;
@@ -992,10 +1009,7 @@ fn frame_asset(
     node_id: u64,
     binding: &lumicraft_core::PhotoBinding,
 ) -> Result<LayoutNodeAsset, ServiceError> {
-    let source = archive
-        .binding_by_sha(&binding.content_id)
-        .map_err(|_| ServiceError::Fault("layout_export.archive"))?
-        .ok_or(ServiceError::Fault("layout_export.source_missing"))?;
+    let source = resolve_layout_source(archive, binding)?;
     let mut prepared = service.prepare_source_expected(&source.canonical_path, Some(&source))?;
     let extent = prepared.info.effective_size;
     if !binding.input_interpretation.is_empty()

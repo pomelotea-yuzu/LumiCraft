@@ -441,6 +441,10 @@ pub fn parse_tiff(bytes: &[u8]) -> Option<TiffMeta> {
     read_ifd(bytes, endian, ifd0, true)
 }
 
+/// 单个 TIFF/EXIF 字段值的上限：Make/Model 等文本远超此值即视为坏元数据，
+/// 不按声明长度分配无界缓冲。
+const MAX_TIFF_VALUE_BYTES: usize = 1024;
+
 fn read_entry_value(
     endian: Endian,
     bytes: &[u8],
@@ -455,6 +459,9 @@ fn read_entry_value(
         _ => return None,
     };
     let total = usize::try_from(count).ok()?.checked_mul(size)?;
+    if total > MAX_TIFF_VALUE_BYTES {
+        return None;
+    }
     if total <= 4 {
         return Some(field[..total].to_vec());
     }

@@ -387,6 +387,7 @@ fn managed_assets_publish_with_complete_identity_atomically_and_read_legacy_obje
         interpretation: COMPOSITION_INPUT_INTERPRETATION,
         operator_version: COMPOSITION_OPERATOR_VERSION,
         source_kind: "file".to_string(),
+        hold: None,
     };
     assert!(raw_desc.matches_ref(&legacy_ref));
     std::fs::remove_file(&stale_tmp).unwrap();

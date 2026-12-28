@@ -76,3 +76,53 @@ test("加载失败显示占位原因，invalidate 后释放缓存", async () => 
   assert.equal(loader.get(3, "k-fail").error, undefined);
   loader.dispose();
 });
+
+test("按真实并发调度并结算失效等待者，旧代迟到不覆盖新代", async () => {
+  let active = 0;
+  let peak = 0;
+  const gates = [];
+  const updates = [];
+  const calls = [];
+  const loader = createLayerThumbLoader({
+    invoke: (cmd, args) => {
+      calls.push(args.req);
+      active += 1;
+      peak = Math.max(peak, active);
+      return new Promise((resolve) => {
+        gates.push({ resolve, request: args.req });
+      }).finally(() => { active -= 1; });
+    },
+    readContext: () => ({ activationId: 1, revision: 1 }),
+    onUpdate: (id, entry) => updates.push({ id, key: entry.key, loading: entry.loading, error: entry.error }),
+    maxConcurrent: 1,
+  });
+  loader.request([{ id: 2, key: "k-a" }]);
+  loader.request([{ id: 3, key: "k-b" }]);
+  assert.equal(calls.length, 1, "并发上限 1 时第二单排队");
+  assert.equal(loader.get(3, "k-b").loading, true);
+  assert.equal(loader.stats().inflight, 1);
+  loader.invalidate();
+  assert.ok(
+    updates.some((u) => u.id === 3 && u.key === "k-b" && u.loading === false),
+    "排队等待者随失效立即结算",
+  );
+  assert.equal(loader.stats().inflight, 1, "真实在途仍占槽");
+  loader.request([{ id: 2, key: "k-a" }, { id: 3, key: "k-b" }]);
+  assert.equal(calls.length, 1, "旧代在途未结束不超发");
+  gates[0].resolve({ thumbs: [{ id: 2, contentPngBase64: "OLD" }] });
+  await new Promise(setImmediate);
+  assert.equal(calls.length, 2, "旧请求真实结束才调度新一代");
+  assert.equal(loader.stats().inflight, 1);
+  gates[1].resolve({
+    thumbs: [
+      { id: 2, contentPngBase64: PNG },
+      { id: 3, contentPngBase64: PNG },
+    ],
+  });
+  await new Promise(setImmediate);
+  assert.equal(loader.get(2, "k-a").contentUrl, `data:image/png;base64,${PNG}`);
+  assert.equal(loader.get(3, "k-b").loading, false);
+  assert.equal(loader.get(3, "k-b").contentUrl, `data:image/png;base64,${PNG}`);
+  assert.ok(peak <= 1, `实际峰值并发应不超过 1，实际 ${peak}`);
+  assert.equal(loader.stats().inflight, 0);
+});

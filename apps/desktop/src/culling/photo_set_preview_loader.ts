@@ -142,6 +142,8 @@ export function createPhotoSetPreviewLoader(deps: PreviewLoaderDeps): PhotoSetPr
   const queued = new Set<string>();
   let primaryKeys = new Set<string>();
   let prefetchKeys = new Set<string>();
+  // 实际在途的传输槽：失效/关闭清空可见状态，但真实请求继续占并发上限直到结束。
+  let activeRequests = 0;
   let epoch = 0;
   let requestSeq = 0;
   let tick = 0;
@@ -204,27 +206,35 @@ export function createPhotoSetPreviewLoader(deps: PreviewLoaderDeps): PhotoSetPr
   }
 
   function pump(): void {
-    while (inflight.size < maxConcurrent) {
+    while (activeRequests < maxConcurrent) {
       let nextKey: string | null = null;
       for (const key of [...primaryKeys, ...prefetchKeys]) {
-        if (queued.has(key)) {
-          nextKey = key;
-          break;
-        }
         const desc = descriptors.get(key);
-        if (!desc) continue;
-        const isPrimary = primaryKeys.has(key);
-        if (!isPrimary && prefetchPaused) continue;
-        if (cache.has(desc.requestKey)) continue;
-        const shared = inflightFor(desc.requestKey);
-        if (shared) {
-          shared.keys.add(key);
+        if (!desc) {
+          queued.delete(key);
           continue;
         }
-        const state = states.get(key);
-        if (state?.status === "loading" || state?.status === "missing"
-          || state?.status === "temporary" || state?.status === "stale") continue;
-        queued.add(key);
+        const isPrimary = primaryKeys.has(key);
+        if (!isPrimary && prefetchPaused) continue;
+        if (cache.has(desc.requestKey)) {
+          queued.delete(key);
+          continue;
+        }
+        const shared = inflightFor(desc.requestKey);
+        if (shared) {
+          queued.delete(key);
+          if (!shared.keys.has(key)) {
+            shared.keys.add(key);
+            if (states.get(key)?.status !== "loading") emit(key, { status: "loading" });
+          }
+          continue;
+        }
+        if (!queued.has(key)) {
+          const state = states.get(key);
+          if (state?.status === "loading" || state?.status === "missing"
+            || state?.status === "temporary" || state?.status === "stale") continue;
+          queued.add(key);
+        }
         nextKey = key;
         break;
       }
@@ -240,7 +250,15 @@ export function createPhotoSetPreviewLoader(deps: PreviewLoaderDeps): PhotoSetPr
     const requestEpoch = epoch;
     const token = ++requestSeq;
     const jobKeys = new Set<string>([key]);
+    activeRequests += 1;
     inflight.set(`${token}`, { token, keys: jobKeys, requestKey: desc.requestKey });
+    let slotSettled = false;
+    const releaseSlot = () => {
+      if (slotSettled) return;
+      slotSettled = true;
+      activeRequests -= 1;
+      inflight.delete(`${token}`);
+    };
     stats.requests += 1;
     emit(key, { status: "loading" });
     let pending: Promise<PreviewFrameResult>;
@@ -250,7 +268,7 @@ export function createPhotoSetPreviewLoader(deps: PreviewLoaderDeps): PhotoSetPr
       pending = Promise.reject(error);
     }
     pending.then((result) => {
-      inflight.delete(`${token}`);
+      releaseSlot();
       if (requestEpoch !== epoch) {
         // 关闭/换组/换版后迟到的旧帧：不创建对象 URL、不写缓存，直接作废。
         stats.superseded += 1;
@@ -291,7 +309,7 @@ export function createPhotoSetPreviewLoader(deps: PreviewLoaderDeps): PhotoSetPr
       }
       pump();
     }).catch((error) => {
-      inflight.delete(`${token}`);
+      releaseSlot();
       if (requestEpoch !== epoch) {
         stats.superseded += 1;
         pump();
@@ -401,7 +419,7 @@ export function createPhotoSetPreviewLoader(deps: PreviewLoaderDeps): PhotoSetPr
     stats: () => ({
       ...stats,
       cacheSize: cache.size,
-      inflight: inflight.size,
+      inflight: activeRequests,
       prefetchPaused,
     }),
   };

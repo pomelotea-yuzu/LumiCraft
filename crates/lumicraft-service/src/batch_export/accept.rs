@@ -346,8 +346,16 @@ impl EditorService {
                     continue;
                 }
             };
+            // V3-22/FIX10：图层树随票冻结；缺件或坏对象按行受阻，其余行照常出片。
+            let layer_tree = match self.resolve_export_layer_tree(&snapshot, source.effective_size)
+            {
+                Ok(tree) => tree,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             // V3-21：自动景深 v2 深度随票冻结；坏档 fail closed，不派工。
-            let layer_tree = self.resolve_export_layer_tree(&snapshot)?;
             let photo_blur_depth = match self.resolve_photo_blur_depth(&snapshot) {
                 Ok(depth) => depth,
                 Err(error) => {
@@ -1381,8 +1389,16 @@ impl EditorService {
                 return Ok(());
             }
         };
+        // V3-22/FIX10：图层树随票冻结；缺件或坏对象按行受阻，其余行照常出片。
+        let layer_tree =
+            match self.resolve_export_layer_tree(&snapshot, prepared.source.effective_size) {
+                Ok(tree) => tree,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    return Ok(());
+                }
+            };
         // V3-21：自动景深 v2 深度随票冻结；坏档 fail closed，不派工。
-        let layer_tree = self.resolve_export_layer_tree(&snapshot)?;
         let photo_blur_depth = match self.resolve_photo_blur_depth(&snapshot) {
             Ok(depth) => depth,
             Err(error) => {

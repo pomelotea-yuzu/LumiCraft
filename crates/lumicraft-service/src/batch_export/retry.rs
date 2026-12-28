@@ -375,7 +375,8 @@ impl EditorService {
             original.0.source.effective_size,
         )?;
         // V4-18/14：原票重试沿用冻结快照的图层树绑定，绝不置空丢失层序与蒙版。
-        let retry_layer_tree = self.resolve_export_layer_tree(&original.0.snapshot)?;
+        let retry_layer_tree =
+            self.resolve_export_layer_tree(&original.0.snapshot, original.0.source.effective_size)?;
         // C21：终态重试从原票快照重取确认深度；缺件/不等价在此拒绝，不读活态方案。
         let retry_lens = self.resolve_lens_attachment(&original.0.snapshot)?;
         // V3-21：自动景深 v2 深度从原票快照重取；缺件/不等价在此拒绝。

@@ -14,8 +14,30 @@ use lumicraft_core::{
 };
 
 use crate::EditorService;
+use crate::budget::{BudgetKind, BudgetLease};
 use crate::compositing::{RawLayerAsset, canonical_rgba_bytes};
 use crate::error::ServiceError;
+
+/// 已装配的图层树输入：逐像素场 + 受管素材的持有租约（随返回值同生共死）。
+#[derive(Debug, Clone)]
+pub struct ResolvedLayerTree {
+    pub inputs: TreeInputs,
+    pub(crate) leases: Vec<Arc<BudgetLease>>,
+}
+
+/// 冻结的图层树执行绑定：树本体进配方身份，逐像素场及其素材租约随票持有。
+#[derive(Debug, Clone)]
+pub struct FrozenLayerTree {
+    pub binding: LayerTreeBinding,
+    #[allow(dead_code, reason = "租约只在持有期内生效，随票移交到最后持有者退出")]
+    pub(crate) leases: Vec<Arc<BudgetLease>>,
+}
+
+impl PartialEq for FrozenLayerTree {
+    fn eq(&self, other: &Self) -> bool {
+        self.binding == other.binding
+    }
+}
 
 impl EditorService {
     /// 把快照图层树里的本机素材装配成求值场。
@@ -33,17 +55,21 @@ impl EditorService {
     pub(crate) fn resolve_export_layer_tree(
         &self,
         snapshot: &ImagingSnapshot,
-    ) -> Result<Option<LayerTreeBinding>, ServiceError> {
+        source_size: (u32, u32),
+    ) -> Result<Option<FrozenLayerTree>, ServiceError> {
         let Some(tree) = snapshot.layer_composition.as_ref() else {
             return Ok(None);
         };
         if !tree.is_effective() {
             return Ok(None);
         }
-        let inputs = self.resolve_layer_tree_inputs(snapshot)?;
-        Ok(Some(LayerTreeBinding {
-            tree: tree.clone(),
-            inputs,
+        let resolved = self.resolve_layer_tree_inputs_for_source(snapshot, source_size)?;
+        Ok(Some(FrozenLayerTree {
+            binding: LayerTreeBinding {
+                tree: tree.clone(),
+                inputs: resolved.inputs,
+            },
+            leases: resolved.leases,
         }))
     }
 
@@ -57,12 +83,41 @@ impl EditorService {
     pub fn resolve_layer_tree_inputs(
         &self,
         snapshot: &ImagingSnapshot,
-    ) -> Result<TreeInputs, ServiceError> {
+    ) -> Result<ResolvedLayerTree, ServiceError> {
+        let source_size = {
+            let state = crate::lock(&self.state)?;
+            state
+                .session
+                .as_ref()
+                .ok_or(ServiceError::NoSession)?
+                .source
+                .effective_size
+        };
+        self.resolve_layer_tree_inputs_for_source(snapshot, source_size)
+    }
+
+    /// 按指定源画幅装配图层树：导出接纳/重试/续跑使用票据行自己的源尺寸，
+    /// 不读取当前活动会话，避免非活动照片的蒙版网格或素材身份被活动源覆盖。
+    ///
+    /// # Errors
+    ///
+    /// 无会话、provider 不可用、有效依赖缺件／损坏／身份不符、预算不足时返回稳定错误。
+    pub(crate) fn resolve_layer_tree_inputs_for_source(
+        &self,
+        snapshot: &ImagingSnapshot,
+        source_size: (u32, u32),
+    ) -> Result<ResolvedLayerTree, ServiceError> {
         let Some(tree) = snapshot.layer_composition.as_ref() else {
-            return Ok(TreeInputs::default());
+            return Ok(ResolvedLayerTree {
+                inputs: TreeInputs::default(),
+                leases: Vec::new(),
+            });
         };
         if !tree.is_effective() {
-            return Ok(TreeInputs::default());
+            return Ok(ResolvedLayerTree {
+                inputs: TreeInputs::default(),
+                leases: Vec::new(),
+            });
         }
         tree.validate()
             .map_err(|_| ServiceError::Fault("layer_tree.tree_invalid"))?;
@@ -78,17 +133,8 @@ impl EditorService {
         let data_dir = self
             .snapshot_data_root(&archive)
             .ok_or(ServiceError::Fault("layer_tree.data_root"))?;
-        // 范围装配源摘要取冻结快照身份；尺寸取源字节的有效画幅。
+        // 范围装配源摘要取冻结快照身份；尺寸取调用方给出的该行源字节有效画幅。
         let source_hex = snapshot.source.as_hex().to_string();
-        let source_size = {
-            let state = crate::lock(&self.state)?;
-            state
-                .session
-                .as_ref()
-                .ok_or(ServiceError::NoSession)?
-                .source
-                .effective_size
-        };
         let geometry = snapshot.geometry(Extent::new(source_size.0, source_size.1))?;
         let output = geometry.output();
         let mut collector = InputCollector {
@@ -104,13 +150,17 @@ impl EditorService {
             masks: Vec::new(),
             loaded_assets: std::collections::HashSet::new(),
             loaded_masks: std::collections::HashSet::new(),
+            leases: Vec::new(),
         };
         visit_parent(&mut collector, &tree.root)?;
         visit_effects(&mut collector, &tree.root.children, None)?;
-        Ok(TreeInputs {
-            assets: collector.assets,
-            fields: Vec::new(),
-            masks: collector.masks,
+        Ok(ResolvedLayerTree {
+            inputs: TreeInputs {
+                assets: collector.assets,
+                fields: Vec::new(),
+                masks: collector.masks,
+            },
+            leases: collector.leases,
         })
     }
 }
@@ -181,6 +231,8 @@ struct InputCollector<'a> {
     masks: Vec<NodeMask>,
     loaded_assets: std::collections::HashSet<u64>,
     loaded_masks: std::collections::HashSet<u64>,
+    /// FIX10：已装配素材的持有租约，随解析结果移交到最后持有者。
+    leases: Vec<Arc<BudgetLease>>,
 }
 
 impl InputCollector<'_> {
@@ -215,8 +267,11 @@ impl InputCollector<'_> {
                 let provider = self
                     .provider
                     .ok_or(ServiceError::Fault("layer_tree.provider_unavailable"))?;
-                self.assets
-                    .push(load_node_asset(node.id, asset, provider, self.archive)?);
+                let (asset, lease) = load_node_asset(node.id, asset, provider, self.archive)?;
+                self.assets.push(asset);
+                if let Some(lease) = lease {
+                    self.leases.push(lease);
+                }
             }
             LayerKind::Photo(PhotoSource::VersionSnapshot { snapshot }) => {
                 let mut asset =
@@ -873,7 +928,8 @@ fn collect_assets(
 ) -> Result<(), ServiceError> {
     match &node.kind {
         LayerKind::Photo(PhotoSource::ManagedImage { asset }) => {
-            out.push(load_node_asset(node.id, asset, provider, archive)?);
+            let (asset, _lease) = load_node_asset(node.id, asset, provider, archive)?;
+            out.push(asset);
         }
         LayerKind::Photo(PhotoSource::VersionSnapshot { snapshot }) => {
             // 固定版本快照是受管对象，按引用核验回读；缺件/损坏 fail closed。
@@ -890,14 +946,17 @@ fn collect_assets(
 }
 
 /// 单个素材节点：解码 → 内容身份核对 → 成 `NodeAsset`。
+///
+/// 返回的租约覆盖拷贝后的 `NodeAsset.samples` 持有期；provider 侧的持有租约在拷贝
+/// 期间仍在，覆盖双份样点峰值，拷贝完成随 `raw` 释放。
 pub(crate) fn load_node_asset(
     node_id: u64,
     reference: &CompositionAssetRef,
     provider: &Arc<dyn crate::compositing::CompositionAssetProvider>,
     archive: Option<&crate::archive::Archive>,
-) -> Result<NodeAsset, ServiceError> {
+) -> Result<(NodeAsset, Option<Arc<BudgetLease>>), ServiceError> {
     if reference.builtin == lumicraft_core::GENERATIVE_LAYER_ASSET_BUILTIN {
-        return load_generative_layer_asset(node_id, reference, archive);
+        return load_generative_layer_asset(node_id, reference, archive).map(|asset| (asset, None));
     }
     let builtin = reference.builtin.as_str();
     let raw: RawLayerAsset = provider.load(
@@ -911,17 +970,32 @@ pub(crate) fn load_node_asset(
             lumicraft_core::ExternalError::ContentMismatch.to_string(),
         ));
     }
+    // FIX10：拷贝前按共享预算租下副本持有额度；无预算的替身 provider 不占外部额度。
+    let copy_bytes = u64::try_from(raw.rgba.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(4);
+    let hold = match provider.budget() {
+        Some(budget) => Some(Arc::new(
+            budget.try_acquire(BudgetKind::External, copy_bytes)?,
+        )),
+        None => None,
+    };
+    let (width, height) = (raw.width, raw.height);
     // matches_ref 已核对完整身份（含尺寸/解释/算子/来源及新旧摘要），这里只转成 Vec 供 Core 求值。
     let samples = raw.rgba.to_vec();
-    if samples.len() != raw.width as usize * raw.height as usize * 4 {
+    if samples.len() != width as usize * height as usize * 4 {
         return Err(ServiceError::Fault("layer_tree.asset_shape"));
     }
-    Ok(NodeAsset {
-        node_id,
-        width: raw.width,
-        height: raw.height,
-        samples,
-    })
+    drop(raw);
+    Ok((
+        NodeAsset {
+            node_id,
+            width,
+            height,
+            samples,
+        },
+        hold,
+    ))
 }
 
 /// 受管生成图层素材：按 `locator` 指向的档库对象核验种类、尺寸与实际内容摘要。
@@ -1057,7 +1131,7 @@ mod tests {
         let raw = provider
             .load(3, &reference.content_id, "", &reference.locator)
             .unwrap();
-        let node_asset = load_node_asset(3, &reference, &provider, None).unwrap();
+        let (node_asset, _lease) = load_node_asset(3, &reference, &provider, None).unwrap();
         assert_eq!(node_asset.node_id, 3);
         assert_eq!((node_asset.width, node_asset.height), (2, 2));
         assert_eq!(node_asset.samples, raw.rgba.to_vec());
@@ -1065,12 +1139,41 @@ mod tests {
         let src2 = dir.join("tall.png");
         write_png(&src2, 1, 3, [10, 20, 30, 128]);
         let ref2 = provider.import_asset(&src2, "竖片").unwrap();
-        let asset2 = load_node_asset(4, &ref2, &provider, None).unwrap();
+        let (asset2, _lease2) = load_node_asset(4, &ref2, &provider, None).unwrap();
         assert_eq!((asset2.width, asset2.height), (1, 3));
         assert!(
             asset2.samples[3] > 0.0 && asset2.samples[3] < 1.0,
             "alpha 保留"
         );
+    }
+
+    #[test]
+    fn node_asset_holds_budget_until_released() {
+        let (dir, provider, budget) = test_provider();
+        let src = dir.join("hold.png");
+        write_png(&src, 2, 2, [1, 2, 3, 255]);
+        let reference = provider.import_asset(&src, "持有").unwrap();
+        assert_eq!(budget.snapshot().external, 0, "导入完成后不留占用");
+        let raw = provider
+            .load(3, &reference.content_id, "", &reference.locator)
+            .unwrap();
+        assert_eq!(
+            budget.snapshot().external,
+            2 * 2 * 4 * 4,
+            "RawLayerAsset 持有样点期间计入外部预算"
+        );
+        drop(raw);
+        assert_eq!(budget.snapshot().external, 0);
+        let (asset, hold) = load_node_asset(3, &reference, &provider, None).unwrap();
+        let hold = hold.expect("受管素材副本须持有预算租约");
+        assert_eq!(
+            budget.snapshot().external,
+            u64::try_from(asset.samples.len()).unwrap() * 4
+        );
+        drop(hold);
+        assert_eq!(budget.snapshot().external, 0, "租约释放即归还额度");
+        drop(asset);
+        assert_eq!(budget.snapshot().external, 0);
     }
 
     #[test]

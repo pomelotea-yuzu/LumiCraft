@@ -188,6 +188,7 @@ fn template_badge_identity_matches_assembly_digest() {
         interpretation: lumicraft_core::COMPOSITION_INPUT_INTERPRETATION,
         operator_version: lumicraft_core::COMPOSITION_OPERATOR_VERSION,
         source_kind: lumicraft_core::BUILTIN_BADGE_ID.to_string(),
+        hold: None,
     };
     assert!(raw.matches_ref(&badge));
     assert_eq!(badge.content_id, lumicraft_core::builtin_badge_content_id());

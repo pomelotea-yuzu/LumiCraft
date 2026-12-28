@@ -28,6 +28,33 @@ use crate::error::ServiceError;
 const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
 /// 解码样点上限：4096×4096（每像素 4×f32）。
 const MAX_ASSET_PIXELS: u32 = 4096 * 4096;
+/// 解码工作区峰值：解码器最坏 RGBA16（8 B/px）+ 转 RGBA8 副本（4 B/px）。
+const DECODE_WORK_BYTES_PER_PIXEL: u64 = 12;
+
+/// 只读容器头取得尺寸：在取得预算与解码像素前先核对像素上下界。
+fn probe_asset_dimensions(bytes: &[u8]) -> Result<(u32, u32), ServiceError> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| ServiceError::External("composition.asset_decode".into()))?;
+    reader
+        .into_dimensions()
+        .map_err(|_| ServiceError::External("composition.asset_decode".into()))
+}
+
+/// 校验尺寸（非零且不超过 [`MAX_ASSET_PIXELS`]），给出解码工作区与线性样点预算字节数。
+fn asset_budget_bytes(w: u32, h: u32) -> Result<(u64, u64), ServiceError> {
+    let pixels = u64::from(w)
+        .checked_mul(u64::from(h))
+        .filter(|n| *n > 0 && *n <= u64::from(MAX_ASSET_PIXELS))
+        .ok_or_else(|| ServiceError::External("composition.asset_too_large".into()))?;
+    let work = pixels
+        .checked_mul(DECODE_WORK_BYTES_PER_PIXEL)
+        .ok_or(ServiceError::Budget("composition_overflow"))?;
+    let linear = pixels
+        .checked_mul(4 * std::mem::size_of::<f32>() as u64)
+        .ok_or(ServiceError::Budget("composition_overflow"))?;
+    Ok((work, linear))
+}
 
 static ASSET_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -189,34 +216,43 @@ impl LocalFileCompositionProvider {
         if bytes.len() as u64 != len {
             return Err(ServiceError::External("composition.asset_changed".into()));
         }
-        let image = image::load_from_memory(&bytes)
-            .map_err(|_| ServiceError::External("composition.asset_decode".into()))?;
-        let (w, h) = (image.width(), image.height());
-        if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| n > MAX_ASSET_PIXELS) {
-            return Err(ServiceError::External("composition.asset_too_large".into()));
-        }
-        let pixels = u64::from(w) * u64::from(h);
-        let peak = pixels
-            .checked_mul(4)
-            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>() as u64 * 2))
-            .ok_or(ServiceError::Budget("composition_overflow"))?;
-        let _decode_lease = self.budget.try_acquire(BudgetKind::External, peak)?;
-        let rgba8 = image.to_rgba8().into_raw();
-        let mut samples = Vec::with_capacity(rgba8.len());
-        for px in rgba8.as_chunks::<4>().0 {
-            samples.push(srgb_to_linear(px[0]));
-            samples.push(srgb_to_linear(px[1]));
-            samples.push(srgb_to_linear(px[2]));
-            samples.push(f32::from(px[3]) / 255.0);
-        }
-        let content_id = managed_asset_content_id(
-            w,
-            h,
-            COMPOSITION_INPUT_INTERPRETATION,
-            COMPOSITION_OPERATOR_VERSION,
-            COMPOSITION_SOURCE_FILE,
-            &samples,
-        );
+        let (w, h, content_id) = {
+            // FIX10：先探测尺寸并校验上下界，取得解码工作区与样点持有租约后再解码。
+            let (w, h) = probe_asset_dimensions(&bytes)?;
+            let (work_bytes, linear_bytes) = asset_budget_bytes(w, h)?;
+            let decode_lease = self.budget.try_acquire(BudgetKind::External, work_bytes)?;
+            let hold_lease = self
+                .budget
+                .try_acquire(BudgetKind::External, linear_bytes)?;
+            let image = image::load_from_memory(&bytes)
+                .map_err(|_| ServiceError::External("composition.asset_decode".into()))?;
+            if image.width() != w || image.height() != h {
+                return Err(ServiceError::External("composition.asset_decode".into()));
+            }
+            let rgba8 = image.to_rgba8().into_raw();
+            drop(image);
+            let mut samples = Vec::with_capacity(rgba8.len());
+            for px in rgba8.as_chunks::<4>().0 {
+                samples.push(srgb_to_linear(px[0]));
+                samples.push(srgb_to_linear(px[1]));
+                samples.push(srgb_to_linear(px[2]));
+                samples.push(f32::from(px[3]) / 255.0);
+            }
+            drop(rgba8);
+            drop(decode_lease);
+            let content_id = managed_asset_content_id(
+                w,
+                h,
+                COMPOSITION_INPUT_INTERPRETATION,
+                COMPOSITION_OPERATOR_VERSION,
+                COMPOSITION_SOURCE_FILE,
+                &samples,
+            );
+            // 样点只用于计算身份；发布与回读核对前先归还持有租约。
+            drop(samples);
+            drop(hold_lease);
+            (w, h, content_id)
+        };
         let byte_sha256 = hex_digest(Sha256::digest(&bytes));
 
         // 受管对象目录：相对数据根，名字由完整内容摘要前缀保证同内容幂等、异内容隔离。
@@ -286,22 +322,22 @@ impl CompositionAssetProvider for LocalFileCompositionProvider {
         if bytes.len() as u64 != len {
             return Err(ServiceError::External("composition.asset_changed".into()));
         }
+        // FIX10：同一份已验字节先探测尺寸并校验上下界，解码前租下工作区与样点持有租约；
+        // 工作区租约随转换完成归还，样点持有租约随 `RawLayerAsset` 移交到最后持有者。
+        let (w, h) = probe_asset_dimensions(&bytes)?;
+        let (work_bytes, linear_bytes) = asset_budget_bytes(w, h)?;
+        let decode_lease = self.budget.try_acquire(BudgetKind::External, work_bytes)?;
+        let hold_lease = Arc::new(
+            self.budget
+                .try_acquire(BudgetKind::External, linear_bytes)?,
+        );
         let image = image::load_from_memory(&bytes)
             .map_err(|_| ServiceError::External("composition.asset_decode".into()))?;
-        let (w, h) = (image.width(), image.height());
-        if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| n > MAX_ASSET_PIXELS) {
-            return Err(ServiceError::External("composition.asset_too_large".into()));
+        if image.width() != w || image.height() != h {
+            return Err(ServiceError::External("composition.asset_decode".into()));
         }
-        // R13：解码／转换工作区与线性样点在**分配前**按峰值一并计费，与上面的压缩
-        // 暂存租约重叠计入同一 ResourceBudget；租约随本函数返回移交到最终持有者。
-        let pixels = u64::from(w) * u64::from(h);
-        let rgba8_bytes = pixels * 4;
-        let linear_bytes = pixels * 4 * std::mem::size_of::<f32>() as u64;
-        let peak = rgba8_bytes
-            .checked_add(linear_bytes)
-            .ok_or(ServiceError::Budget("composition_overflow"))?;
-        let _decode_lease = self.budget.try_acquire(BudgetKind::External, peak)?;
         let rgba8 = image.to_rgba8().into_raw();
+        drop(image);
         // sRGB 8-bit → 线性 f32；alpha 保持 0..1，不作预乘。
         let mut samples = Vec::with_capacity(rgba8.len());
         for px in rgba8.as_chunks::<4>().0 {
@@ -310,6 +346,8 @@ impl CompositionAssetProvider for LocalFileCompositionProvider {
             samples.push(srgb_to_linear(px[2]));
             samples.push(f32::from(px[3]) / 255.0);
         }
+        drop(rgba8);
+        drop(decode_lease);
         // 身份只信解码样点：候选内容不符即当场拒绝，不被 provider 自报或 locator 蒙混。
         // expected 为空只用于"先解码求身份"的诊断入口；正式装配的引用身份必非空。
         if !expected_content_id.is_empty() {
@@ -339,6 +377,7 @@ impl CompositionAssetProvider for LocalFileCompositionProvider {
             interpretation: COMPOSITION_INPUT_INTERPRETATION,
             operator_version: COMPOSITION_OPERATOR_VERSION,
             source_kind: COMPOSITION_SOURCE_FILE.to_string(),
+            hold: Some(hold_lease),
         })
     }
 
@@ -349,15 +388,21 @@ impl CompositionAssetProvider for LocalFileCompositionProvider {
     ) -> Result<CompositionAssetRef, ServiceError> {
         LocalFileCompositionProvider::import_asset(self, source, display_name)
     }
+
+    fn budget(&self) -> Option<&ResourceBudget> {
+        Some(self.budget.as_ref())
+    }
 }
 
 fn decode_asset_samples(bytes: &[u8]) -> Option<(u32, u32, Vec<f32>)> {
     if bytes.len() as u64 > MAX_ASSET_BYTES {
         return None;
     }
+    // 先探测尺寸并校验上下界，超限图不进入像素解码。
+    let (w, h) = probe_asset_dimensions(bytes).ok()?;
+    asset_budget_bytes(w, h).ok()?;
     let image = image::load_from_memory(bytes).ok()?;
-    let (w, h) = (image.width(), image.height());
-    if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| n > MAX_ASSET_PIXELS) {
+    if image.width() != w || image.height() != h {
         return None;
     }
     let rgba8 = image.to_rgba8().into_raw();
@@ -425,6 +470,27 @@ mod tests {
         assert!((srgb_to_linear(255) - 1.0).abs() < 1e-6);
         assert!(srgb_to_linear(128) > srgb_to_linear(64));
         assert!(srgb_to_linear(128) < srgb_to_linear(192));
+    }
+
+    #[test]
+    fn asset_budget_bounds_accept_limit_and_reject_outside() {
+        let (work, linear) = asset_budget_bytes(4096, 4096).unwrap();
+        assert_eq!(work, u64::from(MAX_ASSET_PIXELS) * 12);
+        assert_eq!(linear, u64::from(MAX_ASSET_PIXELS) * 16);
+        for (w, h) in [
+            (4097, 4096),
+            (4096, 4097),
+            (0, 4),
+            (4, 0),
+            (u32::MAX, u32::MAX),
+        ] {
+            let err = asset_budget_bytes(w, h).unwrap_err();
+            assert_eq!(
+                err.stable_code(),
+                "service.external.composition.asset_too_large",
+                "{w}x{h}"
+            );
+        }
     }
 
     #[test]

@@ -19,6 +19,7 @@ export function relocationModel(payload) {
     displayName: m.displayName,
     relativePath: m.relativePath ?? null,
     outcome: m.outcome,
+    reason: m.reason ?? null,
   }));
   return {
     projectId: payload?.projectId ?? null,
@@ -26,6 +27,19 @@ export function relocationModel(payload) {
     rows,
     matchedIds: rows.filter((r) => r.outcome === "match").map((r) => r.memberId),
   };
+}
+
+/** 重连逐成员结果的统一文案；预检与提交回执共用。 */
+export function relocationOutcomeLabel(outcome) {
+  switch (outcome) {
+    case "match": return "可重连";
+    case "moved": return "已重连";
+    case "unselected": return "未选入本次重连";
+    case "needs_identity": return "需建立身份";
+    case "mismatch": return "内容不符";
+    case "no_candidate": return "未匹配";
+    default: return "未匹配";
+  }
 }
 
 /** 无项目重连的旧身份清单投影。 */

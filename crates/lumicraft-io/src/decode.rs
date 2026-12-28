@@ -14,7 +14,9 @@ use lumicraft_core::ExposurePlan;
 use lumicraft_core::grid::Orientation;
 use lumicraft_core::{WorkingImage, estimate_bytes};
 
-use crate::declarations::{ColorDeclaration, png_declarations};
+use crate::declarations::{
+    ColorDeclaration, MAX_METADATA_BYTES, inflate_icc_profile, png_declarations_slices,
+};
 use crate::error::{IoError, IoErrorCode, Stage};
 use crate::icc::RgbProfile;
 use crate::input::DEFAULT_MAX_SOURCE_BYTES;
@@ -46,38 +48,62 @@ impl Default for Limits {
     }
 }
 
-fn png_chunks(bytes: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
-    // 只做块级遍历，不解压 IDAT：声明判定必须能在像素解码之前完成
+/// 只读取判定所需的元数据块（IHDR/iCCP/sRGB/gAMA/cHRM/eXIf），不复制像素数据。
+/// 截断块链与超过 [`MAX_METADATA_BYTES`] 的声明总量都在分配任何解析缓冲前拒绝。
+type MetadataChunk<'a> = (&'a [u8], &'a [u8]);
+
+/// 单张图参与判定的元数据块数量上限：块链本身按字节受限，但零长块可无限重复，
+/// 收集视图前先按数量限额，避免声明解析缓冲脱离元数据预算。
+const MAX_METADATA_CHUNKS: usize = 1024;
+
+fn png_metadata_chunks(bytes: &[u8]) -> Result<Vec<MetadataChunk<'_>>, &'static str> {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return None;
+        return Err("PNG 块链不完整");
     }
     let mut off = 8usize;
     let mut out = Vec::new();
+    let mut metadata_bytes = 0usize;
     while off + 8 <= bytes.len() {
         let len = u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
             as usize;
-        let tag = bytes[off + 4..off + 8].to_vec();
+        let tag = &bytes[off + 4..off + 8];
         let start = off + 8;
-        let end = start.checked_add(len)?;
+        let end = start.checked_add(len).ok_or("PNG 块链不完整")?;
         if end + 4 > bytes.len() {
-            return None; // 声明截断：交给上层报损坏
+            return Err("PNG 块链不完整"); // 声明截断：交给上层报损坏
+        }
+        if matches!(
+            tag,
+            b"IHDR" | b"iCCP" | b"sRGB" | b"gAMA" | b"cHRM" | b"eXIf"
+        ) {
+            metadata_bytes = metadata_bytes.saturating_add(len);
+            if metadata_bytes > MAX_METADATA_BYTES {
+                return Err("PNG 元数据超过上限");
+            }
+            if out.len() >= MAX_METADATA_CHUNKS {
+                return Err("PNG 元数据块过多");
+            }
+            out.push((tag, &bytes[start..end]));
         }
         let is_iend = tag == b"IEND";
-        out.push((tag, bytes[start..end].to_vec()));
         off = end + 4;
         if is_iend {
             break;
         }
     }
-    Some(out)
+    Ok(out)
 }
 
+/// PNG 定长头直接读出 IHDR：不遍历后续块、不复制 IDAT，供尺寸检查先行。
 fn png_ihdr_size(bytes: &[u8]) -> Option<(u32, u32, u8, u8)> {
-    let chunks = png_chunks(bytes)?;
-    let (_, ihdr) = chunks.iter().find(|(t, _)| t == b"IHDR")?;
-    if ihdr.len() < 13 {
+    if bytes.len() < 33 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
         return None;
     }
+    let len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if len < 13 {
+        return None;
+    }
+    let ihdr = &bytes[16..29];
     Some((
         u32::from_be_bytes([ihdr[0], ihdr[1], ihdr[2], ihdr[3]]),
         u32::from_be_bytes([ihdr[4], ihdr[5], ihdr[6], ihdr[7]]),
@@ -144,13 +170,14 @@ pub fn inspect(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoEr
         Container::Png => {
             let (w, h, _depth, _ctype) = png_ihdr_size(bytes.bytes())
                 .ok_or_else(|| IoError::new(Stage::Decode, IoErrorCode::Corrupt))?;
-            let chunks = png_chunks(bytes.bytes()).ok_or_else(|| {
-                IoError::with_note(Stage::Decode, IoErrorCode::Corrupt, "PNG 块链不完整")
-            })?;
-            let (_, verdict) = png_declarations(&chunks);
+            // 先查尺寸再遍历块与解析声明：超限图不复制块数据也不进入解压。
+            check_dims(w, h, limits)?;
+            let chunks = png_metadata_chunks(bytes.bytes())
+                .map_err(|note| IoError::with_note(Stage::Decode, IoErrorCode::Corrupt, note))?;
+            let (_, verdict) = png_declarations_slices(&chunks);
             let orient = chunks
                 .iter()
-                .find(|(t, _)| t == b"eXIf")
+                .find(|(t, _)| *t == b"eXIf".as_slice())
                 .and_then(|(_, payload)| parse_tiff(payload))
                 .and_then(|m| m.orientation);
             ((w, h), verdict, orient)
@@ -1430,22 +1457,26 @@ fn develop_raw_with(
 fn profile_from_bytes(bytes: &[u8], container: Container) -> Result<RgbProfile, IoError> {
     let raw: Vec<u8> = match container {
         Container::Png => {
-            let chunks = png_chunks(bytes)
-                .ok_or_else(|| IoError::new(Stage::Decode, IoErrorCode::Corrupt))?;
+            // 只借用元数据块；iCCP 解压受元数据独立上限约束，截断声明不切片越界。
+            let chunks = png_metadata_chunks(bytes)
+                .map_err(|note| IoError::with_note(Stage::Decode, IoErrorCode::Corrupt, note))?;
             let (_, payload) = chunks
                 .iter()
-                .find(|(t, _)| t == b"iCCP")
+                .find(|(t, _)| *t == b"iCCP")
                 .ok_or_else(|| IoError::new(Stage::Decode, IoErrorCode::Corrupt))?;
             let nul = payload
                 .iter()
                 .position(|b| *b == 0)
                 .ok_or_else(|| IoError::new(Stage::Decode, IoErrorCode::Corrupt))?;
-            inflate(payload.get(nul + 2..).unwrap_or_default()).ok_or_else(|| {
-                IoError::with_note(Stage::Decode, IoErrorCode::Corrupt, "iCCP 解不出 profile")
-            })?
+            if payload.get(nul + 1).copied() != Some(0) {
+                return Err(IoError::new(Stage::Decode, IoErrorCode::Corrupt));
+            }
+            inflate_icc_profile(payload.get(nul + 2..).unwrap_or_default())
+                .map_err(|note| IoError::with_note(Stage::Decode, IoErrorCode::Corrupt, note))?
         }
         Container::Jpeg => {
             let mut out = Vec::new();
+            let mut overflow = false;
             let mut i = 2usize;
             while i + 4 <= bytes.len() {
                 if bytes[i] != 0xFF {
@@ -1453,17 +1484,28 @@ fn profile_from_bytes(bytes: &[u8], container: Container) -> Result<RgbProfile, 
                 }
                 let marker = bytes[i + 1];
                 let len = ((u16::from(bytes[i + 2]) << 8) | u16::from(bytes[i + 3])) as usize;
-                if len < 2 {
+                if len < 2 || i + 2 + len > bytes.len() {
                     break;
                 }
                 let body = &bytes[i + 4..i + 2 + len];
                 if marker == 0xE2 && body.starts_with(b"ICC_PROFILE\x00") && body.len() > 14 {
+                    if out.len().saturating_add(body.len() - 14) > MAX_METADATA_BYTES {
+                        overflow = true;
+                        break;
+                    }
                     out.extend_from_slice(&body[14..]);
                 }
                 if marker == 0xDA {
                     break;
                 }
                 i += 2 + len;
+            }
+            if overflow {
+                return Err(IoError::with_note(
+                    Stage::Decode,
+                    IoErrorCode::Corrupt,
+                    "ICC 分片合计超过元数据上限",
+                ));
             }
             out
         }
@@ -1474,14 +1516,6 @@ fn profile_from_bytes(bytes: &[u8], container: Container) -> Result<RgbProfile, 
         _ => return Err(IoError::new(Stage::Decode, IoErrorCode::UnsupportedFormat)),
     };
     RgbProfile::parse(&raw)
-}
-
-fn inflate(data: &[u8]) -> Option<Vec<u8>> {
-    use flate2::read::ZlibDecoder;
-    use std::io::Read;
-    let mut out = Vec::new();
-    ZlibDecoder::new(data).read_to_end(&mut out).ok()?;
-    (!out.is_empty()).then_some(out)
 }
 
 /// 像素级方向校正：仅作为方向映射的单测参照，生产解码直接填方向后唯一浮点图。

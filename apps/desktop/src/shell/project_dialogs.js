@@ -1,6 +1,7 @@
 import {
   projectListModel,
   relocationModel,
+  relocationOutcomeLabel,
   reconnectListModel,
 } from "./project_controller.js";
 import { photoDialogFilter } from "../shared/open_formats.js";
@@ -125,6 +126,37 @@ export function bindProjectDialogs({ document, invoke, openTopLayer, closeTopLay
     }
   }
 
+  function renderRelocationRows(rows, { projectId, withLocate }) {
+    projectEls.relocateRows.replaceChildren();
+    for (const row of rows) {
+      const line = document.createElement("div");
+      line.className = "relocate-row";
+      line.dataset.outcome = row.outcome;
+      line.setAttribute("role", "listitem");
+      const text = document.createElement("span");
+      const reason = row.reason ? `（${row.reason}）` : "";
+      text.textContent = `${row.displayName}：${relocationOutcomeLabel(row.outcome)}${reason}`;
+      line.append(text);
+      if (withLocate && row.outcome !== "match" && row.outcome !== "moved") {
+        const locateOne = document.createElement("button");
+        locateOne.textContent = "定位原片…";
+        locateOne.setAttribute("aria-label", `定位原片 ${row.displayName}`);
+        locateOne.addEventListener("click", () => void beginMemberRelocation(projectId, row.memberId));
+        line.append(locateOne);
+      }
+      projectEls.relocateRows.append(line);
+    }
+  }
+
+  function relocationSummaryNote(rows) {
+    const count = (outcome) => rows.filter((row) => row.outcome === outcome).length;
+    const parts = [`${count("match") + count("moved")} 张可重连`];
+    if (count("needs_identity")) parts.push(`${count("needs_identity")} 张需建立身份`);
+    if (count("mismatch")) parts.push(`${count("mismatch")} 张内容不符`);
+    if (count("no_candidate")) parts.push(`${count("no_candidate")} 张未匹配`);
+    return parts.join("，");
+  }
+
   async function beginRelocation(projectId) {
     try {
       const chosen = await invoke("plugin:dialog|open", { options: { multiple: false, directory: true } });
@@ -132,24 +164,8 @@ export function bindProjectDialogs({ document, invoke, openTopLayer, closeTopLay
       const root = Array.isArray(chosen) ? chosen[0] : chosen;
       const plan = await invoke("prod_project_relocate_plan", { projectId, newRoot: root });
       pendingRelocation = { projectId, root, ...relocationModel(plan) };
-      projectEls.relocateRows.replaceChildren();
-      for (const row of pendingRelocation.rows) {
-        const line = document.createElement("div");
-        line.className = "relocate-row";
-        line.setAttribute("role", "listitem");
-        const text = document.createElement("span");
-        text.textContent = `${row.displayName}：${row.outcome === "match" ? "可重连" : (row.outcome === "mismatch" ? "内容不符" : "未匹配")}`;
-        line.append(text);
-        if (row.outcome !== "match") {
-          const locateOne = document.createElement("button");
-          locateOne.textContent = "定位原片…";
-          locateOne.setAttribute("aria-label", `定位原片 ${row.displayName}`);
-          locateOne.addEventListener("click", () => void beginMemberRelocation(projectId, row.memberId));
-          line.append(locateOne);
-        }
-        projectEls.relocateRows.append(line);
-      }
-      projectEls.relocateNote.textContent = `${pendingRelocation.matchedIds.length} 张可重连`;
+      renderRelocationRows(pendingRelocation.rows, { projectId, withLocate: true });
+      projectEls.relocateNote.textContent = relocationSummaryNote(pendingRelocation.rows);
       projectDialogClose(projectEls.dialog);
       projectDialogOpen(projectEls.relocateDialog);
     } catch (error) {
@@ -160,12 +176,26 @@ export function bindProjectDialogs({ document, invoke, openTopLayer, closeTopLay
   async function confirmRelocation() {
     if (!pendingRelocation) return;
     try {
-      await invoke("prod_project_relocate_commit", {
+      const receipt = await invoke("prod_project_relocate_commit", {
         projectId: pendingRelocation.projectId,
         newRoot: pendingRelocation.root,
         memberIds: pendingRelocation.matchedIds,
       });
-      projectEls.relocateNote.textContent = "定位已保存，可打开项目";
+      const rows = Array.isArray(receipt?.results) && receipt.results.length
+        ? receipt.results.map((row) => ({
+          memberId: row.memberId,
+          displayName: row.displayName,
+          outcome: row.outcome,
+          reason: row.reason ?? null,
+        }))
+        : pendingRelocation.rows;
+      renderRelocationRows(rows, { projectId: pendingRelocation.projectId, withLocate: true });
+      const pending = (receipt?.pending ?? []).length;
+      projectEls.relocateNote.textContent = pending
+        ? `已重连 ${receipt?.moved ?? 0} 张，仍有 ${pending} 张需核验`
+        : "定位已保存，可打开项目";
+      // 提交后未迁移的匹配项不能再次提交同一旧绑定。
+      pendingRelocation = { ...pendingRelocation, rows, matchedIds: [] };
     } catch (error) {
       fail(`${error?.message || error}：定位未保存`);
     }

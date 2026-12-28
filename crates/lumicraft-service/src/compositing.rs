@@ -39,7 +39,7 @@ impl PartialEq for CompositionAttachment {
 ///
 /// `content_id` 由解码样点重算，provider 自报的只作提示；服务按重算值核对引用。
 /// 宽高、解释／算子版本与来源类型随实解码返回，供重连与装配逐项核同（R12）。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct RawLayerAsset {
     pub width: u32,
     pub height: u32,
@@ -53,6 +53,20 @@ pub struct RawLayerAsset {
     pub operator_version: u32,
     /// 来源类型：`file` 或内建标识；只作身份核对，不进 locator。
     pub source_kind: String,
+    /// FIX10：解码样点在持有期占用的预算租约；随素材移交，释放与内存归还同步。
+    pub hold: Option<Arc<BudgetLease>>,
+}
+
+impl PartialEq for RawLayerAsset {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.rgba == other.rgba
+            && self.byte_sha256 == other.byte_sha256
+            && self.interpretation == other.interpretation
+            && self.operator_version == other.operator_version
+            && self.source_kind == other.source_kind
+    }
 }
 
 impl RawLayerAsset {
@@ -122,6 +136,11 @@ pub trait CompositionAssetProvider: Debug + Send + Sync {
         _display_name: &str,
     ) -> Result<CompositionAssetRef, ServiceError> {
         Err(ServiceError::Fault("composition.import_unsupported"))
+    }
+
+    /// 受管素材的共享预算；返回 `None` 的 provider（内建／测试替身）不占外部额度。
+    fn budget(&self) -> Option<&crate::budget::ResourceBudget> {
+        None
     }
 }
 
@@ -228,6 +247,7 @@ impl EditorService {
                     interpretation: lumicraft_core::COMPOSITION_INPUT_INTERPRETATION,
                     operator_version: lumicraft_core::COMPOSITION_OPERATOR_VERSION,
                     source_kind: builtin.to_string(),
+                    hold: None,
                 }
             } else {
                 let provider = provider
@@ -243,17 +263,32 @@ impl EditorService {
                 ));
             }
             // 引用身份已经逐项核验；绑定沿用引用身份，保持新旧对象与配方身份一致。
-            let samples = raw.rgba;
-            let pixels = u64::from(raw.width)
-                .checked_mul(u64::from(raw.height))
+            let RawLayerAsset {
+                width,
+                height,
+                rgba: samples,
+                hold,
+                ..
+            } = raw;
+            let pixels = u64::from(width)
+                .checked_mul(u64::from(height))
                 .and_then(|n| n.checked_mul(4))
                 .ok_or(ServiceError::Budget("composition_overflow"))?;
-            let lease = Arc::new(self.budget.try_acquire(BudgetKind::External, pixels * 4)?);
+            // FIX10：provider 解码样点已有覆盖同笔预算的持有租约就直接移交，
+            // 不为同一份内存重复计费；不匹配（测试替身／独立预算）时当场新租。
+            let lease = match hold {
+                Some(lease)
+                    if lease.covers(self.budget.as_ref(), BudgetKind::External, pixels * 4) =>
+                {
+                    lease
+                }
+                _ => Arc::new(self.budget.try_acquire(BudgetKind::External, pixels * 4)?),
+            };
             leases.push(lease);
             assets.push(CompositionAsset {
                 layer_id: layer.id,
-                width: raw.width,
-                height: raw.height,
+                width,
+                height,
                 samples,
                 content_id: asset.content_id.clone(),
             });

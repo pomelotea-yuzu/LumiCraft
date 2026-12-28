@@ -347,8 +347,8 @@ pub struct ExportTicket {
     pub lens: Option<crate::lens::LensAttachment>,
     /// V3-21：接纳时冻结的自动景深 v2 深度；在办持租，重试只认票内绑定。
     pub photo_blur_depth: Option<crate::lens::PhotoBlurDepthAttachment>,
-    /// V3-22：冻结的图层树执行绑定；续跑按行内树，不回查活态方案。
-    pub layer_tree: Option<lumicraft_core::LayerTreeBinding>,
+    /// V3-22/FIX10：冻结的图层树执行绑定及其素材持有租约；续跑按行内树，不回查活态方案。
+    pub layer_tree: Option<crate::layer_tree::FrozenLayerTree>,
     /// 原确认槽：仅有效形变／美妆保留，退役重取不读取活态方案。
     pub warp_slot: Option<lumicraft_core::WarpSlot>,
     pub makeup_slot: Option<lumicraft_core::MakeupSlot>,

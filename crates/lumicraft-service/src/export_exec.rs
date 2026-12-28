@@ -542,7 +542,7 @@ impl EditorService {
                 .map(|attachment| attachment.ops.clone()),
         );
         // V3-22：用票内冻结的图层树绑定装配执行配方；续跑按行内树，不回查当前编辑。
-        let plan = plan.with_layer_tree(task.layer_tree.clone());
+        let plan = plan.with_layer_tree(task.layer_tree.as_ref().map(|tree| tree.binding.clone()));
         let plan = self.with_generative_binding(plan, &task.spec.snapshot)?;
         if plan.plan_id != task.plan_id {
             return Err(ServiceError::Stale("plan"));
@@ -814,7 +814,7 @@ impl EditorService {
         // V3-21：用冻结票内的自动景深深度装配执行配方（不改计划身份）。
         let plan = plan
             .with_photo_blur_depth(frozen.photo_blur_depth.as_ref().map(|a| a.ops.clone()))
-            .with_layer_tree(frozen.layer_tree.clone());
+            .with_layer_tree(frozen.layer_tree.as_ref().map(|tree| tree.binding.clone()));
         let plan = self.with_generative_binding(plan, &frozen.snapshot)?;
         if plan.plan_id != frozen.plan_id {
             return Err(ServiceError::Stale("plan"));
@@ -1342,6 +1342,15 @@ impl EditorService {
         if plan
             .steps
             .contains(&lumicraft_core::PlanStep::CompositionLayers)
+        {
+            return false;
+        }
+        // FIX10：图层树独立装配不含旧合成步骤；位移、隐藏、蒙版或空层都可能产生透明，
+        // 不透明 JPEG 源图不能证明合成后全幅不透明，8/16 位 PNG 一律保留 alpha 通道。
+        if plan
+            .recipe()
+            .layer_tree()
+            .is_some_and(lumicraft_core::LayerTreeBinding::is_effective)
         {
             return false;
         }

@@ -511,7 +511,7 @@ fn portrait_asset_mask_uses_asset_grid_inset_transform_and_relink() {
     let snapshot = service.committed().unwrap();
 
     // 适配：20×40 竖片在 40×30 输出中按 contain 显示为 15×30（x 12.5..27.5）。
-    let inputs = service.resolve_layer_tree_inputs(&snapshot).unwrap();
+    let inputs = service.resolve_layer_tree_inputs(&snapshot).unwrap().inputs;
     let mask = inputs
         .masks
         .iter()
@@ -565,7 +565,8 @@ fn portrait_asset_mask_uses_asset_grid_inset_transform_and_relink() {
         .unwrap();
     let inset_inputs = service
         .resolve_layer_tree_inputs(&service.committed().unwrap())
-        .unwrap();
+        .unwrap()
+        .inputs;
     let inset_mask = inset_inputs
         .masks
         .iter()
@@ -651,7 +652,8 @@ fn portrait_asset_mask_uses_asset_grid_inset_transform_and_relink() {
         .unwrap();
     let unlinked_inputs = service
         .resolve_layer_tree_inputs(&service.committed().unwrap())
-        .unwrap();
+        .unwrap()
+        .inputs;
     let unlinked_mask = unlinked_inputs
         .masks
         .iter()
@@ -711,7 +713,8 @@ fn adjustment_mask_grid_follows_target_and_rejects_grid_change() {
         .revision;
     let inputs = service
         .resolve_layer_tree_inputs(&service.committed().unwrap())
-        .unwrap();
+        .unwrap()
+        .inputs;
     let mask = inputs
         .masks
         .iter()
@@ -761,7 +764,8 @@ fn adjustment_mask_grid_follows_target_and_rejects_grid_change() {
         .unwrap();
     let inputs = service
         .resolve_layer_tree_inputs(&service.committed().unwrap())
-        .unwrap();
+        .unwrap()
+        .inputs;
     let mask = inputs
         .masks
         .iter()

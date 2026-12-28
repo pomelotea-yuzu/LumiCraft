@@ -147,6 +147,10 @@ pub struct QueueItem {
     pub row_id: Option<String>,
     /// 原片内容摘要；续跑前复核。
     pub binding_sha256: String,
+    /// FIX10：归档稳定照片身份（`photo_source.source_id`），跨重连/恢复重绑定位原照片；
+    /// 旧票缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<i64>,
     pub variant_id: Option<String>,
     pub revision_token: Option<String>,
     /// 接纳时冻结的确认修订号；续跑/重启不再读当前档库修订。
@@ -426,6 +430,37 @@ impl super::Archive {
                     .map(|rows| rows.filter_map(Result::ok).collect())
             })
             .map_err(|_| ArchiveError::Write("binding_by_sha"))?;
+        if rows.len() != 1 {
+            return Ok(None);
+        }
+        Ok(Some(SourceBinding::new(
+            PathBuf::from(std::ffi::OsStr::from_bytes(&rows[0])),
+            sha256.to_string(),
+        )))
+    }
+
+    /// FIX10：按版本身份（`variant_id` + 内容摘要）解析唯一规范路径。
+    /// 同字节不同来源的两张照片在恢复重绑后仍各自凭版本定位；多路径或查不到返回 `None`。
+    pub(crate) fn binding_for_variant(
+        &self,
+        variant_id: &str,
+        sha256: &str,
+    ) -> Result<Option<SourceBinding>, ArchiveError> {
+        use std::os::unix::ffi::OsStrExt;
+        if variant_id.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.connection()?;
+        let rows: Vec<Vec<u8>> = conn
+            .prepare(
+                "SELECT DISTINCT source_path FROM photo_edit
+                  WHERE variant_id = ?1 AND source_sha256 = ?2",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map(params![variant_id, sha256], |row| row.get(0))
+                    .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .map_err(|_| ArchiveError::Write("binding_variant"))?;
         if rows.len() != 1 {
             return Ok(None);
         }
@@ -1180,6 +1215,7 @@ mod tests {
                 photo_id: "p1".into(),
                 row_id: None,
                 binding_sha256: "d".repeat(64),
+                source_id: None,
                 variant_id: Some("v1".into()),
                 revision_token: Some("t1".into()),
                 frozen_revision: None,

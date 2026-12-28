@@ -1180,36 +1180,45 @@ pub fn assemble_restore(
                 let dir = std::fs::canonicalize(dir)
                     .map_err(|_| ServiceError::Fault("bundle.originals_dir_invalid"))?;
                 let old_paths = original_paths.get(&identity).cloned().unwrap_or_default();
-                let first_old = old_paths.first().cloned().unwrap_or_default();
-                let dest = (0..10_000_usize)
-                    .find_map(|step| {
-                        let candidate =
-                            rebind::plan_original_destination(&dir, &identity, &first_old, step);
-                        if !candidate.exists()
-                            || apply::file_sha256(&candidate)
-                                .is_some_and(|h| h.eq_ignore_ascii_case(&identity))
-                        {
-                            Some(candidate)
-                        } else {
-                            None
-                        }
-                    })
-                    .ok_or(ServiceError::Fault("bundle.originals_target"))?;
-                let dest_bytes = apply::native_path_bytes(&dest);
-                for old in old_paths {
-                    mappings.push(rebind::OriginalMapping {
-                        old_path: old,
-                        sha256: identity.clone(),
-                        new_path: dest_bytes.clone(),
-                        verified: true,
-                    });
+                // FIX10：同字节的两张独立照片可共享包内载荷，但恢复后的档库按 (路径, 摘要)
+                // 区分绑定；每个旧路径各得一个独立落点，绝不把两条来源并到同一路径。
+                let mut old_paths = old_paths;
+                if old_paths.is_empty() {
+                    old_paths.push(Vec::new());
                 }
-                if seen_targets.insert(dest.clone()) {
-                    plans.push(PlannedFile {
-                        target: dest,
-                        staged: staged.clone(),
-                        expected: identity,
-                    });
+                for (index, old) in old_paths.into_iter().enumerate() {
+                    let dest = (index..10_000_usize)
+                        .find_map(|step| {
+                            let candidate =
+                                rebind::plan_original_destination(&dir, &identity, &old, step);
+                            if seen_targets.contains(&candidate) {
+                                return None;
+                            }
+                            if !candidate.exists()
+                                || apply::file_sha256(&candidate)
+                                    .is_some_and(|h| h.eq_ignore_ascii_case(&identity))
+                            {
+                                Some(candidate)
+                            } else {
+                                None
+                            }
+                        })
+                        .ok_or(ServiceError::Fault("bundle.originals_target"))?;
+                    if !old.is_empty() {
+                        mappings.push(rebind::OriginalMapping {
+                            old_path: old,
+                            sha256: identity.clone(),
+                            new_path: apply::native_path_bytes(&dest),
+                            verified: true,
+                        });
+                    }
+                    if seen_targets.insert(dest.clone()) {
+                        plans.push(PlannedFile {
+                            target: dest,
+                            staged: staged.clone(),
+                            expected: identity.clone(),
+                        });
+                    }
                 }
             }
             "lut" => {

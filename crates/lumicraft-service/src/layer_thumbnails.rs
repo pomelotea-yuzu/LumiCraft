@@ -127,6 +127,8 @@ impl EditorService {
                 }
             };
             let empty_inputs = lumicraft_core::TreeInputs::default();
+            // FIX10：本行装配出的素材租约持有到缩略图求值结束，再随节点结果释放。
+            let mut holds: Vec<std::sync::Arc<crate::budget::BudgetLease>> = Vec::new();
             let (inputs, content_error) = match &node.kind {
                 LayerKind::Photo(PhotoSource::ManagedImage { asset }) => {
                     if let Some(provider) = provider.as_ref() {
@@ -136,14 +138,19 @@ impl EditorService {
                             provider,
                             archive.as_deref(),
                         ) {
-                            Ok(asset) => (
-                                lumicraft_core::TreeInputs {
-                                    assets: vec![asset],
-                                    fields: Vec::new(),
-                                    masks: Vec::new(),
-                                },
-                                None,
-                            ),
+                            Ok((asset, lease)) => {
+                                if let Some(lease) = lease {
+                                    holds.push(lease);
+                                }
+                                (
+                                    lumicraft_core::TreeInputs {
+                                        assets: vec![asset],
+                                        fields: Vec::new(),
+                                        masks: Vec::new(),
+                                    },
+                                    None,
+                                )
+                            }
                             Err(error) => (empty_inputs, Some(error.to_string())),
                         }
                     } else {
@@ -186,8 +193,11 @@ impl EditorService {
                     let sub_tree = group_thumb_tree(node, tree.version);
                     let mut sub_snapshot = snapshot.clone();
                     sub_snapshot.layer_composition = Some(sub_tree.clone());
-                    match self.resolve_layer_tree_inputs(&sub_snapshot) {
-                        Ok(inputs) => (inputs, None),
+                    match self.resolve_layer_tree_inputs_for_source(&sub_snapshot, source_size) {
+                        Ok(resolved) => {
+                            holds.extend(resolved.leases);
+                            (resolved.inputs, None)
+                        }
                         Err(error) => (empty_inputs, Some(error.to_string())),
                     }
                 }
@@ -215,6 +225,7 @@ impl EditorService {
                     Err(err) => (None, Some(err.to_string())),
                 }
             };
+            drop(holds);
             out.push(LayerThumb {
                 id,
                 content_png_base64: content_png,
