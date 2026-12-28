@@ -110,3 +110,21 @@ test("工作图诊断开关按需进入请求形状，关闭时不改变主路�
   assert.equal(both.diagnoseExposure, true);
   assert.equal(both.diagnoseGamut, true);
 });
+
+test("FIX10 换底候选预览字段仅携带候选代次", () => {
+  const base = {
+    seq: 4, viewGeneration: 2,
+    viewport: { width: 400, height: 300, dprMilli: 2000, panX: 0, panY: 0 },
+    plan: { mode: "fit", observe: "after", composition: { compositionId: "c1" }, grid: { width: 400, height: 300 }, origin: { x: 0, y: 0 } },
+    editGeneration: 5, activation: 9, displayTarget: "srgb", displayGeneration: 1,
+    gestureIntent: null, edrHeadroom: null, blurCandidate: false,
+  };
+  const off = buildPreviewRequest({ ...base, backgroundCandidate: false, backgroundCandidateGeneration: 12 });
+  assert.equal("backgroundCandidate" in off, false);
+  assert.equal("backgroundCandidateGeneration" in off, false);
+  const on = buildPreviewRequest({ ...base, backgroundCandidate: true, backgroundCandidateGeneration: 12 });
+  assert.equal(on.backgroundCandidate, true);
+  assert.equal(on.backgroundCandidateGeneration, 12);
+  const zero = buildPreviewRequest({ ...base, backgroundCandidate: true, backgroundCandidateGeneration: 0 });
+  assert.equal("backgroundCandidate" in zero, false);
+});

@@ -68,6 +68,8 @@ pub struct VariantEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantSave {
     pub photo_id: i64,
+    /// 本次实际落库的方案 ID（首存空键时由档库解析出的真实 ID）。
+    pub variant_id: String,
     pub revision: u64,
     pub revision_token: String,
 }
@@ -571,6 +573,7 @@ impl Archive {
         commit_barrier(tx, self)?;
         Ok(VariantSave {
             photo_id,
+            variant_id: history_target,
             revision,
             revision_token: token,
         })
@@ -864,6 +867,7 @@ pub(crate) fn save_exact_variant_checked_in(
         .map_err(|_| ArchiveError::Write("sync_updated_id_checked"))?;
     Ok(VariantSave {
         photo_id,
+        variant_id: variant_id.to_string(),
         revision,
         revision_token: token,
     })
@@ -933,6 +937,7 @@ pub(crate) fn save_variant_no_record_in(
     }
     Ok(VariantSave {
         photo_id: tx.last_insert_rowid(),
+        variant_id: variant_id.clone(),
         revision,
         revision_token: token,
     })
@@ -956,6 +961,7 @@ pub(crate) fn save_exact_variant_in(
     let revision_i64 = i64::try_from(revision).map_err(|_| ArchiveError::Write("sync_revision"))?;
     ensure_source(tx, binding)?;
     let id = variant_id.unwrap_or(LEGACY_VARIANT_ID);
+    let mut resolved_variant = id.to_string();
     let token = new_id("r");
     let photo_id = if let Some(old) = expected {
         let old_i64 = i64::try_from(old).map_err(|_| ArchiveError::Write("sync_old_revision"))?;
@@ -1024,6 +1030,7 @@ pub(crate) fn save_exact_variant_in(
         } else {
             id.to_string()
         };
+        resolved_variant.clone_from(&id);
         tx.execute(
             "INSERT INTO photo_edit (
                      source_id, source_path, source_sha256, variant_id, variant_name,
@@ -1059,6 +1066,7 @@ pub(crate) fn save_exact_variant_in(
     };
     Ok(VariantSave {
         photo_id,
+        variant_id: resolved_variant,
         revision,
         revision_token: token,
     })

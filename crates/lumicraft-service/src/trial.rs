@@ -634,6 +634,7 @@ impl EditorService {
             state.trial = None;
             state.trial_intent_high = 0;
         }
+        let _ = self.cancel_background_candidate();
         if let Some(library) = self.lut_library() {
             library.release_prepared();
         }

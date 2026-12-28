@@ -3,7 +3,13 @@
 // 只暴露只读投影与少量受归属核对的变更入口；文档、成像与导出语义仍由账本与快照层决定。
 // 每一步都从当前会话的账本读回，迟到请求靠激活代次与方案身份挡在门外。
 
-use super::{EditorService, RevisionRecord, ServiceError, archive::SavePointRecord, lock};
+use std::time::{Duration, Instant};
+
+use super::{
+    EditorService, RevisionRecord, ServiceError,
+    archive::{HistoryStepLookup, SavePointRecord, SourceBinding},
+    lock,
+};
 use lumicraft_core::EditDocument;
 
 /// 历史列表里的一步（只带展示所需字段，不含完整文档）。
@@ -33,6 +39,23 @@ pub struct HistoryView {
     pub redo: Vec<HistoryEntry>,
     pub save_points: Vec<SavePointRecord>,
     pub activation_id: u64,
+    /// 本次投影绑定的版本与原片摘要（同一次绑定读投影，便于迟到回包核对）。
+    pub variant_id: String,
+    pub binding_sha256: String,
+    /// `empty`（真实为空）｜`ready`｜`pending`（等待保存落定）｜`unavailable`（读取失败）。
+    pub save_points_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_points_reason: Option<String>,
+}
+
+/// 一次历史操作固定的会话身份、原片、版本与基线修订。
+#[derive(Debug, Clone)]
+struct HistoryScope {
+    activation: u64,
+    binding: SourceBinding,
+    variant_id: String,
+    revision: u64,
+    step_id: String,
 }
 
 fn entry(record: &RevisionRecord, prev: Option<&EditDocument>) -> HistoryEntry {
@@ -148,53 +171,71 @@ fn describe_change(prev: &EditDocument, next: &EditDocument) -> Option<String> {
 }
 
 impl EditorService {
-    /// 解析一个历史步骤的完整文档：先查当前步与两栈，再查仍被保存点引用的步骤。
-    /// 只读，不改会话历史位置；解析失败时返回 `Stale` 而不是套用残缺文档。
+    fn effective_variant_locked(
+        &self,
+        state: &super::ServiceState,
+        binding: &SourceBinding,
+    ) -> String {
+        let variant_id = state
+            .variant
+            .as_ref()
+            .map_or_else(String::new, |v| v.variant_id.clone());
+        if variant_id.is_empty() {
+            self.queue.current_variant_for(binding).unwrap_or_default()
+        } else {
+            variant_id
+        }
+    }
+
+    /// 固定当前会话的激活、原片绑定、版本、基线与当前步骤。
+    fn history_scope(&self) -> Result<HistoryScope, ServiceError> {
+        // 首存后身份可能尚未回填；variant_info 会从档库补齐权威 ID。
+        let _ = self.variant_info();
+        let state = lock(&self.state)?;
+        let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+        let binding = state
+            .binding
+            .clone()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let variant_id = self.effective_variant_locked(&state, &binding);
+        Ok(HistoryScope {
+            activation: state.activation_id,
+            binding,
+            variant_id,
+            revision: ledger.revision(),
+            step_id: ledger.confirmed_record().step_id.clone(),
+        })
+    }
+
+    fn history_step_document_in(
+        &self,
+        scope: &HistoryScope,
+        step_id: &str,
+    ) -> Result<EditDocument, ServiceError> {
+        if scope.variant_id.is_empty() {
+            return Err(ServiceError::Stale("history.step"));
+        }
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        match archive
+            .reachable_step(&scope.binding, &scope.variant_id, step_id)
+            .map_err(ServiceError::from)?
+        {
+            HistoryStepLookup::Found(step) => Ok(step.document.clone()),
+            HistoryStepLookup::Unreachable => Err(ServiceError::Stale("history.step")),
+            HistoryStepLookup::Unreadable(reason) => Err(ServiceError::History(reason)),
+        }
+    }
+
+    /// 解析一个历史步骤的完整文档：绑定当前原片与版本，只接受两栈或保存点可达步骤。
+    /// 只读，不改会话历史位置；不可达与记录损坏分别报告，不套用残缺文档。
     pub(crate) fn history_step_document(
         &self,
         step_id: &str,
     ) -> Result<EditDocument, ServiceError> {
-        let variant_id = self
-            .variant_info()
-            .map(|v| v.variant_id)
-            .unwrap_or_default();
-        let (archive, binding) = {
-            let state = lock(&self.state)?;
-            (
-                self.archive_handle()
-                    .ok_or(ServiceError::Fault("archive.detached"))?,
-                state
-                    .binding
-                    .clone()
-                    .ok_or(ServiceError::Fault("archive.detached"))?,
-            )
-        };
-        let snapshot = archive
-            .load_history(&binding, &variant_id)
-            .map_err(ServiceError::from)?;
-        if let Some(snap) = snapshot
-            && let Some(step) = snap
-                .undo
-                .iter()
-                .chain(snap.redo.iter())
-                .chain(std::iter::once(&snap.current))
-                .find(|step| step.step_id == step_id)
-        {
-            return Ok(step.document.clone());
-        }
-        let is_save_point = archive
-            .list_save_points(&variant_id)
-            .map_err(ServiceError::from)?
-            .iter()
-            .any(|point| point.step_id == step_id);
-        if !is_save_point {
-            return Err(ServiceError::Stale("history.step"));
-        }
-        archive
-            .load_step(&binding, &variant_id, step_id)
-            .map_err(ServiceError::from)?
-            .ok_or(ServiceError::Stale("history.step"))
-            .map(|step| step.document)
+        let scope = self.history_scope()?;
+        self.history_step_document_in(&scope, step_id)
     }
 
     /// 预览某一步的画面文档：只读，不移动历史位置、不改导出目标。
@@ -210,112 +251,264 @@ impl EditorService {
 
     /// 当前版本的历史与保存点投影。只读、不改会话。
     ///
+    /// 对同一次（会话、绑定、版本）快照读取保存点：真实为空、等待保存落定与读取失败
+    /// 各自有独立状态，不再把读错吞成空列表。
+    ///
     /// # Errors
     ///
-    /// 无会话或存档锁失败时返回错误；无档返回空投影。
+    /// 无会话或会话锁失败时返回错误；无档时保存点状态标为不可用。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "投影需在同一会话快照内组装步骤、保存点状态与绑定身份"
+    )]
     pub fn history_view(&self) -> Result<HistoryView, ServiceError> {
         // 首存后身份可能尚未回填；variant_info 会从档库补齐权威 ID。
-        let variant_id = self
-            .variant_info()
-            .map(|v| v.variant_id)
-            .unwrap_or_default();
-        let state = lock(&self.state)?;
-        let save_points = self
-            .archive_handle()
-            .map(|archive| archive.list_save_points(&variant_id).unwrap_or_default())
-            .unwrap_or_default();
-        let Some(ledger) = state.ledger.as_ref() else {
+        let _ = self.variant_info();
+        let (
+            activation,
+            variant_id,
+            binding_sha256,
+            binding,
+            revision,
+            current,
+            undo_entries,
+            redo_entries,
+        ) = {
+            let state = lock(&self.state)?;
+            let activation = state.activation_id;
+            let binding = state.binding.clone();
+            let variant_id = binding.as_ref().map_or_else(String::new, |binding| {
+                self.effective_variant_locked(&state, binding)
+            });
+            let binding_sha256 = binding
+                .as_ref()
+                .map_or_else(String::new, |binding| binding.sha256.clone());
+            let Some(ledger) = state.ledger.as_ref() else {
+                return Ok(HistoryView {
+                    current: None,
+                    undo: Vec::new(),
+                    redo: Vec::new(),
+                    save_points: Vec::new(),
+                    activation_id: activation,
+                    variant_id,
+                    binding_sha256,
+                    save_points_state: "empty".to_string(),
+                    save_points_reason: None,
+                });
+            };
+            let export = ledger.history_export();
+            let current_record = RevisionRecord {
+                revision: ledger.revision(),
+                document: ledger.confirmed().clone(),
+                content_key: ledger.confirmed_record().content_key.clone(),
+                step_id: export.current_step_id.clone(),
+                versions: ledger.versions().clone(),
+            };
+            let mut undo_entries = Vec::with_capacity(export.undo.len());
+            let mut prev: Option<&EditDocument> = None;
+            for rec in &export.undo {
+                undo_entries.push(entry(rec, prev));
+                prev = Some(&rec.document);
+            }
+            let current_entry = entry(&current_record, prev);
+            let mut redo_entries = Vec::with_capacity(export.redo.len());
+            let mut prev_redo: Option<&EditDocument> = Some(&current_record.document);
+            for rec in &export.redo {
+                redo_entries.push(entry(rec, prev_redo));
+                prev_redo = Some(&rec.document);
+            }
+            (
+                activation,
+                variant_id,
+                binding_sha256,
+                binding,
+                ledger.revision(),
+                current_entry,
+                undo_entries,
+                redo_entries,
+            )
+        };
+        let Some(binding) = binding else {
             return Ok(HistoryView {
-                current: None,
-                undo: Vec::new(),
-                redo: Vec::new(),
-                save_points,
-                activation_id: state.activation_id,
+                current: Some(current),
+                undo: undo_entries,
+                redo: redo_entries,
+                save_points: Vec::new(),
+                activation_id: activation,
+                variant_id,
+                binding_sha256,
+                save_points_state: "empty".to_string(),
+                save_points_reason: None,
             });
         };
-        let export = ledger.history_export();
-        let current = RevisionRecord {
-            revision: ledger.revision(),
-            document: ledger.confirmed().clone(),
-            content_key: ledger.confirmed_record().content_key.clone(),
-            step_id: export.current_step_id.clone(),
-            versions: ledger.versions().clone(),
-        };
-        // 动作名由相邻文档推断：undo 从旧到新，current 接其后，redo 最后（V3-03/1.4）。
-        let mut undo_entries = Vec::with_capacity(export.undo.len());
-        let mut prev: Option<&EditDocument> = None;
-        for rec in &export.undo {
-            undo_entries.push(entry(rec, prev));
-            prev = Some(&rec.document);
-        }
-        let current_entry = entry(&current, prev);
-        let mut redo_entries = Vec::with_capacity(export.redo.len());
-        let mut prev_redo: Option<&EditDocument> = Some(&current.document);
-        for rec in &export.redo {
-            redo_entries.push(entry(rec, prev_redo));
-            prev_redo = Some(&rec.document);
-        }
+        let failed = revision > 0 && self.queue.failed_for_binding(&binding, revision).is_some();
+        let waiting = revision > 0 && (failed || self.queue.dirty_for(&binding, &variant_id));
+        let (save_points, save_points_state, save_points_reason) =
+            if let Some(archive) = self.archive_handle() {
+                match archive.list_save_points_for_variant(&binding, &variant_id) {
+                    Ok(points) => {
+                        if waiting {
+                            (
+                                points,
+                                "pending".to_string(),
+                                Some(
+                                    if failed {
+                                        "history.save_failed"
+                                    } else {
+                                        "history.waiting_save"
+                                    }
+                                    .to_string(),
+                                ),
+                            )
+                        } else if points.is_empty() {
+                            (points, "empty".to_string(), None)
+                        } else {
+                            (points, "ready".to_string(), None)
+                        }
+                    }
+                    Err(error) => (
+                        Vec::new(),
+                        "unavailable".to_string(),
+                        Some(error.stable_code().to_string()),
+                    ),
+                }
+            } else {
+                (
+                    Vec::new(),
+                    "unavailable".to_string(),
+                    Some("archive.detached".to_string()),
+                )
+            };
         Ok(HistoryView {
-            current: Some(current_entry),
+            current: Some(current),
             undo: undo_entries,
             redo: redo_entries,
             save_points,
-            activation_id: state.activation_id,
+            activation_id: activation,
+            variant_id,
+            binding_sha256,
+            save_points_state,
+            save_points_reason,
         })
     }
 
-    /// 在当前步骤建立命名保存点。归属由存档在同一绑定内核对。
+    /// 在当前步骤建立命名保存点：固定原会话、绑定、版本与步骤；若该步仍在保存，
+    /// 先等权威确认头落定，再核对同一身份并建立。读取失败或上下文切换拒绝且不改库。
     ///
     /// # Errors
     ///
-    /// 无档、历史步骤不可读、名称非法或重名时返回错误。
+    /// 无档、保存失败/等待超时、切图切版、步骤不可用、名称非法或重名时返回错误。
     pub fn save_point_create(&self, name: &str) -> Result<SavePointRecord, ServiceError> {
-        let variant_id = self
-            .variant_info()
-            .map(|v| v.variant_id)
-            .ok_or(ServiceError::Fault("archive.detached"))?;
-        let (archive, binding, step_id) = {
+        let initial = self.history_scope()?;
+        if initial.revision > 0 {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut target_revision = initial.revision;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero()
+                    || !self.queue.wait_for_revision(target_revision, left)
+                    || !self
+                        .queue
+                        .settle(deadline.saturating_duration_since(Instant::now()))
+                {
+                    return Err(ServiceError::History("waiting_save"));
+                }
+                let state = lock(&self.state)?;
+                if state.activation_id != initial.activation {
+                    return Err(ServiceError::Stale("activation"));
+                }
+                if state.binding.as_ref() != Some(&initial.binding) {
+                    return Err(ServiceError::Stale("binding"));
+                }
+                let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+                let latest = ledger.revision();
+                if latest == target_revision {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(ServiceError::History("waiting_save"));
+                }
+                target_revision = latest;
+            }
+        }
+        let permit = self.backup_gate.guard().ok_or(ServiceError::Backup(
+            super::backup::BackupError::Unsettled("maintenance"),
+        ))?;
+        let result = {
             let state = lock(&self.state)?;
-            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
-            (
-                self.archive_handle()
-                    .ok_or(ServiceError::Fault("archive.detached"))?,
-                state
-                    .binding
-                    .clone()
-                    .ok_or(ServiceError::Fault("archive.detached"))?,
-                ledger.confirmed_record().step_id.clone(),
-            )
+            if state.activation_id != initial.activation {
+                return Err(ServiceError::Stale("activation"));
+            }
+            if state.binding.as_ref() != Some(&initial.binding) {
+                return Err(ServiceError::Stale("binding"));
+            }
+            let effective = self.effective_variant_locked(&state, &initial.binding);
+            if !initial.variant_id.is_empty() && effective != initial.variant_id {
+                return Err(ServiceError::Stale("variant"));
+            }
+            if effective.is_empty() && initial.revision > 0 {
+                return Err(ServiceError::History("save_failed"));
+            }
+            if initial.revision > 0
+                && self
+                    .queue
+                    .failed_for_binding(&initial.binding, initial.revision)
+                    .is_some()
+            {
+                return Err(ServiceError::History("save_failed"));
+            }
+            let archive = self
+                .archive_handle()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            archive.create_save_point(&initial.binding, &effective, name, &initial.step_id)
         };
-        archive
-            .create_save_point(&binding, &variant_id, name, &step_id)
-            .map_err(Into::into)
+        match &result {
+            Ok(_) => permit.settle(true),
+            Err(_) => drop(permit),
+        }
+        result.map_err(|error| match error {
+            crate::archive::ArchiveError::Rejected => ServiceError::History("step_unavailable"),
+            other => ServiceError::from(other),
+        })
     }
 
-    /// 删除命名保存点。
+    /// 删除命名保存点：绑定当前会话原片与版本，快照/切换竞争时拒绝而不删错版本。
     ///
     /// # Errors
     ///
-    /// 无档或归属不符时返回错误；目标不存在按成功处理。
+    /// 无档、切图切版或归属不符时返回错误；目标不存在按成功处理。
     pub fn save_point_delete(&self, point_id: &str) -> Result<(), ServiceError> {
-        let variant_id = self
-            .variant_info()
-            .map(|v| v.variant_id)
-            .unwrap_or_default();
-        let (archive, binding) = {
+        let scope = self.history_scope()?;
+        let permit = self.backup_gate.guard().ok_or(ServiceError::Backup(
+            super::backup::BackupError::Unsettled("maintenance"),
+        ))?;
+        let result = (|| -> Result<(), ServiceError> {
             let state = lock(&self.state)?;
-            (
-                self.archive_handle()
-                    .ok_or(ServiceError::Fault("archive.detached"))?,
-                state
-                    .binding
-                    .clone()
-                    .ok_or(ServiceError::Fault("archive.detached"))?,
-            )
-        };
-        archive
-            .delete_save_point(&binding, &variant_id, point_id)
-            .map_err(Into::into)
+            if state.activation_id != scope.activation {
+                return Err(ServiceError::Stale("activation"));
+            }
+            if state.binding.as_ref() != Some(&scope.binding) {
+                return Err(ServiceError::Stale("binding"));
+            }
+            let effective = self.effective_variant_locked(&state, &scope.binding);
+            if !scope.variant_id.is_empty() && effective != scope.variant_id {
+                return Err(ServiceError::Stale("variant"));
+            }
+            if effective.is_empty() {
+                return Ok(());
+            }
+            let archive = self
+                .archive_handle()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            archive
+                .delete_save_point(&scope.binding, &effective, point_id)
+                .map_err(ServiceError::from)
+        })();
+        match &result {
+            Ok(()) => permit.settle(true),
+            Err(_) => drop(permit),
+        }
+        result
     }
 
     /// 回收当前版本里不再被引用的历史步骤（孤立的重做分支等）。
@@ -323,55 +516,139 @@ impl EditorService {
     ///
     /// # Errors
     ///
-    /// 无档、归属不符或存档事务失败时返回错误。
+    /// 无档、切图切版、归属不符或存档事务失败时返回错误。
     pub fn history_gc(&self) -> Result<usize, ServiceError> {
-        let variant_id = self
-            .variant_info()
-            .map(|v| v.variant_id)
-            .unwrap_or_default();
-        let (archive, binding) = {
+        let scope = self.history_scope()?;
+        let permit = self.backup_gate.guard().ok_or(ServiceError::Backup(
+            super::backup::BackupError::Unsettled("maintenance"),
+        ))?;
+        let result = (|| -> Result<usize, ServiceError> {
             let state = lock(&self.state)?;
-            (
-                self.archive_handle()
-                    .ok_or(ServiceError::Fault("archive.detached"))?,
-                state
-                    .binding
-                    .clone()
-                    .ok_or(ServiceError::Fault("archive.detached"))?,
-            )
-        };
-        archive
-            .gc_history(&binding, &variant_id)
-            .map_err(Into::into)
+            if state.activation_id != scope.activation {
+                return Err(ServiceError::Stale("activation"));
+            }
+            if state.binding.as_ref() != Some(&scope.binding) {
+                return Err(ServiceError::Stale("binding"));
+            }
+            let effective = self.effective_variant_locked(&state, &scope.binding);
+            if !scope.variant_id.is_empty() && effective != scope.variant_id {
+                return Err(ServiceError::Stale("variant"));
+            }
+            if effective.is_empty() {
+                return Ok(0);
+            }
+            let archive = self
+                .archive_handle()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            archive
+                .gc_history(&scope.binding, &effective)
+                .map_err(ServiceError::from)
+        })();
+        match &result {
+            Ok(_) => permit.settle(true),
+            Err(_) => drop(permit),
+        }
+        result
     }
 
-    /// 回到指定历史步骤或保存点目标。目标文档必须先从存档读回并确认可达，
-    /// 再作为一次新的调整发布：撤销一次回到恢复前，并排入保存。
+    /// 回到指定历史步骤或保存点目标。先固定原会话、照片、版本与基线，读盘后在
+    /// 写入位置复核；跨图、跨版或基线变化一律留下原状态。
     ///
     /// # Errors
     ///
-    /// 无档、目标步骤不可达、冻结中或有在途手势时返回错误。
+    /// 无档、目标步骤不可达/损坏、冻结中、有在途手势或读取后基线变化时返回错误。
     pub fn history_goto_step(&self, step_id: &str) -> Result<RevisionRecord, ServiceError> {
         self.invalidate_trial();
-        // 在锁外先从档库读目标，避免与会话锁重入；只接受两栈或保存点可达的步骤。
-        let target = self.history_step_document(step_id)?;
-        let record = {
-            let mut state = lock(&self.state)?;
-            let (record, revision, draft) = {
-                let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
-                let record = ledger.goto_step(target, step_id)?;
-                let revision = ledger.revision();
-                let draft = ledger.confirmed().global.clone();
-                (record, revision, draft)
+        let mut scope = self.history_scope()?;
+        if scope.revision > 0 {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            if !self.queue.wait_for_revision(
+                scope.revision,
+                deadline.saturating_duration_since(Instant::now()),
+            ) {
+                return Err(ServiceError::History("waiting_save"));
+            }
+        }
+        {
+            let state = lock(&self.state)?;
+            if state.activation_id != scope.activation {
+                return Err(ServiceError::Stale("activation"));
+            }
+            if state.binding.as_ref() != Some(&scope.binding) {
+                return Err(ServiceError::Stale("binding"));
+            }
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            if ledger.revision() != scope.revision {
+                return Err(ServiceError::Stale("revision"));
+            }
+            let effective = self.effective_variant_locked(&state, &scope.binding);
+            if !scope.variant_id.is_empty() && effective != scope.variant_id {
+                return Err(ServiceError::Stale("variant"));
+            }
+            if scope.variant_id.is_empty() && !effective.is_empty() {
+                scope.variant_id = effective;
+            }
+            if self
+                .queue
+                .failed_for_binding(&scope.binding, scope.revision)
+                .is_some()
+            {
+                return Err(ServiceError::History("save_failed"));
+            }
+        }
+        if let Some(hook) = self
+            .history_read_hook
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+        {
+            (hook.0)();
+        }
+        // 锁外按固定身份读取目标步骤，避免持有会话锁做 IO。
+        let target = self.history_step_document_in(&scope, step_id)?;
+        let permit = self.backup_gate.guard().ok_or(ServiceError::Backup(
+            super::backup::BackupError::Unsettled("maintenance"),
+        ))?;
+        let result = (|| -> Result<RevisionRecord, ServiceError> {
+            let record = {
+                let mut state = lock(&self.state)?;
+                if state.activation_id != scope.activation {
+                    return Err(ServiceError::Stale("activation"));
+                }
+                if state.binding.as_ref() != Some(&scope.binding) {
+                    return Err(ServiceError::Stale("binding"));
+                }
+                let effective = self.effective_variant_locked(&state, &scope.binding);
+                if effective != scope.variant_id {
+                    return Err(ServiceError::Stale("variant"));
+                }
+                let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+                if ledger.revision() != scope.revision {
+                    return Err(ServiceError::Stale("revision"));
+                }
+                let (record, revision, draft) = {
+                    let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+                    let record = ledger.goto_step(target, step_id)?;
+                    let revision = ledger.revision();
+                    let draft = ledger.confirmed().global.clone();
+                    (record, revision, draft)
+                };
+                state.revision = revision;
+                state.draft = draft;
+                self.analysis_invalidate_locked(&mut state);
+                record
             };
-            state.revision = revision;
-            state.draft = draft;
-            self.analysis_invalidate_locked(&mut state);
-            record
-        };
-        self.sync_preview_generations();
-        self.publish_committed()?;
-        Ok(record)
+            self.sync_preview_generations();
+            match self.publish_committed_with_ticket() {
+                Ok(_) => Ok(record),
+                Err(error) => Err(error),
+            }
+        })();
+        match &result {
+            Ok(_) => permit.settle(true),
+            Err(_) => drop(permit),
+        }
+        result
     }
 }
 

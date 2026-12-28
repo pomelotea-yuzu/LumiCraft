@@ -990,6 +990,9 @@ pub struct RangeConfirmReq {
     pub mask_id: u32,
     #[serde(default)]
     pub component_id: Option<u32>,
+    /// FIX10：固定工作区、照片、版本、激活、基线与意图；缺省兼容旧调用。
+    #[serde(default)]
+    pub confirm: Option<lumicraft_service::ConfirmContext>,
 }
 
 #[tauri::command]
@@ -1007,11 +1010,14 @@ pub async fn prod_confirm_range_candidate(
         mask_id: req.mask_id,
         component_id: req.component_id,
     };
+    let confirm = req.confirm;
     let service = std::sync::Arc::clone(&state.service);
-    let joined =
-        tauri::async_runtime::spawn_blocking(move || service.confirm_range_candidate(request))
-            .await
-            .map_err(|e| format!("range.confirm.join: {e}"))?;
+    let joined = tauri::async_runtime::spawn_blocking(move || match confirm {
+        Some(confirm) => service.confirm_range_candidate_checked(request, &confirm),
+        None => service.confirm_range_candidate(request),
+    })
+    .await
+    .map_err(|e| format!("range.confirm.join: {e}"))?;
     let wire = joined.map_err(|e| state.fail(e))?;
     serde_json::to_value(wire).map_err(|e| format!("range.confirm: {e}"))
 }
@@ -1151,6 +1157,9 @@ pub struct IntentCommitReq {
     pub intent: u64,
     #[serde(default)]
     pub activation: Option<u64>,
+    /// FIX10：完整确认上下文；缺省兼容旧调用。
+    #[serde(default)]
+    pub confirm: Option<lumicraft_service::ConfirmContext>,
 }
 
 /// 登记一次显式意图（会话内单调编号）；不建草稿。
@@ -1235,6 +1244,7 @@ fn settlement_json(
         "published": settlement.published,
         "activation": settlement.activation,
         "intent": settlement.intent,
+        "saveTicket": settlement.save_ticket,
     })
 }
 
@@ -1274,10 +1284,17 @@ pub fn prod_gesture_commit_intent(
         .guard_activation(req.activation)
         .map_err(|e| state.fail(e))?;
     let start = state.service.observe_log().start_work();
-    let settlement = state
-        .service
-        .draft_commit_intent(req.token.token(), req.intent)
-        .map_err(|e| state.fail(e))?;
+    let settlement = match req.confirm {
+        Some(confirm) => {
+            state
+                .service
+                .draft_commit_intent_checked(req.token.token(), req.intent, &confirm)
+        }
+        None => state
+            .service
+            .draft_commit_intent(req.token.token(), req.intent),
+    }
+    .map_err(|e| state.fail(e))?;
     if settlement.status == "confirmed" {
         state.service.observe_log().finish_work("gesture.commit", start, || json!({
             "activation": req.activation, "intent": req.intent, "revision": settlement.revision,

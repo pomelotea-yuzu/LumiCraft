@@ -262,6 +262,9 @@ pub struct IntentSettlement {
     pub reason: Option<String>,
     /// 确认快照已发布并登记保存（仅 `confirmed` 为 true）。
     pub published: bool,
+    /// FIX10：本次确认签发的保存票（未排队时为 None）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_ticket: Option<crate::SaveTicket>,
 }
 
 impl IntentSettlement {
@@ -276,6 +279,7 @@ impl IntentSettlement {
             revision: None,
             reason: Some(reason.to_string()),
             published: false,
+            save_ticket: None,
         }
     }
 
@@ -633,7 +637,7 @@ impl EditLedger {
     pub fn has_draft(&self) -> bool {
         self.gesture
             .as_ref()
-            .is_some_and(|g| g.draft.content_key() != self.confirmed.content_key)
+            .is_some_and(|g| g.draft != self.confirmed.document)
     }
 
     #[must_use]
@@ -726,7 +730,7 @@ impl EditLedger {
         }
         let token = self.gesture.as_ref().ok_or(LedgerError::NoGesture)?.token;
         if let Some(active) = self.gesture.as_mut()
-            && active.draft.content_key() != normalized.content_key()
+            && active.draft != normalized
         {
             active.draft = normalized;
             active.generation += 1;
@@ -878,7 +882,9 @@ impl EditLedger {
                 return Err(error);
             }
         };
-        if normalized.content_key() == self.confirmed.content_key {
+        if normalized.content_key() == self.confirmed.content_key
+            && normalized == self.confirmed.document
+        {
             if let Some(pending) = self.pending.as_mut() {
                 pending.last_seq = seq;
             }
@@ -1043,10 +1049,9 @@ impl EditLedger {
         )?;
         // 整批校验通过才落地：中途失败时草稿保持原样，不会留下半个字段。
         // 与当前草稿同值（含 ±0、重复同值、空批）不推进草稿代次或渲染代次。
-        let same_as_draft = self
-            .gesture
-            .as_ref()
-            .is_some_and(|a| a.draft.content_key() == normalized.content_key());
+        let same_as_draft = self.gesture.as_ref().is_some_and(|a| {
+            a.draft.content_key() == normalized.content_key() && a.draft == normalized
+        });
         if !same_as_draft {
             if let Some(active) = self.gesture.as_mut() {
                 active.draft = normalized.clone();
@@ -1081,7 +1086,7 @@ impl EditLedger {
         }
         let draft = active.draft.normalized(self.extent);
         let key = draft.content_key();
-        if key == self.confirmed.content_key {
+        if key == self.confirmed.content_key && draft == self.confirmed.document {
             // 同值提交：修订号不动、历史不增、存档不写。
             return CommitOutcome::Unchanged {
                 revision: self.revision,
@@ -1330,7 +1335,7 @@ impl EditLedger {
             return Err(LedgerError::Frozen);
         }
         let target = document.normalized(self.extent);
-        if target.content_key() == self.confirmed.content_key {
+        if target.content_key() == self.confirmed.content_key && target == self.confirmed.document {
             // 内容未变：不添步，但把位置对齐到目标步骤，方便后续保存点定位。
             self.confirmed.step_id = step_id.to_string();
             return Ok(self.confirmed.clone());

@@ -9,15 +9,16 @@ use lumicraft_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::confirm::{ConfirmContext, ConfirmReceipt};
 use crate::{EditorService, error::ServiceError};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub enum AddPhotoSource {
     Managed { asset: CompositionAssetRef },
     Snapshot { snapshot: SnapshotRef },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub enum LayerInsertTarget {
     /// 根的最上方（画面最前方）。
     RootTop,
@@ -27,10 +28,11 @@ pub enum LayerInsertTarget {
     Above { node_id: u64 },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddPhotoLayerReq {
-    pub activation: u64,
+    #[serde(flatten)]
+    pub confirm: ConfirmContext,
     pub name: String,
     pub source: AddPhotoSource,
     pub insert: LayerInsertTarget,
@@ -43,6 +45,7 @@ pub struct AddPhotoLayerOut {
     pub revision: u64,
     pub render_generation: u64,
     pub tree: LayerComposition,
+    pub confirm: ConfirmReceipt,
 }
 
 impl EditorService {
@@ -64,7 +67,16 @@ impl EditorService {
                 })
             }
         };
-        self.insert_node(req.activation, &req.name, kind, "照片", &req.insert)
+        let payload = serde_json::to_string(req).unwrap_or_default();
+        self.insert_node(
+            &req.confirm,
+            &req.name,
+            kind,
+            "照片",
+            &req.insert,
+            "layer_add_photo",
+            &payload,
+        )
     }
 
     /// 一次添加纯色或组；插入目标、锁定与树结构校验与添照片同源。
@@ -88,24 +100,60 @@ impl EditorService {
             ),
             AddContentKind::Group => (LayerKind::Group, "组"),
         };
-        self.insert_node(req.activation, &req.name, kind, fallback, &req.insert)
+        let payload = serde_json::to_string(req).unwrap_or_default();
+        self.insert_node(
+            &req.confirm,
+            &req.name,
+            kind,
+            fallback,
+            &req.insert,
+            "layer_add_content",
+            &payload,
+        )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "结构添层共用一份原子确认实现：对象、插入目标与请求摘要逐项固定"
+    )]
     fn insert_node(
         &self,
-        activation: u64,
+        confirm: &ConfirmContext,
         name: &str,
         kind: LayerKind,
         fallback: &str,
         insert: &LayerInsertTarget,
+        op: &str,
+        payload: &str,
     ) -> Result<AddPhotoLayerOut, ServiceError> {
+        if let Some(receipt) = self.find_confirm_replay(confirm, op, payload)? {
+            let node_id = receipt
+                .result
+                .as_ref()
+                .and_then(|value| value.get("nodeId"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let tree = self
+                .document()
+                .and_then(|doc| doc.layer_composition)
+                .unwrap_or_else(initial_tree_with_primary);
+            return Ok(AddPhotoLayerOut {
+                node_id,
+                revision: receipt.revision,
+                render_generation: receipt.render_generation,
+                tree,
+                confirm: receipt,
+            });
+        }
         let base = {
             let state = crate::lock(&self.state)?;
-            if activation != state.activation_id {
-                return Err(ServiceError::Stale("activation"));
-            }
-            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
-            ledger.confirmed().clone()
+            self.validate_confirm_locked(&state, confirm)?;
+            state
+                .ledger
+                .as_ref()
+                .ok_or(ServiceError::NoSession)?
+                .confirmed()
+                .clone()
         };
         let mut tree = base
             .layer_composition
@@ -143,20 +191,27 @@ impl EditorService {
         parent.children.insert(at, node);
         tree.validate()
             .map_err(|_| ServiceError::Fault("layer_add.tree_invalid"))?;
-        self.set_layer_composition(Some(tree.clone()))?;
-        self.commit()?;
-        let revision = self.revision().unwrap_or(0);
-        let render_generation = self.render_generation().unwrap_or(0);
+        self.validate_tree_objects(&tree)?;
+        let receipt = self.confirm_patches(
+            confirm,
+            op,
+            payload,
+            &[crate::gesture::EditPatch::LayerComposition(Some(
+                tree.clone(),
+            ))],
+            Some(serde_json::json!({ "nodeId": node_id })),
+        )?;
         Ok(AddPhotoLayerOut {
             node_id,
-            revision,
-            render_generation,
+            revision: receipt.revision,
+            render_generation: receipt.render_generation,
             tree,
+            confirm: receipt,
         })
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub enum AddContentKind {
     Solid {
         color: [f32; 3],
@@ -165,10 +220,11 @@ pub enum AddContentKind {
     Group,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddContentLayerReq {
-    pub activation: u64,
+    #[serde(flatten)]
+    pub confirm: ConfirmContext,
     pub name: String,
     pub kind: AddContentKind,
     pub insert: LayerInsertTarget,

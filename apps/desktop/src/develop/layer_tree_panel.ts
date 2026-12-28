@@ -11,6 +11,7 @@ import {
   flatRows,
   isContent,
   isEffect,
+  layerNodeToWire,
   locateNode,
   messageOf,
   nodeKind,
@@ -18,14 +19,17 @@ import {
   treeFromWire,
   treeToWire,
   ROOT_ID,
+  type BackgroundDraft,
+  type BackgroundOrigin,
   type LayerBlend,
   type LayerNode,
   type LayerTarget,
   type LayerTree,
   type LayerTreeController,
 } from "./layer_tree_controller.js";
-import { maskWhite, maskBlack, maskFromObject, setEdge, setMaskDetachedTransform } from "./layer_tree_mask.js";
+import { maskWhite, maskBlack, maskFromObject, projectedMask, setEdge, setMaskDetachedTransform } from "./layer_tree_mask.js";
 import { createLayerThumbLoader, thumbKeyOf, type LayerThumbEntry } from "./layer_tree_thumbs.js";
+import { confirmContextFrom } from "../shared/confirm_context.js";
 import {
   createLayerCanvasGesture, handlesOf, hitHandle,
   type LayerGestureBox, type LayerGestureIdentity, type LayerTransformValues, type Point,
@@ -35,6 +39,16 @@ export interface EditorContextLike {
   activationId: number;
   variant?: { variantId?: string; revisionToken?: string } | null;
   revision: number;
+  workspaceId?: string;
+  workspaceExportId?: string;
+  photoId?: string;
+  currentPhotoId?: string;
+  sourceId?: string;
+  sourceSha256?: string;
+  editContext?: number;
+  editGeneration?: number;
+  sourceSize?: { width?: number; height?: number } | null;
+  workspaceState?: { workspaceId?: string } | null;
 }
 
 export interface LayerTreePanelHost {
@@ -51,8 +65,9 @@ export interface LayerTreePanelHost {
   status: (text: string) => void;
   fail: (text: string) => void;
   onMaskPaint?: (nodeId: number) => void;
-  candidateFrameInfo?: () => { gen: number; normalMode: boolean };
-  setCandidatePreview?: (draft: unknown) => void;
+  openRepairTool?: () => void;
+  selectedManualMaskId?: () => number | null;
+  setCandidatePreview?: (draft: BackgroundDraft | null) => void;
   refreshStatus?: () => Promise<void> | void;
 }
 
@@ -72,6 +87,17 @@ export interface LayerTreePanel {
   drawContentHandles: (ctx: CanvasRenderingContext2D) => void;
   cancelContentGesture: () => void;
   canvasMode: () => "content" | "mask" | null;
+  markBackgroundFramePresented: (frame: {
+    serviceGeneration: number;
+    activation: number;
+    revision: number;
+    editGeneration?: number;
+    planId: string;
+    seq: number;
+    normalMode: boolean;
+  }) => boolean;
+  markBackgroundCandidateFailed: (serviceGeneration: number, reason?: string) => void;
+  resetBackgroundDraft: (message?: string) => void;
 }
 
 interface LayerDiagnosticWire {
@@ -113,7 +139,7 @@ export function layerKindLabel(node: LayerNode | null | undefined): string {
 
 function canHaveMask(node: LayerNode | null | undefined): boolean {
   const k = nodeKind(node);
-  return k === "photo" || k === "solid" || k === "group";
+  return k === "photo" || k === "solid" || k === "group" || k === "adjustment";
 }
 
 /** 按设计 §2 在打开选择器前固定插入目标：组内最上、同组上一层或根最上。 */
@@ -218,6 +244,11 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     props: get(doc, "layer-tree-props"),
     adjustment: get(doc, "layer-tree-adjustment"),
     adjustTarget: get<HTMLSelectElement>(doc, "layer-tree-adjust-target"),
+    adjustTargetConfirm: get(doc, "layer-tree-adjust-target-confirm"),
+    adjustTargetHint: get(doc, "layer-tree-adjust-target-hint"),
+    adjustTargetProject: get<HTMLButtonElement>(doc, "layer-tree-adjust-target-project"),
+    adjustTargetRemove: get<HTMLButtonElement>(doc, "layer-tree-adjust-target-remove"),
+    adjustTargetCancel: get<HTMLButtonElement>(doc, "layer-tree-adjust-target-cancel"),
     adjustExposure: get<HTMLInputElement>(doc, "layer-tree-adjust-exposure"),
     adjustHighlights: get<HTMLInputElement>(doc, "layer-tree-adjust-highlights"),
     adjustShadows: get<HTMLInputElement>(doc, "layer-tree-adjust-shadows"),
@@ -277,6 +308,7 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     addAdjust: get<HTMLButtonElement>(doc, "layer-tree-add-adjust"),
     addRepair: get<HTMLButtonElement>(doc, "layer-tree-add-repair"),
     bgTry: get<HTMLButtonElement>(doc, "layer-tree-bg-try"),
+    bgDetect: get<HTMLButtonElement>(doc, "layer-tree-bg-detect"),
     bgCopyMask: get<HTMLButtonElement>(doc, "layer-tree-bg-copy-mask"),
     bgCheckDark: get<HTMLButtonElement>(doc, "layer-tree-bg-check-dark"),
     bgCheckLight: get<HTMLButtonElement>(doc, "layer-tree-bg-check-light"),
@@ -291,6 +323,10 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     bgCancel: get<HTMLButtonElement>(doc, "layer-tree-bg-cancel"),
     matchEv: get<HTMLInputElement>(doc, "layer-tree-match-ev"),
     matchTemp: get<HTMLInputElement>(doc, "layer-tree-match-temp"),
+    matchExposure: get<HTMLInputElement>(doc, "layer-tree-match-exposure"),
+    matchColor: get<HTMLInputElement>(doc, "layer-tree-match-color"),
+    matchStrength: get<HTMLInputElement>(doc, "layer-tree-match-strength"),
+    matchEstimate: get<HTMLButtonElement>(doc, "layer-tree-match-estimate"),
     matchAdopt: get<HTMLButtonElement>(doc, "layer-tree-match-adopt"),
     duplicate: get<HTMLButtonElement>(doc, "layer-tree-duplicate"),
     clip: get<HTMLButtonElement>(doc, "layer-tree-clip"),
@@ -320,25 +356,93 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     if (text) host.fail(text);
   }
 
+  let confirmIntent = 0;
+  const nextConfirm = (ctx: ReturnType<LayerTreePanelHost["readContext"]>) => confirmContextFrom(ctx, ++confirmIntent);
+  let pendingAdjustmentTarget: { adjustmentId: number; targetId: number; fromTargetId: number } | null = null;
+  let savedVersionChoices: Array<{ variantId: string; revisionToken: string; name: string; revision: number }> = [];
+  let versionPickerOrigin: BackgroundOrigin | null = null;
+
+  type PanelContext = ReturnType<LayerTreePanelHost["readContext"]>;
+  function backgroundOrigin(ctx: PanelContext): BackgroundOrigin {
+    return {
+      activationId: ctx.activationId,
+      workspaceId: ctx.workspaceState?.workspaceId ?? ctx.workspaceId ?? ctx.workspaceExportId ?? "",
+      photoId: ctx.currentPhotoId ?? ctx.photoId ?? "",
+      sourceId: ctx.sourceId ?? "",
+      sourceSha256: ctx.sourceSha256 ?? "",
+      variantId: ctx.variant?.variantId ?? "",
+      revisionToken: ctx.variant?.revisionToken ?? "",
+      revision: ctx.revision,
+      editContext: ctx.editContext ?? 0,
+      editGeneration: ctx.editGeneration ?? 0,
+    };
+  }
+  function layerOrigin(ctx: PanelContext) {
+    return backgroundOrigin(ctx);
+  }
+  function sameLayerOrigin(origin: { activationId?: number; variantId?: string }, ctx: PanelContext): boolean {
+    return origin.activationId === ctx.activationId
+      && (origin.variantId ?? "") === (ctx.variant?.variantId ?? "");
+  }
+  function sameBackgroundOrigin(a: BackgroundOrigin | null | undefined, b: BackgroundOrigin | null | undefined): boolean {
+    if (!a || !b) return false;
+    const keys = [
+      "activationId", "workspaceId", "photoId", "sourceId", "sourceSha256",
+      "variantId", "revisionToken", "revision",
+    ] as const;
+    for (const key of keys) {
+      const left = key === "sourceSha256"
+        ? String(a[key] ?? "").toLowerCase()
+        : String(a[key] ?? "");
+      const right = key === "sourceSha256"
+        ? String(b[key] ?? "").toLowerCase()
+        : String(b[key] ?? "");
+      if (left !== right) return false;
+    }
+    return true;
+  }
+  function responseIsCurrent(sent: PanelContext, out: any): boolean {
+    const now = host.readContext();
+    if (sent.activationId !== host.getActivationId() || sent.activationId !== now.activationId) return false;
+    if ((sent.variant?.variantId ?? "") !== (now.variant?.variantId ?? "")) return false;
+    const outRevision = Number(out?.revision);
+    const nowRevision = Number(now.revision);
+    if (Number.isFinite(outRevision) && Number.isFinite(nowRevision) && outRevision < nowRevision) return false;
+    return true;
+  }
+  async function invokeLayer(cmd: string, req: Record<string, unknown>): Promise<any> {
+    try {
+      return await host.invoke(cmd, { req });
+    } catch (error) {
+      // 字符串是服务稳定错误码；仅对非协议错误（IPC 回执丢失等）按同意图重试一次。
+      if (typeof error === "string") throw error;
+      return await host.invoke(cmd, { req });
+    }
+  }
+
   function currentTree(): LayerTree | null {
     const raw = host.getDocument()?.layer_composition ?? null;
     return raw ? treeFromWire(raw) : null;
   }
 
+  let backgroundSyncSeq = 0;
   const controller = createLayerTreeController({
     currentTree,
-    applyTree: async (next: LayerTree) => {
+    applyTree: async (next: LayerTree, origin?: unknown) => {
       const ctx = host.readContext();
+      if (origin && !sameLayerOrigin(origin as { activationId: number; variantId: string }, ctx)) return false;
+      if (ctx.activationId !== host.getActivationId()) return false;
       let out: any;
       try {
-        out = await host.invoke("prod_layer_tree_set", {
-          req: { tree: treeToWire(next), activation: ctx.activationId },
+        out = await invokeLayer("prod_layer_tree_set", {
+          tree: treeToWire(next),
+          ...nextConfirm(ctx),
         });
       } catch (err) {
         showError(err);
         return false;
       }
-      if (ctx.activationId !== host.getActivationId()) return false;
+      if (!responseIsCurrent(ctx, out)) return false;
       if (out?.document) host.setDocument(out.document);
       if (out?.revision != null) host.setRevision(out.revision);
       if (out?.renderGeneration != null) host.setEditGeneration(out.renderGeneration);
@@ -352,7 +456,297 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
       panelStatus(text);
       if (text && /^layer_composition\./.test(text)) host.fail(messageOf(text));
     },
+    captureIntent: () => layerOrigin(host.readContext()),
+    onDraftCleared: () => {
+      backgroundSyncSeq += 1;
+      void host.invoke("prod_layer_background_candidate_cancel").catch(() => {});
+      host.setCandidatePreview?.(null);
+      render();
+    },
   });
+
+  function backgroundMatchPatch(draft: BackgroundDraft) {
+    const match = draft.match;
+    if (!match.active) return null;
+    const strength = Math.max(0, Math.min(1, Number(match.strength ?? 1)));
+    const finite = (value: number) => (Number.isFinite(value) ? value : 0);
+    return {
+      exposureEv: match.useExposure ? finite(match.exposureEv) * strength : 0,
+      temperature: match.useColor ? finite(match.temperature) * strength : 0,
+      tint: match.useColor ? finite(match.tint) * strength : 0,
+      useExposure: Boolean(match.useExposure),
+      useColor: Boolean(match.useColor),
+      sourceMark: match.sourceMark || draft.background.name || "",
+    };
+  }
+
+  async function syncBackgroundCandidate(candidateGen: number): Promise<boolean> {
+    const draft = controller.state.draft;
+    if (!draft || draft.candidateGen !== candidateGen) return false;
+    const ctx = host.readContext();
+    const origin = backgroundOrigin(ctx);
+    if (draft.origin && !sameBackgroundOrigin(draft.origin, origin)) {
+      controller.discardDraft("照片或版本已变化，换底草稿已作废。");
+      return false;
+    }
+    const seq = ++backgroundSyncSeq;
+    const req = {
+      ...nextConfirm(ctx),
+      subjectNodeId: draft.subjectId,
+      background: layerNodeToWire(draft.background),
+      matchPatch: backgroundMatchPatch(draft),
+      checkBase: draft.checkBase,
+    };
+    try {
+      const out = await invokeLayer("prod_layer_background_candidate_update", req);
+      if (seq !== backgroundSyncSeq) return false;
+      const current = controller.state.draft;
+      if (!current || current.candidateGen !== candidateGen) return false;
+      const nowOrigin = backgroundOrigin(host.readContext());
+      if (current.origin && !sameBackgroundOrigin(current.origin, nowOrigin)) {
+        controller.discardDraft("照片或版本已变化，换底草稿已作废。");
+        return false;
+      }
+      const bound = controller.bindBackgroundCandidate({
+        generation: Number(out?.generation ?? 0),
+        revision: out?.revision != null ? Number(out.revision) : undefined,
+        backgroundNodeId: out?.backgroundNodeId != null ? Number(out.backgroundNodeId) : undefined,
+        maskContentId: typeof out?.maskContentId === "string" ? out.maskContentId : undefined,
+        matchApplied: typeof out?.matchApplied === "boolean" ? out.matchApplied : undefined,
+      });
+      if (!bound) {
+        controller.markCandidateFailed(current.candidateGen, "换底候选身份不符，请重新试用。");
+        host.setCandidatePreview?.(null);
+        render();
+        return false;
+      }
+      host.setCandidatePreview?.(controller.state.draft);
+      panelStatus("正在生成最新换底候选；看到当前正常合成帧并核对后才可采用。");
+      render();
+      return true;
+    } catch (err) {
+      if (seq !== backgroundSyncSeq) return false;
+      const current = controller.state.draft;
+      if (!current || current.candidateGen !== candidateGen) return false;
+      const text = messageOf(err);
+      controller.markCandidateFailed(current.candidateGen, text || "换底候选生成失败，请重试最新候选。");
+      host.setCandidatePreview?.(null);
+      render();
+      return false;
+    }
+  }
+
+  function startBackgroundDraft(bg: LayerNode) {
+    const sel = controller.selectedNode();
+    if (!sel) return;
+    host.setCandidatePreview?.(null);
+    const draft = controller.tryReplaceBackground(sel.id, bg);
+    if (!draft) {
+      render();
+      return;
+    }
+    setHidden(el.bgSources, true);
+    render();
+    void syncBackgroundCandidate(draft.candidateGen);
+  }
+
+  async function commitBackgroundDraft() {
+    const draft = controller.state.draft;
+    if (!draft) return;
+    const ctx = host.readContext();
+    const origin = backgroundOrigin(ctx);
+    if (draft.origin && !sameBackgroundOrigin(draft.origin, origin)) {
+      controller.discardDraft("照片或版本已变化，换底草稿已作废。");
+      return;
+    }
+    if (
+      !draft.frameReady || draft.checkBase !== "none"
+      || !draft.frameCredential || draft.serviceGeneration <= 0
+    ) {
+      panelStatus("需先看到当前候选的正常合成帧才能采用；检查底或旧帧不能解锁。");
+      return;
+    }
+    if (draft.adoptIntent == null) draft.adoptIntent = ++confirmIntent;
+    const credential = draft.frameCredential;
+    const req: Record<string, unknown> = {
+      ...confirmContextFrom(ctx, draft.adoptIntent),
+      subjectNodeId: draft.subjectId,
+      candidateGeneration: draft.serviceGeneration,
+      framePlanId: credential.planId,
+      frameSeq: credential.seq,
+      frameRevision: credential.revision,
+    };
+    if (credential.editGeneration != null) req.frameEditGeneration = credential.editGeneration;
+    try {
+      let out: any;
+      try {
+        out = await host.invoke("prod_layer_background_commit", { req });
+      } catch (err) {
+        // 丢弃的非协议回执按同一意图重试，由服务回放原确认结果。
+        if (typeof err === "string") throw err;
+        out = await host.invoke("prod_layer_background_commit", { req });
+      }
+      if (!responseIsCurrent(ctx, out)) return;
+      if (out?.document) host.setDocument(out.document);
+      if (out?.revision != null) host.setRevision(out.revision);
+      if (out?.renderGeneration != null) host.setEditGeneration(out.renderGeneration);
+      void host.refreshVariantIdentity();
+      controller.discardDraft();
+      host.setCandidatePreview?.(null);
+      render();
+      await host.requestPreview();
+      void host.refreshStatus?.();
+      panelStatus("背景已替换，可一步撤销。");
+    } catch (err) {
+      const code = typeof err === "string" ? err : messageOf(err);
+      const current = controller.state.draft;
+      if (current && /background\.(candidate|adopt_frame|subject_mask)/.test(code)) {
+        controller.markCandidateFailed(current.candidateGen, "当前换底候选已失效或未呈现；请重试最新候选。");
+        render();
+      } else {
+        showError(err);
+      }
+    }
+  }
+
+  function applyDraftMatchFromControls(): number | null {
+    const draft = controller.state.draft;
+    if (!draft) return null;
+    const finite = (value: unknown, fallback: number) => {
+      const number = Number(value);
+      return Number.isFinite(number) ? number : fallback;
+    };
+    const useExposure = Boolean(el.matchExposure?.checked ?? draft.match.useExposure);
+    const useColor = Boolean(el.matchColor?.checked ?? draft.match.useColor);
+    const strengthRaw = finite(el.matchStrength?.value, 100);
+    const strength = Math.max(0, Math.min(100, strengthRaw)) / 100;
+    host.setCandidatePreview?.(null);
+    controller.configureBackgroundMatch({
+      exposureEv: finite(el.matchEv?.value, draft.match.exposureEv),
+      temperature: finite(el.matchTemp?.value, draft.match.temperature),
+      tint: draft.match.tint,
+      useExposure,
+      useColor,
+      strength,
+      active: useExposure || useColor,
+    });
+    return controller.state.draft?.candidateGen ?? null;
+  }
+
+  async function estimateBackgroundMatch() {
+    const draft = controller.state.draft;
+    const sel = controller.selectedNode();
+    if (!draft && (!sel || !isContent(sel))) {
+      panelStatus("请先选中主体并使用换底候选，或明确已指定的背景关联。");
+      return;
+    }
+    if (draft && draft.serviceGeneration <= 0) {
+      panelStatus("换底候选尚未就绪；请稍后再估计匹配。");
+      return;
+    }
+    const ctx = host.readContext();
+    const origin = backgroundOrigin(ctx);
+    if (draft?.origin && !sameBackgroundOrigin(draft.origin, origin)) {
+      controller.discardDraft("照片或版本已变化，换底草稿已作废。");
+      return;
+    }
+    const subjectId = draft?.subjectId ?? sel?.id;
+    if (subjectId == null) return;
+    try {
+      const req: Record<string, unknown> = {
+        ...nextConfirm(ctx),
+        subjectNodeId: subjectId,
+      };
+      if (draft) req.candidateGeneration = draft.serviceGeneration;
+      const out = await invokeLayer("prod_layer_background_match_estimate", req);
+      const nowOrigin = backgroundOrigin(host.readContext());
+      if (!sameBackgroundOrigin(origin, nowOrigin)) return;
+      if (draft) {
+        const current = controller.state.draft;
+        if (!current || current.candidateGen !== draft.candidateGen) return;
+      }
+      const exposureAvailable = Boolean(out?.exposureAvailable);
+      const colorAvailable = Boolean(out?.colorAvailable);
+      const reason = String(out?.reason ?? "");
+      const finite = (value: unknown) => {
+        const number = Number(value);
+        return Number.isFinite(number) ? number : 0;
+      };
+      const exposureEv = exposureAvailable ? finite(out?.exposureEv) : 0;
+      const temperature = colorAvailable ? finite(out?.temperature) : 0;
+      const tint = colorAvailable ? finite(out?.tint) : 0;
+      if (!draft) {
+        if (el.matchEv) el.matchEv.value = String(exposureEv);
+        if (el.matchTemp) el.matchTemp.value = String(temperature);
+      } else {
+        host.setCandidatePreview?.(null);
+        controller.configureBackgroundMatch({
+          exposureEv,
+          temperature,
+          tint,
+          useExposure: exposureAvailable,
+          useColor: colorAvailable,
+          active: exposureAvailable || colorAvailable,
+        }, { exposure: exposureAvailable, color: colorAvailable, reason });
+        render();
+        const generation = controller.state.draft?.candidateGen;
+        if (generation != null) void syncBackgroundCandidate(generation);
+      }
+      panelStatus(reason === "single_color"
+        ? "纯色底只能估计明暗；色彩分项保留原值。"
+        : reason
+          ? `无法可靠估计匹配（${reason}）；可手动调整。`
+          : `已估计匹配：${exposureAvailable ? "明暗" : ""}${exposureAvailable && colorAvailable ? "、" : ""}${colorAvailable ? "色彩" : ""}。`);
+    } catch (err) {
+      showError(err);
+    }
+  }
+
+  async function detectSubjectForBackground() {
+    const sel = controller.selectedNode();
+    if (!sel || !isContent(sel)) {
+      panelStatus("请先选中主体内容层。");
+      return;
+    }
+    const ctx = host.readContext();
+    const origin = backgroundOrigin(ctx);
+    const activation = ctx.activationId;
+    try {
+      const detection = await host.invoke("prod_auto_detect", { req: { kind: "subject" } });
+      if (activation !== host.readContext().activationId) return;
+      const candidate = detection?.candidates?.[0];
+      if (!candidate) {
+        panelStatus(detection?.reason
+          ? `本机主体识别不可用（${detection.reason}）；可手画或复制已有蒙版。`
+          : "未找到可靠主体；可手画或复制已有蒙版。");
+        return;
+      }
+      const confirmed = await host.invoke("prod_auto_range_confirm", {
+        selection: "subject",
+        candidateId: candidate.candidate_id,
+        activation,
+      });
+      if (!sameBackgroundOrigin(origin, backgroundOrigin(host.readContext()))) {
+        void host.invoke("prod_auto_cancel").catch(() => {});
+        panelStatus("已切换照片、版本或选中对象，已放弃本机主体候选。");
+        return;
+      }
+      if (controller.selectedNode()?.id !== sel.id) {
+        panelStatus("已切换选中对象，已放弃本机主体候选。");
+        return;
+      }
+      const mask = maskFromObject(String(confirmed?.object_id ?? ""), String(confirmed?.content_id ?? ""));
+      if (!mask.object_id) {
+        panelStatus("本机主体候选缺少可用覆盖对象；保留原蒙版。");
+        return;
+      }
+      await controller.setMask(sel.id, mask);
+      panelStatus("已采用本机主体候选为所选层蒙版；可继续换底或修边。");
+      render();
+    } catch (err) {
+      showError(err);
+    }
+  }
 
   function renderLegacy() {
     if (!legacyEl.list) return;
@@ -761,6 +1155,7 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     }
     const isAdjustment = Boolean(sel && nodeKind(sel) === "adjustment");
     setHidden(el.adjustment, !isAdjustment);
+    if (!isAdjustment) setHidden(el.adjustTargetConfirm, true);
     if (isAdjustment && sel) {
       const parent = locateNode(tree, sel.id)?.parent;
       if (el.adjustTarget) {
@@ -776,7 +1171,19 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
           option.textContent = node.name || `#${node.id}`;
           el.adjustTarget.append(option);
         }
-        el.adjustTarget.value = String(parent?.id ?? ROOT_ID);
+        const pending = pendingAdjustmentTarget && pendingAdjustmentTarget.adjustmentId === sel.id
+          ? pendingAdjustmentTarget
+          : null;
+        el.adjustTarget.value = String(pending ? pending.targetId : (parent?.id ?? ROOT_ID));
+      }
+      const pending = pendingAdjustmentTarget && pendingAdjustmentTarget.adjustmentId === sel.id
+        ? pendingAdjustmentTarget
+        : null;
+      setHidden(el.adjustTargetConfirm, !pending);
+      if (pending) {
+        const targetNode = pending.targetId === ROOT_ID ? tree.root : findNode(tree, pending.targetId);
+        const targetName = targetNode?.name || (pending.targetId === ROOT_ID ? "整幅合成" : `#${pending.targetId}`);
+        setText(el.adjustTargetHint, `改到「${targetName}」前需确认范围：投影保留当前所见范围，移除蒙版则作用于新目标全部范围。`);
       }
       const p = sel.content?.params ?? {};
       const setNum = (input: HTMLInputElement | null, value: unknown) => {
@@ -792,22 +1199,34 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     }
     const canTransform = canTransformNode(sel);
     setHidden(el.transform, !canTransform);
+    if (el.maskLink) el.maskLink.disabled = !sel || !canTransform;
     const canMask = canHaveMask(sel);
     setHidden(el.maskBox, !canMask);
     setHidden(get(doc, "layer-tree-bg"), !tree);
     const draft = controller.state.draft;
-    if (draft && host.candidateFrameInfo) {
-      const info = host.candidateFrameInfo();
-      controller.confirmCandidateFrame(info.gen, info.normalMode);
-    }
-    const canAdopt = Boolean(draft && draft.frameReady && draft.checkBase === "none");
+    const canAdopt = Boolean(
+      draft && draft.frameReady && draft.checkBase === "none"
+      && draft.serviceGeneration > 0 && draft.frameCredential,
+    );
     if (el.bgCommit) el.bgCommit.disabled = !canAdopt;
     if (el.bgCancel) el.bgCancel.disabled = !draft;
     if (el.bgHint) {
       setText(el.bgHint, !draft ? ""
+        : draft.matchReason && !draft.frameReady ? draft.matchReason
         : draft.checkBase !== "none" ? "正在检查边缘底色；切回正常合成并看到当前候选帧后才可采用。"
         : draft.frameReady ? "当前候选的正常合成帧已呈现，可核对发丝与边缘后采用。"
+        : draft.serviceGeneration <= 0 ? "正在更新换底候选；等待最新正常合成帧。"
         : "正在等待当前候选的正常合成帧；检查底与失败帧不能解锁采用。");
+    }
+    if (draft) {
+      if (el.matchEv) el.matchEv.value = String(draft.match.exposureEv ?? 0);
+      if (el.matchTemp) el.matchTemp.value = String(draft.match.temperature ?? 0);
+      if (el.matchExposure) el.matchExposure.checked = Boolean(draft.match.useExposure);
+      if (el.matchColor) el.matchColor.checked = Boolean(draft.match.useColor);
+      if (el.matchStrength) el.matchStrength.value = String(Math.round((draft.match.strength ?? 1) * 100));
+      const availability = draft.matchAvailability;
+      if (el.matchExposure) el.matchExposure.title = availability.reason === "dark" ? "样本过暗，无法估计明暗" : "";
+      if (el.matchColor) el.matchColor.title = availability.reason === "single_color" ? "纯色底无法估计环境色" : "";
     }
     if (canMask && sel) {
       if (el.maskInset) el.maskInset.value = String(sel.mask?.inset ?? 0);
@@ -839,6 +1258,17 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
   }
 
   function render() {
+    if (pendingAdjustmentTarget) {
+      const treeNow = currentTree();
+      const loc = locateNode(treeNow, pendingAdjustmentTarget.adjustmentId);
+      if (
+        !loc
+        || controller.state.selected !== pendingAdjustmentTarget.adjustmentId
+        || (loc.parent?.id ?? ROOT_ID) !== pendingAdjustmentTarget.fromTargetId
+      ) {
+        pendingAdjustmentTarget = null;
+      }
+    }
     renderTree();
     renderLegacy();
   }
@@ -874,10 +1304,11 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     const ctx = host.readContext();
     addBusy = true;
     try {
-      const out = await host.invoke(cmd, {
-        req: { ...req, activation: ctx.activationId },
+      const out = await invokeLayer(cmd, {
+        ...req,
+        ...nextConfirm(ctx),
       });
-      if (ctx.activationId !== host.getActivationId()) return false;
+      if (!responseIsCurrent(ctx, out)) return false;
       if (out?.document) host.setDocument(out.document);
       if (out?.revision != null) host.setRevision(out.revision);
       if (out?.renderGeneration != null) host.setEditGeneration(out.renderGeneration);
@@ -913,8 +1344,14 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
   }
 
   async function pickFile(intent: { kind: string; layerId?: number }) {
+    const origin = layerOrigin(host.readContext());
     const picked = await importManagedAsset(intent.kind);
     if (!picked) return;
+    // 文件面板或导入耗时期间切了照片/版本：放弃本次导入，不落到新会话。
+    if (!sameLayerOrigin(origin, host.readContext()) || origin.activationId !== host.getActivationId()) {
+      panelStatus("已切换照片或版本，已取消本次导入。");
+      return;
+    }
     const { reference, name } = picked;
     if (intent.kind === "layer-add-photo") {
       await addPhotoLayer({ Managed: { asset: reference } }, name);
@@ -934,31 +1371,113 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     setText(el.addPhotoHint, "");
   }
 
-  function startBackgroundDraft(bg: LayerNode) {
-    const sel = controller.selectedNode();
-    if (!sel) return;
-    const draft = controller.tryReplaceBackground(sel.id, bg);
-    host.setCandidatePreview?.(draft);
-    setHidden(el.bgSources, true);
-    render();
-  }
-
   async function openVersionPicker() {
     setHidden(el.addPhotoSources, true);
     setHidden(el.addPhotoVersions, false);
-    const out = await host.invoke("prod_recent_work").catch(() => ({}));
-    const cards = Array.isArray(out?.cards) ? out.cards : [];
+    versionPickerOrigin = layerOrigin(host.readContext());
+    savedVersionChoices = [];
+    let variants: any[] = [];
+    try {
+      const out = await host.invoke("prod_variant_list");
+      variants = Array.isArray(out?.variants) ? out.variants : [];
+    } catch (err) {
+      showError(err);
+    }
     if (el.addPhotoVersionList) {
       el.addPhotoVersionList.replaceChildren();
-      for (const card of cards) {
+      for (const variant of variants) {
+        const variantId = String(variant?.variantId ?? "");
+        const revisionToken = String(variant?.revisionToken ?? "");
+        if (!variantId || !revisionToken) continue;
+        savedVersionChoices.push({
+          variantId,
+          revisionToken,
+          name: String(variant?.name || "已保存版本"),
+          revision: Number(variant?.revision ?? 0),
+        });
         const opt = doc.createElement("option");
-        opt.value = String(card?.revisionToken ?? card?.primaryRevisionToken ?? "");
-        opt.textContent = String(card?.name || card?.displayName || card?.displayPath || "已保存版本");
+        opt.value = String(savedVersionChoices.length - 1);
+        opt.textContent = `${String(variant?.name || "已保存版本")} · r${Number(variant?.revision ?? 0)}${variant?.current ? "（当前版本）" : ""}`;
         el.addPhotoVersionList.append(opt);
       }
+      if (savedVersionChoices.length > 0) el.addPhotoVersionList.value = "0";
     }
-    setText(el.addPhotoHint, "已保存版本画面需先生成固定快照；本机文件可直接添层。");
+    setText(el.addPhotoHint, savedVersionChoices.length > 0
+      ? "从已保存版本生成固定画面并放入图层；来源后续改版不影响已放入的画面。"
+      : "当前照片还没有已保存版本；先保存一个版本，或直接添加本机文件。");
+    if (el.addPhotoVersionApply) el.addPhotoVersionApply.disabled = savedVersionChoices.length === 0;
+  }
+
+  async function applySavedVersionSnapshot() {
+    if (!el.addPhotoVersionList) return;
+    const choice = savedVersionChoices[Number(el.addPhotoVersionList.value)];
+    if (!choice) return;
+    const ctx = host.readContext();
+    const origin = layerOrigin(ctx);
+    if (versionPickerOrigin && !sameLayerOrigin(versionPickerOrigin, ctx)) {
+      panelStatus("已切换照片或版本，已取消添加已保存版本。");
+      closePhotoSources();
+      return;
+    }
     if (el.addPhotoVersionApply) el.addPhotoVersionApply.disabled = true;
+    panelStatus("正在从已保存版本生成固定画面…");
+    try {
+      const out = await invokeLayer("prod_layer_render_version_snapshot", {
+        activationId: ctx.activationId,
+        workspaceId: origin.workspaceId || undefined,
+        photoId: origin.photoId || undefined,
+        variantId: choice.variantId,
+        revisionToken: choice.revisionToken,
+      });
+      if (!sameLayerOrigin(origin, host.readContext())) return;
+      const snapshot = out?.snapshot;
+      if (!snapshot?.object_id || !snapshot?.content_id) {
+        showError("version_snapshot.ref_invalid");
+        return;
+      }
+      closePhotoSources();
+      await addPhotoLayer({ Snapshot: { snapshot } }, choice.name);
+    } catch (err) {
+      showError(err);
+      if (el.addPhotoVersionApply && sameLayerOrigin(origin, host.readContext())) {
+        el.addPhotoVersionApply.disabled = savedVersionChoices.length === 0;
+      }
+    }
+  }
+
+  function copyNamedMaskToNode(nodeId: number, missingMessage: string) {
+    const doc = host.getDocument();
+    const masks = Array.isArray(doc?.manual_masks?.masks) ? doc.manual_masks.masks : [];
+    const selectedId = host.selectedManualMaskId?.() ?? null;
+    const usable = (mask: any) => mask?.enabled !== false
+      && Array.isArray(mask?.components) && mask.components.length > 0;
+    const chosen = masks.find((mask: any) => mask.id === selectedId && usable(mask))
+      ?? masks.find(usable);
+    if (!chosen) {
+      panelStatus(missingMessage);
+      return;
+    }
+    const ctx = host.readContext();
+    const origin = layerOrigin(ctx);
+    void (async () => {
+      try {
+        const out = await invokeLayer("prod_layer_copy_manual_mask", {
+          ...nextConfirm(ctx),
+          nodeId,
+          manualMaskId: chosen.id ?? null,
+        });
+        if (!sameLayerOrigin(origin, host.readContext())) return;
+        if (controller.selectedNode()?.id !== nodeId) return;
+        const mask = projectedMask(String(out?.objectId ?? ""), String(out?.contentId ?? ""), null);
+        if (!mask.object_id || !mask.content_id) {
+          showError("layer_mask.project_missing");
+          return;
+        }
+        await controller.setMask(nodeId, mask);
+      } catch (err) {
+        showError(err);
+      }
+    })();
   }
 
   function bindEvents() {
@@ -1020,24 +1539,12 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     if (legacyEl.convertApply) {
       legacyEl.convertApply.addEventListener("click", () => {
         const ctx = host.readContext();
-        const doc = host.getDocument();
-        const ranges = Array.isArray(doc?.manual_masks)
-          ? doc.manual_masks
-          : (Array.isArray(doc?.local_regions) ? doc.local_regions : []);
-        const range = ranges.find((r: any) => r.enabled !== false && r.object_id) ?? null;
-        const cover = range ? {
-          object_id: range.object_id,
-          content_id: range.content_id ?? "",
-          enabled: true,
-          inset: range.inset ?? 0,
-          smooth: range.smooth ?? 0,
-          feather: range.feather ?? 0,
-          defringe: Boolean(range.defringe),
-        } : null;
-        void host.invoke("prod_layer_convert_legacy_stack", {
-          req: { activation: ctx.activationId, expectedRevision: ctx.revision, cover },
+        // 原栈实际采用的已确认主体覆盖由服务按原修订解析并转入树蒙版，不在此猜选首个范围。
+        void invokeLayer("prod_layer_convert_legacy_stack", {
+          ...nextConfirm(ctx),
+          cover: null,
         }).then((out: any) => {
-          if (ctx.activationId !== host.getActivationId()) return;
+          if (!responseIsCurrent(ctx, out)) return;
           if (out?.document) host.setDocument(out.document);
           if (out?.revision != null) host.setRevision(out.revision);
           if (out?.renderGeneration != null) host.setEditGeneration(out.renderGeneration);
@@ -1121,6 +1628,9 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     }
     if (el.addPhotoCancel) el.addPhotoCancel.addEventListener("click", closePhotoSources);
     if (el.addPhotoVersionCancel) el.addPhotoVersionCancel.addEventListener("click", closePhotoSources);
+    if (el.addPhotoVersionApply) {
+      el.addPhotoVersionApply.addEventListener("click", () => { void applySavedVersionSnapshot(); });
+    }
     if (el.addSolid) {
       el.addSolid.addEventListener("click", () => {
         const show = !el.addSolidRow || el.addSolidRow.hidden;
@@ -1143,9 +1653,85 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
       });
     }
     if (el.addAdjust) el.addAdjust.addEventListener("click", () => void controller.addAdjustment());
+    async function projectPendingAdjustmentTarget() {
+      const pending = pendingAdjustmentTarget;
+      if (!pending) return;
+      const current = currentTree();
+      const node = current ? findNode(current, pending.adjustmentId) : null;
+      if (!node || nodeKind(node) !== "adjustment") {
+        pendingAdjustmentTarget = null;
+        render();
+        return;
+      }
+      const ctx = host.readContext();
+      const origin = layerOrigin(ctx);
+      try {
+        const out = await invokeLayer("prod_layer_project_adjustment_mask", {
+          ...nextConfirm(ctx),
+          adjustmentId: pending.adjustmentId,
+          targetId: pending.targetId,
+        });
+        if (!sameLayerOrigin(origin, host.readContext())) return;
+        if (controller.selectedNode()?.id !== pending.adjustmentId) {
+          pendingAdjustmentTarget = null;
+          render();
+          return;
+        }
+        const objectId = String(out?.objectId ?? "");
+        const contentId = String(out?.contentId ?? "");
+        if (!objectId || !contentId) {
+          showError("layer_mask.project_missing");
+          return;
+        }
+        const mask = projectedMask(objectId, contentId, node.mask ?? null);
+        pendingAdjustmentTarget = null;
+        render();
+        await controller.setAdjustmentTarget(pending.adjustmentId, pending.targetId, { mask });
+      } catch (err) {
+        showError(err);
+        render();
+      }
+    }
     if (el.adjustTarget) {
-      el.adjustTarget.addEventListener("change", () =>
-        applySelected((s, v) => controller.setAdjustmentTarget(s.id, Number(v)), el.adjustTarget!.value));
+      el.adjustTarget.addEventListener("change", () => {
+        const sel = controller.selectedNode();
+        if (!sel || nodeKind(sel) !== "adjustment") return;
+        const targetId = Number(el.adjustTarget!.value);
+        const loc = locateNode(currentTree(), sel.id);
+        const fromTargetId = loc?.parent?.id ?? ROOT_ID;
+        if (targetId === fromTargetId) {
+          pendingAdjustmentTarget = null;
+          render();
+          return;
+        }
+        if (sel.mask?.object_id) {
+          pendingAdjustmentTarget = { adjustmentId: sel.id, targetId, fromTargetId };
+          render();
+          panelStatus("带蒙版调整改目标前需确认新目标范围：可投影原范围、移除蒙版或取消。");
+          return;
+        }
+        pendingAdjustmentTarget = null;
+        void controller.setAdjustmentTarget(sel.id, targetId);
+      });
+    }
+    if (el.adjustTargetProject) {
+      el.adjustTargetProject.addEventListener("click", () => { void projectPendingAdjustmentTarget(); });
+    }
+    if (el.adjustTargetRemove) {
+      el.adjustTargetRemove.addEventListener("click", () => {
+        const pending = pendingAdjustmentTarget;
+        if (!pending) return;
+        pendingAdjustmentTarget = null;
+        render();
+        void controller.setAdjustmentTarget(pending.adjustmentId, pending.targetId, { mask: "remove" });
+      });
+    }
+    if (el.adjustTargetCancel) {
+      el.adjustTargetCancel.addEventListener("click", () => {
+        pendingAdjustmentTarget = null;
+        render();
+        panelStatus("已取消改目标，保留原目标与蒙版。");
+      });
     }
     for (const [input, key] of [
       [el.adjustExposure, "exposure_ev"],
@@ -1167,6 +1753,9 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
       });
     }
     if (el.bgSourcesCancel) el.bgSourcesCancel.addEventListener("click", () => setHidden(el.bgSources, true));
+    if (el.bgDetect) {
+      el.bgDetect.addEventListener("click", () => { void detectSubjectForBackground(); });
+    }
     if (el.bgSolid) {
       el.bgSolid.addEventListener("click", () => {
         startBackgroundDraft({
@@ -1183,8 +1772,13 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     }
     if (el.bgFile) {
       el.bgFile.addEventListener("click", () => {
+        const origin = backgroundOrigin(host.readContext());
         void importManagedAsset("layer-bg-file").then((picked) => {
           if (!picked) return;
+          if (!sameBackgroundOrigin(origin, backgroundOrigin(host.readContext()))) {
+            panelStatus("已切换照片或版本，已取消本次背景导入。");
+            return;
+          }
           startBackgroundDraft({
             id: 999,
             name: picked.name,
@@ -1206,16 +1800,9 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     }
     if (el.bgCopyMask) {
       el.bgCopyMask.addEventListener("click", () => {
-        const doc = host.getDocument();
-        const ranges = Array.isArray(doc?.manual_masks) ? doc.manual_masks : (Array.isArray(doc?.local_regions) ? doc.local_regions : []);
-        const range = ranges.find((r: any) => r.enabled !== false && r.object_id) ?? ranges[0];
-        if (!range?.object_id) {
-          panelStatus("当前没有可复制的主体范围；请先识别或手画主体。");
-          return;
-        }
-        applySelected((s) => controller.setMask(s.id, setEdge(maskFromObject(range.object_id, range.content_id ?? ""), {
-          inset: range.inset ?? 0, smooth: range.smooth ?? 0, feather: range.feather ?? 0,
-        })), null);
+        const sel = controller.selectedNode();
+        if (!sel) return;
+        copyNamedMaskToNode(sel.id, "当前没有可复制的主体范围；请先识别或手画主体。");
       });
     }
     for (const [button, base] of [
@@ -1223,28 +1810,43 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     ] as const) {
       if (!button) continue;
       button.addEventListener("click", () => {
+        const draft = controller.state.draft;
+        if (!draft) return;
+        host.setCandidatePreview?.(null);
+        if (draft.checkBase === base) {
+          void syncBackgroundCandidate(draft.candidateGen);
+          return;
+        }
         controller.setCandidateCheckBase(base);
-        host.setCandidatePreview?.(controller.state.draft);
         render();
+        const generation = controller.state.draft?.candidateGen;
+        if (generation != null) void syncBackgroundCandidate(generation);
       });
     }
     if (el.bgCommit) {
-      el.bgCommit.addEventListener("click", () => {
-        void Promise.resolve(controller.commitBackground()).then((ok) => {
-          if (ok) host.setCandidatePreview?.(null);
-          render();
-        });
-      });
+      el.bgCommit.addEventListener("click", () => { void commitBackgroundDraft(); });
     }
     if (el.bgCancel) {
       el.bgCancel.addEventListener("click", () => {
         controller.cancelDraft();
-        host.setCandidatePreview?.(null);
         render();
       });
     }
+    if (el.matchEstimate) {
+      el.matchEstimate.addEventListener("click", () => { void estimateBackgroundMatch(); });
+    }
     if (el.matchAdopt) {
       el.matchAdopt.addEventListener("click", () => {
+        const draft = controller.state.draft;
+        if (draft) {
+          const generation = applyDraftMatchFromControls();
+          if (generation != null) {
+            void syncBackgroundCandidate(generation);
+            panelStatus("匹配已加入当前换底候选，随底图一步采用。");
+          }
+          render();
+          return;
+        }
         const sel = controller.selectedNode();
         if (!sel || nodeKind(sel) !== "photo") return;
         void controller.adoptMatch(sel.id, {
@@ -1254,12 +1856,22 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
         }, "manual");
       });
     }
+    for (const input of [el.matchEv, el.matchTemp, el.matchExposure, el.matchColor, el.matchStrength]) {
+      if (!input) continue;
+      input.addEventListener("change", () => {
+        if (!controller.state.draft) return;
+        const generation = applyDraftMatchFromControls();
+        if (generation != null) void syncBackgroundCandidate(generation);
+      });
+    }
     if (el.addRepair) {
       el.addRepair.addEventListener("click", () => {
-        const sel = controller.selectedNode();
-        const photo = sel && nodeKind(sel) === "photo" ? sel : null;
-        if (photo) void controller.addRepair(photo.id);
-        else panelStatus("请先选中一张照片，再添加修复层。");
+        if (host.openRepairTool) {
+          host.openRepairTool();
+          panelStatus("普通修复作用于主图实例配方；已保存的图层修复记录会保留。");
+        } else {
+          panelStatus("普通修复请使用「修复」工具；已保存的图层修复记录会保留。");
+        }
       });
     }
     if (el.duplicate) {
@@ -1291,22 +1903,7 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
       el.maskCopyRange.addEventListener("click", () => {
         const sel = controller.selectedNode();
         if (!sel) return;
-        const doc = host.getDocument();
-        const ranges = Array.isArray(doc?.manual_masks)
-          ? doc.manual_masks
-          : (Array.isArray(doc?.local_regions) ? doc.local_regions : []);
-        const candidate = ranges.find((r: any) => r.enabled !== false && r.object_id) ?? ranges[0];
-        if (!candidate?.object_id) {
-          panelStatus("当前没有可复制的命名范围；请先在局部工具中确认范围。");
-          return;
-        }
-        const copied = setEdge(maskFromObject(candidate.object_id, candidate.content_id ?? ""), {
-          inset: candidate.inset ?? 0,
-          smooth: candidate.smooth ?? 0,
-          feather: candidate.feather ?? 0,
-        });
-        copied.defringe = Boolean(candidate.defringe);
-        void controller.setMask(sel.id, copied);
+        copyNamedMaskToNode(sel.id, "当前没有可复制的命名蒙版；请先在局部工具中确认范围。");
       });
     }
     if (el.maskPaint) {
@@ -1319,7 +1916,11 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     }
     if (el.maskLink) {
       el.maskLink.addEventListener("click", () =>
-        applySelected((s) => controller.setMaskLinked(s.id, !(s.transform?.mask_linked !== false)), null));
+        applySelected((s) => controller.setMaskLinked(
+          s.id,
+          !(s.transform?.mask_linked !== false),
+          host.readContext().sourceSize ?? undefined,
+        ), null));
     }
     for (const [input, key] of [[el.maskInset, "inset"], [el.maskFeather, "feather"], [el.maskSmooth, "smooth"]] as const) {
       if (!input) continue;
@@ -1379,7 +1980,9 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     if (el.remove) el.remove.addEventListener("click", () => applySelected((s) => controller.remove(s.id), null));
     if (el.group) {
       el.group.addEventListener("click", () => {
-        const ids = flatRows(controller.tree()).filter((r) => r.depth === 0).map((r) => r.node.id);
+        const ids = flatRows(controller.tree())
+          .filter((r) => r.depth === 0 && isContent(r.node))
+          .map((r) => r.node.id);
         if (ids.length >= 2) void controller.group(ids);
       });
     }
@@ -1406,6 +2009,7 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     async function relinkSelected(allowReplace: boolean) {
       const sel = controller.selectedNode();
       if (!sel) return;
+      const origin = layerOrigin(host.readContext());
       const hint = await host.invoke("prod_boot_hint").catch(() => ({}));
       let path: string | undefined = hint?.fix08Asset;
       if (!path || (hint?.fix08AssetIntent && hint.fix08AssetIntent !== "layer-relink")) {
@@ -1414,11 +2018,18 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
       }
       if (!path) return;
       const ctx = host.readContext();
+      if (!sameLayerOrigin(origin, ctx) || origin.activationId !== host.getActivationId()) {
+        panelStatus("已切换照片或版本，已取消本次重连。");
+        return;
+      }
       try {
-        const out = await host.invoke("prod_layer_tree_relink_source", {
-          req: { activation: ctx.activationId, nodeId: sel.id, path, allowReplace },
+        const out = await invokeLayer("prod_layer_tree_relink_source", {
+          ...nextConfirm(ctx),
+          nodeId: sel.id,
+          path,
+          allowReplace,
         });
-        if (ctx.activationId !== host.getActivationId()) return;
+        if (!responseIsCurrent(ctx, out)) return;
         if (out?.document) host.setDocument(out.document);
         if (out?.revision != null) host.setRevision(out.revision);
         if (out?.renderGeneration != null) host.setEditGeneration(out.renderGeneration);
@@ -1426,7 +2037,6 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
         render();
         await host.requestPreview();
         void host.refreshStatus?.();
-      void host.refreshStatus?.();
         panelStatus(allowReplace ? "已显式替换该层素材；画面变化可一步撤销。" : "已按同身份重连该层素材。");
       } catch (err) {
         showError(err);
@@ -1454,5 +2064,41 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     drawContentHandles,
     cancelContentGesture,
     canvasMode,
+    markBackgroundFramePresented: (frame) => {
+      const draft = controller.state.draft;
+      if (!draft) return false;
+      if (!frame.normalMode || draft.checkBase !== "none") return false;
+      if (draft.serviceGeneration <= 0 || draft.serviceGeneration !== frame.serviceGeneration) return false;
+      const origin = backgroundOrigin(host.readContext());
+      if (draft.origin && !sameBackgroundOrigin(draft.origin, origin)) {
+        controller.discardDraft("照片或版本已变化，换底草稿已作废。");
+        return false;
+      }
+      if (draft.origin?.activationId != null && frame.activation !== draft.origin.activationId) return false;
+      if (draft.origin?.revision != null && frame.revision !== draft.origin.revision) return false;
+      const ok = controller.confirmCandidateFrame(draft.candidateGen, true, {
+        planId: frame.planId,
+        seq: frame.seq,
+        revision: frame.revision,
+        editGeneration: frame.editGeneration,
+        activation: frame.activation,
+        serviceGeneration: frame.serviceGeneration,
+      });
+      if (ok) render();
+      return ok;
+    },
+    markBackgroundCandidateFailed: (serviceGeneration, reason) => {
+      const draft = controller.state.draft;
+      if (!draft || draft.serviceGeneration !== serviceGeneration) return;
+      controller.markCandidateFailed(draft.candidateGen, reason || "换底候选帧失败，请重试最新候选。");
+      render();
+    },
+    resetBackgroundDraft: (message) => {
+      if (!controller.state.draft) {
+        host.setCandidatePreview?.(null);
+        return;
+      }
+      controller.discardDraft(message || "换底草稿已作废。");
+    },
   };
 }

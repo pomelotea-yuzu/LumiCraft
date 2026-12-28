@@ -72,6 +72,40 @@ export interface LayerTree {
   [key: string]: unknown;
 }
 
+export interface BackgroundOrigin {
+  activationId?: number;
+  workspaceId?: string;
+  photoId?: string;
+  sourceId?: string;
+  sourceSha256?: string;
+  variantId?: string;
+  revisionToken?: string;
+  revision?: number;
+  editContext?: number;
+  editGeneration?: number;
+  [key: string]: unknown;
+}
+
+export interface BackgroundFrameCredential {
+  planId: string;
+  seq: number;
+  revision: number;
+  editGeneration?: number;
+  activation: number;
+  serviceGeneration: number;
+}
+
+export interface BackgroundMatchState {
+  exposureEv: number;
+  temperature: number;
+  tint: number;
+  useExposure: boolean;
+  useColor: boolean;
+  strength: number;
+  sourceMark: string;
+  active: boolean;
+}
+
 export interface BackgroundDraft {
   subjectId: number;
   background: LayerNode;
@@ -81,6 +115,16 @@ export interface BackgroundDraft {
   checkBase: "none" | "dark" | "light";
   matchEnabled: boolean;
   matchReason?: string;
+  origin: BackgroundOrigin | null;
+  subjectMask: LayerMaskRef | null;
+  serviceGeneration: number;
+  serviceRevision: number;
+  backgroundNodeId: number;
+  maskContentId: string;
+  frameCredential: BackgroundFrameCredential | null;
+  adoptIntent: number | null;
+  match: BackgroundMatchState;
+  matchAvailability: { exposure: boolean; color: boolean; reason: string };
 }
 
 export interface LayerTreeState {
@@ -96,9 +140,10 @@ export interface LayerTreeState {
 
 export interface LayerTreeControllerOptions {
   currentTree: () => LayerTree | null;
-  applyTree: (tree: LayerTree) => Promise<unknown> | null;
+  applyTree: (tree: LayerTree, origin?: unknown) => Promise<unknown> | null;
   status: (text: string) => void;
   captureIntent?: () => unknown;
+  onDraftCleared?: () => void;
 }
 
 export interface LayerTreeController {
@@ -119,16 +164,23 @@ export interface LayerTreeController {
   addAdjustment: (params?: Record<string, unknown>) => Promise<unknown> | null;
   addRepair: (photoId: number, objectId?: string, contentId?: string) => Promise<unknown> | null;
   tryReplaceBackground: (subjectId: number, backgroundNode: LayerNode) => BackgroundDraft | null;
-  confirmCandidateFrame: (candidateGen: number, normalMode: boolean) => boolean;
+  confirmCandidateFrame: (candidateGen: number, normalMode: boolean, credential?: BackgroundFrameCredential) => boolean;
   setCandidateCheckBase: (base: "none" | "dark" | "light") => void;
   markCandidateFailed: (candidateGen: number, reason?: string) => void;
+  bindBackgroundCandidate: (ack: { generation: number; revision?: number; backgroundNodeId?: number; maskContentId?: string; matchApplied?: boolean }) => boolean;
+  configureBackgroundMatch: (patch: Partial<BackgroundMatchState>, availability?: { exposure: boolean; color: boolean; reason: string }) => void;
+  discardDraft: (message?: string) => null;
   cancelDraft: () => null;
   commitBackground: () => Promise<unknown> | null;
   setMask: (id: number, mask: LayerMaskRef | null) => Promise<unknown> | null;
   clearMask: (id: number) => Promise<unknown> | null;
-  setAdjustmentTarget: (id: number, targetId: number) => Promise<unknown> | null;
+  setAdjustmentTarget: (
+    id: number,
+    targetId: number,
+    options?: { mask?: "remove" | LayerMaskRef },
+  ) => Promise<unknown> | null;
   setAdjustmentParams: (id: number, patch: Record<string, unknown>) => Promise<unknown> | null;
-  setMaskLinked: (id: number, linked: boolean) => Promise<unknown> | null;
+  setMaskLinked: (id: number, linked: boolean, size?: { width?: number; height?: number }) => Promise<unknown> | null;
   setShadow: (id: number, shadow: LayerShadow | null) => Promise<unknown> | null;
   setStroke: (id: number, stroke: Record<string, unknown> | null) => Promise<unknown> | null;
   adoptMatch: (subjectId: number, suggestion: Record<string, unknown>, sourceMark?: string) => Promise<unknown> | null;
@@ -157,7 +209,7 @@ export const MESSAGES: Record<string, string> = {
   "layer_composition.adjustment": "调整层参数无效。",
   "layer_composition.child_kind": "该父节点不能包含此类型子层。",
   "layer_composition.clip_target": "剪贴层必须紧贴在底层正上方；结构变化已取消。",
-  "layer_composition.background_target": "指定背景的主体不存在或类型不符。",
+  "layer_composition.background_target": "指定背景的主体不存在、类型不符或不在同一组。",
   "layer_composition.repair_target": "修复层只能作用于一张照片。",
   "layer_composition.mask_ref": "蒙版引用无效或缺失。",
   "layer_composition.legacy_conflict": "旧合成栈与图层树不能同时启用；请先转换或停用一侧。",
@@ -176,6 +228,23 @@ export const MESSAGES: Record<string, string> = {
   "legacy_convert.no_stack": "当前没有可转换的旧合成栈。",
   "legacy_convert.cover_missing": "找不到或无法核验原主体覆盖；已保留旧栈。",
   "legacy_convert.cover_mismatch": "主体覆盖身份与当前原片不符；已保留旧栈。",
+  "layer_adjust.mask_missing": "调整层没有可投影的蒙版。",
+  "layer_adjust.target_missing": "新的作用对象不存在或已移除。",
+  "layer_adjust.target_invalid": "作用对象须是内容层、组或整幅合成。",
+  "layer_adjust.same_target": "调整已作用于该对象。",
+  "layer_adjust.not_adjustment": "请先选中调整层。",
+  "layer_mask.manual_missing": "当前没有可复制的命名蒙版。",
+  "layer_mask.project_missing": "范围投影结果缺少对象引用，请重试。",
+  "layer_mask.project_build": "范围投影生成失败，请重试。",
+  "layer_mask.project_store": "范围投影保存失败，请重试。",
+  "service.fault.layer_adjust.mask_missing": "调整层没有可投影的蒙版。",
+  "service.fault.layer_adjust.target_missing": "新的作用对象不存在或已移除。",
+  "service.fault.layer_adjust.target_invalid": "作用对象须是内容层、组或整幅合成。",
+  "service.fault.layer_adjust.same_target": "调整已作用于该对象。",
+  "service.fault.layer_adjust.not_adjustment": "请先选中调整层。",
+  "service.fault.layer_mask.manual_missing": "当前没有可复制的命名蒙版。",
+  "service.fault.layer_mask.project_build": "范围投影生成失败，请重试。",
+  "service.fault.layer_mask.project_store": "范围投影保存失败，请重试。",
 };
 
 export function messageOf(reason: unknown): string {
@@ -288,30 +357,51 @@ function nodeToWire(node: LayerNode | null | undefined): LayerNode {
     default:
       kind = c;
   }
+  const { content: _content, ...rest } = node;
+  void _content;
   return {
-    ...node,
-    content: undefined,
+    ...rest,
+    id: node.id ?? 0,
+    name: node.name ?? "",
     kind,
+    visible: node.visible !== false,
+    locked: Boolean(node.locked),
+    opacity: node.opacity ?? 100,
+    blend: node.blend ?? "Normal",
+    transform: node.transform ?? {
+      center_x_permille: 500,
+      center_y_permille: 500,
+      scale_percent: 100,
+      angle_millideg: 0,
+      flip_h: false,
+      flip_v: false,
+      mask_linked: true,
+    },
     children: (node.children ?? []).map(nodeToWire),
   };
 }
 
-/** 相机主节点：当前照片（非实例）。 */
+/** 单个节点的生产命令 wire 形式（背景候选等单节点载荷）。 */
+export function layerNodeToWire(node: LayerNode): LayerNode {
+  return nodeToWire(node);
+}
+
+/** 当前照片层来源；受管图片和固定快照不是主图。 */
+function currentPhotoSource(node: LayerNode | null | undefined): Record<string, unknown> | null {
+  if (!node || nodeKind(node) !== "photo") return null;
+  const source = (node.content?.source ?? {}) as Record<string, unknown>;
+  if (!Object.hasOwn(source, "CurrentPhoto")) return null;
+  const current = source.CurrentPhoto;
+  return current && typeof current === "object" ? (current as Record<string, unknown>) : {};
+}
+
+/** 主图：当前照片中非实例的规范主节点，按自底向上顺序只取一个。 */
 export function primaryPhoto(tree: LayerTree | null | undefined): LayerNode | null {
-  function find(node: LayerNode | null | undefined): LayerNode | null {
-    if (!node) return null;
-    if (nodeKind(node) === "photo") {
-      const s = (node.content?.source ?? {}) as Record<string, unknown>;
-      const cur = (s.CurrentPhoto ?? s) as Record<string, unknown>;
-      if (!cur.instance) return node;
-    }
-    for (const child of node.children ?? []) {
-      const hit = find(child);
-      if (hit) return hit;
-    }
-    return null;
+  for (const node of allNodes(tree)) {
+    const current = currentPhotoSource(node);
+    if (current && current.instance !== true) return node;
   }
-  return tree?.root ? find(tree.root) : null;
+  return null;
 }
 
 /** 深度优先遍历所有节点（含根与效果行）。 */
@@ -409,7 +499,17 @@ function nextId(tree: LayerTree): number {
   return allNodes(tree).reduce((m, n) => Math.max(m, n.id ?? 0), ROOT_ID) + 1;
 }
 
-/** 校验整树：ID 唯一、剪贴紧邻、背景/修复目标存在、节点数与值域。返回稳定错误码或 null。 */
+function isIdentityTransform(transform: LayerTransform | null | undefined): boolean {
+  const t = transform ?? {};
+  return (t.center_x_permille ?? 500) === 500
+    && (t.center_y_permille ?? 500) === 500
+    && (t.scale_percent ?? 100) === 100
+    && (t.angle_millideg ?? 0) === 0
+    && !t.flip_h
+    && !t.flip_v;
+}
+
+/** 校验整树：ID 唯一、剪贴、同父背景、修复目标、节点数与值域。返回稳定错误码或 null。 */
 export function validateTree(tree: LayerTree | null | undefined): string | null {
   const nodes = allNodes(tree);
   if (nodes.length > MAX_NODES) return "layer_composition.node_count";
@@ -423,28 +523,41 @@ export function validateTree(tree: LayerTree | null | undefined): string | null 
     if ((node.opacity ?? 100) < 0 || (node.opacity ?? 100) > 100) return "layer_composition.opacity";
     if (node.blend && !["Normal", "Multiply", "Screen"].includes(node.blend)) return "layer_composition.blend";
   }
-  function checkClip(node: LayerNode): string | null {
-    let previous: number | null = null;
-    for (const child of node.children ?? []) {
-      if (child.clip_to != null && (!isContent(child) || child.clip_to !== previous)) {
-        return "layer_composition.clip_target";
+  function checkRelations(node: LayerNode): string | null {
+    const children = node.children ?? [];
+    let clipBase: number | null = null;
+    const backgroundSubjects = new Set<number>();
+    for (const child of children) {
+      if (child.clip_to != null) {
+        if (!isContent(child) || clipBase == null || child.clip_to !== clipBase) {
+          return "layer_composition.clip_target";
+        }
+      } else if (isContent(child)) {
+        clipBase = child.id;
+      }
+      if (child.background_for != null) {
+        if (!isContent(child) || child.background_for === child.id) {
+          return "layer_composition.background_target";
+        }
+        const subject = children.find((c) => c.id === child.background_for && isContent(c));
+        if (!subject || backgroundSubjects.has(child.background_for)) {
+          return "layer_composition.background_target";
+        }
+        backgroundSubjects.add(child.background_for);
       }
       if (isContent(child)) {
-        previous = child.id;
-        const inner = checkClip(child);
+        const inner = checkRelations(child);
         if (inner) return inner;
       }
     }
     return null;
   }
-  const clipError = checkClip(tree?.root ?? { id: ROOT_ID });
-  if (clipError) return clipError;
+  const relationError = checkRelations(tree?.root ?? { id: ROOT_ID });
+  if (relationError) return relationError;
   for (const node of nodes) {
-    if (node.background_for != null && (node.background_for === node.id || !ids.has(node.background_for))) {
-      return "layer_composition.background_target";
-    }
     if (nodeKind(node) === "repair") {
       const ref = node.content?.ref ?? {};
+      if (!ref.object_id || !ref.content_id) return "layer_composition.mask_ref";
       if (!photoIds.has(Number(ref.photo_id))) return "layer_composition.repair_target";
     }
   }
@@ -464,23 +577,24 @@ export function hasLockedAncestor(tree: LayerTree | null | undefined, id: number
   return tree?.root ? walk(tree.root, false) : false;
 }
 
-/** 剪贴到同父紧邻下方内容层的关系是否全部成立。 */
+/** 剪贴关系是否全部成立；连续剪贴共享同一底层。 */
 export function clipRelationsIntact(tree: LayerTree | null | undefined): boolean {
   function check(node: LayerNode): boolean {
-    let previous: number | null = null;
+    let clipBase: number | null = null;
     for (const child of node.children ?? []) {
-      if (child.clip_to != null && (!isContent(child) || child.clip_to !== previous)) return false;
-      if (isContent(child)) {
-        previous = child.id;
-        if (!check(child)) return false;
+      if (child.clip_to != null) {
+        if (!isContent(child) || clipBase == null || child.clip_to !== clipBase) return false;
+      } else if (isContent(child)) {
+        clipBase = child.id;
       }
+      if (isContent(child) && !check(child)) return false;
     }
     return true;
   }
   return tree?.root ? check(tree.root) : true;
 }
 
-/** 有效关联背景与主体同父且主体有非空蒙版引用；返回需成对移动的单位 ID（自底向上顺序）。 */
+/** 同父关联背景与主体；返回需成对移动的单位 ID（自底向上顺序）。 */
 export function linkedUnit(tree: LayerTree | null | undefined, id: number): number[] {
   const loc = locateNode(tree, id);
   if (!loc) return [id];
@@ -488,13 +602,13 @@ export function linkedUnit(tree: LayerTree | null | undefined, id: number): numb
   const subject = loc.node.background_for != null
     ? siblings.find((c) => c.id === loc.node.background_for && isContent(c))
     : null;
-  if (subject && subject.mask?.object_id) {
+  if (subject) {
     const bgIndex = siblings.findIndex((c) => c.id === loc.node.id);
     const subIndex = siblings.findIndex((c) => c.id === subject.id);
     return bgIndex < subIndex ? [loc.node.id, subject.id] : [subject.id, loc.node.id];
   }
   const bg = siblings.find((c) => c.background_for === loc.node.id && isContent(c));
-  if (bg && loc.node.mask?.object_id) {
+  if (bg) {
     const bgIndex = siblings.findIndex((c) => c.id === bg.id);
     const subIndex = siblings.findIndex((c) => c.id === loc.node.id);
     return bgIndex < subIndex ? [bg.id, loc.node.id] : [loc.node.id, bg.id];
@@ -559,15 +673,53 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
     draft: null,
   };
 
+  // FIX10：结构动作按调用顺序串行提交；待写期间用乐观树承接后续动作的基线，
+  // 避免后发整树用旧快照覆盖先发改动，失败或切代时作废整条队列。
+  let shadowTree: LayerTree | null = null;
+  let writeChain: Promise<void> = Promise.resolve();
+  let queuedWrites = 0;
+  let queueGeneration = 0;
+
   function tree(): LayerTree | null {
-    return options.currentTree();
+    return shadowTree ?? options.currentTree();
   }
 
   function selectedNode(): LayerNode | null {
     return tree() ? findNode(tree(), state.selected) : null;
   }
 
+  function originMatches(origin: BackgroundOrigin | null): boolean {
+    if (!origin) return true;
+    const current = options.captureIntent?.() as BackgroundOrigin | null | undefined;
+    if (!current || typeof current !== "object") return true;
+    const keys = [
+      "activationId", "workspaceId", "photoId", "sourceId", "sourceSha256",
+      "variantId", "revisionToken", "revision", "editContext",
+    ] as const;
+    for (const key of keys) {
+      if (!Object.hasOwn(origin, key)) continue;
+      const a = origin[key];
+      const b = current[key];
+      if (key === "sourceSha256") {
+        if (String(a ?? "").toLowerCase() !== String(b ?? "").toLowerCase()) return false;
+      } else if ((a ?? "") !== (b ?? "")) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function dropDraft(message?: string) {
+    if (!state.draft) return;
+    state.draft = null;
+    if (message) options.status(message);
+    options.onDraftCleared?.();
+  }
+
   function select(id: number | null, target: LayerTarget = "content") {
+    if (state.draft && id !== state.selected) {
+      dropDraft("已切换选中对象，换底草稿已作废。");
+    }
     state.selected = id;
     state.target = target;
   }
@@ -583,27 +735,53 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
 
   function invalidate() {
     state.generation += 1;
+    queueGeneration += 1;
+    shadowTree = null;
+    if (state.draft) dropDraft();
   }
 
-  async function commit(next: LayerTree, note?: string | null): Promise<unknown> {
+  function commit(next: LayerTree, note?: string | null): Promise<unknown> {
     const error = validateTree(next);
     if (error) {
       options.status(messageOf(error));
-      return null;
+      return Promise.resolve(null);
     }
-    state.busy = true;
     const gen = state.generation;
-    try {
-      const ok = await options.applyTree(next);
-      if (gen !== state.generation) return null;
-      if (note) options.status(note);
-      return ok;
-    } catch (err) {
-      options.status(messageOf(err));
-      return null;
-    } finally {
-      state.busy = false;
-    }
+    const queueGen = queueGeneration;
+    const origin = options.captureIntent?.() ?? null;
+    shadowTree = next;
+    queuedWrites += 1;
+    state.busy = true;
+    const run = async (): Promise<unknown> => {
+      if (gen !== state.generation || queueGen !== queueGeneration) return null;
+      try {
+        const ok = await options.applyTree(next, origin);
+        if (gen !== state.generation || queueGen !== queueGeneration) return null;
+        if (ok === false) {
+          queueGeneration += 1;
+          shadowTree = null;
+          return null;
+        }
+        if (state.draft) dropDraft();
+        if (note) options.status(note);
+        return ok;
+      } catch (err) {
+        options.status(messageOf(err));
+        queueGeneration += 1;
+        shadowTree = null;
+        return null;
+      }
+    };
+    const promise = writeChain.then(run, run);
+    writeChain = promise.then(() => undefined, () => undefined);
+    void promise.finally(() => {
+      queuedWrites = Math.max(0, queuedWrites - 1);
+      if (queuedWrites === 0) {
+        state.busy = false;
+        shadowTree = null;
+      }
+    });
+    return promise;
   }
 
   function rename(id: number, name: string) {
@@ -638,7 +816,7 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
     return commit(next, null);
   }
 
-  /** 换底草稿：预览用；只替换指定主体的背景层，不碰其他内容层。 */
+  /** 换底草稿：固定照片、版本、修订、主体与范围；只替换指定主体的背景层。 */
   function tryReplaceBackground(subjectId: number, backgroundNode: LayerNode): BackgroundDraft | null {
     const current = tree();
     if (!current) return null;
@@ -647,12 +825,28 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
       options.status("请先选中主体内容层。");
       return null;
     }
-    const loc = locateNode(current, subjectId);
-    if (loc?.parent?.locked || subject.locked) {
+    if (hasLockedAncestor(current, subjectId)) {
       options.status("主体或所在组已锁定；请先解锁。");
       return null;
     }
+    const mask = subject.mask;
+    if (!mask || mask.enabled === false || !mask.object_id || !mask.content_id) {
+      options.status("请先复制或识别主体蒙版，再试换背景。");
+      return null;
+    }
+    const loc = locateNode(current, subjectId);
+    if (!loc) return null;
+    const siblings = loc.parent.children ?? [];
+    const existing = siblings.find((c) => c.background_for === subjectId && isContent(c));
+    if (existing) {
+      const index = siblings.findIndex((c) => c.id === existing.id);
+      if (index !== loc.index - 1 || hasLockedAncestor(current, existing.id)) {
+        options.status("旧背景关联无效或位置不符；请先明确修正或取消。");
+        return null;
+      }
+    }
     state.candidateGen += 1;
+    const origin = (options.captureIntent?.() ?? null) as BackgroundOrigin | null;
     state.draft = {
       subjectId,
       background: structuredClone(backgroundNode),
@@ -661,33 +855,133 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
       frameReady: false,
       checkBase: "none",
       matchEnabled: false,
+      origin,
+      subjectMask: structuredClone(mask),
+      serviceGeneration: 0,
+      serviceRevision: 0,
+      backgroundNodeId: 0,
+      maskContentId: String(mask.content_id ?? ""),
+      frameCredential: null,
+      adoptIntent: null,
+      match: {
+        exposureEv: 0, temperature: 0, tint: 0, useExposure: true, useColor: true,
+        strength: 1, sourceMark: "", active: false,
+      },
+      matchAvailability: { exposure: false, color: false, reason: "" },
     };
     options.status(state.draft.note);
     return state.draft;
   }
 
-  /** 只有最新代次的正常合成候选帧已呈现，才解锁采用。 */
-  function confirmCandidateFrame(candidateGen: number, normalMode: boolean): boolean {
+  function touchDraft(): number | null {
     const draft = state.draft;
-    if (!draft || draft.candidateGen !== candidateGen || !normalMode) return false;
+    if (!draft) return null;
+    state.candidateGen += 1;
+    draft.candidateGen = state.candidateGen;
+    draft.frameReady = false;
+    draft.frameCredential = null;
+    draft.adoptIntent = null;
+    draft.serviceGeneration = 0;
+    return draft.candidateGen;
+  }
+
+  /** 只有最新代次的正常合成候选帧已呈现，且与草稿身份、服务代次一致，才解锁采用。 */
+  function confirmCandidateFrame(
+    candidateGen: number,
+    normalMode: boolean,
+    credential?: BackgroundFrameCredential,
+  ): boolean {
+    const draft = state.draft;
+    if (
+      !draft || draft.candidateGen !== candidateGen || !normalMode
+      || draft.checkBase !== "none"
+    ) return false;
+    if (!originMatches(draft.origin)) {
+      dropDraft("照片或版本已变化，换底草稿已作废。");
+      return false;
+    }
+    if (credential) {
+      if (draft.serviceGeneration <= 0 || credential.serviceGeneration !== draft.serviceGeneration) {
+        return false;
+      }
+      if (!credential.planId || !Number.isFinite(credential.seq)) return false;
+      if (draft.origin?.activationId != null && credential.activation !== draft.origin.activationId) {
+        return false;
+      }
+      if (draft.origin?.revision != null && credential.revision !== draft.origin.revision) {
+        return false;
+      }
+      draft.frameCredential = { ...credential };
+    } else {
+      draft.frameCredential = null;
+    }
     draft.frameReady = true;
+    draft.matchReason = undefined;
     return true;
   }
 
   function setCandidateCheckBase(base: "none" | "dark" | "light") {
-    if (state.draft) state.draft.checkBase = base;
+    const draft = state.draft;
+    if (!draft || draft.checkBase === base) return;
+    draft.checkBase = base;
+    draft.matchReason = undefined;
+    touchDraft();
+  }
+
+  function configureBackgroundMatch(
+    patch: Partial<BackgroundMatchState>,
+    availability?: { exposure: boolean; color: boolean; reason: string },
+  ) {
+    const draft = state.draft;
+    if (!draft) return;
+    draft.match = { ...draft.match, ...patch };
+    draft.matchEnabled = draft.match.active;
+    if (availability) draft.matchAvailability = { ...availability };
+    draft.matchReason = availability?.reason || undefined;
+    touchDraft();
+  }
+
+  function bindBackgroundCandidate(ack: {
+    generation: number;
+    revision?: number;
+    backgroundNodeId?: number;
+    maskContentId?: string;
+    matchApplied?: boolean;
+  }): boolean {
+    const draft = state.draft;
+    if (!draft || !originMatches(draft.origin)) return false;
+    if (
+      ack.revision != null && draft.origin?.revision != null
+      && ack.revision !== draft.origin.revision
+    ) return false;
+    draft.serviceGeneration = ack.generation;
+    draft.serviceRevision = ack.revision ?? draft.serviceRevision;
+    draft.backgroundNodeId = ack.backgroundNodeId ?? draft.backgroundNodeId;
+    draft.maskContentId = ack.maskContentId || draft.maskContentId;
+    draft.matchEnabled = ack.matchApplied ?? draft.matchEnabled;
+    draft.frameReady = false;
+    draft.frameCredential = null;
+    draft.adoptIntent = null;
+    return true;
   }
 
   function markCandidateFailed(candidateGen: number, reason = "候选帧失败，需重试。") {
-    if (state.draft?.candidateGen !== candidateGen) return;
-    state.draft.frameReady = false;
-    state.draft.matchReason = reason;
+    const draft = state.draft;
+    if (!draft || draft.candidateGen !== candidateGen) return;
+    draft.frameReady = false;
+    draft.frameCredential = null;
+    draft.adoptIntent = null;
+    draft.matchReason = reason;
     options.status(reason);
   }
 
+  function discardDraft(message?: string): null {
+    dropDraft(message);
+    return null;
+  }
+
   function cancelDraft(): null {
-    state.draft = null;
-    options.status("已取消换底，作品未改动。");
+    dropDraft("已取消换底，作品未改动。");
     return null;
   }
 
@@ -695,6 +989,10 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
   async function commitBackground() {
     const draft = state.draft;
     if (!draft) return null;
+    if (!originMatches(draft.origin)) {
+      dropDraft("照片或版本已变化，换底草稿已作废。");
+      return null;
+    }
     if (!draft.frameReady || draft.checkBase !== "none") {
       options.status("需先看到当前候选的正常合成帧才能采用；检查底或旧帧不能解锁。");
       return null;
@@ -734,6 +1032,7 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
       }
     }
     state.draft = null;
+    options.onDraftCleared?.();
     return commit(next, "背景已替换，可一步撤销。");
   }
 
@@ -774,6 +1073,10 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
     const photo = findNode(next, photoId);
     if (!photo || nodeKind(photo) !== "photo") {
       options.status("修复层只能加到一张照片上。");
+      return null;
+    }
+    if (!objectId || !contentId) {
+      options.status("普通修复请使用「修复」工具；图层修复记录需已有修复对象引用。");
       return null;
     }
     const node: LayerNode = {
@@ -860,8 +1163,12 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
     return commit(next, "已移除蒙版，调整作用于完整目标。");
   }
 
-  /** 明示调整作用对象：内容层、组或整幅合成（ROOT_ID）；带蒙版须先核对范围。 */
-  function setAdjustmentTarget(id: number, targetId: number) {
+  /** 明示调整作用对象：内容层、组或整幅合成（ROOT_ID）；带蒙版须明确投影或移除范围。 */
+  function setAdjustmentTarget(
+    id: number,
+    targetId: number,
+    targetOptions?: { mask?: "remove" | LayerMaskRef },
+  ) {
     const current = tree();
     const node = findNode(current, id);
     if (!current || !node || nodeKind(node) !== "adjustment") {
@@ -873,17 +1180,27 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
       options.status("作用对象须是内容层、组或整幅合成。");
       return null;
     }
-    if (node.mask?.object_id) {
-      options.status("带蒙版调整改目标前需核对新范围；请先移除蒙版或重画范围。");
+    if (node.mask?.object_id && !targetOptions?.mask) {
+      options.status("带蒙版调整改目标前需核对新范围；请投影原范围、移除蒙版或取消。");
       return null;
     }
     const next = structuredClone(current);
     const loc = locateNode(next, id)!;
     const target = targetId === ROOT_ID ? next.root : findNode(next, targetId)!;
     if (loc.parent === target) return null;
+    if (node.mask?.object_id && targetOptions?.mask === "remove") {
+      delete loc.node.mask;
+    } else if (node.mask?.object_id && typeof targetOptions?.mask === "object") {
+      loc.node.mask = structuredClone(targetOptions.mask);
+    }
     loc.parent.children!.splice(loc.index, 1);
     target.children!.push(loc.node);
-    return commit(next, `作用对象已改为${target.name || `#${target.id}`}，可一步撤销。`);
+    const note = node.mask?.object_id && targetOptions?.mask === "remove"
+      ? `已移除蒙版并改为${target.name || `#${target.id}`}，当前作用于完整目标，可一步撤销。`
+      : node.mask?.object_id && targetOptions?.mask
+        ? `已投影范围并改为${target.name || `#${target.id}`}，可一步撤销。`
+        : `作用对象已改为${target.name || `#${target.id}`}，可一步撤销。`;
+    return commit(next, note);
   }
 
   function setAdjustmentParams(id: number, patch: Record<string, unknown>) {
@@ -896,10 +1213,10 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
     return commit(next, null);
   }
 
-  function setMaskLinked(id: number, linked: boolean) {
+  function setMaskLinked(id: number, linked: boolean, size?: { width?: number; height?: number }) {
     const node = findNode(tree(), id);
     if (!node) return null;
-    const updated = layerMaskOps.setMaskLinked(node, linked);
+    const updated = layerMaskOps.setMaskLinked(node, linked, size);
     const next = structuredClone(tree()!);
     Object.assign(findNode(next, id)!, updated);
     return commit(next, linked ? "蒙版已链接到内容。" : "蒙版已解链，可独立移动。");
@@ -927,29 +1244,31 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
       node.id = mapping.get(node.id)!;
       if (node.clip_to != null) node.clip_to = mapping.get(node.clip_to) ?? node.clip_to;
       if (node.background_for != null) {
-        node.background_for = detachBackground
-          ? undefined
-          : mapping.get(node.background_for) ?? node.background_for;
+        const mapped = detachBackground ? undefined : mapping.get(node.background_for);
+        if (mapped == null) delete node.background_for;
+        else node.background_for = mapped;
       }
       for (const child of node.children ?? []) remap(child);
     }
     remap(copy);
+    const copiedCurrent = currentPhotoSource(copy);
+    if (copiedCurrent) copiedCurrent.instance = true;
     if (detachBackground && nodeKind(copy) === "photo") delete copy.background_for;
     target.parent.children!.splice(target.index + 1, 0, copy);
     return commit(next, "已复制；副本独立保存参数与笔迹。");
   }
 
-  /** 有效关联背景须紧贴主体下方（存储顺序中紧邻主体之前）。 */
+  /** 关联背景与主体同父且背景紧贴主体下方（存储顺序中紧邻主体之前）。 */
   function backgroundPairsAdjacent(t: LayerTree | null): boolean {
     function check(node: LayerNode): boolean {
       const children = node.children ?? [];
-      for (const child of children) {
+      for (let index = 0; index < children.length; index += 1) {
+        const child = children[index];
         if (child.background_for == null) continue;
-        const subject = children.find((c) => c.id === child.background_for && isContent(c));
-        if (!subject || !subject.mask?.object_id) continue;
-        const bgAt = children.findIndex((c) => c.id === child.id);
-        const subAt = children.findIndex((c) => c.id === subject.id);
-        if (bgAt !== subAt - 1) return false;
+        if (!isContent(child)) return false;
+        const subjectAt = children.findIndex((c) => c.id === child.background_for && isContent(c));
+        if (subjectAt !== index + 1) return false;
+        if (children.some((c) => c.id !== child.id && c.background_for === child.background_for)) return false;
       }
       return children.every(check);
     }
@@ -969,6 +1288,10 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
     const a = locateNode(next, from);
     const b = locateNode(next, to);
     if (!a || !b || a.parent !== b.parent) return null;
+    if (hasLockedAncestor(current, to)) {
+      options.status("目标或所在组已锁定；请先解锁。");
+      return null;
+    }
     const list = a.parent.children!;
     const picked = unit.map((u) => list.find((c) => c.id === u)).filter((c): c is LayerNode => Boolean(c));
     if (picked.length !== unit.length) return null;
@@ -1008,6 +1331,10 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
         options.status("只能移入组或整幅作品。");
         return null;
       }
+      if (hasLockedAncestor(current, target.node.id)) {
+        options.status("目标或所在组已锁定；请先解锁。");
+        return null;
+      }
       parent = target.node;
       insertAt = (parent.children ?? []).length;
     } else if (to.kind === "outside") {
@@ -1025,6 +1352,10 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
     } else {
       const target = to.targetId != null ? locateNode(next, to.targetId) : null;
       if (!target) return null;
+      if (hasLockedAncestor(current, target.parent.id)) {
+        options.status("目标或所在组已锁定；请先解锁。");
+        return null;
+      }
       parent = target.parent;
       insertAt = target.index + (to.kind === "above" ? 1 : 0);
     }
@@ -1068,72 +1399,128 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
     const current = tree();
     const node = findNode(current, id);
     if (!node || node.background_for == null) return null;
+    if (hasLockedAncestor(current, id)) {
+      options.status("该层或所在组已锁定；请先解锁。");
+      return null;
+    }
     const next = structuredClone(current!);
     delete findNode(next, id)!.background_for;
     return commit(next, "已解除背景关联，可分别移动。");
   }
 
   function isPrimary(nodeOrId: LayerNode | number | null | undefined): boolean {
-    const node = typeof nodeOrId === "object" ? nodeOrId : findNode(tree(), nodeOrId ?? null);
-    if (!node || nodeKind(node) !== "photo") return false;
-    const s = (node.content?.source ?? {}) as Record<string, unknown>;
-    const cur = (s.CurrentPhoto ?? s) as Record<string, unknown>;
-    return !cur.instance;
+    const current = tree();
+    const primary = primaryPhoto(current);
+    if (!primary) return false;
+    const node = typeof nodeOrId === "object" ? nodeOrId : findNode(current, nodeOrId ?? null);
+    return Boolean(node && node.id === primary.id);
   }
 
   function remove(id: number) {
-    const node = findNode(tree(), id);
+    const current = tree();
+    const node = findNode(current, id);
     if (!node || id === ROOT_ID) return null;
-    if (isPrimary(node)) {
+    const primary = primaryPhoto(current);
+    if (primary && allNodes({ root: node }).some((n) => n.id === primary.id)) {
       options.status("主节点不能删除；可先隐藏该层或停用合成。");
       return null;
     }
-    if (node.locked) {
-      options.status("该层已锁定；解锁后再删除。");
+    if (hasLockedAncestor(current, id)) {
+      options.status("该层或所在组已锁定；解锁后再删除。");
       return null;
     }
-    const next = structuredClone(tree()!);
+    const next = structuredClone(current!);
     const loc = locateNode(next, id)!;
     loc.parent.children!.splice(loc.index, 1);
     return commit(next, "已删除。");
   }
 
-  /** 剪贴到下方：目标必须是同父紧邻下方的内容层，否则取消（不改贴邻层）。 */
+  /** 剪贴到下方底层；连续剪贴共享同一底层，不转贴到中间邻层。 */
   function setClip(id: number) {
-    const loc = locateNode(tree(), id);
-    if (!loc || !isContent(loc.node)) return null;
+    const current = tree();
+    const loc = locateNode(current, id);
+    if (!current || !loc || !isContent(loc.node)) return null;
+    if (hasLockedAncestor(current, id)) {
+      options.status("该层或所在组已锁定；请先解锁。");
+      return null;
+    }
+    if (loc.node.clip_to != null) {
+      const next = structuredClone(current);
+      delete locateNode(next, id)!.node.clip_to;
+      return commit(next, "已解除剪贴。");
+    }
     const siblings = loc.parent.children!;
     const below = siblings[loc.index - 1];
     if (!below || !isContent(below)) {
       options.status("下方没有可剪贴的内容底层。");
       return null;
     }
-    const next = structuredClone(tree()!);
-    const target = locateNode(next, id)!;
-    if (target.node.clip_to === below.id) {
-      target.node.clip_to = undefined;
-    } else {
-      target.node.clip_to = below.id;
+    const baseId = below.clip_to ?? below.id;
+    const base = siblings.find((c) => c.id === baseId && isContent(c));
+    if (!base) {
+      options.status("下方没有可剪贴的内容底层。");
+      return null;
     }
-    return commit(next, target.node.clip_to ? "已剪贴到下方底层。" : "已解除剪贴。");
+    const next = structuredClone(current);
+    locateNode(next, id)!.node.clip_to = baseId;
+    if (!clipRelationsIntact(next)) {
+      options.status("结构变化会破坏剪贴关联，已取消；请先解除关联。");
+      return null;
+    }
+    return commit(next, "已剪贴到下方底层。");
   }
 
   function setBackgroundFor(backgroundId: number, subjectId: number) {
-    const next = structuredClone(tree()!);
-    const bg = findNode(next, backgroundId);
-    const subject = findNode(next, subjectId);
-    if (!bg || !subject || !isContent(bg) || !isContent(subject) || backgroundId === subjectId) {
+    const current = tree();
+    if (!current) return null;
+    const bgLoc = locateNode(current, backgroundId);
+    const subjectLoc = locateNode(current, subjectId);
+    if (
+      !bgLoc || !subjectLoc || !isContent(bgLoc.node) || !isContent(subjectLoc.node)
+      || backgroundId === subjectId
+    ) {
       options.status("背景与主体须是不同的内容层。");
       return null;
     }
-    bg.background_for = subjectId;
+    if (bgLoc.parent.id !== subjectLoc.parent.id) {
+      options.status("背景与主体须在同一组内；请先移到同一组或解除关联。");
+      return null;
+    }
+    if (hasLockedAncestor(current, backgroundId) || hasLockedAncestor(current, subjectId)) {
+      options.status("背景、主体或所在组已锁定；请先解锁。");
+      return null;
+    }
+    const existing = bgLoc.parent.children!.find(
+      (c) => c.background_for === subjectId && c.id !== backgroundId,
+    );
+    if (existing) {
+      options.status("该主体已有背景关联；请先解除原关联后再指定。");
+      return null;
+    }
+    const next = structuredClone(current);
+    const bg = locateNode(next, backgroundId)!;
+    bg.node.background_for = subjectId;
+    const siblings = bg.parent.children!;
+    siblings.splice(bg.index, 1);
+    const subjectIndex = siblings.findIndex((c) => c.id === subjectId);
+    siblings.splice(subjectIndex, 0, bg.node);
+    const error = validateTree(next);
+    if (error) {
+      options.status(messageOf(error));
+      return null;
+    }
+    if (!clipRelationsIntact(next) || !backgroundPairsAdjacent(next)) {
+      options.status("结构变化会破坏剪贴或背景关联，已取消；请先解除关联。");
+      return null;
+    }
     return commit(next, "已指定背景关联。");
   }
 
   function ensureUnlocked(ids: number[]): boolean {
+    const current = tree();
     const locked = ids
-      .map((id) => findNode(tree(), id))
-      .filter((node): node is LayerNode => Boolean(node?.locked))
+      .map((id) => findNode(current, id))
+      .filter((node): node is LayerNode => Boolean(node) && hasLockedAncestor(current, node!.id))
       .map((node) => node.name || `#${node.id}`);
     if (locked.length) {
       options.status(`锁定对象：${locked.join("、")}；请解锁后再操作。`);
@@ -1144,13 +1531,59 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
 
   function group(ids: number[]) {
     if (!ids || ids.length < 2) return null;
+    const current = tree();
+    if (!current || new Set(ids).size !== ids.length || ids.includes(ROOT_ID)) return null;
     if (!ensureUnlocked(ids)) return null;
-    const next = structuredClone(tree()!);
-    const locs = ids.map((id) => locateNode(next, id));
-    if (locs.some((loc) => !loc) || new Set(locs.map((l) => l!.parent)).size !== 1) return null;
+    const locs = ids.map((id) => locateNode(current, id));
+    if (locs.some((loc) => !loc)) return null;
     const parent = locs[0]!.parent;
-    const min = Math.min(...locs.map((l) => l!.index));
-    const picked = locs.map((l) => l!.node).sort((a, b) => locs.find((l) => l!.node.id === a.id)!.index - locs.find((l) => l!.node.id === b.id)!.index);
+    if (locs.some((loc) => loc!.parent !== parent)) {
+      options.status("只能编组同一层内的内容层。");
+      return null;
+    }
+    const sorted = [...locs].sort((a, b) => a!.index - b!.index);
+    if (sorted.some((loc) => isEffect(loc!.node))) {
+      options.status("调整或修复效果行不能编入组；请只选择内容层。");
+      return null;
+    }
+    const min = sorted[0]!.index;
+    const maxIndex = sorted[sorted.length - 1]!.index;
+    if (maxIndex - min + 1 !== sorted.length) {
+      options.status("只能编组同一层内连续排列的内容层；非连续选择会改变叠放顺序，已保留原层序。");
+      return null;
+    }
+    const selectedIds = new Set(ids);
+    const siblings = parent.children!;
+    const pickedNodes = sorted.map((loc) => loc!.node);
+    for (const node of pickedNodes) {
+      if ((node.blend ?? "Normal") !== "Normal" && node.clip_to == null) {
+        options.status("所选内容含非正常混合模式，编组会改变与下方内容的叠加；已保留原层序。");
+        return null;
+      }
+      if (
+        node.background_for != null
+        && siblings.some((c) => c.id === node.background_for && isContent(c))
+        && !selectedIds.has(node.background_for)
+      ) {
+        options.status("背景与主体须一起编组，或先明确解除关联。");
+        return null;
+      }
+      if (siblings.some((c) => c.background_for === node.id && isContent(c) && !selectedIds.has(c.id))) {
+        options.status("背景与主体须一起编组，或先明确解除关联。");
+        return null;
+      }
+      if (node.clip_to != null && !selectedIds.has(node.clip_to)) {
+        options.status("剪贴层与其底层须一起编组，或先解除剪贴。");
+        return null;
+      }
+    }
+    if (siblings.some((c) => !selectedIds.has(c.id) && c.clip_to != null && selectedIds.has(c.clip_to))) {
+      options.status("剪贴层与其底层须一起编组，或先解除剪贴。");
+      return null;
+    }
+    const next = structuredClone(current);
+    const parentNext = parent.id === ROOT_ID ? next.root : findNode(next, parent.id)!;
+    const picked = sorted.map((loc) => findNode(next, loc!.node.id)!);
     const groupNode: LayerNode = {
       id: nextId(next),
       name: "组",
@@ -1162,26 +1595,80 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
       transform: { center_x_permille: 500, center_y_permille: 500, scale_percent: 100, angle_millideg: 0, flip_h: false, flip_v: false, mask_linked: true },
       children: picked,
     };
-    const rest = parent.children!.filter((n) => !ids.includes(n.id));
+    const rest = parentNext.children!.filter((n) => !selectedIds.has(n.id));
     rest.splice(min, 0, groupNode);
-    parent.children = rest;
+    parentNext.children = rest;
+    if (!clipRelationsIntact(next) || !backgroundPairsAdjacent(next)) {
+      options.status("结构变化会破坏剪贴或背景关联，已保留原层序。");
+      return null;
+    }
     return commit(next, "已编组。");
   }
 
   function ungroup(id: number) {
-    const loc = locateNode(tree(), id);
-    if (!loc || nodeKind(loc.node) !== "group") return null;
+    const current = tree();
+    const loc = locateNode(current, id);
+    if (!current || !loc || nodeKind(loc.node) !== "group") return null;
     const g = loc.node;
-    const effect = (g.children ?? []).some((c) => isEffect(c));
-    const nonDefault = g.blend !== "Normal" || g.opacity !== 100 || g.mask != null;
-    if (effect || nonDefault) {
-      options.status("组带效果、剪贴或非默认混合，不能先解组；请先在右栏处理。");
+    if (hasLockedAncestor(current, id)) {
+      options.status("组或所在组已锁定；请先解锁。");
       return null;
     }
-    const next = structuredClone(tree()!);
+    const children = g.children ?? [];
+    if (children.some((c) => c.locked)) {
+      options.status("组内含锁定子层；请先解锁。");
+      return null;
+    }
+    if (g.visible === false) {
+      options.status("组已隐藏；解组会改变显隐，已保留组。");
+      return null;
+    }
+    if (!isIdentityTransform(g.transform)) {
+      options.status("组带有位移、缩放、旋转或翻转，解组会丢失变换；已保留组。");
+      return null;
+    }
+    if ((g.opacity ?? 100) !== 100 || (g.blend ?? "Normal") !== "Normal") {
+      options.status("组带非默认不透明度或混合模式，解组会改变画面；已保留组。");
+      return null;
+    }
+    if (g.mask != null) {
+      options.status("组带蒙版，解组会改变范围；请先移除蒙版。");
+      return null;
+    }
+    const stroke = g.stroke as { enabled?: boolean } | null | undefined;
+    if (g.shadow?.enabled || stroke?.enabled) {
+      options.status("组带描边或投影效果，解组会改变画面；请先停用。");
+      return null;
+    }
+    if (g.clip_to != null || g.background_for != null) {
+      options.status("组参与剪贴或背景关联，解组会改变关系；请先解除关联。");
+      return null;
+    }
+    if (children.some((c) => isEffect(c))) {
+      options.status("组带效果行，解组会改变效果；请先在右栏处理。");
+      return null;
+    }
+    if (children.some((c) => c.clip_to == null && (c.blend ?? "Normal") !== "Normal")) {
+      options.status("组内层含非正常混合模式，解组会改变与组外内容的叠加；已保留组。");
+      return null;
+    }
+    if (allNodes(current).some((n) => n.id !== id && (n.clip_to === id || n.background_for === id))) {
+      options.status("组被剪贴或背景关联引用，解组会改变关系；请先解除关联。");
+      return null;
+    }
+    const next = structuredClone(current);
     const target = locateNode(next, id)!;
     const parent = target.parent;
     parent.children!.splice(target.index, 1, ...(target.node.children ?? []));
+    const error = validateTree(next);
+    if (error) {
+      options.status(messageOf(error));
+      return null;
+    }
+    if (!clipRelationsIntact(next) || !backgroundPairsAdjacent(next)) {
+      options.status("解组会破坏剪贴或背景关联，已保留组；请先解除关联。");
+      return null;
+    }
     return commit(next, "已解组。");
   }
 
@@ -1211,6 +1698,9 @@ export function createLayerTreeController(options: LayerTreeControllerOptions): 
     confirmCandidateFrame,
     setCandidateCheckBase,
     markCandidateFailed,
+    bindBackgroundCandidate,
+    configureBackgroundMatch,
+    discardDraft,
     cancelDraft,
     commitBackground,
     setMask,

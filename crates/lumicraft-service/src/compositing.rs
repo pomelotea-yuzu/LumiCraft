@@ -57,16 +57,31 @@ pub struct RawLayerAsset {
 
 impl RawLayerAsset {
     /// 实解码身份是否与引用逐项一致（R12：摘要、宽高、解释、算子、来源）。
+    /// 新引用按包含尺寸/解释/算子/来源的完整内容身份核对；旧引用按旧像素摘要加字段核对。
     /// `locator`／`byte_sha256` 只追溯，不参与身份。
     #[must_use]
     pub fn matches_ref(&self, expected: &CompositionAssetRef) -> bool {
-        let digest = lumicraft_core::digest_bytes(&canonical_rgba_bytes(&self.rgba));
-        digest.eq_ignore_ascii_case(&expected.content_id)
-            && self.width == expected.width
+        let fields_match = self.width == expected.width
             && self.height == expected.height
             && self.interpretation == expected.interpretation
             && self.operator_version == expected.operator_version
-            && self.source_kind == expected_asset_source(expected)
+            && self.source_kind == expected_asset_source(expected);
+        if !fields_match {
+            return false;
+        }
+        let complete = crate::composition_asset::managed_asset_content_id(
+            self.width,
+            self.height,
+            self.interpretation,
+            self.operator_version,
+            &self.source_kind,
+            &self.rgba,
+        );
+        if complete.eq_ignore_ascii_case(&expected.content_id) {
+            return true;
+        }
+        let legacy = lumicraft_core::digest_bytes(&canonical_rgba_bytes(&self.rgba));
+        legacy.eq_ignore_ascii_case(&expected.content_id)
     }
 }
 
@@ -227,8 +242,7 @@ impl EditorService {
                     ExternalError::ContentMismatch.to_string(),
                 ));
             }
-            // 解码样点的规范摘要与栈内引用必须一致（matches_ref 已含此核对，复用结果）。
-            let canonical = lumicraft_core::digest_bytes(&canonical_rgba_bytes(&raw.rgba));
+            // 引用身份已经逐项核验；绑定沿用引用身份，保持新旧对象与配方身份一致。
             let samples = raw.rgba;
             let pixels = u64::from(raw.width)
                 .checked_mul(u64::from(raw.height))
@@ -241,7 +255,7 @@ impl EditorService {
                 width: raw.width,
                 height: raw.height,
                 samples,
-                content_id: canonical,
+                content_id: asset.content_id.clone(),
             });
         }
 

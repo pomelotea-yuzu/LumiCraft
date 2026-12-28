@@ -69,6 +69,8 @@ export interface GestureControllerDeps {
   readActivation(): number;
   readSourceId(): string | null;
   readEditContext(): number;
+  /** FIX10：确认时捕获完整身份上下文（真实桌面提供；测试替身可省略）。 */
+  readConfirmIdentity?(): Record<string, unknown>;
   requestPreview(): Promise<unknown> | unknown;
   requestClearFrame(): Promise<unknown> | unknown;
   trace?(event: string, fields?: Record<string, unknown>): void;
@@ -353,9 +355,10 @@ export function createGestureController(deps: GestureControllerDeps): GestureCon
     }
     let result: SettleResult;
     try {
-      const raw = await deps.invoke("prod_gesture_commit_intent", {
-        req: { token, intent: g.intent, activation: g.activation },
-      });
+      const req: Record<string, unknown> = { token, intent: g.intent, activation: g.activation };
+      const identity = deps.readConfirmIdentity?.();
+      if (identity) req.confirm = { ...identity, activation: g.activation };
+      const raw = await deps.invoke("prod_gesture_commit_intent", { req });
       result = interpret(raw, g, "commit");
     } catch (error) {
       const queried = await querySettlement(g);

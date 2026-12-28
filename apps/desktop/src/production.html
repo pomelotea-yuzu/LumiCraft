@@ -569,6 +569,7 @@
             <div id="layer-tree-details" hidden>
               <div id="layer-tree-bg" class="tool-row" hidden>
                 <button id="layer-tree-bg-try" type="button">换背景…</button>
+                <button id="layer-tree-bg-detect" type="button">识别主体</button>
                 <button id="layer-tree-bg-copy-mask" type="button">复制主体蒙版</button>
                 <button id="layer-tree-bg-check-dark" type="button">深底检查</button>
                 <button id="layer-tree-bg-check-light" type="button">浅底检查</button>
@@ -584,8 +585,12 @@
                 <button id="layer-tree-bg-sources-cancel" type="button">取消</button>
               </div>
               <div class="tool-row">
+                <label><input id="layer-tree-match-exposure" type="checkbox" checked /> 明暗</label>
+                <label><input id="layer-tree-match-color" type="checkbox" checked /> 色彩</label>
+                <label>强度 <input id="layer-tree-match-strength" type="number" min="0" max="100" step="5" value="100" />%</label>
                 <label>匹配EV <input id="layer-tree-match-ev" type="number" step="0.1" /></label>
                 <label>温度 <input id="layer-tree-match-temp" type="number" step="0.05" /></label>
+                <button id="layer-tree-match-estimate" type="button">估计匹配</button>
                 <button id="layer-tree-match-adopt" type="button">采用匹配</button>
               </div>
               <div class="tool-row">
@@ -601,6 +606,12 @@
                 <label>色调 <input id="layer-tree-adjust-tint" type="number" step="0.05" min="-1" max="1" /></label>
                 <label>饱和 <input id="layer-tree-adjust-saturation" type="number" step="0.05" min="-1" max="1" /></label>
                 <label>柔化 <input id="layer-tree-adjust-soften" type="number" step="1" min="0" max="100" /></label>
+              </div>
+              <div id="layer-tree-adjust-target-confirm" class="tool-row" hidden>
+                <span id="layer-tree-adjust-target-hint" class="tool-hint"></span>
+                <button id="layer-tree-adjust-target-project" type="button">投影原范围并改目标</button>
+                <button id="layer-tree-adjust-target-remove" type="button">移除蒙版并改目标</button>
+                <button id="layer-tree-adjust-target-cancel" type="button">取消</button>
               </div>
               <div id="layer-tree-props" class="tool-row" hidden>
                 <label>名称 <input id="layer-tree-name" type="text" maxlength="128" /></label>

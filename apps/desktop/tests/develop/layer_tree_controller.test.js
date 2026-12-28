@@ -104,13 +104,16 @@ test("validateTree 拒绝剪贴不紧邻、悬空背景、修复非照片", () =
   t3.root.children.push({
     id: 9,
     name: "修复",
-    content: { kind: "repair", ref: { photo_id: 999 } },
+    content: { kind: "repair", ref: { photo_id: 999, object_id: "r", content_id: "c" } },
     visible: true,
     opacity: 100,
     blend: "Normal",
     children: [],
   });
   assert.equal(validateTree(t3), "layer_composition.repair_target");
+  t3.root.children[1].content.ref.photo_id = 2;
+  t3.root.children[1].content.ref.object_id = "";
+  assert.equal(validateTree(t3), "layer_composition.mask_ref", "修复记录必须有对象引用");
 });
 
 test("查看操作不写历史：选择/单看/折叠只改内存", () => {
@@ -296,6 +299,9 @@ test("3.3 修复层只属于照片，四种工具共用引用", async () => {
   let current = treeWith([2, 3]);
   const msgs = [];
   const c = ctrl(() => current, (n) => { current = n; }, msgs);
+  await c.addRepair(2);
+  assert.equal(findNode(current, 2).children.length, 0, "无修复对象引用不创建图层修复记录");
+  assert.ok(msgs.some((m) => m.includes("修复") && m.includes("工具")));
   await c.addRepair(2, "repair-obj", "repair-c");
   assert.equal(findNode(current, 2).children.length, 1);
   assert.equal(nodeKind(findNode(current, 2).children[0]), "repair");
@@ -310,6 +316,7 @@ test("3.3 修复层只属于照片，四种工具共用引用", async () => {
 test("4.1 换底草稿：取消不写历史、采用只替换指定背景", async () => {
   let current = treeWith([2]);
   current.root.children[0].content = { kind: "photo", source: { CurrentPhoto: { instance: false, subject_cutout: false } } };
+  current.root.children[0].mask = { object_id: "m1", content_id: "c1", enabled: true, inset: 0, smooth: 0, feather: 0 };
   const msgs = [];
   const c = ctrl(() => current, (n) => { current = n; }, msgs);
   const bg = { id: 99, name: "街景", content: { kind: "solid", color: [0,0,0] }, visible: true, opacity: 100, blend: "Normal", children: [] };
@@ -343,6 +350,7 @@ test("4.1 换底冲突：锁定主体拒绝草稿", () => {
 
 test("4.1 换底停用旧匹配：取消保留原状态，采用后停用且保留来源", async () => {
   let current = treeWith([2]);
+  current.root.children[0].mask = { object_id: "m1", content_id: "c1", enabled: true, inset: 0, smooth: 0, feather: 0 };
   current.root.children[0].children.push({
     id: 9,
     name: "匹配光色 · 旧底",
@@ -500,13 +508,27 @@ test("V4-18/9 调整层作用对象显式切换与带蒙版范围核对", async 
 
   await c.setMask(adj.id, { object_id: "m1", content_id: "c1", enabled: true, inset: 0, smooth: 0, feather: 0 });
   await c.setAdjustmentTarget(adj.id, 10);
-  assert.equal(findNode(current, adj.id)?.id, adj.id, "带蒙版改目标被拦");
+  assert.equal(findNode(current, adj.id)?.id, adj.id, "带蒙版改目标须明确选择范围处理");
   assert.ok(msgs.some((m) => m.includes("蒙版")));
+  const projected = {
+    object_id: "m2", content_id: "c2", enabled: true, inset: 0, smooth: 0, feather: 0,
+    defringe: false,
+    detached_transform: { center_x_permille: 500, center_y_permille: 500, scale_percent: 100, angle_millideg: 0, flip_h: false, flip_v: false, mask_linked: true },
+    relative_transform: null,
+  };
+  await c.setAdjustmentTarget(adj.id, 10, { mask: projected });
+  const moved = findNode(current, 10).children.find((n) => n.id === adj.id);
+  assert.ok(moved, "投影原范围后可改到组");
+  assert.equal(moved.mask.object_id, "m2");
+  assert.equal(moved.mask.content_id, "c2");
+  await c.setAdjustmentTarget(adj.id, 1, { mask: "remove" });
+  const atRoot = current.root.children.find((n) => n.id === adj.id);
+  assert.ok(atRoot, "移除蒙版后可改到整幅合成");
+  assert.equal(atRoot.mask, undefined, "明确移除蒙版作用于完整目标");
+  await c.setMask(adj.id, { object_id: "m1", content_id: "c1", enabled: true, inset: 0, smooth: 0, feather: 0 });
   await c.clearMask(adj.id);
   await c.setAdjustmentTarget(adj.id, 10);
-  assert.equal(findNode(current, 10).children.some((n) => n.id === adj.id), true, "可改到组");
-  await c.setAdjustmentTarget(adj.id, 1);
-  assert.equal(current.root.children.some((n) => n.id === adj.id), true, "可改到整幅合成");
+  assert.equal(findNode(current, 10).children.some((n) => n.id === adj.id), true, "无蒙版可直接改目标");
   await c.setAdjustmentParams(adj.id, { exposure_ev: -0.5, saturation: 0.2 });
   assert.equal(findNode(current, adj.id).content.params.exposure_ev, -0.5);
   assert.equal(findNode(current, adj.id).content.params.saturation, 0.2);
@@ -523,10 +545,15 @@ test("V4-18/11 只有最新正常候选帧可解锁采用，检查底与失败�
   assert.equal(current.root.children.length, 1, "未确认帧不采用");
 
   c.setCandidateCheckBase("dark");
-  assert.equal(c.confirmCandidateFrame(d1.candidateGen, true), true);
+  assert.equal(c.confirmCandidateFrame(d1.candidateGen, true), false, "切检查底后旧候选不再解锁");
+  const dark = c.state.draft;
+  assert.equal(c.confirmCandidateFrame(dark.candidateGen, true), false, "检查底帧即使最新也不能解锁");
   await c.commitBackground();
   assert.equal(current.root.children.length, 1, "检查底不能解锁采用");
+
   c.setCandidateCheckBase("none");
+  const restored = c.state.draft;
+  assert.equal(c.confirmCandidateFrame(restored.candidateGen, true), true, "返回正常合成帧后可解锁");
   await c.commitBackground();
   assert.equal(current.root.children.length, 2, "返回正常合成帧后可一步采用");
 
@@ -541,4 +568,457 @@ test("V4-18/11 只有最新正常候选帧可解锁采用，检查底与失败�
   const adopted = current.root.children.find((n) => n.background_for === 2);
   assert.equal(adopted.name, "海边", "重试后可确认最新候选");
   assert.equal(adopted.id, oldBgId, "沿用已有背景层身份");
+});
+
+test("FIX10 重命名在途改透明度：串行提交且最终树同时保留两处改动", async () => {
+  let current = treeWith([2, 3]);
+  const sent = [];
+  const pending = [];
+  const c = createLayerTreeController({
+    currentTree: () => current,
+    applyTree: (next) => {
+      sent.push(structuredClone(next));
+      return new Promise((resolve) => {
+        pending.push(() => { current = next; resolve(true); });
+      });
+    },
+    status: () => {},
+  });
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  const first = c.rename(2, "人物");
+  const second = c.setOpacity(2, 40);
+  await tick();
+  assert.equal(pending.length, 1, "第二个动作必须等第一个提交结束");
+  assert.equal(sent.length, 1);
+  pending.shift()();
+  await tick();
+  assert.equal(sent.length, 2, "第二次提交基于第一次成功后的树");
+  pending.shift()();
+  await Promise.all([first, second]);
+  assert.equal(sent[0].root.children[0].name, "人物");
+  assert.equal(sent[0].root.children[0].opacity, 100);
+  assert.equal(sent[1].root.children[0].name, "人物", "透明度提交不得丢掉在途改名");
+  assert.equal(sent[1].root.children[0].opacity, 40);
+  assert.equal(findNode(current, 2).name, "人物");
+  assert.equal(findNode(current, 2).opacity, 40);
+  assert.equal(c.state.busy, false);
+});
+
+test("FIX10 松手立刻改选：提交仍落在原节点，改选不被回拨", async () => {
+  let current = treeWith([2, 3]);
+  const sent = [];
+  let release;
+  const c = createLayerTreeController({
+    currentTree: () => current,
+    applyTree: (next, origin) => {
+      sent.push({ next: structuredClone(next), origin });
+      return new Promise((resolve) => {
+        release = () => { current = next; resolve(true); };
+      });
+    },
+    status: () => {},
+  });
+  c.select(2);
+  const pendingCommit = c.setTransform(2, { center_x_permille: 620 });
+  c.select(3); // 松手后立即改选另一层
+  await Promise.resolve();
+  release();
+  await pendingCommit;
+  assert.equal(sent.length, 1);
+  assert.equal(findNode(current, 2).transform.center_x_permille, 620, "变换落在手势原对象");
+  assert.equal(findNode(current, 3).transform, undefined, "不得误落到新选择");
+  assert.equal(c.state.selected, 3, "改选保持不变");
+});
+
+test("FIX10 连续两次添层：第二次基于第一次结果，两节点都在最终树", async () => {
+  let current = treeWith([2]);
+  const sent = [];
+  const pending = [];
+  const c = createLayerTreeController({
+    currentTree: () => current,
+    applyTree: (next) => {
+      sent.push(structuredClone(next));
+      return new Promise((resolve) => {
+        pending.push(() => { current = next; resolve(true); });
+      });
+    },
+    status: () => {},
+  });
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  c.select(2);
+  const first = c.addAdjustment({ exposure_ev: 0.2 });
+  const second = c.addAdjustment({ exposure_ev: 0.6 });
+  await tick();
+  assert.equal(pending.length, 1, "第二次添层排队在前一次之后");
+  pending.shift()();
+  await tick();
+  assert.equal(pending.length, 1);
+  pending.shift()();
+  await Promise.all([first, second]);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(current.root.children.map((n) => n.id), [2, 4], "第二次添层挂在根，不覆盖第一次");
+  assert.equal(findNode(current, 2).children.length, 1);
+  assert.equal(findNode(current, 2).children[0].content.params.exposure_ev, 0.2);
+  assert.equal(findNode(current, 4).content.params.exposure_ev, 0.6);
+});
+
+test("FIX10 提交失败后取消同批队列，后续动作不落到失败基线", async () => {
+  let current = treeWith([2, 3]);
+  const calls = [];
+  const c = createLayerTreeController({
+    currentTree: () => current,
+    applyTree: async (next) => {
+      calls.push(structuredClone(next));
+      if (calls.length === 1) return false;
+      current = next;
+      return true;
+    },
+    status: () => {},
+  });
+  const first = c.rename(2, "失败");
+  const second = c.setOpacity(2, 30);
+  await Promise.all([first, second]);
+  assert.equal(calls.length, 1, "首提交失败后，基于它的待写动作作废");
+  assert.equal(findNode(current, 2).name, "n2");
+  assert.equal(findNode(current, 2).opacity, 100);
+  await c.rename(2, "重试");
+  assert.equal(findNode(current, 2).name, "重试", "失败后可继续单步操作");
+});
+
+function layerPhoto(id, extra = {}) {
+  return {
+    id,
+    name: `照片${id}`,
+    content: { kind: "photo", source: { CurrentPhoto: { instance: true, subject_cutout: false } } },
+    visible: true,
+    locked: false,
+    opacity: 100,
+    blend: "Normal",
+    children: [],
+    ...extra,
+  };
+}
+
+function layerSolid(id, extra = {}) {
+  return {
+    id,
+    name: `纯色${id}`,
+    content: { kind: "solid", color: [0.2, 0.3, 0.4], interpretation: 1 },
+    visible: true,
+    locked: false,
+    opacity: 100,
+    blend: "Normal",
+    children: [],
+    ...extra,
+  };
+}
+
+function layerGroup(id, children = [], extra = {}) {
+  return {
+    id,
+    name: `组${id}`,
+    content: { kind: "group" },
+    visible: true,
+    locked: false,
+    opacity: 100,
+    blend: "Normal",
+    children,
+    ...extra,
+  };
+}
+
+test("FIX10 主图只认当前照片非实例，附加片与副本可定位可删除", async () => {
+  let current = initialTree();
+  const managed = layerPhoto(3);
+  managed.content = { kind: "photo", source: { ManagedImage: { asset: { content_id: "c-managed" } } } };
+  const snapshot = layerPhoto(4);
+  snapshot.content = { kind: "photo", source: { VersionSnapshot: { snapshot: { object_id: "snap" } } } };
+  current.root.children.unshift(managed, snapshot);
+  assert.equal(primaryPhoto(current).id, 2, "受管照片与快照不得被识别为主图");
+
+  let applied = 0;
+  const c = createLayerTreeController({
+    currentTree: () => current,
+    applyTree: async (next) => { applied += 1; current = next; return true; },
+    status: () => {},
+  });
+  assert.equal(c.isPrimary(2), true);
+  assert.equal(c.isPrimary(3), false);
+  assert.equal(c.isPrimary(4), false);
+  assert.equal(c.isPrimary(managed), false);
+  await c.remove(3);
+  assert.equal(findNode(current, 3), null, "附加受管照片可删除");
+
+  await c.duplicate(2);
+  const copy = current.root.children.find((n) => n.id !== 2 && n.id !== 4);
+  assert.ok(copy, "复制主图产生新节点");
+  assert.equal(copy.content.source.CurrentPhoto.instance, true, "副本标为实例而不是新主图");
+  assert.equal(primaryPhoto(current).id, 2);
+  assert.equal(c.isPrimary(copy.id), false);
+  await c.remove(copy.id);
+  assert.equal(findNode(current, copy.id), null, "附加副本可删除");
+  assert.equal(applied, 3);
+
+  const old = treeWith([2, 3]);
+  old.root.children[0].content.source.CurrentPhoto.instance = false;
+  old.root.children[1].content.source.CurrentPhoto.instance = false;
+  let legacy = old;
+  const lc = createLayerTreeController({
+    currentTree: () => legacy,
+    applyTree: async (next) => { legacy = next; return true; },
+    status: () => {},
+  });
+  assert.equal(primaryPhoto(old).id, 2, "旧树多标主标记时首个为规范主图");
+  assert.equal(lc.isPrimary(2), true);
+  assert.equal(lc.isPrimary(3), false);
+  await lc.remove(3);
+  assert.equal(findNode(legacy, 3), null, "旧树非规范附加层可删除");
+});
+
+test("FIX10 编组保留相对与整体层序，拒绝非连续选择、锁定祖先、混合、效果与关联拆分", async () => {
+  let current = treeWith([4, 2, 3]);
+  current.root.children[1].visible = false;
+  current.root.children[1].transform = {
+    center_x_permille: 640, center_y_permille: 500, scale_percent: 100,
+    angle_millideg: 0, flip_h: false, flip_v: false, mask_linked: true,
+  };
+  let applied = 0;
+  const msgs = [];
+  const c = createLayerTreeController({
+    currentTree: () => current,
+    applyTree: async (next) => { applied += 1; current = next; return true; },
+    status: (m) => msgs.push(m),
+  });
+  await c.group([4, 3]);
+  assert.equal(applied, 0, "非连续选择不得编组");
+  assert.deepEqual(current.root.children.map((n) => n.id), [4, 2, 3], "原整体层序不变");
+  assert.ok(msgs.some((m) => m.includes("连续")), `应提示连续选择：${msgs.join("|")}`);
+
+  await c.group([4, 2, 3]);
+  assert.equal(applied, 1);
+  assert.equal(nodeKind(current.root.children[0]), "group");
+  assert.deepEqual(current.root.children[0].children.map((n) => n.id), [4, 2, 3], "相对层序保持");
+  assert.equal(current.root.children[0].children[1].visible, false, "子层显隐保持");
+  assert.equal(current.root.children[0].children[1].transform.center_x_permille, 640, "子层变换保持");
+
+  let lockedTree = initialTree();
+  lockedTree.root.children.push(layerGroup(10, [layerPhoto(11), layerPhoto(12)], { locked: true }));
+  let lockedApplied = 0;
+  const lockedMsgs = [];
+  const lc = createLayerTreeController({
+    currentTree: () => lockedTree,
+    applyTree: async (next) => { lockedApplied += 1; lockedTree = next; return true; },
+    status: (m) => lockedMsgs.push(m),
+  });
+  await lc.group([11, 12]);
+  assert.equal(lockedApplied, 0, "锁定祖先内的子层不得编组");
+  assert.equal(findNode(lockedTree, 10).children.length, 2);
+  assert.ok(lockedMsgs.some((m) => m.includes("锁定")));
+
+  let mixed = treeWith([2, 3, 4]);
+  mixed.root.children[1].blend = "Multiply";
+  const mixedMsgs = [];
+  let mixedApplied = 0;
+  const mc = createLayerTreeController({
+    currentTree: () => mixed,
+    applyTree: async (next) => { mixedApplied += 1; mixed = next; return true; },
+    status: (m) => mixedMsgs.push(m),
+  });
+  await mc.group([2, 3, 4]);
+  assert.equal(mixedApplied, 0, "含非正常混合的内容不得无损编组");
+  assert.equal(mixed.root.children.length, 3);
+  assert.ok(mixedMsgs.some((m) => m.includes("混合")));
+
+  let withEffect = treeWith([2]);
+  withEffect.root.children.push({
+    id: 4, name: "调整", content: { kind: "adjustment", params: {} },
+    visible: true, locked: false, opacity: 100, blend: "Normal", children: [],
+  });
+  const effectMsgs = [];
+  let effectApplied = 0;
+  const ec = createLayerTreeController({
+    currentTree: () => withEffect,
+    applyTree: async (next) => { effectApplied += 1; withEffect = next; return true; },
+    status: (m) => effectMsgs.push(m),
+  });
+  await ec.group([2, 4]);
+  assert.equal(effectApplied, 0, "效果行不得编入组");
+  assert.equal(withEffect.root.children.length, 2);
+  assert.ok(effectMsgs.some((m) => m.includes("效果")));
+
+  let pair = treeWith([2, 3, 4]);
+  pair.root.children[0].background_for = 3;
+  pair.root.children[1].mask = { object_id: "m1", content_id: "c1", enabled: true, inset: 0, smooth: 0, feather: 0 };
+  const pairMsgs = [];
+  let pairApplied = 0;
+  const pc = createLayerTreeController({
+    currentTree: () => pair,
+    applyTree: async (next) => { pairApplied += 1; pair = next; return true; },
+    status: (m) => pairMsgs.push(m),
+  });
+  await pc.group([3, 4]);
+  assert.equal(pairApplied, 0, "拆开关联背景与主体不得编组");
+  assert.equal(findNode(pair, 2).background_for, 3);
+  assert.ok(pairMsgs.some((m) => m.includes("背景")));
+  await pc.group([2, 3, 4]);
+  assert.equal(pairApplied, 1);
+  assert.deepEqual(pair.root.children[0].children.map((n) => n.id), [2, 3, 4], "成对背景与主体一起保持原序");
+});
+
+test("FIX10 解组前核对显隐、变换、效果与关联，等价时一次提交", async () => {
+  const cases = [
+    ["显隐", (g) => { g.visible = false; }, "隐藏"],
+    ["变换", (g) => { g.transform = { ...g.transform, center_x_permille: 620 }; }, "变换"],
+    ["不透明度与混合", (g) => { g.opacity = 50; }, "不透明度"],
+    ["蒙版", (g) => { g.mask = { object_id: "m", content_id: "c", enabled: true, inset: 0, smooth: 0, feather: 0 }; }, "蒙版"],
+    ["投影", (g) => { g.shadow = { enabled: true }; }, "效果"],
+    ["描边", (g) => { g.stroke = { enabled: true }; }, "效果"],
+    ["参与剪贴或背景", (g) => { g.background_for = 2; }, "关联"],
+    ["效果行", (g) => {
+      g.children.push({
+        id: 13, name: "调整", content: { kind: "adjustment", params: {} },
+        visible: true, locked: false, opacity: 100, blend: "Normal", children: [],
+      });
+    }, "效果"],
+    ["子层混合", (g) => { g.children[1].blend = "Screen"; }, "混合"],
+    ["锁定", (g) => { g.locked = true; }, "锁定"],
+  ];
+  for (const [name, mutate, keyword] of cases) {
+    let current = initialTree();
+    current.root.children.push(layerGroup(10, [
+      layerPhoto(11),
+      layerPhoto(12),
+      layerSolid(14),
+    ], { transform: { center_x_permille: 500, center_y_permille: 500, scale_percent: 100, angle_millideg: 0, flip_h: false, flip_v: false, mask_linked: true } }));
+    mutate(findNode(current, 10));
+    let applied = 0;
+    const msgs = [];
+    const c = createLayerTreeController({
+      currentTree: () => current,
+      applyTree: async (next) => { applied += 1; current = next; return true; },
+      status: (m) => msgs.push(m),
+    });
+    await c.ungroup(10);
+    assert.equal(applied, 0, `${name} 无法等价保持时不得解组`);
+    assert.equal(findNode(current, 10)?.id, 10, `${name} 必须保留确认组`);
+    assert.ok(msgs.some((m) => m.includes(keyword)), `${name} 提示：${msgs.join("|")}`);
+  }
+
+  let referenced = initialTree();
+  referenced.root.children.push(layerGroup(10, [layerPhoto(11)]), layerSolid(12, { clip_to: 10 }));
+  let refApplied = 0;
+  const refMsgs = [];
+  const rc = createLayerTreeController({
+    currentTree: () => referenced,
+    applyTree: async (next) => { refApplied += 1; referenced = next; return true; },
+    status: (m) => refMsgs.push(m),
+  });
+  await rc.ungroup(10);
+  assert.equal(refApplied, 0, "被外部剪贴引用的组不能直接解组");
+  assert.equal(findNode(referenced, 10)?.id, 10);
+  assert.ok(refMsgs.some((m) => m.includes("关联")));
+
+  let nested = initialTree();
+  nested.root.children.push(layerGroup(20, [layerGroup(10, [layerPhoto(11)])], { locked: true }));
+  let nestedApplied = 0;
+  const nestedMsgs = [];
+  const nc = createLayerTreeController({
+    currentTree: () => nested,
+    applyTree: async (next) => { nestedApplied += 1; nested = next; return true; },
+    status: (m) => nestedMsgs.push(m),
+  });
+  await nc.ungroup(10);
+  assert.equal(nestedApplied, 0, "锁定祖先下的组不得解组");
+  assert.equal(findNode(nested, 10)?.id, 10);
+  assert.ok(nestedMsgs.some((m) => m.includes("锁定")));
+
+  let current = initialTree();
+  current.root.children.push(layerGroup(10, [
+    layerPhoto(11, {
+      visible: false,
+      transform: {
+        center_x_permille: 640, center_y_permille: 500, scale_percent: 100,
+        angle_millideg: 0, flip_h: false, flip_v: false, mask_linked: true,
+      },
+    }),
+    layerPhoto(12),
+  ]));
+  let applied = 0;
+  const c = createLayerTreeController({
+    currentTree: () => current,
+    applyTree: async (next) => { applied += 1; current = next; return true; },
+    status: () => {},
+  });
+  await c.ungroup(10);
+  assert.equal(applied, 1, "等价解组一次提交");
+  assert.deepEqual(current.root.children.map((n) => n.id), [2, 11, 12], "子层按原序回到父层");
+  assert.equal(findNode(current, 11).visible, false, "子层显隐不变");
+  assert.equal(findNode(current, 11).transform.center_x_permille, 640, "子层变换不变");
+});
+
+test("FIX10 剪贴共享底层、背景同父紧邻、锁定祖先与跨组移动", async () => {
+  let current = initialTree();
+  current.root.children.push(layerSolid(3), layerSolid(4), layerSolid(5), layerSolid(6));
+  const msgs = [];
+  let applied = 0;
+  const c = createLayerTreeController({
+    currentTree: () => current,
+    applyTree: async (next) => { applied += 1; current = next; return true; },
+    status: (m) => msgs.push(m),
+  });
+  await c.setClip(4);
+  assert.equal(findNode(current, 4).clip_to, 3);
+  await c.setClip(5);
+  assert.equal(findNode(current, 5).clip_to, 3, "连续剪贴共享同一底层");
+  assert.equal(validateTree(current), null);
+  await c.moveNode(6, { kind: "below", targetId: 4 });
+  assert.equal(applied, 2, "插入剪贴链中间被拒");
+  assert.deepEqual(current.root.children.map((n) => n.id), [2, 3, 4, 5, 6]);
+  assert.ok(msgs.some((m) => m.includes("剪贴")), `应提示剪贴：${msgs.join("|")}`);
+
+  let locked = initialTree();
+  locked.root.children.push(layerGroup(10, [layerPhoto(11), layerSolid(12)], { locked: true }));
+  const lockedMsgs = [];
+  let lockedApplied = 0;
+  const lc = createLayerTreeController({
+    currentTree: () => locked,
+    applyTree: async (next) => { lockedApplied += 1; locked = next; return true; },
+    status: (m) => lockedMsgs.push(m),
+  });
+  await lc.setClip(12);
+  assert.equal(lockedApplied, 0, "锁定祖先内不得设置剪贴");
+  assert.equal(findNode(locked, 12).clip_to, undefined);
+  assert.ok(lockedMsgs.some((m) => m.includes("锁定")));
+
+  let bgTree = initialTree();
+  bgTree.root.children.push(layerSolid(3));
+  const bgMsgs = [];
+  let bgApplied = 0;
+  const bc = createLayerTreeController({
+    currentTree: () => bgTree,
+    applyTree: async (next) => { bgApplied += 1; bgTree = next; return true; },
+    status: (m) => bgMsgs.push(m),
+  });
+  await bc.setBackgroundFor(3, 2);
+  assert.deepEqual(bgTree.root.children.map((n) => n.id), [3, 2], "关联背景落到主体正下方");
+  assert.equal(findNode(bgTree, 3).background_for, 2);
+  assert.equal(validateTree(bgTree), null);
+  assert.equal(bgApplied, 1);
+  bgTree.root.children.push(layerGroup(10, [layerSolid(4)]));
+  const beforeCross = JSON.stringify(bgTree);
+  await bc.moveNode(3, { kind: "inside", targetId: 10 });
+  assert.equal(JSON.stringify(bgTree), beforeCross, "背景与主体不得单独跨组");
+  assert.ok(bgMsgs.some((m) => m.includes("成对")));
+  await bc.setBackgroundFor(4, 2);
+  assert.equal(JSON.stringify(bgTree), beforeCross, "跨组背景关联被拒");
+  assert.ok(bgMsgs.some((m) => m.includes("同一组")));
+  bgTree.root.children.push(layerSolid(5));
+  const beforeDuplicate = JSON.stringify(bgTree);
+  await bc.setBackgroundFor(5, 2);
+  assert.equal(JSON.stringify(bgTree), beforeDuplicate, "同一主体不得重复关联背景");
+  assert.ok(bgMsgs.some((m) => m.includes("已有背景")));
+  await bc.clearBackgroundFor(3);
+  assert.equal(findNode(bgTree, 3).background_for, undefined);
+  await bc.moveNode(3, { kind: "inside", targetId: 10 });
+  assert.equal(findNode(bgTree, 10).children.some((n) => n.id === 3), true, "解除关联后可单独跨组移动");
 });

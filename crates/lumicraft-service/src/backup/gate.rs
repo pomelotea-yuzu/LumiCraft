@@ -34,10 +34,44 @@ pub struct WriteGate {
     changed: Arc<Condvar>,
 }
 
+/// 一次写入许可的 RAII 守卫：未显式结算就提前返回时按无变更释放，避免门位泄漏。
+#[derive(Debug)]
+pub struct AdmissionGuard<'a> {
+    gate: &'a WriteGate,
+    admission: Option<Admission>,
+}
+
+impl Drop for AdmissionGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(admission) = self.admission.take() {
+            self.gate.release(admission);
+        }
+    }
+}
+
+impl AdmissionGuard<'_> {
+    /// 按真实写入结果结算：成功清许可，失败留下未解决失败位等待重试或维护核对。
+    pub fn settle(mut self, ok: bool) {
+        if let Some(admission) = self.admission.take() {
+            self.gate.settle(admission, ok);
+        }
+    }
+}
+
 impl WriteGate {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 领取一个可提前返回自动释放的许可守卫；门已封返回 `None`。
+    #[must_use]
+    pub fn guard(&self) -> Option<AdmissionGuard<'_>> {
+        let admission = self.admit()?;
+        Some(AdmissionGuard {
+            gate: self,
+            admission: Some(admission),
+        })
     }
 
     /// 领取一次写入许可。门已封时返回 `None`，调用方须拒绝该写入。

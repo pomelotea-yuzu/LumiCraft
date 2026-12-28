@@ -57,6 +57,8 @@ pub enum ServiceError {
     Backup(crate::backup::BackupError),
     /// V3-25 生成式处理的配置、凭据与受限下载失败；只带稳定码。
     Generative(String),
+    /// 历史步骤、保存点或投影不可用／不可解释；只带稳定原因。
+    History(&'static str),
     /// 诊断注入点触发。
     Fault(&'static str),
 }
@@ -86,6 +88,7 @@ impl ServiceError {
             Self::Cube(e) => format!("service.cube.{e}"),
             Self::Backup(e) => e.stable_code().to_string(),
             Self::Generative(code) => format!("service.generative.{code}"),
+            Self::History(code) => format!("service.history.{code}"),
             Self::Fault(what) => format!("service.fault.{what}"),
         }
     }

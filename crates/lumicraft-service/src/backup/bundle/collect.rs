@@ -242,10 +242,13 @@ fn resolve_status(dep: &Dependency, data_root: &Path, options: CollectOptions) -
             let Ok(raw) = std::fs::read(&source) else {
                 return PayloadStatus::Missing;
             };
-            let Some(content_id) = crate::composition_asset::decode_content_id(&raw) else {
-                return PayloadStatus::Changed;
-            };
-            if !content_id.eq_ignore_ascii_case(&dep.identity) {
+            let legacy = crate::composition_asset::decode_content_id(&raw);
+            let complete = crate::composition_asset::decode_managed_content_id(&raw);
+            let matches = legacy
+                .iter()
+                .chain(complete.iter())
+                .any(|id| id.eq_ignore_ascii_case(&dep.identity));
+            if !matches {
                 return PayloadStatus::Changed;
             }
         }

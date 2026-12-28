@@ -11,6 +11,8 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use lumicraft_core::{
     COMPOSITION_INPUT_INTERPRETATION, COMPOSITION_OPERATOR_VERSION, CompositionAssetRef,
@@ -26,6 +28,80 @@ use crate::error::ServiceError;
 const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
 /// 解码样点上限：4096×4096（每像素 4×f32）。
 const MAX_ASSET_PIXELS: u32 = 4096 * 4096;
+
+static ASSET_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 受管素材的完整内容身份：宽高、输入解释、算子版本、来源类型与线性 RGBA 样点共同决定。
+/// 新导入对象使用该身份；旧对象仍按旧摘要兼容读取。
+#[must_use]
+pub fn managed_asset_content_id(
+    width: u32,
+    height: u32,
+    interpretation: u32,
+    operator_version: u32,
+    source_kind: &str,
+    samples: &[f32],
+) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"lumicraft.composition.asset.v2");
+    hasher.update(width.to_le_bytes());
+    hasher.update(height.to_le_bytes());
+    hasher.update(interpretation.to_le_bytes());
+    hasher.update(operator_version.to_le_bytes());
+    hasher.update(
+        u32::try_from(source_kind.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    hasher.update(source_kind.as_bytes());
+    hasher.update(
+        u32::try_from(samples.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    for value in samples {
+        hasher.update(value.to_bits().to_le_bytes());
+    }
+    hex_digest(hasher.finalize())
+}
+
+/// 把字节写到同目录唯一临时文件，完整落盘后原子替换发布。
+fn publish_asset_atomic(dir: &Path, final_path: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
+    let object = final_path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("asset");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let tmp = dir.join(format!(
+        ".{object}.{}.{nanos:x}.{}.tmp",
+        std::process::id(),
+        ASSET_TEMP_SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    let result = (|| -> Result<(), ServiceError> {
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|_| ServiceError::External("composition.publish_create".into()))?;
+        out.write_all(bytes)
+            .map_err(|_| ServiceError::External("composition.publish_write".into()))?;
+        out.flush()
+            .map_err(|_| ServiceError::External("composition.publish_flush".into()))?;
+        out.sync_all()
+            .map_err(|_| ServiceError::External("composition.publish_flush".into()))?;
+        drop(out);
+        std::fs::rename(&tmp, final_path)
+            .map_err(|_| ServiceError::External("composition.publish_write".into()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
 
 /// 本机文件 provider：定位被约束在应用数据根内，读取走共享预算，内容身份由调用方重算。
 #[derive(Debug)]
@@ -133,36 +209,27 @@ impl LocalFileCompositionProvider {
             samples.push(srgb_to_linear(px[2]));
             samples.push(f32::from(px[3]) / 255.0);
         }
-        let content_id = digest_bytes(&crate::compositing::canonical_rgba_bytes(&samples));
+        let content_id = managed_asset_content_id(
+            w,
+            h,
+            COMPOSITION_INPUT_INTERPRETATION,
+            COMPOSITION_OPERATOR_VERSION,
+            COMPOSITION_SOURCE_FILE,
+            &samples,
+        );
         let byte_sha256 = hex_digest(Sha256::digest(&bytes));
 
-        // 受管对象目录：相对数据根，名字由内容摘要前缀保证同字节幂等、异内容隔离。
+        // 受管对象目录：相对数据根，名字由完整内容摘要前缀保证同内容幂等、异内容隔离。
         let dir = self.data_dir.join("composition-assets");
         std::fs::create_dir_all(&dir)
             .map_err(|_| ServiceError::External("composition.publish_dir".into()))?;
         let object_name = format!("{}.png", content_id.chars().take(24).collect::<String>());
         let relative = format!("composition-assets/{object_name}");
         let final_path = dir.join(&object_name);
-        if !final_path.exists() {
-            // create_new 无覆盖发布；并发下同字节被别的调用先发布也算成功。
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&final_path)
-            {
-                Ok(mut out) => {
-                    out.write_all(&bytes)
-                        .map_err(|_| ServiceError::External("composition.publish_write".into()))?;
-                    out.flush()
-                        .map_err(|_| ServiceError::External("composition.publish_flush".into()))?;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(_) => return Err(ServiceError::External("composition.publish_create".into())),
-            }
-        }
-        // 发布后按新 locator 回读并逐项核对，确保引用指向已验的同一份字节。
-        let checked = self.load(0, &content_id, "", &relative)?;
-        if !checked.matches_ref(&CompositionAssetRef {
+        // 唯一临时文件完整写入后同卷原子发布；并发导入或损坏旧对象都只留下完整对象。
+        publish_asset_atomic(&dir, &final_path, &bytes)?;
+        // 发布后按新 locator 回读并逐项核对，确保引用指向已验的同一份内容。
+        let expected = CompositionAssetRef {
             content_id: content_id.clone(),
             width: w,
             height: h,
@@ -171,21 +238,14 @@ impl LocalFileCompositionProvider {
             byte_sha256: byte_sha256.clone(),
             locator: relative.clone(),
             builtin: String::new(),
-        }) {
+        };
+        let checked = self.load(0, &content_id, "", &relative)?;
+        if !checked.matches_ref(&expected) {
             return Err(ServiceError::External(
                 "composition.publish_mismatch".into(),
             ));
         }
-        Ok(CompositionAssetRef {
-            content_id,
-            width: w,
-            height: h,
-            interpretation: COMPOSITION_INPUT_INTERPRETATION,
-            operator_version: COMPOSITION_OPERATOR_VERSION,
-            byte_sha256,
-            locator: relative,
-            builtin: String::new(),
-        })
+        Ok(expected)
     }
 }
 
@@ -253,8 +313,18 @@ impl CompositionAssetProvider for LocalFileCompositionProvider {
         // 身份只信解码样点：候选内容不符即当场拒绝，不被 provider 自报或 locator 蒙混。
         // expected 为空只用于"先解码求身份"的诊断入口；正式装配的引用身份必非空。
         if !expected_content_id.is_empty() {
-            let content_id = digest_bytes(&crate::compositing::canonical_rgba_bytes(&samples));
-            if !content_id.eq_ignore_ascii_case(expected_content_id) {
+            let complete = managed_asset_content_id(
+                w,
+                h,
+                COMPOSITION_INPUT_INTERPRETATION,
+                COMPOSITION_OPERATOR_VERSION,
+                COMPOSITION_SOURCE_FILE,
+                &samples,
+            );
+            let legacy = digest_bytes(&crate::compositing::canonical_rgba_bytes(&samples));
+            if !expected_content_id.eq_ignore_ascii_case(&complete)
+                && !expected_content_id.eq_ignore_ascii_case(&legacy)
+            {
                 return Err(ServiceError::External(
                     "composition.content_mismatch".into(),
                 ));
@@ -281,11 +351,7 @@ impl CompositionAssetProvider for LocalFileCompositionProvider {
     }
 }
 
-/// 标准 sRGB 8-bit → 线性（IEC 61966-2-1 EOTF），与 C19 规范线性 RGBA 同口径。
-/// V4-03：按受管合成素材相同的解码样点口径重算 `content_id`，
-/// 供备份归集核对逻辑身份；与文件字节摘要分开记录。
-#[must_use]
-pub fn decode_content_id(bytes: &[u8]) -> Option<String> {
+fn decode_asset_samples(bytes: &[u8]) -> Option<(u32, u32, Vec<f32>)> {
     if bytes.len() as u64 > MAX_ASSET_BYTES {
         return None;
     }
@@ -302,9 +368,31 @@ pub fn decode_content_id(bytes: &[u8]) -> Option<String> {
         samples.push(srgb_to_linear(px[2]));
         samples.push(f32::from(px[3]) / 255.0);
     }
+    Some((w, h, samples))
+}
+
+/// 标准 sRGB 8-bit → 线性（IEC 61966-2-1 EOTF），与 C19 规范线性 RGBA 同口径。
+/// 兼容旧对象与旧备份包：只按像素样点重算旧 `content_id`；与文件字节摘要分开记录。
+#[must_use]
+pub fn decode_content_id(bytes: &[u8]) -> Option<String> {
+    let (_, _, samples) = decode_asset_samples(bytes)?;
     Some(digest_bytes(&crate::compositing::canonical_rgba_bytes(
         &samples,
     )))
+}
+
+/// 按完整身份重算新受管素材 `content_id`（尺寸、解释、算子版本、来源与样点）。
+#[must_use]
+pub fn decode_managed_content_id(bytes: &[u8]) -> Option<String> {
+    let (w, h, samples) = decode_asset_samples(bytes)?;
+    Some(managed_asset_content_id(
+        w,
+        h,
+        COMPOSITION_INPUT_INTERPRETATION,
+        COMPOSITION_OPERATOR_VERSION,
+        COMPOSITION_SOURCE_FILE,
+        &samples,
+    ))
 }
 
 fn srgb_to_linear(code: u8) -> f32 {

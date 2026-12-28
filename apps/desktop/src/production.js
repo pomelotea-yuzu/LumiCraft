@@ -97,6 +97,8 @@ import { createSampledRepairQueue } from "./develop/sampled_repair_queue.js";
 import { createSettleGuard } from "./shared/gesture_settle.js";
 import { bindSliderControl } from "./develop/slider_binding.js";
 import { createGestureController } from "./develop/gesture_controller.js";
+import { confirmContextFrom } from "./shared/confirm_context.js";
+import { createSessionAdmission, mergeVariantHead } from "./develop/session/receipts.js";
 import { createCanvasPreview } from "./develop/canvas_preview.js";
 import {
   fitZoom as computeFitZoom,
@@ -799,6 +801,9 @@ const state = {
   blurCompare: null,
   // V4-15/4：候选景深预览开关；为真时预览用服务端候选段 + 临时深度附件。
   blurCandidateActive: false,
+  // FIX10：换底草稿候选预览开关与服务端候选代次（只读预览，不改确认头）。
+  backgroundCandidateActive: false,
+  backgroundCandidateGeneration: 0,
   // V4-15/5-7：景深/动态模糊的画布操作、覆盖预览与在途笔迹/中心拖动。
   blurCanvasOp: null,
   blurDepthOverlay: null,
@@ -1159,6 +1164,7 @@ const {
   onObservationMismatch: () => status("对照目标已变化，待更新；可再次点按退出对照"),
   onBeforePlan: (report, vp) => reconcileViewForReport(report, vp),
   onDiagnosticsUpdated: (update) => handleWorkDiagnosticsUpdated(update),
+  onFrameError: (info) => handleBackgroundPreviewError(info),
   onFrameAccepted: (accepted) => {
     // V4-12/9：实际呈现回执只取自分发的有效帧与呈现结果。
     state.presentationReceipt = {
@@ -1171,6 +1177,17 @@ const {
     };
     state.presentationUpdating = false;
     syncColorStatus();
+    if (accepted.backgroundGeneration) {
+      layerTreePanel?.markBackgroundFramePresented?.({
+        serviceGeneration: accepted.backgroundGeneration,
+        activation: accepted.activation,
+        revision: accepted.frameRevision,
+        editGeneration: accepted.editGeneration,
+        planId: accepted.planId,
+        seq: accepted.frameSeq,
+        normalMode: !state.compare,
+      });
+    }
     // V4-15/10：对照帧实际被接纳呈现后再把按钮旁状态切到「调整前」。
     queueMicrotask(() => {
       if (state.blurCompare) syncBlurHoldNote(state.blurCompare);
@@ -1284,27 +1301,34 @@ const readEditorContext = () => ({
   sourceHex: state.sourceId ?? "",
   // V4-12/8：导出预览交接已结算的裁后观察点；构图草稿/改框网格不作为成片坐标。
   observation: editorObservationHandoff(),
+  editGeneration: state.editGeneration,
 });
 
-// FIX07：首存后服务侧才按档库回填方案 ID／修订令牌；开图与每次确认后都从
-// 权威状态刷新，避免出片票带着开图时的空身份被判 stale.variant。
+// FIX07/FIX10：首存后服务侧才按档库回填方案 ID／修订令牌；每次确认后从权威状态刷新。
+// 会话接纳按激活、版本、修订单调与请求顺序拦截迟到或回退回执，避免旧令牌盖掉新确认头。
 async function refreshVariantIdentity() {
   const activation = state.activationId;
+  const generation = sessionAdmission.generation();
+  sessionAdmission.observeHead(activation, state.revision ?? 0);
+  const seq = sessionAdmission.nextRequest();
   try {
     const identity = await invoke("prod_variant_identity");
-    if (activation === state.activationId && identity?.variantId) {
-      const previousSlot = state.observationSlot;
-      state.variant = identity;
-      // V4-12/7：首存后方案 ID 才回填；把当前观察点迁到新槽，避免返回该版本找不到记忆。
-      if (state.viewAnchor && state.geometryReport?.after && canRememberObservation()) {
-        rememberCurrentObservation();
-        if (previousSlot && previousSlot !== state.observationSlot) {
-          observationMemory.forget(previousSlot);
-        }
+    if (activation !== state.activationId) return false;
+    const decision = sessionAdmission.admit(identity, { seq, generation });
+    if (!decision.ok) return false;
+    const previousSlot = state.observationSlot;
+    state.variant = mergeVariantHead(state.variant, identity, decision.head);
+    // V4-12/7：首存后方案 ID 才回填；把当前观察点迁到新槽，避免返回该版本找不到记忆。
+    if (decision.changed && state.viewAnchor && state.geometryReport?.after && canRememberObservation()) {
+      rememberCurrentObservation();
+      if (previousSlot && previousSlot !== state.observationSlot) {
+        observationMemory.forget(previousSlot);
       }
     }
+    return true;
   } catch {
     // 无会话时保留既有身份，下一次确认会再取。
+    return false;
   }
 }
 
@@ -1459,7 +1483,10 @@ async function guardExportOpen() {
     }
     if (state.cropDraft) return { proceed: false };
   }
-  return guardExportEntry();
+  const verdict = await guardExportEntry();
+  // FIX10：确认或首存回填后的权威版本身份先落定，出片捕获不得带旧令牌。
+  if (verdict && verdict.proceed) await refreshVariantIdentity();
+  return verdict;
 }
 
 exportController = createExportController({
@@ -1549,6 +1576,8 @@ const styleController = createStyleController({
       layerTreePanel.invalidateLegacy();
       renderLayers();
       void layerTreePanel.diagnoseLegacy().then(renderLayers);
+    } else {
+      resetLayerBackgroundDraft("已退出图层，换底草稿已作废。");
     }
   },
 });
@@ -1814,6 +1843,40 @@ function setBlurCandidatePreview(active) {
   void requestPreview();
 }
 
+// FIX10 · 换底草稿候选：只有服务端代次就绪时才请求候选帧；清除后回到确认画面。
+function setBackgroundCandidatePreview(draft) {
+  const active = Boolean(draft && Number(draft.serviceGeneration) > 0);
+  const generation = active ? Number(draft.serviceGeneration) : 0;
+  const changed = state.backgroundCandidateActive !== active
+    || state.backgroundCandidateGeneration !== generation;
+  state.backgroundCandidateActive = active;
+  state.backgroundCandidateGeneration = generation;
+  if (changed) void requestPreview().catch(() => {});
+}
+
+function handleBackgroundPreviewError(info) {
+  const generation = Number(info?.backgroundGeneration ?? 0);
+  if (!generation || generation !== Number(state.backgroundCandidateGeneration ?? 0)) return;
+  state.backgroundCandidateActive = false;
+  state.backgroundCandidateGeneration = 0;
+  const detail = String(info?.error?.message || info?.error || "").trim();
+  layerTreePanel?.markBackgroundCandidateFailed?.(
+    generation,
+    detail ? `换底候选帧失败（${detail}）；请重试最新候选。` : "换底候选帧失败，请重试最新候选。",
+  );
+  void requestPreview().catch(() => {});
+}
+
+function resetLayerBackgroundDraft(message) {
+  state.backgroundCandidateActive = false;
+  state.backgroundCandidateGeneration = 0;
+  try {
+    layerTreePanel?.resetBackgroundDraft?.(message);
+  } catch {
+    // 启动阶段尚未建立面板时无草稿可清理。
+  }
+}
+
 // V4-15：统一手势控制器在文件后段初始化（依赖确认保存配对）；这里按需转发，
 // 避免在模块顶层初始化顺序里提前取到尚未建立的绑定。
 const blurSharedIntent = {
@@ -1884,11 +1947,12 @@ const layerTreePanel = createLayerTreePanel({
     maskPanelEl?.draw?.click?.();
     status(`已切换到蒙版补擦：图层 #${nodeId}；退出工具结束本次编辑。`);
   },
+  openRepairTool: () => {
+    void selectToolCategory("repair").catch((error) => fail(error?.message || String(error)));
+  },
+  selectedManualMaskId: () => maskPanel.state.selectedMaskId ?? null,
   refreshStatus,
-  candidateFrameInfo: () => ({
-    gen: layerTreePanel.controller.state.candidateGen,
-    normalMode: !state.compare && Boolean(state.doc?.layer_composition),
-  }),
+  setCandidatePreview: setBackgroundCandidatePreview,
 });
 
 function renderLayers() {
@@ -2983,6 +3047,7 @@ async function confirmRangeCandidate() {
           revision: candidate.revision,
           maskId: candidate.mask_id,
           componentId: candidate.component_id ?? null,
+          confirm: confirmContextFrom(readEditorContext()),
         },
       });
     } catch (error) {
@@ -7986,6 +8051,7 @@ const gestureController = createGestureController({
   readActivation: () => state.activationId,
   readSourceId: () => state.sourceId,
   readEditContext: () => state.editContext,
+  readConfirmIdentity: () => confirmContextFrom(readEditorContext()),
   requestPreview: () => requestPreview(),
   requestClearFrame: () => requestPreviewFinal(),
   trace: (event, fields = {}) => fix02(event, fields),
@@ -8188,6 +8254,7 @@ async function ensureGesture() {
 // V3-04/1.3（R1）：单张打开的回执序号。快速连续打开时只有最后一次能接替会话，
 // 先发出的慢回执即使晚到也不得把路径／激活代次改回旧图。
 const openSequence = createOpenSequence();
+const sessionAdmission = createSessionAdmission();
 // V4-04/3.2：来源代次——换目录/换来源后旧激活与排队导航不得接管新来源。
 let browseEpoch = 0;
 
@@ -11761,6 +11828,7 @@ async function adoptOpenInfo(info, path) {
     rememberCurrentObservation();
     // V4-12/9：先按旧所有权撤下旧原生 EDR 层，避免新上下文撤销不到旧层。
     if (nativeEdrActive || hdrProbing) void hideNativeHdr(false);
+    resetLayerBackgroundDraft("照片或版本已切换，换底草稿已作废。");
     clearReferenceMatch();
     const previousWorkspaceId = state.workspaceState?.workspaceId;
     if (state.gridOpen) gridScrollTop = gridSlotEl.scrollTop;
@@ -11798,6 +11866,17 @@ async function adoptOpenInfo(info, path) {
     state.editContext = info.editContext ?? 0;
     state.sourceDir = info.sourceDir || null;
   state.variant = info.variant ?? null;
+  state.revision = info.revision ?? 0;
+  // 新会话显式切代：重置回执接纳头并作废旧激活/旧版本的在途身份查询。
+  sessionAdmission.reset({
+    activationId: state.activationId,
+    workspaceId: state.workspaceExportId,
+    photoId: state.currentPhotoId,
+    sourceId: state.sourceId,
+    sourceSha256: state.sourceSha256,
+    revision: state.revision,
+    variant: state.variant,
+  });
   // 新画面尚未拿到几何报告：先清空旧取景锚点，等首个报告按新绑定/版本恢复。
   state.viewAnchor = null;
   state.viewGeometry = null;
@@ -12700,6 +12779,8 @@ const versions = createVersionWorkspace({
     workspace: state.workspaceState, workspaceExportId: state.workspaceExportId, photoId: state.currentPhotoId,
   }),
   adoptOpened: adoptOpenInfo,
+  beginReceipt: () => openSequence.next(),
+  isReceiptCurrent: (seq) => openSequence.isCurrent(seq),
   onViewChange: scheduleViewportRefresh,
   viewStep: (stepId) => { void comparison?.viewStep?.(stepId); },
   onHistoryToggle: (open) => {

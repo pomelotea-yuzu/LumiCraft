@@ -25,7 +25,7 @@ export function createCanvasPreview({
   drawOverlay, scheduleViewportRefresh, fix02, fail, clearError, nativeHeadroom, presentNative,
   onBeforePlan = null, onFrameAccepted = null, onDisplayEnvironmentChanged = null,
   onDiagnosticsUpdated = null, readPanelMode = () => "",
-  onObservationMismatch = null,
+  onObservationMismatch = null, onFrameError = null,
 }) {
   // V4-5.5/1.4：原生照片层模式下画布需可透明（露出下方原生层），其余保持不透明最快路径。
   let ctx = canvas.getContext("2d", { alpha: Boolean(state.nativePhoto), colorSpace: DISPLAY_SRGB });
@@ -523,6 +523,9 @@ export function createCanvasPreview({
       const gestureIntent = gestureScopeIntent(state.gesture, {
         tool: state.tool, observe: plan.observe, compare: state.compare,
       });
+      const backgroundGeneration = state.backgroundCandidateActive
+        && !state.compare && plan.observe === "after"
+        ? Number(state.backgroundCandidateGeneration ?? 0) : 0;
       const req = buildPreviewRequest({
         seq,
         viewGeneration: published.generation,
@@ -536,6 +539,8 @@ export function createCanvasPreview({
         diagnostics: state.diagnostics ?? null,
         // V4-15/4：候选景深预览——用服务端候选段 + 临时深度附件替换确认配方。
         blurCandidate: Boolean(state.blurCandidateActive && !state.compare && plan.observe !== "before"),
+        backgroundCandidate: backgroundGeneration > 0,
+        backgroundCandidateGeneration: backgroundGeneration > 0 ? backgroundGeneration : undefined,
       });
       const requestedDisplay = { ...displayReqFields() };
       const tSent = performance.now();
@@ -581,6 +586,7 @@ export function createCanvasPreview({
           && requestedView === state.viewGeneration
           && requestedDisplay.displayGeneration === state.displayMode.snapshot().generation
           && seq > state.lastFrameSeq
+          && (!backgroundGeneration || backgroundGeneration === Number(state.backgroundCandidateGeneration ?? 0))
           // V4-17/13：等待中改选/换目标后，旧观察身份的帧不得覆盖当前画面。
           && plan.observe === expectedObserveKey();
         const rejection = frameRejection(
@@ -702,6 +708,12 @@ export function createCanvasPreview({
           edrHeadroom,
           nativePhotoPresented: state.nativePhoto ? nativePresented : false,
           frameColorSpace: meta.colorSpace,
+          backgroundGeneration,
+          planId: meta.planId,
+          frameSeq: meta.seq,
+          frameRevision: meta.revision,
+          editGeneration: meta.editGeneration ?? report.editGeneration,
+          activation: requestedActivation,
         });
         if (plan.mode === "fit" && state.view === "fit") syncFitZoom(plan.grid, vp);
         state.composition = plan.composition;
@@ -829,6 +841,9 @@ export function createCanvasPreview({
         if (deadline.expired) return;
         // V4-05/3.2：被更新待办替换的请求由调度回传受控作废结果，安静忽略。
         if (String(error?.message || error).includes("preview.superseded")) return;
+        if (backgroundGeneration) {
+          onFrameError?.({ seq, backgroundGeneration, error });
+        }
         fix02("preview", {
           intent: state.gesture?.intent ?? 0, seq, phase: "error",
           generation: state.editGeneration, reason: String(error?.message || error).slice(0, 80),

@@ -49,9 +49,11 @@ impl EditorService {
 
     /// 把快照图层树里的本机素材装配成求值场。
     ///
+    /// 只装载最终求值会消费的可见内容、合成目标与被引用的覆盖；无关隐藏层的缺件不阻断输出。
+    /// 已启用且参与输出的蒙版或素材无法核验时 fail closed，不拿空素材或全显结果冒充画面。
+    ///
     /// # Errors
-    /// 无会话、provider 不可用、素材缺件/损坏/身份不符、预算不足时返回稳定错误，
-    /// 不产出降级素材，也不把缺件当透明层。
+    /// 无会话、provider 不可用、有效依赖缺件／损坏／身份不符、预算不足时返回稳定错误。
     pub fn resolve_layer_tree_inputs(
         &self,
         snapshot: &ImagingSnapshot,
@@ -69,146 +71,499 @@ impl EditorService {
             .composition_provider
             .lock()
             .ok()
-            .and_then(|guard| guard.clone())
-            .ok_or(ServiceError::Fault("layer_tree.provider_unavailable"))?;
+            .and_then(|guard| guard.clone());
 
-        let mut assets = Vec::new();
-        // 数据根随已接入存档走（workspace 目录），快照对象落在其下 version-snapshots/。
+        // 固定版本快照与受管素材共用应用数据根（workspace 的父目录），与完整备份一致。
         let archive = self.archive_handle().ok_or(ServiceError::NoSession)?;
-        let data_dir = archive
-            .db_path()
-            .parent()
+        let data_dir = self
+            .snapshot_data_root(&archive)
             .ok_or(ServiceError::Fault("layer_tree.data_root"))?;
-        collect_assets(&tree.root, &provider, data_dir, Some(&archive), &mut assets)?;
-        // V3-25/2.2：装配图层蒙版的有效覆盖（白/黑内置与档库覆盖对象），并考虑节点与组变换。
-        let mut masks = Vec::new();
-        if tree_has_enabled_mask(&tree.root) {
-            // 范围装配源摘要取冻结快照身份；尺寸取已核对源字节的有效画幅，
-            // 不读活动会话的源身份，保证在办、原票重试与重启续跑同一口径。
-            let source_hex = snapshot.source.as_hex().to_string();
-            let source_size = {
-                let state = crate::lock(&self.state)?;
-                state
-                    .session
-                    .as_ref()
-                    .ok_or(ServiceError::NoSession)?
-                    .source
-                    .effective_size
-            };
-            let geometry = snapshot.geometry(Extent::new(source_size.0, source_size.1))?;
-            let output = geometry.output();
-            let archive = self.archive_handle();
-            collect_masks(
-                &tree.root,
-                archive.as_deref(),
-                &source_hex,
-                source_size,
-                &geometry,
-                output.width,
-                output.height,
-                &mut masks,
-            );
-        }
+        // 范围装配源摘要取冻结快照身份；尺寸取源字节的有效画幅。
+        let source_hex = snapshot.source.as_hex().to_string();
+        let source_size = {
+            let state = crate::lock(&self.state)?;
+            state
+                .session
+                .as_ref()
+                .ok_or(ServiceError::NoSession)?
+                .source
+                .effective_size
+        };
+        let geometry = snapshot.geometry(Extent::new(source_size.0, source_size.1))?;
+        let output = geometry.output();
+        let mut collector = InputCollector {
+            provider: provider.as_ref(),
+            data_dir: &data_dir,
+            archive: Some(archive.as_ref()),
+            source_hex: &source_hex,
+            source_size,
+            geometry: &geometry,
+            ow: output.width.max(1),
+            oh: output.height.max(1),
+            assets: Vec::new(),
+            masks: Vec::new(),
+            loaded_assets: std::collections::HashSet::new(),
+            loaded_masks: std::collections::HashSet::new(),
+        };
+        visit_parent(&mut collector, &tree.root)?;
+        visit_effects(&mut collector, &tree.root.children, None)?;
         Ok(TreeInputs {
-            assets,
+            assets: collector.assets,
             fields: Vec::new(),
-            masks,
+            masks: collector.masks,
         })
     }
 }
 
-fn tree_has_enabled_mask(node: &LayerNode) -> bool {
-    node.mask.as_ref().is_some_and(|mask| {
-        mask.enabled && !mask.object_id.is_empty() && !mask.content_id.is_empty()
-    }) || node.children.iter().any(tree_has_enabled_mask)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayerMaskError {
+    Missing,
+    Binding,
+    Grid,
 }
 
-/// 收集树内启用的蒙版覆盖；无法核对（缺件、来源不符、摘要不符）时不注入该蒙版，
-/// 由求值器按缺失处理：与 `background_for` 关联的背景不生效并保留原合成。
+impl LayerMaskError {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Missing => "layer_mask.missing",
+            Self::Binding => "layer_mask.binding",
+            Self::Grid => "layer_mask.grid",
+        }
+    }
+
+    pub(crate) fn into_service(self) -> ServiceError {
+        match self {
+            Self::Missing => ServiceError::Fault("layer_tree.mask_missing"),
+            Self::Binding | Self::Grid => ServiceError::Fault("layer_tree.mask_mismatch"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MaskGridKind {
+    Source,
+    Asset,
+    Output,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MaskTarget {
+    pub(crate) kind: MaskGridKind,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) geometry: Option<FrameGeometry>,
+    pub(crate) source_hex: String,
+    pub(crate) alternate_sources: Vec<String>,
+    pub(crate) default_transform: NodeTransform,
+    pub(crate) linked: bool,
+}
+
+impl MaskTarget {
+    fn accepts_source(&self, stored: &str) -> bool {
+        stored.eq_ignore_ascii_case(&self.source_hex)
+            || self
+                .alternate_sources
+                .iter()
+                .any(|alt| !alt.is_empty() && stored.eq_ignore_ascii_case(alt))
+    }
+}
+
+struct InputCollector<'a> {
+    provider: Option<&'a Arc<dyn crate::compositing::CompositionAssetProvider>>,
+    data_dir: &'a Path,
+    archive: Option<&'a crate::archive::Archive>,
+    source_hex: &'a str,
+    source_size: (u32, u32),
+    geometry: &'a FrameGeometry,
+    ow: u32,
+    oh: u32,
+    assets: Vec<NodeAsset>,
+    masks: Vec<NodeMask>,
+    loaded_assets: std::collections::HashSet<u64>,
+    loaded_masks: std::collections::HashSet<u64>,
+}
+
+impl InputCollector<'_> {
+    fn content_target(&self, node: &LayerNode) -> MaskTarget {
+        node_mask_target(
+            node,
+            self.source_hex,
+            self.source_size,
+            self.geometry,
+            self.ow,
+            self.oh,
+        )
+    }
+
+    fn effect_target(&self, owner: Option<&LayerNode>) -> MaskTarget {
+        effect_mask_target(
+            owner,
+            self.source_hex,
+            self.source_size,
+            self.geometry,
+            self.ow,
+            self.oh,
+        )
+    }
+
+    fn load_asset(&mut self, node: &LayerNode) -> Result<(), ServiceError> {
+        if !self.loaded_assets.insert(node.id) {
+            return Ok(());
+        }
+        match &node.kind {
+            LayerKind::Photo(PhotoSource::ManagedImage { asset }) => {
+                let provider = self
+                    .provider
+                    .ok_or(ServiceError::Fault("layer_tree.provider_unavailable"))?;
+                self.assets
+                    .push(load_node_asset(node.id, asset, provider, self.archive)?);
+            }
+            LayerKind::Photo(PhotoSource::VersionSnapshot { snapshot }) => {
+                let mut asset =
+                    crate::version_snapshot::load_version_snapshot(self.data_dir, snapshot)?;
+                asset.node_id = node.id;
+                self.assets.push(asset);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn ensure_mask(
+        &mut self,
+        node: &LayerNode,
+        target: &MaskTarget,
+    ) -> Result<Option<&[f32]>, ServiceError> {
+        let Some(mask) = node.mask.as_ref().filter(|mask| {
+            mask.enabled && !mask.object_id.is_empty() && !mask.content_id.is_empty()
+        }) else {
+            return Ok(None);
+        };
+        if !self.loaded_masks.contains(&node.id) {
+            let coverage = resolve_mask_for_target(mask, self.archive, target, self.ow, self.oh)
+                .map_err(LayerMaskError::into_service)?;
+            self.masks.push(NodeMask {
+                node_id: node.id,
+                coverage,
+            });
+            self.loaded_masks.insert(node.id);
+        }
+        Ok(self
+            .masks
+            .iter()
+            .find(|entry| entry.node_id == node.id)
+            .map(|entry| entry.coverage.as_slice()))
+    }
+}
+
+pub(crate) fn node_mask_target(
+    node: &LayerNode,
+    source_hex: &str,
+    source_size: (u32, u32),
+    geometry: &FrameGeometry,
+    ow: u32,
+    oh: u32,
+) -> MaskTarget {
+    let identity = NodeTransform::default();
+    match &node.kind {
+        LayerKind::Photo(PhotoSource::CurrentPhoto { .. }) => MaskTarget {
+            kind: MaskGridKind::Source,
+            width: source_size.0,
+            height: source_size.1,
+            geometry: Some(geometry.clone()),
+            source_hex: source_hex.to_string(),
+            alternate_sources: Vec::new(),
+            default_transform: node.transform,
+            linked: node.transform.mask_linked,
+        },
+        LayerKind::Photo(PhotoSource::ManagedImage { asset }) => MaskTarget {
+            kind: MaskGridKind::Asset,
+            width: asset.width,
+            height: asset.height,
+            geometry: None,
+            source_hex: source_hex.to_string(),
+            alternate_sources: vec![asset.content_id.clone(), asset.byte_sha256.clone()],
+            default_transform: node.transform,
+            linked: node.transform.mask_linked,
+        },
+        LayerKind::Photo(PhotoSource::VersionSnapshot { snapshot }) => MaskTarget {
+            kind: MaskGridKind::Asset,
+            width: snapshot.width,
+            height: snapshot.height,
+            geometry: None,
+            source_hex: source_hex.to_string(),
+            alternate_sources: vec![snapshot.content_id.clone()],
+            default_transform: node.transform,
+            linked: node.transform.mask_linked,
+        },
+        LayerKind::Group => MaskTarget {
+            kind: MaskGridKind::Output,
+            width: ow,
+            height: oh,
+            geometry: None,
+            source_hex: source_hex.to_string(),
+            alternate_sources: Vec::new(),
+            default_transform: node.transform,
+            linked: node.transform.mask_linked,
+        },
+        LayerKind::Solid(_) | LayerKind::Root | LayerKind::Adjustment(_) | LayerKind::Repair(_) => {
+            MaskTarget {
+                kind: MaskGridKind::Output,
+                width: ow,
+                height: oh,
+                geometry: None,
+                source_hex: source_hex.to_string(),
+                alternate_sources: Vec::new(),
+                default_transform: identity,
+                linked: true,
+            }
+        }
+    }
+}
+
+pub(crate) fn effect_mask_target(
+    owner: Option<&LayerNode>,
+    source_hex: &str,
+    source_size: (u32, u32),
+    geometry: &FrameGeometry,
+    ow: u32,
+    oh: u32,
+) -> MaskTarget {
+    match owner {
+        Some(owner) => {
+            let mut target = node_mask_target(owner, source_hex, source_size, geometry, ow, oh);
+            match owner.kind {
+                LayerKind::Photo(_) | LayerKind::Group => {
+                    target.default_transform = owner.transform;
+                    target.linked = owner.transform.mask_linked;
+                }
+                LayerKind::Solid(_) => {
+                    target.default_transform = NodeTransform::default();
+                    target.linked = true;
+                }
+                _ => {}
+            }
+            target
+        }
+        None => MaskTarget {
+            kind: MaskGridKind::Output,
+            width: ow,
+            height: oh,
+            geometry: None,
+            source_hex: source_hex.to_string(),
+            alternate_sources: Vec::new(),
+            default_transform: NodeTransform::default(),
+            linked: true,
+        },
+    }
+}
+
+/// 解析单个节点（内容或效果行）启用蒙版的输出网格覆盖，供小图与诊断复用。
 #[allow(
     clippy::too_many_arguments,
-    reason = "蒙版装配一次传入树上下文与输出网格"
+    reason = "蒙版网格解析同时需要源、输出网格与节点上下文"
 )]
-fn collect_masks(
+pub(crate) fn resolve_node_mask_coverage(
     node: &LayerNode,
+    owner: Option<&LayerNode>,
     archive: Option<&crate::archive::Archive>,
     source_hex: &str,
     source_size: (u32, u32),
     geometry: &FrameGeometry,
     ow: u32,
     oh: u32,
-    out: &mut Vec<NodeMask>,
-) {
-    if let Some(mask) = node
+) -> Result<Option<Vec<f32>>, LayerMaskError> {
+    let Some(mask) = node
         .mask
         .as_ref()
         .filter(|mask| mask.enabled && !mask.object_id.is_empty() && !mask.content_id.is_empty())
-        && let Some(coverage) = resolve_mask_coverage(
-            mask,
-            archive,
-            source_hex,
-            source_size,
-            geometry,
-            ow,
-            oh,
-            &node.transform,
-        )
+    else {
+        return Ok(None);
+    };
+    let target = if node.kind.is_effect() || owner.is_some() {
+        effect_mask_target(owner, source_hex, source_size, geometry, ow, oh)
+    } else {
+        node_mask_target(node, source_hex, source_size, geometry, ow, oh)
+    };
+    resolve_mask_for_target(mask, archive, &target, ow, oh).map(Some)
+}
+
+fn visit_parent(ctx: &mut InputCollector<'_>, parent: &LayerNode) -> Result<(), ServiceError> {
+    let children = &parent.children;
+    for child in children {
+        if !child.kind.is_content() {
+            continue;
+        }
+        let hidden = !child.visible || child.opacity == 0;
+        let active = if child.background_for.is_some() {
+            if hidden {
+                false
+            } else {
+                background_active(ctx, parent, child)?
+            }
+        } else {
+            !hidden
+        };
+        if !active {
+            continue;
+        }
+        ctx.load_asset(child)?;
+        let target = ctx.content_target(child);
+        ctx.ensure_mask(child, &target)?;
+        visit_effects(ctx, &child.children, Some(child))?;
+        if matches!(child.kind, LayerKind::Group) {
+            visit_parent(ctx, child)?;
+        }
+    }
+    Ok(())
+}
+
+fn background_active(
+    ctx: &mut InputCollector<'_>,
+    parent: &LayerNode,
+    background: &LayerNode,
+) -> Result<bool, ServiceError> {
+    let Some(subject_id) = background.background_for else {
+        return Ok(false);
+    };
+    let Some(subject) = parent
+        .children
+        .iter()
+        .find(|sibling| sibling.id == subject_id && sibling.kind.is_content())
+    else {
+        return Ok(false);
+    };
+    if subject
+        .mask
+        .as_ref()
+        .is_none_or(|mask| !mask.enabled || mask.object_id.is_empty() || mask.content_id.is_empty())
     {
-        out.push(NodeMask {
-            node_id: node.id,
-            coverage,
-        });
+        return Ok(false);
     }
-    for child in &node.children {
-        collect_masks(
-            child,
-            archive,
-            source_hex,
-            source_size,
-            geometry,
-            ow,
-            oh,
-            out,
-        );
+    let target = ctx.content_target(subject);
+    let Some(coverage) = ctx.ensure_mask(subject, &target)? else {
+        return Ok(false);
+    };
+    Ok(coverage.iter().any(|weight| *weight > 0.0))
+}
+
+fn visit_effects(
+    ctx: &mut InputCollector<'_>,
+    children: &[LayerNode],
+    owner: Option<&LayerNode>,
+) -> Result<(), ServiceError> {
+    for effect in children.iter().filter(|child| child.kind.is_effect()) {
+        if !effect.visible || effect.opacity == 0 {
+            continue;
+        }
+        let target = ctx.effect_target(owner);
+        ctx.ensure_mask(effect, &target)?;
     }
+    Ok(())
+}
+
+/// 按节点所绑定网格解析蒙版覆盖到输出 O 网格；边缘处理在绑定栅格尺度执行，
+/// 再按链接/独立变换与节点放置映射。
+fn resolve_mask_for_target(
+    mask: &LayerMaskRef,
+    archive: Option<&crate::archive::Archive>,
+    target: &MaskTarget,
+    ow: u32,
+    oh: u32,
+) -> Result<Vec<f32>, LayerMaskError> {
+    let pixels = usize::try_from(
+        u64::from(ow)
+            .checked_mul(u64::from(oh))
+            .ok_or(LayerMaskError::Binding)?,
+    )
+    .map_err(|_| LayerMaskError::Binding)?;
+    if pixels == 0 {
+        return Err(LayerMaskError::Binding);
+    }
+    let base = if mask.object_id == "builtin:white" && mask.content_id == "builtin:white" {
+        vec![1.0_f32; pixels]
+    } else if mask.object_id == "builtin:black" && mask.content_id == "builtin:black" {
+        vec![0.0_f32; pixels]
+    } else {
+        let archive = archive.ok_or(LayerMaskError::Missing)?;
+        let stored = archive
+            .load_range_object(&mask.object_id)
+            .map_err(|_| LayerMaskError::Missing)?
+            .ok_or(LayerMaskError::Missing)?;
+        if stored.reference.content_id != mask.content_id {
+            return Err(LayerMaskError::Binding);
+        }
+        if stored.reference.source_size != (target.width, target.height) {
+            return Err(LayerMaskError::Grid);
+        }
+        if !target.accepts_source(&stored.reference.source_hex) {
+            return Err(LayerMaskError::Binding);
+        }
+        let width = stored.reference.width;
+        let height = stored.reference.height;
+        if width == 0 || height == 0 {
+            return Err(LayerMaskError::Binding);
+        }
+        let mut samples = stored.samples.to_vec();
+        if mask.inset != 0 {
+            samples = coverage_inset(&samples, width, height, i32::from(mask.inset));
+        }
+        if mask.smooth > 0 {
+            samples = coverage_blur(&samples, width, height, u32::from(mask.smooth));
+        }
+        if mask.feather > 0 {
+            samples = coverage_blur(&samples, width, height, u32::from(mask.feather));
+        }
+        let coverage = lumicraft_core::CoverageMap::new(
+            stored.reference.candidate_request(""),
+            width,
+            height,
+            stored.reference.rect,
+            Arc::from(samples.into_boxed_slice()),
+        )
+        .map_err(|_| LayerMaskError::Binding)?;
+        sample_grid_to_output(&coverage, target, ow, oh)?
+    };
+    let transform = if let Some(detached) = mask.detached_transform.as_deref() {
+        *detached
+    } else if target.linked {
+        mask.relative_transform
+            .as_deref()
+            .map_or(target.default_transform, |rel| {
+                compose_relative(&target.default_transform, rel, ow, oh)
+            })
+    } else {
+        NodeTransform::default()
+    };
+    if is_identity_transform(&transform) {
+        return Ok(base);
+    }
+    let mut transformed = vec![0.0_f32; pixels];
+    for y in 0..oh {
+        for x in 0..ow {
+            let (sx, sy) = inverse_place(x, y, ow, oh, ow, oh, &transform);
+            transformed[(y * ow + x) as usize] = sample_coverage(&base, ow, oh, sx, sy);
+        }
+    }
+    Ok(transformed)
 }
 
 #[allow(
-    clippy::too_many_arguments,
-    clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    reason = "覆盖栅格坐标系换算在受限尺寸内，核半径有界"
+    clippy::cast_possible_truncation,
+    reason = "栅格坐标在受限尺寸内，f32 足以表示像素中心"
 )]
-fn resolve_mask_coverage(
-    mask: &LayerMaskRef,
-    archive: Option<&crate::archive::Archive>,
-    source_hex: &str,
-    source_size: (u32, u32),
-    geometry: &FrameGeometry,
+fn sample_grid_to_output(
+    coverage: &lumicraft_core::CoverageMap,
+    target: &MaskTarget,
     ow: u32,
     oh: u32,
-    node_transform: &NodeTransform,
-) -> Option<Vec<f32>> {
-    let pixels = usize::try_from(u64::from(ow).checked_mul(u64::from(oh))?).ok()?;
-    if pixels == 0 {
-        return None;
-    }
-    let mut base = match (mask.object_id.as_str(), mask.content_id.as_str()) {
-        ("builtin:white", "builtin:white") => vec![1.0_f32; pixels],
-        ("builtin:black", "builtin:black") => vec![0.0_f32; pixels],
-        (object_id, content_id) => {
-            let archive = archive?;
-            let stored = archive.load_range_object(object_id).ok()??;
-            if stored.reference.content_id != content_id
-                || stored.reference.source_hex != source_hex
-                || stored.reference.source_size != source_size
-            {
-                return None;
-            }
-            let binding = stored.binding().ok()?;
-            let coverage = binding.coverage();
-            let mut base = Vec::with_capacity(pixels);
+) -> Result<Vec<f32>, LayerMaskError> {
+    let mut base = Vec::with_capacity((ow as usize).saturating_mul(oh as usize));
+    let identity = NodeTransform::default();
+    match target.kind {
+        MaskGridKind::Source => {
+            let geometry = target.geometry.as_ref().ok_or(LayerMaskError::Binding)?;
             for y in 0..oh {
                 for x in 0..ow {
                     let point = geometry.output_pixel_center_to_source(x, y);
@@ -219,53 +574,136 @@ fn resolve_mask_coverage(
                     );
                 }
             }
-            base
         }
-    };
-    // 有符号内缩／外扩按所绑定网格尺度执行：正值内缩（腐蚀），负值外扩（膨胀）。
-    if mask.inset != 0 {
-        base = coverage_inset(&base, ow, oh, i32::from(mask.inset));
-    }
-    if mask.smooth > 0 {
-        base = coverage_blur(&base, ow, oh, u32::from(mask.smooth));
-    }
-    if mask.feather > 0 {
-        base = coverage_blur(&base, ow, oh, u32::from(mask.feather));
-    }
-    let transform = if let Some(detached) = mask.detached_transform.as_deref() {
-        *detached
-    } else if node_transform.mask_linked {
-        mask.relative_transform
-            .as_deref()
-            .map_or(*node_transform, |rel| compose_relative(node_transform, rel))
-    } else {
-        NodeTransform::default()
-    };
-    if is_identity_transform(&transform) {
-        return Some(base);
-    }
-    let mut transformed = vec![0.0_f32; pixels];
-    for y in 0..oh {
-        for x in 0..ow {
-            let (sx, sy) = inverse_place(x, y, ow, oh, ow, oh, &transform);
-            transformed[(y * ow + x) as usize] = sample_coverage(&base, ow, oh, sx, sy);
+        MaskGridKind::Asset => {
+            for y in 0..oh {
+                for x in 0..ow {
+                    let (sx, sy) =
+                        inverse_place(x, y, ow, oh, target.width, target.height, &identity);
+                    base.push(coverage.weight_at(sx + 0.5, sy + 0.5).clamp(0.0, 1.0));
+                }
+            }
+        }
+        MaskGridKind::Output => {
+            for y in 0..oh {
+                for x in 0..ow {
+                    base.push(
+                        coverage
+                            .weight_at(x as f32 + 0.5, y as f32 + 0.5)
+                            .clamp(0.0, 1.0),
+                    );
+                }
+            }
         }
     }
-    Some(transformed)
+    Ok(base)
+}
+
+/// 主图蒙版兼容入口：绑定主图有效源网格；无法核验时返回 None。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "保持既有蒙版解析签名供换底估计复用"
+)]
+pub(crate) fn resolve_mask_coverage(
+    mask: &LayerMaskRef,
+    archive: Option<&crate::archive::Archive>,
+    source_hex: &str,
+    source_size: (u32, u32),
+    geometry: &FrameGeometry,
+    ow: u32,
+    oh: u32,
+    node_transform: &NodeTransform,
+) -> Option<Vec<f32>> {
+    let target = MaskTarget {
+        kind: MaskGridKind::Source,
+        width: source_size.0,
+        height: source_size.1,
+        geometry: Some(geometry.clone()),
+        source_hex: source_hex.to_string(),
+        alternate_sources: Vec::new(),
+        default_transform: *node_transform,
+        linked: node_transform.mask_linked,
+    };
+    resolve_mask_for_target(mask, archive, &target, ow, oh).ok()
 }
 
 /// 重链接后按内容变换与相对残差复合，内容与蒙版保持重链接时的相对位置。
-fn compose_relative(content: &NodeTransform, rel: &NodeTransform) -> NodeTransform {
+/// 线性部分按内容旋转/翻转/缩放与残差组合，中心按内容逆变换折算，避免跳位。
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "蒙版变换角度与千分比在受限坐标域内换算"
+)]
+pub(crate) fn compose_relative(
+    content: &NodeTransform,
+    rel: &NodeTransform,
+    width: u32,
+    height: u32,
+) -> NodeTransform {
+    let linear = |t: &NodeTransform| -> [[f64; 2]; 2] {
+        let angle = f64::from(t.angle_millideg) / 1000.0 * core::f64::consts::PI / 180.0;
+        let (sin, cos) = angle.sin_cos();
+        let fx = if t.flip_h { -1.0 } else { 1.0 };
+        let fy = if t.flip_v { -1.0 } else { 1.0 };
+        [[fx * cos, fx * sin], [-fy * sin, fy * cos]]
+    };
+    let mul = |a: [[f64; 2]; 2], b: [[f64; 2]; 2]| -> [[f64; 2]; 2] {
+        [
+            [
+                a[0][0] * b[0][0] + a[0][1] * b[1][0],
+                a[0][0] * b[0][1] + a[0][1] * b[1][1],
+            ],
+            [
+                a[1][0] * b[0][0] + a[1][1] * b[1][0],
+                a[1][0] * b[0][1] + a[1][1] * b[1][1],
+            ],
+        ]
+    };
+    let content_linear = linear(content);
+    let rel_linear = linear(rel);
+    let combined = mul(rel_linear, content_linear);
+    let flip_h = content.flip_h ^ rel.flip_h;
+    let flip_v = content.flip_v ^ rel.flip_v;
+    let fx = if flip_h { -1.0 } else { 1.0 };
+    // F_total * combined = R(-theta_total)
+    let c = fx * combined[0][0];
+    let s = fx * combined[0][1];
+    let angle_deg = s.atan2(c).to_degrees();
+    let angle_millideg = (angle_deg * 1000.0).round() as i32;
+    // 相对中心先由内容变换逆折算：Ct = Cc + A_C^{-1}(Cr - S)
+    let content_scale = f64::from(content.scale_percent) / 100.0;
+    let width_f = f64::from(width.max(1));
+    let height_f = f64::from(height.max(1));
+    let delta = [
+        f64::from(rel.center_x_permille - 500) / 1000.0 * width_f,
+        f64::from(rel.center_y_permille - 500) / 1000.0 * height_f,
+    ];
+    let flipped = [
+        if content.flip_h { -delta[0] } else { delta[0] },
+        if content.flip_v { -delta[1] } else { delta[1] },
+    ];
+    let angle = f64::from(content.angle_millideg) / 1000.0 * core::f64::consts::PI / 180.0;
+    let (sin, cos) = angle.sin_cos();
+    // R(theta_content) * F_content * delta * content_scale（像素域旋转，再折回千分比）
+    let rotated = [
+        (cos * flipped[0] - sin * flipped[1]) * content_scale,
+        (sin * flipped[0] + cos * flipped[1]) * content_scale,
+    ];
+    let center_x =
+        (f64::from(content.center_x_permille) + rotated[0] / width_f * 1000.0).round() as i32;
+    let center_y =
+        (f64::from(content.center_y_permille) + rotated[1] / height_f * 1000.0).round() as i32;
+    let scale = ((f64::from(content.scale_percent) * f64::from(rel.scale_percent) / 100.0).round()
+        as i64)
+        .clamp(1, 800) as u16;
     NodeTransform {
-        center_x_permille: content.center_x_permille + rel.center_x_permille - 500,
-        center_y_permille: content.center_y_permille + rel.center_y_permille - 500,
-        scale_percent: u16::try_from(
-            (i32::from(content.scale_percent) * i32::from(rel.scale_percent) / 100).clamp(1, 800),
-        )
-        .unwrap_or(800),
-        angle_millideg: content.angle_millideg + rel.angle_millideg,
-        flip_h: content.flip_h ^ rel.flip_h,
-        flip_v: content.flip_v ^ rel.flip_v,
+        center_x_permille: center_x.clamp(-2000, 3000),
+        center_y_permille: center_y.clamp(-2000, 3000),
+        scale_percent: scale,
+        angle_millideg,
+        flip_h,
+        flip_v,
         mask_linked: content.mask_linked,
     }
 }
@@ -322,7 +760,7 @@ fn inverse_place(
     clippy::cast_sign_loss,
     reason = "覆盖采样坐标在栅格尺寸内，逐像素落点受边界判断约束"
 )]
-fn sample_coverage(base: &[f32], ow: u32, oh: u32, x: f32, y: f32) -> f32 {
+pub(crate) fn sample_coverage(base: &[f32], ow: u32, oh: u32, x: f32, y: f32) -> f32 {
     if !(0.0..=ow.saturating_sub(1) as f32).contains(&x)
         || !(0.0..=oh.saturating_sub(1) as f32).contains(&y)
     {
@@ -424,7 +862,8 @@ fn coverage_blur(coverage: &[f32], ow: u32, oh: u32, radius: u32) -> Vec<f32> {
     out
 }
 
-/// 递归收集一棵树里的本机素材节点。
+/// 递归收集一棵树里的本机素材节点（旧单测辅助）。
+#[cfg(test)]
 fn collect_assets(
     node: &LayerNode,
     provider: &Arc<dyn crate::compositing::CompositionAssetProvider>,
@@ -472,9 +911,7 @@ pub(crate) fn load_node_asset(
             lumicraft_core::ExternalError::ContentMismatch.to_string(),
         ));
     }
-    // 重算摘要与引用一致（matches_ref 已含），这里只把 Arc 样点转成 Vec 供 Core 求值。
-    let canonical = lumicraft_core::digest_bytes(&canonical_rgba_bytes(&raw.rgba));
-    debug_assert_eq!(canonical, reference.content_id);
+    // matches_ref 已核对完整身份（含尺寸/解释/算子/来源及新旧摘要），这里只转成 Vec 供 Core 求值。
     let samples = raw.rgba.to_vec();
     if samples.len() != raw.width as usize * raw.height as usize * 4 {
         return Err(ServiceError::Fault("layer_tree.asset_shape"));
@@ -787,5 +1224,57 @@ mod tests {
             .iter()
             .any(|n| matches!(&n.kind, LayerKind::Photo(PhotoSource::ManagedImage { .. })));
         assert!(!managed);
+    }
+
+    #[test]
+    fn compose_relative_matches_sequential_inverse_mapping() {
+        fn inv(t: &NodeTransform, qx: f64, qy: f64, ow: f64, oh: f64) -> (f64, f64) {
+            let cx = f64::from(t.center_x_permille) / 1000.0 * ow;
+            let cy = f64::from(t.center_y_permille) / 1000.0 * oh;
+            let angle = f64::from(t.angle_millideg) / 1000.0 * core::f64::consts::PI / 180.0;
+            let (sin, cos) = angle.sin_cos();
+            let dx = qx - cx;
+            let dy = qy - cy;
+            let mut rx = dx * cos + dy * sin;
+            let mut ry = -dx * sin + dy * cos;
+            if t.flip_h {
+                rx = -rx;
+            }
+            if t.flip_v {
+                ry = -ry;
+            }
+            let scale = f64::from(t.scale_percent) / 100.0;
+            ((ow - 1.0) * 0.5 + rx / scale, (oh - 1.0) * 0.5 + ry / scale)
+        }
+        let ow = 40.0;
+        let oh = 30.0;
+        let content = NodeTransform {
+            center_x_permille: 620,
+            center_y_permille: 430,
+            scale_percent: 150,
+            angle_millideg: 37_000,
+            flip_h: true,
+            flip_v: false,
+            mask_linked: true,
+        };
+        let rel = NodeTransform {
+            center_x_permille: 560,
+            center_y_permille: 610,
+            scale_percent: 80,
+            angle_millideg: -25_000,
+            flip_h: false,
+            flip_v: true,
+            mask_linked: true,
+        };
+        let composed = compose_relative(&content, &rel, 40, 30);
+        for (qx, qy) in [(10.5, 8.5), (20.5, 15.5), (31.5, 23.5)] {
+            let (px, py) = inv(&composed, qx, qy, ow, oh);
+            let (cx, cy) = inv(&content, qx, qy, ow, oh);
+            let (rx, ry) = inv(&rel, cx + 0.5, cy + 0.5, ow, oh);
+            assert!(
+                (px - rx).abs() < 0.15 && (py - ry).abs() < 0.15,
+                "q=({qx},{qy}) composed=({px},{py}) expected=({rx},{ry}) transform={composed:?}"
+            );
+        }
     }
 }

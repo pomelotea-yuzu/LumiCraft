@@ -60,3 +60,47 @@ test("V4-18/8 独立移动后重链接保存相对残差，不跳位且此后随
   const copy = duplicateMask(relinked.mask);
   assert.deepEqual(copy.relative_transform, relinked.mask.relative_transform, "复制蒙版保留相对残差");
 });
+
+test("FIX10 旋转缩放翻转与非方画幅重链接保持当前蒙版位置", () => {
+  const content = {
+    center_x_permille: 620, center_y_permille: 430, scale_percent: 150,
+    angle_millideg: 37000, flip_h: true, flip_v: false, mask_linked: false,
+  };
+  const detached = {
+    center_x_permille: 300, center_y_permille: 650, scale_percent: 200,
+    angle_millideg: -10000, flip_h: true, flip_v: true,
+  };
+  const node = {
+    transform: content,
+    mask: { ...maskFromObject("o1", "c1"), detached_transform: detached },
+  };
+  const relinked = setMaskLinked(node, true, { width: 40, height: 30 });
+  const rel = relinked.mask.relative_transform;
+  assert.ok(rel, "生成相对残差");
+  assert.equal(relinked.mask.detached_transform, null);
+  assert.equal(rel.flip_h, false, "翻转按内容与独立变换异或");
+  assert.equal(rel.flip_v, true);
+  assert.equal(rel.scale_percent, 133, "相对缩放按内容与独立变换比值");
+  const inv = (t, qx, qy, W = 40, H = 30) => {
+    const cx = (t.center_x_permille ?? 500) / 1000 * W;
+    const cy = (t.center_y_permille ?? 500) / 1000 * H;
+    const angle = (t.angle_millideg ?? 0) / 1000 * Math.PI / 180;
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const dx = qx - cx;
+    const dy = qy - cy;
+    let rx = dx * cos + dy * sin;
+    let ry = -dx * sin + dy * cos;
+    if (t.flip_h) rx = -rx;
+    if (t.flip_v) ry = -ry;
+    const scale = (t.scale_percent ?? 100) / 100;
+    return [(W - 1) * 0.5 + rx / scale, (H - 1) * 0.5 + ry / scale];
+  };
+  for (const [qx, qy] of [[10.5, 8.5], [20.5, 15.5], [31.5, 23.5]]) {
+    const [cx, cy] = inv(content, qx, qy);
+    const [rx, ry] = inv(rel, cx + 0.5, cy + 0.5);
+    const [dx, dy] = inv(detached, qx, qy);
+    assert.ok(Math.abs(rx - dx) < 0.3, `x q=${qx}: relink=${rx} detached=${dx}`);
+    assert.ok(Math.abs(ry - dy) < 0.3, `y q=${qy}: relink=${ry} detached=${dy}`);
+  }
+});

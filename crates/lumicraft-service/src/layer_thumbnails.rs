@@ -38,6 +38,10 @@ impl EditorService {
     /// # Errors
     /// 激活代次或修订过期、无会话、快照或素材装配失败时返回稳定错误；
     /// 单个节点缺件或解码失败记在该行的 `error` 字段。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "逐节点只装载该行所需依赖并复用统一蒙版网格解析"
+    )]
     pub fn layer_thumbnails(
         &self,
         req: &LayerThumbRequest,
@@ -79,14 +83,22 @@ impl EditorService {
                 })
                 .collect());
         };
-        let inputs = self.resolve_layer_tree_inputs(&snapshot)?;
-        let output = snapshot
-            .geometry(Extent::new(source_size.0, source_size.1))?
-            .output();
+        let source_hex = snapshot.source.as_hex().to_string();
+        let geometry = snapshot.geometry(Extent::new(source_size.0, source_size.1))?;
+        let output = geometry.output();
         let (ow, oh) = (output.width.max(1), output.height.max(1));
+        let archive = self.archive_handle();
+        let data_dir = archive
+            .as_ref()
+            .and_then(|archive| self.snapshot_data_root(archive));
+        let provider = self
+            .composition_provider
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
         let mut out = Vec::with_capacity(req.nodes.len().min(64));
         for &id in req.nodes.iter().take(64) {
-            let Some(node) = find_node(&tree.root, id) else {
+            let Some((node, owner)) = find_node_with_owner(&tree.root, id, None) else {
                 out.push(LayerThumb {
                     id,
                     content_png_base64: None,
@@ -95,40 +107,176 @@ impl EditorService {
                 });
                 continue;
             };
-            let mask_png = inputs
-                .masks
-                .iter()
-                .find(|m| m.node_id == id)
-                .and_then(|m| encode_mask(&m.coverage, ow, oh, size).ok());
-            let (content_png, error) = match content_thumb(
+            let mask_owner = if node.kind.is_effect() { owner } else { None };
+            let mut mask_error = None;
+            let mask_png = match crate::layer_tree::resolve_node_mask_coverage(
                 node,
-                &inputs,
-                tree,
+                mask_owner,
+                archive.as_deref(),
+                &source_hex,
+                source_size,
+                &geometry,
                 ow,
                 oh,
-                size,
-                &session_path,
-                &session_input,
             ) {
-                Ok(png) => (Some(png), None),
-                Err(err) => (None, Some(err.to_string())),
+                Ok(Some(coverage)) => encode_mask(&coverage, ow, oh, size).ok(),
+                Ok(None) => None,
+                Err(error) => {
+                    mask_error = Some(error.reason().to_string());
+                    None
+                }
+            };
+            let empty_inputs = lumicraft_core::TreeInputs::default();
+            let (inputs, content_error) = match &node.kind {
+                LayerKind::Photo(PhotoSource::ManagedImage { asset }) => {
+                    if let Some(provider) = provider.as_ref() {
+                        match crate::layer_tree::load_node_asset(
+                            node.id,
+                            asset,
+                            provider,
+                            archive.as_deref(),
+                        ) {
+                            Ok(asset) => (
+                                lumicraft_core::TreeInputs {
+                                    assets: vec![asset],
+                                    fields: Vec::new(),
+                                    masks: Vec::new(),
+                                },
+                                None,
+                            ),
+                            Err(error) => (empty_inputs, Some(error.to_string())),
+                        }
+                    } else {
+                        (
+                            empty_inputs,
+                            Some(
+                                crate::error::ServiceError::Fault(
+                                    "layer_tree.provider_unavailable",
+                                )
+                                .to_string(),
+                            ),
+                        )
+                    }
+                }
+                LayerKind::Photo(PhotoSource::VersionSnapshot {
+                    snapshot: reference,
+                }) => {
+                    let loaded = data_dir
+                        .as_deref()
+                        .ok_or_else(|| {
+                            crate::error::ServiceError::Fault("layer_tree.data_root").to_string()
+                        })
+                        .and_then(|dir| {
+                            crate::version_snapshot::load_version_snapshot(dir, reference)
+                                .map_err(|error| error.to_string())
+                        });
+                    match loaded {
+                        Ok(asset) => (
+                            lumicraft_core::TreeInputs {
+                                assets: vec![asset],
+                                fields: Vec::new(),
+                                masks: Vec::new(),
+                            },
+                            None,
+                        ),
+                        Err(error) => (empty_inputs, Some(error)),
+                    }
+                }
+                LayerKind::Group => {
+                    let sub_tree = group_thumb_tree(node, tree.version);
+                    let mut sub_snapshot = snapshot.clone();
+                    sub_snapshot.layer_composition = Some(sub_tree.clone());
+                    match self.resolve_layer_tree_inputs(&sub_snapshot) {
+                        Ok(inputs) => (inputs, None),
+                        Err(error) => (empty_inputs, Some(error.to_string())),
+                    }
+                }
+                _ => (empty_inputs, None),
+            };
+            let node_tree = if matches!(node.kind, LayerKind::Group) {
+                group_thumb_tree(node, tree.version)
+            } else {
+                tree.clone()
+            };
+            let (content_png, content_error) = if let Some(error) = content_error {
+                (None, Some(error))
+            } else {
+                match content_thumb(
+                    node,
+                    &inputs,
+                    &node_tree,
+                    ow,
+                    oh,
+                    size,
+                    &session_path,
+                    &session_input,
+                ) {
+                    Ok(png) => (Some(png), None),
+                    Err(err) => (None, Some(err.to_string())),
+                }
             };
             out.push(LayerThumb {
                 id,
                 content_png_base64: content_png,
                 mask_png_base64: mask_png,
-                error,
+                error: content_error.or(mask_error),
             });
         }
         Ok(out)
     }
 }
 
-fn find_node(node: &LayerNode, id: u64) -> Option<&LayerNode> {
+fn find_node_with_owner<'a>(
+    node: &'a LayerNode,
+    id: u64,
+    owner: Option<&'a LayerNode>,
+) -> Option<(&'a LayerNode, Option<&'a LayerNode>)> {
     if node.id == id {
-        return Some(node);
+        return Some((node, owner));
     }
-    node.children.iter().find_map(|child| find_node(child, id))
+    for child in &node.children {
+        let next_owner = if node.kind == LayerKind::Root {
+            None
+        } else {
+            Some(node)
+        };
+        if let Some(hit) = find_node_with_owner(child, id, next_owner) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn group_thumb_tree(node: &LayerNode, version: u32) -> LayerComposition {
+    let mut sub = node.clone();
+    sub.clip_to = None;
+    sub.background_for = None;
+    sub.transform = NodeTransform::default();
+    for child in &mut sub.children {
+        child.clip_to = None;
+        child.background_for = None;
+    }
+    LayerComposition {
+        version,
+        enabled: true,
+        template: String::new(),
+        root: LayerNode {
+            id: lumicraft_core::ROOT_NODE_ID,
+            name: "缩略".to_string(),
+            kind: LayerKind::Root,
+            visible: true,
+            locked: false,
+            opacity: 100,
+            blend: lumicraft_core::layer_composition::LayerBlendMode::Normal,
+            transform: NodeTransform::default(),
+            mask: None,
+            shadow: None,
+            stroke: None,
+            clip_to: None,
+            background_for: None,
+            children: vec![sub],
+        },
+    }
 }
 
 fn encode_png_base64(rgba: &[f32], size: u32) -> Result<String, ServiceError> {
@@ -252,36 +400,7 @@ fn content_thumb(
             )
         }
         LayerKind::Group => {
-            let mut sub = node.clone();
-            sub.id = lumicraft_core::ROOT_NODE_ID;
-            sub.clip_to = None;
-            sub.background_for = None;
-            sub.transform = NodeTransform::default();
-            for child in &mut sub.children {
-                child.clip_to = None;
-                child.background_for = None;
-            }
-            let sub_tree = LayerComposition {
-                version: tree.version,
-                enabled: true,
-                template: String::new(),
-                root: LayerNode {
-                    id: lumicraft_core::ROOT_NODE_ID,
-                    name: "缩略".to_string(),
-                    kind: LayerKind::Root,
-                    visible: true,
-                    locked: false,
-                    opacity: 100,
-                    blend: lumicraft_core::layer_composition::LayerBlendMode::Normal,
-                    transform: NodeTransform::default(),
-                    mask: None,
-                    shadow: None,
-                    stroke: None,
-                    clip_to: None,
-                    background_for: None,
-                    children: vec![sub],
-                },
-            };
+            let sub_tree = group_thumb_tree(node, tree.version);
             let mut frame = vec![0.0f32; ow as usize * oh as usize * 4];
             compose_tree_on_o_grid(&mut frame, ow, oh, &sub_tree, inputs)
                 .map_err(|_| ServiceError::Fault("layer_thumb.eval"))?;

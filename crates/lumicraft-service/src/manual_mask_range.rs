@@ -777,9 +777,51 @@ impl EditorService {
         &self,
         req: RangeConfirmRequest,
     ) -> Result<RangeAdoptWire, ServiceError> {
+        self.confirm_range_candidate_inner(req, None)
+    }
+
+    /// 带完整确认上下文的采用：在写入边界统一核对工作区、照片、版本、激活、基线与令牌。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::confirm_range_candidate`]；上下文任一身份或基线不符返回 `service.stale.*`。
+    pub fn confirm_range_candidate_checked(
+        &self,
+        req: RangeConfirmRequest,
+        ctx: &crate::confirm::ConfirmContext,
+    ) -> Result<RangeAdoptWire, ServiceError> {
+        let mut merged = ctx.clone();
+        if let Some(activation) = ctx.activation
+            && activation != req.activation
+        {
+            return Err(ServiceError::Stale("activation"));
+        }
+        if let Some(revision) = ctx.revision
+            && revision != req.revision
+        {
+            return Err(ServiceError::Stale("revision"));
+        }
+        merged.activation = Some(req.activation);
+        merged.revision = Some(req.revision);
+        self.confirm_range_candidate_inner(req, Some(&merged))
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        clippy::needless_pass_by_value,
+        reason = "采用需在同一处核对身份、组装文档、写对象与历史；请求逐字段核对读取"
+    )]
+    fn confirm_range_candidate_inner(
+        &self,
+        req: RangeConfirmRequest,
+        confirm: Option<&crate::confirm::ConfirmContext>,
+    ) -> Result<RangeAdoptWire, ServiceError> {
         if let Some(settled) = self.find_range_adopt(&req.request_id, Some(req.activation)) {
             return Ok(settled.wire);
         }
+        let permit = self.backup_gate.guard().ok_or(ServiceError::Backup(
+            crate::backup::BackupError::Unsettled("maintenance"),
+        ))?;
         let (
             candidate,
             source,
@@ -842,6 +884,9 @@ impl EditorService {
                 .clone();
             let previous = ledger.confirmed_record().clone();
             let export = ledger.history_export();
+            if let Some(confirm) = confirm {
+                self.validate_confirm_locked(&state, confirm)?;
+            }
             (
                 candidate,
                 source,
@@ -1015,6 +1060,9 @@ impl EditorService {
             {
                 return Err(ServiceError::Stale("range.adopt_revision"));
             }
+            if let Some(confirm) = confirm {
+                self.validate_confirm_locked(&state, confirm)?;
+            }
             if !settle_save_queue(&self.queue, &binding, revision) {
                 return Err(ServiceError::Busy("range.adopt_save"));
             }
@@ -1067,6 +1115,7 @@ impl EditorService {
                 activation: candidate.activation,
             });
         }
+        permit.settle(true);
         Ok(wire)
     }
 

@@ -9,6 +9,7 @@
 pub mod analysis;
 pub mod archive;
 pub mod auto_mask;
+pub mod background_candidate;
 /// C29 · 本地备份与恢复：一致快照、候选预检与可回退整库切换。
 pub mod backup;
 pub mod batch_export;
@@ -26,6 +27,9 @@ pub mod cache;
 mod compare_flow;
 #[doc(hidden)]
 pub mod composite_test;
+/// FIX10 · 确认点统一身份、回执与保存票。
+mod confirm;
+pub use confirm::{ConfirmContext, ConfirmReceipt, SaveTicket};
 /// C19 · 合成素材绑定与方案内确认（与 C06 构图回执模块分开）。
 pub mod compositing;
 pub mod composition;
@@ -87,6 +91,7 @@ pub use generative_net::CurlGenerativeTransport;
 pub mod gesture;
 mod history_flow;
 pub mod layer_add;
+pub mod layer_adjustment;
 pub mod layer_diagnostics;
 pub mod layer_thumbnails;
 pub mod layer_tree;
@@ -123,6 +128,7 @@ pub mod share_package;
 /// V3-26 · 选片缩略图可重建磁盘缓存。
 pub mod thumbnail_cache;
 pub mod version_snapshot;
+pub mod version_snapshot_flow;
 /// V3-13/R4 · 资源生效代次与候选身份绑定。
 pub use history_flow::{HistoryEntry, HistoryView};
 /// V3-19 · 原生 EDR 呈现视图（CAMetalLayer + RGBA16Float）。
@@ -245,7 +251,7 @@ fn fast_rendered_work(
 }
 
 use preview::{PreviewGate, PreviewIdentity};
-pub use save::{AbandonOutcome, AckOutcome, FailedSave, RetryReject, SaveState};
+pub use save::{AbandonOutcome, AckOutcome, FailedSave, RetryReject, SaveGate, SaveState};
 use save::{SaveQueue, SaveWorker};
 pub use scheduler::{Permit as TaskPermit, Priority as TaskPriority, Scheduler, TaskClass, TaskId};
 use sync::ActiveSync;
@@ -840,6 +846,9 @@ pub struct EditorService {
     export: Mutex<ExportGate>,
     /// V4-15/4：自动景深候选的临时深度与所见参数（只供预览，不写编辑）。
     photo_blur_candidate: Mutex<Option<photo_blur_candidate::PhotoBlurCandidateState>>,
+    /// FIX10 · 换底草稿候选（只供预览与按呈现凭据采用，不改确认头）。
+    background_candidate: Mutex<Option<background_candidate::BackgroundCandidateState>>,
+    background_seq: AtomicU64,
     /// V4-15/4：按原事务身份可查的采用结算（有界）。
     photo_blur_adopt_log: Mutex<Vec<PhotoBlurAdoptSettlement>>,
     /// C11 唯一批次工作位：准备即占用，所有终态在此归还。
@@ -877,12 +886,16 @@ pub struct EditorService {
     restore_hooks: Mutex<backup::bundle::restore::RestoreHooks>,
     /// V4-02：测试／诊断用的排版核对写回前钩子（模拟确认与核对交错）；生产为 None。
     layout_reconcile_hook: Mutex<Option<ReconcileHook>>,
+    /// FIX10：测试／诊断用的历史读盘前钩子（模拟读盘期间切图/切版/新确认）。
+    history_read_hook: Mutex<Option<ReconcileHook>>,
     trace: Arc<TraceLog>,
     /// 已接入的本机存档（`None` = 只读诊断路径）。
     archive: Mutex<Option<Arc<Archive>>>,
     /// 保存队列＋后台写入线程（任务 1.3）。
     queue: Arc<SaveQueue>,
     writer: Mutex<Option<SaveWorker>>,
+    /// 保存线程写库前的可控闸门；产品路径无暂停，测试用来固定在途/待办时序。
+    save_gate: Arc<SaveGate>,
     /// 用户已明确放弃待保存编辑：此后的离页请求一律放行，否则"放弃并继续"会被
     /// 自己刚清空的队列重新拦下（设计 §1）。
     leave_granted: AtomicBool,
@@ -938,6 +951,8 @@ pub struct EditorService {
     /// V4-05：近期显式意图结算（原激活/会话/令牌/意图），有界保留，供回执丢失后的
     /// 按身份核对与安全重试；`unsettled` 可补齐发布但不重复入历史。
     settlements: Mutex<std::collections::VecDeque<IntentSettlement>>,
+    /// FIX10：结构确认的意图回执（原激活/完整身份/请求摘要），供重复确认与丢回执回放。
+    confirm_log: Mutex<std::collections::VecDeque<confirm::ConfirmSettlement>>,
     /// V4-13：风格候选确认结算记录（激活/令牌/意图/候选号），供丢回执后按原身份核对。
     style_settlements: Mutex<std::collections::VecDeque<StyleCandidateSettlement>>,
     /// V4-05 测试专用：模拟「账本已推进、确认快照发布失败」的次数（产品默认 0）。
@@ -1130,6 +1145,8 @@ impl EditorService {
             preview: Mutex::new(PreviewGate::new()),
             export: Mutex::new(ExportGate::new()),
             photo_blur_candidate: Mutex::new(None),
+            background_candidate: Mutex::new(None),
+            background_seq: AtomicU64::new(1),
             photo_blur_adopt_log: Mutex::new(Vec::new()),
             batch: Mutex::new(None),
             retired_batch: Mutex::new(None),
@@ -1151,10 +1168,12 @@ impl EditorService {
             boot_block: Mutex::new(None),
             restore_hooks: Mutex::new(backup::bundle::restore::RestoreHooks::default()),
             layout_reconcile_hook: Mutex::new(None),
+            history_read_hook: Mutex::new(None),
             trace: Arc::new(TraceLog::new()),
             archive: Mutex::new(None),
             queue: Arc::new(SaveQueue::new()),
             writer: Mutex::new(None),
+            save_gate: Arc::new(SaveGate::new()),
             leave_granted: AtomicBool::new(false),
             activation_seq: AtomicU64::new(1),
             workspace_seq: AtomicU64::new(1),
@@ -1187,6 +1206,7 @@ impl EditorService {
             frame_ledger: Mutex::new(frame_ledger::FrameAckLedger::new()),
             frame_quarantined: AtomicBool::new(false),
             settlements: Mutex::new(std::collections::VecDeque::new()),
+            confirm_log: Mutex::new(std::collections::VecDeque::new()),
             style_settlements: Mutex::new(std::collections::VecDeque::new()),
             settle_publish_failures: AtomicUsize::new(0),
             generative: Arc::new(Mutex::new(generative::GenerativeRuntime::default())),
@@ -1890,6 +1910,9 @@ impl EditorService {
     /// 令牌过期或已冻结。
     pub fn draft_commit(&self, token: GestureToken) -> Result<CommitOutcome, ServiceError> {
         self.invalidate_trial();
+        let permit = self.backup_gate.guard().ok_or(ServiceError::Backup(
+            backup::BackupError::Unsettled("maintenance"),
+        ))?;
         let outcome = {
             let mut state = lock(&self.state)?;
             let outcome = {
@@ -1908,7 +1931,13 @@ impl EditorService {
         };
         self.sync_preview_generations();
         if matches!(outcome, CommitOutcome::Committed { .. }) {
-            self.publish_committed()?;
+            match self.publish_committed_with_ticket() {
+                Ok(_) => permit.settle(true),
+                Err(error) => {
+                    permit.settle(false);
+                    return Err(error);
+                }
+            }
         }
         Ok(outcome)
     }
@@ -1992,6 +2021,7 @@ impl EditorService {
                     revision: None,
                     reason: Some(e.stable_code().to_string()),
                     published: false,
+                    save_ticket: None,
                 });
                 self.sync_preview_generations();
             }
@@ -2041,7 +2071,9 @@ impl EditorService {
     /// `unsettled`（账本已推进、快照未发布）按原结算补齐发布；成功转 confirmed，
     /// 仍失败维持不可判别。不会重新提交账本，因此不增加历史。
     /// 快照发布统一入口：仅在测试注入计数非零时模拟一次发布失败（产品默认为 0）。
-    fn publish_committed_checked(&self) -> Result<ImagingSnapshot, ServiceError> {
+    fn publish_committed_checked_ticket(
+        &self,
+    ) -> Result<(ImagingSnapshot, Option<SaveTicket>), ServiceError> {
         let mut remaining = self.settle_publish_failures.load(Ordering::SeqCst);
         while remaining > 0 {
             match self.settle_publish_failures.compare_exchange(
@@ -2054,19 +2086,20 @@ impl EditorService {
                 Err(next) => remaining = next,
             }
         }
-        self.publish_committed()
+        self.publish_committed_with_ticket()
     }
 
     fn resolve_unsettled_settlement(&self, mut previous: IntentSettlement) -> IntentSettlement {
         if previous.status != "unsettled" {
             return previous;
         }
-        match self.publish_committed_checked() {
-            Ok(snapshot) => {
+        match self.publish_committed_checked_ticket() {
+            Ok((snapshot, ticket)) => {
                 previous.status = "confirmed";
                 previous.published = true;
                 previous.revision = Some(snapshot.revision);
                 previous.reason = None;
+                previous.save_ticket = ticket;
             }
             Err(error) => {
                 previous.reason = Some(error.stable_code().clone());
@@ -2120,13 +2153,47 @@ impl EditorService {
         token: GestureToken,
         intent: u64,
     ) -> Result<IntentSettlement, ServiceError> {
+        self.draft_commit_intent_inner(token, intent, None, None)
+    }
+
+    /// 带完整确认上下文的意图确认：在实际提交锁内核对工作区、照片、版本、激活与基线。
+    ///
+    /// # Errors
+    ///
+    /// 上下文身份/基线过期、令牌过期或冻结时拒绝且不改确认头。
+    pub fn draft_commit_intent_checked(
+        &self,
+        token: GestureToken,
+        intent: u64,
+        confirm: &ConfirmContext,
+    ) -> Result<IntentSettlement, ServiceError> {
+        let activation = confirm.require_activation()?;
+        if self.activation_id() != activation {
+            return Err(ServiceError::Stale("activation"));
+        }
+        self.draft_commit_intent_inner(token, intent, Some(confirm), Some(activation))
+    }
+
+    fn draft_commit_intent_inner(
+        &self,
+        token: GestureToken,
+        intent: u64,
+        confirm: Option<&ConfirmContext>,
+        activation: Option<u64>,
+    ) -> Result<IntentSettlement, ServiceError> {
         self.invalidate_trial();
-        let activation = self.activation_id();
+        let activation = activation.unwrap_or_else(|| self.activation_id());
         if let Some(previous) = self.find_intent_settlement(activation, Some(token), intent) {
             return Ok(self.resolve_unsettled_settlement(previous));
         }
-        let outcome = {
+        let admission = self.backup_gate.admit().ok_or(ServiceError::Backup(
+            backup::BackupError::Unsettled("maintenance"),
+        ))?;
+        let outcome = match (|| -> Result<CommitOutcome, ServiceError> {
             let mut state = lock(&self.state)?;
+            if let Some(confirm) = confirm {
+                self.validate_confirm_locked(&state, confirm)?;
+            }
             let outcome = {
                 let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
                 let outcome = ledger.commit_intent(token, intent)?;
@@ -2139,7 +2206,13 @@ impl EditorService {
             state.revision = outcome.1;
             state.draft = outcome.2;
             self.analysis_invalidate_locked(&mut state);
-            outcome.0
+            Ok(outcome.0)
+        })() {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.backup_gate.release(admission);
+                return Err(error);
+            }
         };
         self.sync_preview_generations();
         let settlement = match outcome {
@@ -2153,21 +2226,26 @@ impl EditorService {
                     revision: Some(revision),
                     reason: None,
                     published: false,
+                    save_ticket: None,
                 };
-                match self.publish_committed_checked() {
-                    Ok(snapshot) => {
+                match self.publish_committed_checked_ticket() {
+                    Ok((snapshot, ticket)) => {
                         settlement.revision = Some(snapshot.revision);
                         settlement.published = true;
+                        settlement.save_ticket = ticket;
+                        self.backup_gate.settle(admission, true);
                     }
                     Err(error) => {
                         settlement.status = "unsettled";
                         settlement.reason = Some(error.stable_code().clone());
+                        self.backup_gate.settle(admission, false);
                     }
                 }
                 self.record_intent_settlement(settlement.clone());
                 settlement
             }
             CommitOutcome::Unchanged { revision, .. } => {
+                self.backup_gate.release(admission);
                 let settlement = IntentSettlement {
                     status: "unchanged",
                     activation,
@@ -2177,6 +2255,7 @@ impl EditorService {
                     revision: Some(revision),
                     reason: None,
                     published: false,
+                    save_ticket: None,
                 };
                 self.record_intent_settlement(settlement.clone());
                 settlement
@@ -2221,6 +2300,7 @@ impl EditorService {
                 revision: None,
                 reason: None,
                 published: false,
+                save_ticket: None,
             });
         }
         Ok(restored)
@@ -2233,6 +2313,9 @@ impl EditorService {
     /// 「前」对比或离页冻结中返回 `service.stale.frozen`；否则历史为空。
     pub fn undo(&self) -> Result<RevisionRecord, ServiceError> {
         self.invalidate_trial();
+        let permit = self.backup_gate.guard().ok_or(ServiceError::Backup(
+            backup::BackupError::Unsettled("maintenance"),
+        ))?;
         let record = {
             let mut state = lock(&self.state)?;
             let record = {
@@ -2246,7 +2329,13 @@ impl EditorService {
             record.0
         };
         self.sync_preview_generations();
-        self.publish_committed()?;
+        match self.publish_committed_with_ticket() {
+            Ok(_) => permit.settle(true),
+            Err(error) => {
+                permit.settle(false);
+                return Err(error);
+            }
+        }
         Ok(record)
     }
 
@@ -2257,6 +2346,9 @@ impl EditorService {
     /// 冻结中返回 `service.stale.frozen`；否则无内容可重做。
     pub fn redo(&self) -> Result<RevisionRecord, ServiceError> {
         self.invalidate_trial();
+        let permit = self.backup_gate.guard().ok_or(ServiceError::Backup(
+            backup::BackupError::Unsettled("maintenance"),
+        ))?;
         let record = {
             let mut state = lock(&self.state)?;
             let record = {
@@ -2270,7 +2362,13 @@ impl EditorService {
             record.0
         };
         self.sync_preview_generations();
-        self.publish_committed()?;
+        match self.publish_committed_with_ticket() {
+            Ok(_) => permit.settle(true),
+            Err(error) => {
+                permit.settle(false);
+                return Err(error);
+            }
+        }
         Ok(record)
     }
 
@@ -2412,10 +2510,21 @@ impl EditorService {
 
     /// 把账本里的确认文档编成快照，更新 `committed` 并排队保存。
     fn publish_committed(&self) -> Result<ImagingSnapshot, ServiceError> {
-        let snapshot = self.snapshot_of_confirmed()?;
-        lock(&self.state)?.committed = Some(snapshot.clone());
-        self.enqueue_save();
-        Ok(snapshot)
+        self.publish_committed_with_ticket()
+            .map(|(snapshot, _ticket)| snapshot)
+    }
+
+    /// 与 [`Self::publish_committed`] 同一路径，同时返回本次确认签发的保存票。
+    fn publish_committed_with_ticket(
+        &self,
+    ) -> Result<(ImagingSnapshot, Option<SaveTicket>), ServiceError> {
+        let (snapshot, ticket) = {
+            let mut state = lock(&self.state)?;
+            let (snapshot, ticket) = self.publish_candidate_ticket(&state, None)?;
+            state.committed = Some(snapshot.clone());
+            (snapshot, ticket)
+        };
+        Ok((snapshot, ticket))
     }
 
     /// 从账本的确认文档构造成像快照。**确认状态是唯一事实来源**：草稿不会被这条路偷走。
@@ -2468,6 +2577,11 @@ impl EditorService {
             .variant
             .as_ref()
             .map_or_else(String::new, |v| v.variant_id.clone());
+        let variant_id = if variant_id.is_empty() {
+            self.queue.current_variant_for(&binding).unwrap_or_default()
+        } else {
+            variant_id
+        };
         let revision = ledger.revision();
         let document = ledger.confirmed().clone();
         let versions = snapshot.versions.clone();
@@ -2491,7 +2605,6 @@ impl EditorService {
                 next_step: exported.next_step,
             },
         };
-        drop(state);
         self.queue.enqueue_with_history(
             &binding,
             &variant_id,
@@ -5306,6 +5419,12 @@ impl EditorService {
         self.attach_archive_with_barrier(data_dir, None)
     }
 
+    /// 测试／诊断：保存线程写库前的可控闸门。
+    #[must_use]
+    pub fn save_gate(&self) -> Arc<SaveGate> {
+        Arc::clone(&self.save_gate)
+    }
+
     /// 带事务屏障的接入：仅测试与诊断使用，用来复现"已写未提交"的崩溃窗口。
     ///
     /// # Errors
@@ -5328,9 +5447,10 @@ impl EditorService {
         let mut slot = lock(&self.archive)?;
         let mut writer = lock(&self.writer)?;
         if writer.is_none() {
-            *writer = Some(SaveWorker::start(
+            *writer = Some(SaveWorker::start_with_gate(
                 Arc::clone(&archive),
                 Arc::clone(&self.queue),
+                Arc::clone(&self.save_gate),
             ));
         }
         *slot = Some(Arc::clone(&archive));
@@ -5379,6 +5499,13 @@ impl EditorService {
     /// V4-02 测试／诊断：排版核对的写回前钩子（模拟确认与核对交错；生产为 None）。
     pub fn set_layout_reconcile_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         if let Ok(mut slot) = self.layout_reconcile_hook.lock() {
+            *slot = hook.map(ReconcileHook);
+        }
+    }
+
+    /// FIX10 测试／诊断：历史读盘前钩子（模拟读盘期间切图、切版或基线变化）。
+    pub fn set_history_read_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut slot) = self.history_read_hook.lock() {
             *slot = hook.map(ReconcileHook);
         }
     }
@@ -5507,6 +5634,18 @@ impl EditorService {
             return workspace.parent().map(Path::to_path_buf);
         }
         None
+    }
+
+    /// 受管素材与固定版本快照共用应用数据根：与素材 provider、完整备份的落点一致。
+    pub(crate) fn snapshot_data_root(&self, archive: &Archive) -> Option<PathBuf> {
+        if let Some(root) = self.local_data_root() {
+            return Some(root);
+        }
+        archive
+            .db_path()
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
     }
 
     fn export_directory_pref(&self) -> Option<PathBuf> {
@@ -5882,9 +6021,14 @@ impl EditorService {
             return Err(ServiceError::Stale("nothing_to_retry"));
         };
         let variant = state.variant.as_ref().map_or("", |v| v.variant_id.as_str());
+        let variant = if variant.is_empty() {
+            self.queue.current_variant_for(binding).unwrap_or_default()
+        } else {
+            variant.to_string()
+        };
         if self.queue.retry_or_wait(
             binding,
-            variant,
+            &variant,
             ledger.revision(),
             ledger.confirmed(),
             &snapshot.versions,
@@ -6119,18 +6263,63 @@ impl EditorService {
             .ok_or(ServiceError::Fault("backup.no_parent"))
     }
 
+    /// 测试／诊断：当前维护写入门是否已封（备份/恢复排空竞争验证用）。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn maintenance_sealed(&self) -> bool {
+        self.backup_gate.is_sealed()
+    }
+
+    /// 当前会话权威确认头是否已按同一身份与令牌落进档库。
+    fn confirmed_head_persisted(&self) -> bool {
+        let Ok(state) = lock(&self.state) else {
+            return false;
+        };
+        let (Some(binding), Some(ledger)) = (state.binding.as_ref(), state.ledger.as_ref()) else {
+            return true;
+        };
+        let revision = ledger.revision();
+        if revision == 0 {
+            return true;
+        }
+        let Some(archive) = self.archive_handle() else {
+            return false;
+        };
+        let variant_id = state
+            .variant
+            .as_ref()
+            .map_or("", |identity| identity.variant_id.as_str());
+        let expected = self.confirm_token_for(&state, binding, variant_id, revision);
+        if expected.is_empty() {
+            return false;
+        }
+        let Ok(variants) = archive.list_variants(binding) else {
+            return false;
+        };
+        let entry = if variant_id.is_empty() {
+            variants
+                .iter()
+                .find(|entry| entry.current)
+                .or_else(|| (variants.len() == 1).then(|| &variants[0]))
+        } else {
+            variants.iter().find(|entry| entry.variant_id == variant_id)
+        };
+        entry.is_some_and(|entry| entry.revision == revision && entry.revision_token == expected)
+    }
+
     /// 封门后有界排空写入：等 gate 结算，并核保存队列无在途、无待办、无未解决失败、同步批次安静。
     /// 任一未落定都退回（解门），返回 `Err`。
     fn maintenance_quiesce(&self) -> Result<(), ServiceError> {
         self.backup_gate.seal();
         let gate_ok = self.backup_gate.drain(Duration::from_secs(8));
-        // V4-02：有待办或未确认修改时先等保存队列落定；仍有未解决失败照样退回。
+        // V4-02/FIX10：有待办、未确认修改或任何目标的未解决失败都先等保存队列落定。
         let _ = self.queue.settle(Duration::from_secs(8));
-        let save_ok = !matches!(self.queue.state(None), SaveState::Failed { .. })
+        let save_ok = !self.queue.has_unresolved_failure()
             && self.queue.in_flight_revision().is_none()
-            && self.queue.pending_count() == 0;
+            && self.queue.pending_count() == 0
+            && self.confirmed_head_persisted();
         let sync_ok = self.sync_quiesce(Duration::from_secs(5));
-        // V4-03：保存队列已落定且无未解决失败，说明历史许可的失败已按原修订重试成功
+        // V4-03：保存队列已落定且绝对落盘头满足确认头时，历史失败位说明已按原修订重试成功
         // 或用户明确放弃；清除旧失败位后再排空，避免过期拒绝永久封门。
         let gate_ok = if gate_ok || !save_ok {
             gate_ok

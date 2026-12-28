@@ -1237,7 +1237,25 @@ pub fn assemble_restore(
                 }
             }
             "composition_asset" => {
-                let name = format!("{}.png", identity.chars().take(24).collect::<String>());
+                let raw = std::fs::read(staged)
+                    .map_err(|_| ServiceError::Fault("bundle.payload_staged"))?;
+                let legacy = crate::composition_asset::decode_content_id(&raw);
+                let complete = crate::composition_asset::decode_managed_content_id(&raw);
+                let dependency = manifest
+                    .dependencies
+                    .iter()
+                    .find(|dependency| {
+                        dependency.kind == DependencyKind::CompositionAsset
+                            && legacy
+                                .iter()
+                                .chain(complete.iter())
+                                .any(|id| id.eq_ignore_ascii_case(&dependency.identity))
+                    })
+                    .ok_or(ServiceError::Fault("bundle.asset_location"))?;
+                let name = format!(
+                    "{}.png",
+                    dependency.identity.chars().take(24).collect::<String>()
+                );
                 let target = data_root.join("composition-assets").join(name);
                 let expected = apply::file_sha256(staged)
                     .ok_or(ServiceError::Fault("bundle.payload_staged"))?;
@@ -1250,11 +1268,19 @@ pub fn assemble_restore(
                 }
             }
             "version_snapshot" => {
+                let raw = std::fs::read(staged)
+                    .map_err(|_| ServiceError::Fault("bundle.payload_staged"))?;
                 let object = manifest
                     .dependencies
                     .iter()
-                    .find(|d| d.kind == DependencyKind::VersionSnapshot && d.identity == identity)
-                    .and_then(|d| d.location_hint.as_ref())
+                    .find(|dependency| {
+                        dependency.kind == DependencyKind::VersionSnapshot
+                            && crate::version_snapshot::snapshot_bytes_match_identity(
+                                &raw,
+                                &dependency.identity,
+                            )
+                    })
+                    .and_then(|dependency| dependency.location_hint.as_ref())
                     .map(|hint| {
                         std::ffi::OsStr::from_bytes(hint)
                             .to_string_lossy()

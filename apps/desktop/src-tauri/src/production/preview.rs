@@ -58,6 +58,11 @@ pub struct PreviewReq {
     /// V4-15/4：候选预览——服务端候选段 + 临时深度附件替换确认配方（不写档库）。
     #[serde(default)]
     pub blur_candidate: bool,
+    /// FIX10：换底草稿候选预览开关与候选代次（正常/检查底都由服务端候选求值）。
+    #[serde(default)]
+    pub background_candidate: bool,
+    #[serde(default)]
+    pub background_candidate_generation: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -759,7 +764,7 @@ fn prod_preview_blocking(
     };
     // 先有同代尺寸再取片：请求带着它规划时用的构图身份与编辑代次，
     // 服务侧再核一次（旧 G／O 一律拒绝，不拿旧尺寸钳新视口）。
-    let mut task = match service.request_preview_composed_candidate(
+    let mut task = match service.request_preview_composed_candidates(
         req.seq,
         published,
         target,
@@ -768,6 +773,8 @@ fn prod_preview_blocking(
         req.edit_generation,
         req.gesture_intent,
         req.blur_candidate,
+        req.background_candidate
+            .then_some(req.background_candidate_generation),
     )? {
         PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
     };

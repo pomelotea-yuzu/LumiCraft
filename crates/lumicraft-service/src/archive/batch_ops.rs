@@ -986,6 +986,7 @@ fn insert_sync_copy(
     Ok((
         VariantSave {
             photo_id: tx.last_insert_rowid(),
+            variant_id: id.clone(),
             revision: 1,
             revision_token,
         },

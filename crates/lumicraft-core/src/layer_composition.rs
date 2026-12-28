@@ -805,18 +805,33 @@ impl LayerComposition {
         walk(&self.root, id)
     }
 
-    /// 校验每个父级下所有内容层的剪贴关系：目标必须是紧邻前方的内容底层。
+    /// 校验每个父级下剪贴与同父背景关系：剪贴共享紧邻内容底层，背景与主体同父且唯一。
     fn validate_siblings(node: &LayerNode) -> Result<(), LayerCompositionError> {
-        let mut previous_content: Option<u64> = None;
+        let mut clip_base: Option<u64> = None;
+        let mut background_subjects = std::collections::HashSet::new();
         for child in &node.children {
             if let Some(target) = child.clip_to {
-                // 剪贴层必须自身是内容层，且目标恰为紧邻前方的内容底层。
-                if !child.kind.is_content() || Some(target) != previous_content {
+                if !child.kind.is_content() || clip_base != Some(target) {
                     return Err(LayerCompositionError::ClipTarget);
+                }
+            } else if child.kind.is_content() {
+                clip_base = Some(child.id);
+            }
+            if let Some(subject) = child.background_for {
+                if !child.kind.is_content() {
+                    return Err(LayerCompositionError::BackgroundTarget);
+                }
+                let Some(target) = node.children.iter().find(|c| c.id == subject) else {
+                    return Err(LayerCompositionError::BackgroundTarget);
+                };
+                if target.id == child.id
+                    || !target.kind.is_content()
+                    || !background_subjects.insert(subject)
+                {
+                    return Err(LayerCompositionError::BackgroundTarget);
                 }
             }
             if child.kind.is_content() {
-                previous_content = Some(child.id);
                 Self::validate_siblings(child)?;
             }
         }
@@ -1139,6 +1154,60 @@ mod tests {
         tree.root.children.push(photo_node(2));
         tree.root.children.push(texture_node(3, 2));
         assert!(tree.validate().is_ok());
+    }
+
+    #[test]
+    fn consecutive_clips_share_same_base_while_chain_is_rejected() {
+        let mut tree = LayerComposition::new();
+        tree.root.children.push(photo_node(2));
+        tree.root.children.push(texture_node(3, 2));
+        tree.root.children.push(texture_node(4, 2));
+        assert!(
+            tree.validate().is_ok(),
+            "连续剪贴共享同一底层应合法，与求值器一致"
+        );
+        tree.root.children[2].clip_to = Some(3);
+        assert_eq!(tree.validate(), Err(LayerCompositionError::ClipTarget));
+    }
+
+    #[test]
+    fn background_must_be_same_parent_content_and_unique() {
+        let mut tree = LayerComposition::new();
+        let mut group = photo_node(3);
+        group.kind = LayerKind::Group;
+        group.children.push(photo_node(4));
+        tree.root.children.push(photo_node(2));
+        tree.root.children.push(group);
+        tree.root.children[1].background_for = Some(2);
+        assert!(tree.validate().is_ok(), "同父内容层可作背景关联");
+
+        let mut cross_parent = tree.clone();
+        cross_parent.root.children[1].background_for = Some(4);
+        assert_eq!(
+            cross_parent.validate(),
+            Err(LayerCompositionError::BackgroundTarget)
+        );
+
+        let mut non_content = tree.clone();
+        let mut effect = texture_node(5, 2);
+        effect.kind = LayerKind::Adjustment(AdjustmentParams::default());
+        effect.clip_to = None;
+        non_content.root.children.push(effect);
+        non_content.root.children[1].background_for = Some(5);
+        assert_eq!(
+            non_content.validate(),
+            Err(LayerCompositionError::BackgroundTarget)
+        );
+
+        let mut duplicate = tree;
+        let mut second = texture_node(5, 2);
+        second.clip_to = None;
+        second.background_for = Some(2);
+        duplicate.root.children.push(second);
+        assert_eq!(
+            duplicate.validate(),
+            Err(LayerCompositionError::BackgroundTarget)
+        );
     }
 
     #[test]

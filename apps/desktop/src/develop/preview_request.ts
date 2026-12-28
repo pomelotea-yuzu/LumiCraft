@@ -39,6 +39,9 @@ export interface PreviewRequestInput {
   diagnostics?: { exposure: boolean; gamut: boolean } | null;
   /** V4-15/4：候选预览——服务端候选段 + 临时深度附件替换确认配方。 */
   blurCandidate?: boolean;
+  /** FIX10：换底草稿候选预览开关与服务端候选代次。 */
+  backgroundCandidate?: boolean;
+  backgroundCandidateGeneration?: number;
 }
 
 export interface PreviewRequestWire {
@@ -65,6 +68,9 @@ export interface PreviewRequestWire {
   diagnoseGamut?: boolean;
   /** V4-15/4：候选预览开关；仅开启时携带。 */
   blurCandidate?: boolean;
+  /** FIX10：换底候选预览开关与代次；仅开启时携带。 */
+  backgroundCandidate?: boolean;
+  backgroundCandidateGeneration?: number;
 }
 
 export function buildPreviewRequest(input: PreviewRequestInput): PreviewRequestWire {
@@ -104,6 +110,12 @@ export function buildPreviewRequest(input: PreviewRequestInput): PreviewRequestW
         }
       : {}),
     ...(input.blurCandidate ? { blurCandidate: true } : {}),
+    ...(input.backgroundCandidate && input.backgroundCandidateGeneration
+      ? {
+          backgroundCandidate: true,
+          backgroundCandidateGeneration: input.backgroundCandidateGeneration,
+        }
+      : {}),
   };
   return request;
 }

@@ -329,13 +329,15 @@
 
 **范围边界**　修图图层服务于当前照片的合成。多画框作品、文字排版和模板由 19–20 承担。
 
-**相关提案、规范与代码**　[活动提案](../../openspec/changes/2026-12-27-refine-photo-layer-composition/proposal.md) · [图层与合成规范](../../openspec/specs/photo-layer-composition/spec.md) · [图层操作](../../apps/desktop/src/develop/layer_tree_controller.js) · [素材装配](../../crates/lumicraft-service/src/layer_tree.rs)
+**相关提案、规范与代码**　[归档提案](../../openspec/changes/archive/2026-12-27-refine-photo-layer-composition/proposal.md) · [图层与合成规范](../../openspec/specs/photo-layer-composition/spec.md) · [图层操作](../../apps/desktop/src/develop/layer_tree_controller.ts) · [素材装配](../../crates/lumicraft-service/src/layer_tree.rs)
 
 **精修版联测。** 同一张双人照保留自然色与风格化两个版本。先调 RAW 细节，试套 LUT，给其中一人做局部调整，再加图层并导出。回到另一版检查没有串改。关掉每项效果，确认相应的画面变化确实消失。
 
 [返回交付顺序](#交付顺序)
 
 ## 第四阶段
+
+[FIX10 · 工程可靠性与源码拆分](../../openspec/changes/2026-12-28-fix-engineering-reliability-and-split-modules/proposal.md)统一处理 V4-18 收尾、现有排版的正确性前置、持久化和正式源码拆分。V4-19 和 V4-20 沿用下列产品范围。
 
 | Change | 依赖 | 本项交付 | 对应记录 |
 | --- | --- | --- | --- |

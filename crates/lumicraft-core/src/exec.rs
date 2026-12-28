@@ -2116,7 +2116,10 @@ fn execute_tree_band(
     rows: u32,
     stages: Option<&SourceStages<'_>>,
 ) -> Result<WorkingImage, ExecError> {
-    let full = execute_composed_plan(plan, input, composition, u64::MAX, stages)?;
+    // 分带始终交付整幅成片行；即使调用方携带区域目标，也先按 Full 求值再按全局坐标裁带。
+    let mut full_plan = plan.clone();
+    full_plan.target = RenderTarget::Full;
+    let full = execute_composed_plan(&full_plan, input, composition, u64::MAX, stages)?;
     let (fw, fh) = (full.width(), full.height());
     if first_row >= fh || first_row.checked_add(rows).is_none_or(|end| end > fh) {
         return Err(ExecError::RegionOutside {

@@ -112,7 +112,10 @@ export function createHistoryController(deps) {
 }
 
 function normalize(view) {
-  const empty = { current: null, undo: [], redo: [], savePoints: [], activationId: 0 };
+  const empty = {
+    current: null, undo: [], redo: [], savePoints: [], activationId: 0,
+    variantId: "", savePointsState: "empty", savePointsReason: null,
+  };
   if (!view || typeof view !== "object") return empty;
   return {
     current: view.current ?? null,
@@ -120,6 +123,9 @@ function normalize(view) {
     redo: Array.isArray(view.redo) ? view.redo.slice() : [],
     savePoints: Array.isArray(view.savePoints) ? view.savePoints.slice() : [],
     activationId: view.activationId ?? 0,
+    variantId: view.variantId ?? "",
+    savePointsState: view.savePointsState ?? ((view.savePoints ?? []).length ? "ready" : "empty"),
+    savePointsReason: view.savePointsReason ?? null,
   };
 }
 

@@ -164,7 +164,9 @@ impl EditorService {
             TaskPriority::Normal,
             Duration::from_secs(2),
         )?;
-        self.render_document_work_permitted(permit, session, document, revision, target, staged)
+        self.render_document_work_permitted(
+            permit, session, document, None, revision, target, staged,
+        )
     }
 
     /// V4-13：目录小图等后台只读渲染走交付类低优先级任务，不占用交互预览工作位。
@@ -185,7 +187,33 @@ impl EditorService {
             TaskPriority::Draft,
             Duration::from_secs(10),
         )?;
-        self.render_document_work_permitted(permit, session, document, revision, target, staged)
+        self.render_document_work_permitted(
+            permit, session, document, None, revision, target, staged,
+        )
+    }
+
+    /// FIX10：按已保存版本的原解释版本组渲染固定画面（不改当前会话、不读活态文档）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_document_work_background_with_versions(
+        &self,
+        key: &str,
+        session: &crate::Session,
+        document: &lumicraft_core::EditDocument,
+        versions: Option<&lumicraft_core::ImageVersions>,
+        revision: u64,
+        target: RenderTarget,
+        staged: &[crate::archive::StoredRangeObject],
+    ) -> Result<(RenderedWork, bool, crate::TaskPermit), ServiceError> {
+        let permit = self.admit_task(
+            TaskClass::Delivery,
+            key,
+            Vec::new(),
+            TaskPriority::Draft,
+            Duration::from_secs(10),
+        )?;
+        self.render_document_work_permitted(
+            permit, session, document, versions, revision, target, staged,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -194,15 +222,20 @@ impl EditorService {
         permit: crate::TaskPermit,
         session: &crate::Session,
         document: &lumicraft_core::EditDocument,
+        versions: Option<&lumicraft_core::ImageVersions>,
         revision: u64,
         target: RenderTarget,
         staged: &[crate::archive::StoredRangeObject],
     ) -> Result<(RenderedWork, bool, crate::TaskPermit), ServiceError> {
-        let snapshot = self.capture_external(&lumicraft_io::snapshot_with_document(
+        let mut snapshot = self.capture_external(&lumicraft_io::snapshot_with_document(
             &session.source,
             document,
             revision,
         ));
+        if let Some(versions) = versions {
+            snapshot.versions = versions.clone();
+            snapshot.validate_params()?;
+        }
         let inputs = self.prepare_external(&snapshot.external_refs)?;
         let lut = self.prepare_local_lut(&snapshot)?;
         let person = crate::person::resolve_person_attachment(self, &snapshot)?;
@@ -405,6 +438,37 @@ impl EditorService {
         gesture_intent: Option<u64>,
         blur_candidate: bool,
     ) -> Result<PreviewDecision, ServiceError> {
+        self.request_preview_published_scoped_candidates(
+            seq,
+            published,
+            target,
+            observation,
+            gesture_intent,
+            blur_candidate,
+            None,
+        )
+    }
+
+    /// FIX10 · 追加换底候选预览：请求代次必须与当前候选一致，检查底不记录采用凭据。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::request_preview_published_scoped_candidate`]；候选缺失或过期时返回 `service.stale.background.candidate`。
+    #[allow(
+        clippy::needless_pass_by_value,
+        clippy::too_many_arguments,
+        reason = "在既有预览参数上追加候选开关；公开入口保持按值传入观察配方"
+    )]
+    pub fn request_preview_published_scoped_candidates(
+        &self,
+        seq: u64,
+        published: PublishedView,
+        target: RenderTarget,
+        observation: Observation,
+        gesture_intent: Option<u64>,
+        blur_candidate: bool,
+        background_candidate_generation: Option<u64>,
+    ) -> Result<PreviewDecision, ServiceError> {
         let (
             session,
             mut snapshot,
@@ -413,6 +477,7 @@ impl EditorService {
             observed_warp,
             gesture,
             blur_preview,
+            background_preview,
             revision,
             activation,
         ) = {
@@ -450,12 +515,24 @@ impl EditorService {
             let candidate = blur_preview
                 .as_ref()
                 .map_or(candidate, |(doc, _, _)| doc.clone());
+            let background_preview = if let Some(generation) = background_candidate_generation {
+                if observation.uses_confirmed_revision() {
+                    return Err(ServiceError::Stale("background.candidate"));
+                }
+                Some(self.background_candidate_preview(&state, revision, generation)?)
+            } else {
+                None
+            };
+            let candidate = background_preview
+                .as_ref()
+                .map_or(candidate, |(doc, _)| doc.clone());
             let observed = observed_document(&candidate, &observation);
             let snapshot =
                 lumicraft_io::snapshot_with_document(&session.source, &observed, revision);
             let gesture = freeze_gesture_scope(state.trial.is_some(), ledger, gesture_intent)?;
             let blur_preview =
                 blur_preview.map(|(_, attachment, generation)| (attachment, generation));
+            let background_preview = background_preview.map(|(_, info)| info);
             (
                 session,
                 snapshot,
@@ -464,6 +541,7 @@ impl EditorService {
                 observed.warp,
                 gesture,
                 blur_preview,
+                background_preview,
                 revision,
                 state.activation_id,
             )
@@ -583,6 +661,19 @@ impl EditorService {
                 revision,
                 edit,
                 *generation,
+                &observation,
+            );
+        }
+        if let Some(info) = background_preview.as_ref()
+            && info.recordable
+        {
+            self.record_background_candidate_preview(
+                &plan.plan_id,
+                seq,
+                revision,
+                edit,
+                activation,
+                info.generation,
                 &observation,
             );
         }
@@ -1040,6 +1131,40 @@ impl EditorService {
         gesture_intent: Option<u64>,
         blur_candidate: bool,
     ) -> Result<PreviewDecision, ServiceError> {
+        self.request_preview_composed_candidates(
+            seq,
+            published,
+            target,
+            observation,
+            composition_id,
+            edit_generation,
+            gesture_intent,
+            blur_candidate,
+            None,
+        )
+    }
+
+    /// FIX10 · 带换底候选代次的组合预览请求；其余核对与上方同源。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::request_preview_composed_candidate`]。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "在既有组合请求参数上追加换底候选代次"
+    )]
+    pub fn request_preview_composed_candidates(
+        &self,
+        seq: u64,
+        published: PublishedView,
+        target: RenderTarget,
+        observation: Observation,
+        composition_id: &str,
+        edit_generation: u64,
+        gesture_intent: Option<u64>,
+        blur_candidate: bool,
+        background_candidate_generation: Option<u64>,
+    ) -> Result<PreviewDecision, ServiceError> {
         let current = self.composition(&observation)?;
         if current.composition_id != composition_id {
             return Err(ServiceError::Stale("composition"));
@@ -1047,13 +1172,14 @@ impl EditorService {
         if gesture_intent.is_none() && current.edit_generation != edit_generation {
             return Err(ServiceError::Stale("composition"));
         }
-        self.request_preview_published_scoped_candidate(
+        self.request_preview_published_scoped_candidates(
             seq,
             published,
             target,
             observation,
             gesture_intent,
             blur_candidate,
+            background_candidate_generation,
         )
     }
 

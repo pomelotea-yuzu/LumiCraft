@@ -136,9 +136,31 @@ pub fn prod_variant_from_step(
     }))
 }
 
-/// FIX07：导出等条件写入口需要从服务权威状态取当前方案身份。
-/// 单图首存后 `variant_info()` 会按档库唯一方案回填，前端开图时取到的空身份必须刷新。
+/// FIX07/FIX10：导出、同步与确认上下文需要从服务权威状态取完整方案身份。
+/// 单图首存后 `variant_info()` 会按档库唯一方案回填；附加激活、照片与原片身份供会话回执接纳。
 #[tauri::command]
 pub fn prod_variant_identity(state: State<'_, ProdState>) -> serde_json::Value {
-    serde_json::to_value(state.service.variant_info()).unwrap_or(serde_json::Value::Null)
+    let Some(mut value) = serde_json::to_value(state.service.variant_info()).ok() else {
+        return serde_json::Value::Null;
+    };
+    let Some(object) = value.as_object_mut() else {
+        return serde_json::Value::Null;
+    };
+    object.insert(
+        "activationId".to_string(),
+        json!(state.service.activation_id()),
+    );
+    if let Some(workspace) = state.service.workspace_snapshot() {
+        object.insert("workspaceId".to_string(), json!(workspace.id));
+        if let Some(photo_id) = workspace.current {
+            object.insert("photoId".to_string(), json!(photo_id));
+        }
+    }
+    if let Some(info) = state.service.open_info() {
+        object.insert("sourceId".to_string(), json!(info.source_id));
+    }
+    if let Some(binding) = state.service.current_binding() {
+        object.insert("sourceSha256".to_string(), json!(binding.sha256));
+    }
+    value
 }

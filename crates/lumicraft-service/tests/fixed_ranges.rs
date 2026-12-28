@@ -23,7 +23,7 @@ use lumicraft_core::{
 use lumicraft_service::manual_mask_range::{
     RangeCandidateRequest, RangeConfirmRequest, RangeRuleWire,
 };
-use lumicraft_service::{EditorService, ParamValue, ServiceError};
+use lumicraft_service::{ConfirmContext, EditorService, ParamValue, ServiceError};
 
 fn settle_saves(service: &EditorService) {
     drop(service.flush_saves(std::time::Duration::from_secs(5)));
@@ -278,6 +278,83 @@ fn candidate_rejects_invalid_rules_and_bad_targets() {
         }),
         Err(ServiceError::Fault("range.sample_missing"))
     ));
+}
+
+#[test]
+fn checked_confirm_validates_context_before_adopting_range() {
+    let dir = temp_dir("checked-context");
+    let src = dir.join("photo.png");
+    color_png(&src);
+    let service = EditorService::new();
+    service.attach_archive(&dir.join("workspace")).unwrap();
+    service.open(&src).unwrap();
+    let _ = service.commit().unwrap();
+    settle_saves(&service);
+    service
+        .set_manual_masks(Some(empty_mask_segment()))
+        .unwrap();
+    let base = service.commit().unwrap();
+    settle_saves(&service);
+    let activation = service.activation_id();
+    let candidate = service
+        .request_range_candidate(RangeCandidateRequest {
+            request_id: "ctx-1".to_string(),
+            activation,
+            revision: base.revision,
+            mask_id: 1,
+            component_id: None,
+            rule: color_rule(),
+            sample: Some([4.0, 4.0]),
+        })
+        .unwrap();
+    assert_eq!(candidate.mask_id, 1);
+    let variant = service.variant_info().expect("保存后应有版本身份");
+    let ctx = ConfirmContext {
+        activation: Some(activation),
+        revision: Some(base.revision),
+        variant_id: Some(variant.variant_id.clone()),
+        revision_token: Some(variant.revision_token.clone()),
+        ..ConfirmContext::default()
+    };
+    let request = RangeConfirmRequest {
+        request_id: "ctx-1".to_string(),
+        activation,
+        revision: base.revision,
+        mask_id: 1,
+        component_id: None,
+    };
+
+    let mut wrong = ctx.clone();
+    wrong.revision_token = Some("stale-token".into());
+    let refused = service
+        .confirm_range_candidate_checked(request.clone(), &wrong)
+        .unwrap_err();
+    assert_eq!(refused.stable_code(), "service.stale.revision_token");
+    assert_eq!(service.revision(), Some(base.revision), "拒绝不得改确认头");
+
+    let mut wrong = ctx.clone();
+    wrong.activation = Some(activation + 1);
+    let refused = service
+        .confirm_range_candidate_checked(request.clone(), &wrong)
+        .unwrap_err();
+    assert_eq!(refused.stable_code(), "service.stale.activation");
+
+    let adopted = service
+        .confirm_range_candidate_checked(request.clone(), &ctx)
+        .unwrap();
+    assert_eq!(adopted.revision, base.revision + 1);
+    assert_eq!(adopted.content_id, candidate.content_id);
+    let replay = service
+        .confirm_range_candidate_checked(request.clone(), &ctx)
+        .unwrap();
+    assert_eq!(replay, adopted, "重复确认按原请求回放同一结算");
+    assert_eq!(
+        service.undo_depth(),
+        2,
+        "原基线一步加采用一步，重复不回放历史"
+    );
+    service.close_archive().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

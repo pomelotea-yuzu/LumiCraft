@@ -3,6 +3,7 @@ import { createHistoryController, validPointName } from "../develop/history_cont
 export function createVersionWorkspace({
   document, invoke, openTopLayer, closeTopLayer, readContext, adoptOpened,
   onViewChange, status, fail, clearError, beforeSwitch = null, onHistoryToggle = null, viewStep = null,
+  beginReceipt = null, isReceiptCurrent = null,
 }) {
   // ---- C26：方案条、另存、切换与并排比较 ----
   const variantBar = document.getElementById("variant-bar");
@@ -83,7 +84,15 @@ export function createVersionWorkspace({
     if (!historySavePoints.childElementCount) {
       const empty = document.createElement("span");
       empty.className = "dlg-note";
-      empty.textContent = "还没有保存点。输入名称可固定当前这一步。";
+      if (view.savePointsState === "pending") {
+        empty.textContent = view.savePointsReason === "history.save_failed"
+          ? "最新修改尚未保存成功，保存点列表待核对。"
+          : "最新修改仍在保存，保存点列表稍后更新。";
+      } else if (view.savePointsState === "unavailable") {
+        empty.textContent = `保存点读取失败：${view.savePointsReason || "暂不可读"}。可稍后重试或查看历史步骤。`;
+      } else {
+        empty.textContent = "还没有保存点。输入名称可固定当前这一步。";
+      }
       historySavePoints.append(empty);
     }
     const steps = [...view.redo].reverse().concat(view.undo.slice().reverse(), view.current ? [view.current] : []);
@@ -189,8 +198,11 @@ export function createVersionWorkspace({
   async function adoptVariantReceipt() {
     const path = readContext().sourcePath;
     if (!path) return;
+    const seq = beginReceipt ? beginReceipt() : null;
     // 不能走 prod_open：那会把组图激活换成单图，丢失照片栏与导出清单。
     const info = await invoke("prod_variant_receipt", { path });
+    // FIX10：较新的开图/换版已发起时，旧回执不得把会话、路径与激活改回旧对象。
+    if (seq != null && isReceiptCurrent && !isReceiptCurrent(seq)) return;
     await adoptOpened(info, path);
   }
 

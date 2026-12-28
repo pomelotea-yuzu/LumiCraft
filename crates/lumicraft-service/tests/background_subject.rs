@@ -292,16 +292,7 @@ fn empty_missing_mismatched_or_disabled_masks_keep_original_composition() {
     let (wrong_source_id, wrong_source_content) =
         put_subject_mask(&service, "mask-other-source", "f".repeat(64).as_str(), None);
 
-    let cases: Vec<(&str, Option<LayerMaskRef>)> = vec![
-        ("missing", Some(mask_ref("gen-missing", "content-x", true))),
-        (
-            "content-mismatch",
-            Some(mask_ref(&object_id, "bad-content", true)),
-        ),
-        (
-            "source-mismatch",
-            Some(mask_ref(&wrong_source_id, &wrong_source_content, true)),
-        ),
+    let fallback_cases: Vec<(&str, Option<LayerMaskRef>)> = vec![
         ("disabled", Some(mask_ref(&object_id, &content_id, false))),
         (
             "empty-mask",
@@ -309,7 +300,7 @@ fn empty_missing_mismatched_or_disabled_masks_keep_original_composition() {
         ),
         ("no-mask", None),
     ];
-    for (name, mask) in cases {
+    for (name, mask) in fallback_cases {
         service
             .set_layer_composition(Some(tree_with_background(mask)))
             .unwrap();
@@ -318,6 +309,42 @@ fn empty_missing_mismatched_or_disabled_masks_keep_original_composition() {
         assert_eq!(
             preview.rgba, baseline.rgba,
             "case={name} 应保留原合成而不是把主体切空"
+        );
+    }
+    // 启用且参与输出的蒙版不能核验时，保留确认状态并阻止输出冒充成功成片。
+    let blocked_cases: Vec<(&str, LayerMaskRef, &str)> = vec![
+        (
+            "missing",
+            mask_ref("gen-missing", "content-x", true),
+            "service.fault.layer_tree.mask_missing",
+        ),
+        (
+            "content-mismatch",
+            mask_ref(&object_id, "bad-content", true),
+            "service.fault.layer_tree.mask_mismatch",
+        ),
+        (
+            "source-mismatch",
+            mask_ref(&wrong_source_id, &wrong_source_content, true),
+            "service.fault.layer_tree.mask_mismatch",
+        ),
+    ];
+    for (name, mask, code) in blocked_cases {
+        service
+            .set_layer_composition(Some(tree_with_background(Some(mask))))
+            .unwrap();
+        let revision = service.commit().unwrap().revision;
+        let error = service.export_preview(true).unwrap_err();
+        assert_eq!(error.stable_code(), code, "case={name}");
+        assert_eq!(service.revision(), Some(revision), "失败保留已确认修订");
+        let diagnostics = service.layer_source_diagnostics().unwrap();
+        let node = diagnostics
+            .iter()
+            .find(|item| item.node_id == 2)
+            .expect("主体节点诊断");
+        assert!(
+            node.status == "mask_missing" || node.status == "mask_mismatch",
+            "case={name} 节点诊断应指向缺件或失配: {node:?}"
         );
     }
 }

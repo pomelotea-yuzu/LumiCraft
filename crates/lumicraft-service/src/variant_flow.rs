@@ -62,10 +62,18 @@ impl EditorService {
                 state.ledger.as_ref().map_or(0, EditLedger::revision),
             )
         };
+        let saved_token = (revision > 0)
+            .then(|| {
+                binding.as_ref().and_then(|b| {
+                    self.queue
+                        .saved_token_for(b, &identity.variant_id, revision)
+                })
+            })
+            .flatten();
         // 首次写入由后台线程生成方案 ID；会话身份尚未回填时按存档当前指针补齐。
         if identity.variant_id.is_empty()
-            && let (Some(binding), Some(archive)) = (binding, self.archive_handle())
-            && let Ok(entries) = archive.list_variants(&binding)
+            && let (Some(binding), Some(archive)) = (binding.as_ref(), self.archive_handle())
+            && let Ok(entries) = archive.list_variants(binding)
         {
             // 首图/旧档可能没有 photo_source 指针；只有唯一方案时才按存档行补齐，
             // 多方案无指针不猜，维持空身份让接纳边界明确拒绝。
@@ -76,16 +84,16 @@ impl EditorService {
             if let Some(entry) = entry {
                 let proven = self
                     .queue
-                    .default_save_id(&binding)
+                    .default_save_id(binding)
                     .and_then(|row| {
                         archive
-                            .variant_id_for_saved_row(&binding, row)
+                            .variant_id_for_saved_row(binding, row)
                             .ok()
                             .flatten()
                     })
                     .is_some_and(|id| id == entry.variant_id);
                 let mut state = lock(&self.state).ok()?;
-                if state.activation_id != activation || state.binding.as_ref() != Some(&binding) {
+                if state.activation_id != activation || state.binding.as_ref() != Some(binding) {
                     return None;
                 }
                 if let Some(identity) = state.variant.as_mut() {
@@ -109,11 +117,21 @@ impl EditorService {
                 });
             }
         }
+        let revision_token = saved_token.unwrap_or_else(|| identity.revision_token.clone());
+        if revision_token != identity.revision_token
+            && let (Some(binding), Ok(mut state)) = (binding.as_ref(), lock(&self.state))
+            && state.activation_id == activation
+            && state.binding.as_ref() == Some(binding)
+            && let Some(slot) = state.variant.as_mut()
+            && slot.variant_id == identity.variant_id
+        {
+            slot.revision_token.clone_from(&revision_token);
+        }
         Some(VariantEntry {
             variant_id: identity.variant_id,
             name: identity.name,
             revision,
-            revision_token: identity.revision_token,
+            revision_token,
             current: true,
         })
     }

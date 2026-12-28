@@ -1145,12 +1145,24 @@ pub(crate) fn resolve_auto_attachments(
     service: &EditorService,
     snapshot: &lumicraft_core::ImagingSnapshot,
 ) -> Result<Option<AutoAttachment>, ServiceError> {
+    let cutout_needs_subject = snapshot
+        .composition
+        .as_ref()
+        .is_some_and(lumicraft_core::CompositionStack::subject_cutout);
     let mut wanted = Vec::new();
-    for region in snapshot
-        .local_regions
-        .iter()
-        .filter(|region| region.is_effective())
-    {
+    for region in snapshot.local_regions.iter().filter(|region| {
+        region.enabled
+            && region.geometry.is_effective()
+            && (!region.params_are_neutral()
+                || (cutout_needs_subject
+                    && matches!(
+                        region.geometry,
+                        RegionGeometry::Auto {
+                            auto_kind: AutoRegionKind::Subject,
+                            ..
+                        }
+                    )))
+    }) {
         if let RegionGeometry::Auto {
             auto_kind,
             object_id,

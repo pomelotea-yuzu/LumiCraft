@@ -647,6 +647,10 @@ fn collect_document_refs(text: &str, reference: &Reference, c: &mut Collector) {
     walk_json(&value, reference, c);
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "集中遍历文档 JSON 的已知依赖身份键，保持归集口径单点可审计"
+)]
 fn walk_json(value: &serde_json::Value, reference: &Reference, c: &mut Collector) {
     match value {
         serde_json::Value::Object(map) => {
@@ -664,6 +668,41 @@ fn walk_json(value: &serde_json::Value, reference: &Reference, c: &mut Collector
                     DependencyKind::VersionSnapshot,
                     content_id.to_string(),
                     Some(object_id.as_bytes().to_vec()),
+                    reference.clone(),
+                );
+            }
+            // 受管合成素材（普通文件型）：完整身份与受管定位进入完整备份归集。
+            if let (
+                Some(content_id),
+                Some(locator),
+                Some(width),
+                Some(height),
+                Some(interpretation),
+                Some(operator_version),
+            ) = (
+                map.get("content_id").and_then(|v| v.as_str()),
+                map.get("locator").and_then(|v| v.as_str()),
+                map.get("width").and_then(serde_json::Value::as_u64),
+                map.get("height").and_then(serde_json::Value::as_u64),
+                map.get("interpretation")
+                    .and_then(serde_json::Value::as_u64),
+                map.get("operator_version")
+                    .and_then(serde_json::Value::as_u64),
+            ) && !content_id.is_empty()
+                && !locator.is_empty()
+                && width > 0
+                && height > 0
+                && interpretation > 0
+                && operator_version > 0
+                && map
+                    .get("builtin")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(str::is_empty)
+            {
+                c.add(
+                    DependencyKind::CompositionAsset,
+                    content_id.to_string(),
+                    Some(locator.as_bytes().to_vec()),
                     reference.clone(),
                 );
             }

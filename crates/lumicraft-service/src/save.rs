@@ -10,14 +10,17 @@
 //!
 //! 写盘发生在独立线程里，服务状态锁与 UI 都不参与事务（设计 §2）。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use lumicraft_core::{EditDocument, ImageVersions};
 
-use crate::archive::{Archive, ArchiveError, HistoryPosition, HistoryStepRecord, SourceBinding};
+use crate::archive::{
+    Archive, ArchiveError, HistoryPosition, HistoryStepRecord, SourceBinding, VariantSave,
+};
+use crate::confirm::SaveTicket;
 
 /// 队列里的一次保存待办。
 #[derive(Debug, Clone, PartialEq)]
@@ -112,26 +115,58 @@ pub enum AckOutcome {
     Ignored(&'static str),
 }
 
+type TargetKey = (SourceBinding, String);
+
+/// 单个（绑定, 版本）目标下的保存账：待写、在途、失败与已保存头互不串扰。
+#[derive(Debug, Clone, Default)]
+struct TargetState {
+    saved_revision: Option<u64>,
+    saved_token: Option<String>,
+    confirmed: Option<u64>,
+    last_failure: Option<(u64, &'static str)>,
+    /// 最近一次失败的完整任务：重试不依赖 UI 还留着那份编辑状态。
+    failed_task: Option<SaveTask>,
+    /// 本次失败任务的一次性凭据。重排成功后立即消费，迟到凭据不得复用。
+    failure_token: Option<u64>,
+    default_save_id: Option<i64>,
+}
+
+impl TargetState {
+    fn clear_failure(&mut self) {
+        self.last_failure = None;
+        self.failed_task = None;
+        self.failure_token = None;
+    }
+}
+
 #[derive(Debug, Default)]
 struct QueueInner {
     next_id: u64,
     pending: VecDeque<SaveTask>,
     in_flight: Option<SaveTask>,
-    /// 已成功落库的最新修订（"已保存版本不倒退"的参照）。
-    saved_revision: Option<u64>,
-    last_failure: Option<(u64, &'static str)>,
-    default_save_id: Option<i64>,
-    /// 最近一次失败的完整任务：重试不依赖 UI 还留着那份编辑状态。
-    failed_task: Option<SaveTask>,
-    /// 本次失败任务的一次性凭据。重排成功后立即消费，迟到凭据不得复用。
-    failure_token: Option<u64>,
-    /// 当前会话归属的照片。换图时随之切换。
-    binding: Option<SourceBinding>,
-    /// 当前会话归属的方案。同图换方案时随之切换。
-    variant_id: String,
-    /// 会话的当前确认修订，仅用于状态展示。
-    confirmed: Option<u64>,
+    /// 按（照片绑定, 版本 ID）分账的权威保存头与失败证据。
+    targets: HashMap<TargetKey, TargetState>,
+    /// 当前挂接会话的目标（绑定, 版本）。换图/换版只切它，不清别的目标在途记录。
+    current: Option<TargetKey>,
     sealed: bool,
+}
+
+impl QueueInner {
+    fn current_target(&self) -> Option<&TargetKey> {
+        self.current.as_ref()
+    }
+
+    fn current_state(&self) -> Option<&TargetState> {
+        self.current.as_ref().and_then(|key| self.targets.get(key))
+    }
+
+    fn target(&self, key: &TargetKey) -> Option<&TargetState> {
+        self.targets.get(key)
+    }
+
+    fn target_mut(&mut self, key: &TargetKey) -> &mut TargetState {
+        self.targets.entry(key.clone()).or_default()
+    }
 }
 
 /// 保存队列。可跨线程克隆（工作线程与 UI 共用同一个）。
@@ -148,22 +183,20 @@ impl SaveQueue {
         Self::default()
     }
 
-    /// 绑定到一张照片。`persisted` 是存档里已成功的修订号（无档传 `None`）。
+    /// 绑定到一张照片与版本。`persisted` 是存档里已成功的修订号（无档传 `None`）。
+    /// 不丢弃其他目标仍在途的任务，避免换图后维护排空误判为空闲。
     pub fn attach(&self, binding: SourceBinding, persisted: Option<u64>, variant_id: String) {
         let mut q = self.lock();
         q.pending.clear();
-        q.in_flight = None;
-        q.variant_id = variant_id;
-        q.saved_revision = persisted;
-        q.default_save_id = None;
-        // 会话的当前确认修订必须随绑定一起换：否则上一张图留下的 confirmed
-        // 会让新图被误判成"有未落定写入"，切图被自己的队列挡住（C10 接纳门暴露）。
-        q.confirmed = persisted;
-        q.last_failure = None;
-        q.failed_task = None;
-        q.failure_token = None;
+        let key = (binding, variant_id);
+        let state = q.target_mut(&key);
+        state.saved_revision = persisted;
+        state.saved_token = None;
+        state.confirmed = persisted;
+        state.clear_failure();
+        state.default_save_id = None;
+        q.current = Some(key);
         q.sealed = false;
-        q.binding = Some(binding);
         self.changed.notify_all();
     }
 
@@ -171,11 +204,12 @@ impl SaveQueue {
     pub fn detach(&self) {
         let mut q = self.lock();
         q.pending.clear();
-        q.binding = None;
-        q.default_save_id = None;
-        q.confirmed = None;
-        q.failed_task = None;
-        q.failure_token = None;
+        if let Some(key) = q.current.take() {
+            let state = q.target_mut(&key);
+            state.confirmed = None;
+            state.default_save_id = None;
+            state.clear_failure();
+        }
         q.sealed = false;
         self.changed.notify_all();
     }
@@ -210,13 +244,41 @@ impl SaveQueue {
         history: Option<TaskHistory>,
     ) -> bool {
         let mut q = self.lock();
-        let queued = Self::enqueue_locked(
+        if Self::enqueue_locked(
             &mut q, binding, variant_id, revision, document, versions, history,
-        );
-        if queued {
-            self.changed.notify_all();
+        )
+        .is_none()
+        {
+            return false;
         }
-        queued
+        self.changed.notify_all();
+        true
+    }
+
+    /// 确认点签发保存票：成功排队返回带队列编号的票，拒绝返回 `None`。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "入队字段与既有保存任务一一对应，签名保持调用方可读"
+    )]
+    pub fn enqueue_with_history_ticket(
+        &self,
+        binding: &SourceBinding,
+        variant_id: &str,
+        revision: u64,
+        document: &EditDocument,
+        versions: &ImageVersions,
+        history: Option<TaskHistory>,
+        mut ticket: Option<SaveTicket>,
+    ) -> Option<SaveTicket> {
+        let mut q = self.lock();
+        let id = Self::enqueue_locked(
+            &mut q, binding, variant_id, revision, document, versions, history,
+        )?;
+        self.changed.notify_all();
+        let ticket = ticket.as_mut()?;
+        ticket.id = id;
+        ticket.queued = true;
+        Some(ticket.clone())
     }
 
     fn enqueue_locked(
@@ -227,20 +289,42 @@ impl SaveQueue {
         document: &EditDocument,
         versions: &ImageVersions,
         history: Option<TaskHistory>,
-    ) -> bool {
-        if revision == 0 {
-            return false;
+    ) -> Option<u64> {
+        if revision == 0 || q.sealed {
+            return None;
         }
-        if q.sealed {
-            return false;
+        let key = (binding.clone(), variant_id.to_string());
+        // 已保存头不倒退；已落盘范围内迟到的旧票不得修改确认状态。
+        if q.target(&key)
+            .and_then(|state| state.saved_revision)
+            .is_some_and(|saved| saved >= revision)
+        {
+            return None;
         }
-        if q.saved_revision.is_some_and(|saved| saved >= revision) {
-            // 已保存版本不倒退：这一版没必要再写。
-            q.confirmed = Some(revision);
-            return false;
+        // 同目标已有更新的待办、在途或失败证据时，旧票整张拒绝：
+        // 不删除待写新修订、不回退确认头、不清除失败凭据。
+        let mut newest: Option<u64> = None;
+        for task in q
+            .pending
+            .iter()
+            .filter(|task| Self::task_on_target(task, &key))
+        {
+            newest = Some(newest.map_or(task.revision, |value| value.max(task.revision)));
         }
-        q.pending
-            .retain(|task| &task.binding != binding || task.variant_id != variant_id);
+        if let Some(task) = q
+            .in_flight
+            .as_ref()
+            .filter(|task| Self::task_on_target(task, &key))
+        {
+            newest = Some(newest.map_or(task.revision, |value| value.max(task.revision)));
+        }
+        if let Some(task) = q.target(&key).and_then(|state| state.failed_task.as_ref()) {
+            newest = Some(newest.map_or(task.revision, |value| value.max(task.revision)));
+        }
+        if newest.is_some_and(|value| value >= revision) {
+            return None;
+        }
+        q.pending.retain(|task| !Self::task_on_target(task, &key));
         q.next_id += 1;
         let id = q.next_id;
         q.pending.push_back(SaveTask {
@@ -252,11 +336,60 @@ impl SaveQueue {
             versions: versions.clone(),
             history,
         });
-        q.confirmed = Some(revision);
-        q.last_failure = None;
-        q.failure_token = None;
-        q.failed_task = None;
-        true
+        let state = q.target_mut(&key);
+        state.confirmed = Some(revision);
+        // 更新的确认修订取代旧失败；更旧的票在上面已被拒绝，不会走到这里。
+        state.clear_failure();
+        Some(id)
+    }
+
+    fn task_on_target(task: &SaveTask, key: &TargetKey) -> bool {
+        task.binding == key.0 && task.variant_id == key.1
+    }
+
+    fn max_revision(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+        match (left, right) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// 首存空键完成后归并到档库分配的真实方案 ID：当前会话、目标账与同图待办一致迁移。
+    fn promote_default_target(
+        q: &mut QueueInner,
+        task: &SaveTask,
+        resolved_variant: &str,
+    ) -> TargetKey {
+        let binding = task.binding.clone();
+        let old_key = (binding.clone(), String::new());
+        let new_key = (binding.clone(), resolved_variant.to_string());
+        let old_state = q.targets.remove(&old_key).unwrap_or_default();
+        {
+            let state = q.target_mut(&new_key);
+            state.default_save_id = old_state.default_save_id.or(state.default_save_id);
+            state.confirmed = Self::max_revision(old_state.confirmed, state.confirmed);
+            state.saved_revision =
+                Self::max_revision(old_state.saved_revision, state.saved_revision);
+            if state.saved_token.is_none() {
+                state.saved_token = old_state.saved_token;
+            }
+        }
+        for pending in &mut q.pending {
+            if pending.binding == binding && pending.variant_id.is_empty() {
+                pending.variant_id = resolved_variant.to_string();
+            }
+        }
+        if q.current
+            .as_ref()
+            .is_some_and(|(current_binding, variant)| {
+                current_binding == &binding && variant.is_empty()
+            })
+        {
+            q.current = Some(new_key.clone());
+        }
+        new_key
     }
 
     /// 取下一个可执行任务：同一时刻只允许一个在途写。
@@ -277,6 +410,34 @@ impl SaveQueue {
         revision: u64,
         result: Result<i64, ArchiveError>,
     ) -> AckOutcome {
+        self.complete_inner(id, revision, result.map(|photo_id| (photo_id, None)))
+    }
+
+    /// 写入线程回执：成功后同时记录权威新修订令牌与落库方案 ID，供会话与出票读取。
+    pub fn complete_saved(
+        &self,
+        id: u64,
+        revision: u64,
+        result: Result<VariantSave, ArchiveError>,
+    ) -> AckOutcome {
+        self.complete_inner(
+            id,
+            revision,
+            result.map(|saved| {
+                (
+                    saved.photo_id,
+                    Some((saved.revision_token, saved.variant_id)),
+                )
+            }),
+        )
+    }
+
+    fn complete_inner(
+        &self,
+        id: u64,
+        revision: u64,
+        result: Result<(i64, Option<(String, String)>), ArchiveError>,
+    ) -> AckOutcome {
         let mut q = self.lock();
         let matches = q
             .in_flight
@@ -294,34 +455,67 @@ impl SaveQueue {
         }
         let failed = q.in_flight.take();
         let outcome = match result {
-            Ok(photo_id) => {
-                if q.variant_id.is_empty()
-                    && failed.as_ref().is_some_and(|task| {
-                        task.variant_id.is_empty() && q.binding.as_ref() == Some(&task.binding)
-                    })
-                {
-                    q.default_save_id = Some(photo_id);
-                }
-                let advanced = match q.saved_revision {
-                    Some(saved) if saved >= revision => saved,
-                    _ => {
-                        q.saved_revision = Some(revision);
-                        q.last_failure = None;
-                        q.failure_token = None;
-                        revision
-                    }
+            Ok((photo_id, token)) => {
+                let Some(task) = failed.as_ref() else {
+                    self.changed.notify_all();
+                    return AckOutcome::Ignored("no_in_flight");
                 };
+                let original_key = (task.binding.clone(), task.variant_id.clone());
+                let token = token.map(|(token, resolved_variant)| {
+                    // 首存空键完成后，档库才分配真实方案 ID：把当前会话、目标账与
+                    // 已排队同图任务归并到真实 ID，避免回填后令牌与状态分属两个键。
+                    if original_key.1.is_empty() && !resolved_variant.is_empty() {
+                        let key = Self::promote_default_target(&mut q, task, &resolved_variant);
+                        (token, key, true)
+                    } else {
+                        (token, original_key.clone(), false)
+                    }
+                });
+                let key = token
+                    .as_ref()
+                    .map_or_else(|| original_key.clone(), |(_, key, _)| key.clone());
+                let mark_default = original_key.1.is_empty()
+                    && q.current_target().is_some_and(|current| current == &key);
+                let state = q.target_mut(&key);
+                if mark_default {
+                    state.default_save_id = Some(photo_id);
+                }
+                let token = token.map(|(token, _, _)| token);
+                match state.saved_revision {
+                    Some(saved) if saved >= revision => {
+                        if saved == revision && state.saved_token.is_none() {
+                            state.saved_token = token;
+                        }
+                    }
+                    _ => {
+                        state.saved_revision = Some(revision);
+                        state.saved_token = token;
+                    }
+                }
+                // 落定的修订已覆盖更早的失败时，清除旧失败证据；更高修订的失败保留。
+                let supersedes_failure = state
+                    .last_failure
+                    .is_none_or(|(failed_rev, _)| revision >= failed_rev)
+                    && state
+                        .failed_task
+                        .as_ref()
+                        .is_none_or(|task| revision >= task.revision);
+                if supersedes_failure {
+                    state.clear_failure();
+                }
+                let saved = state.saved_revision.unwrap_or(revision);
                 AckOutcome::Applied {
-                    saved_revision: Some(advanced),
+                    saved_revision: Some(saved),
                 }
             }
             Err(e) => {
-                q.last_failure = Some((revision, e.stable_code()));
                 if let Some(task) = failed {
-                    q.failure_token = Some(task.id);
-                    q.failed_task = Some(task);
+                    let key = (task.binding.clone(), task.variant_id.clone());
+                    let state = q.target_mut(&key);
+                    state.last_failure = Some((revision, e.stable_code()));
+                    state.failure_token = Some(task.id);
+                    state.failed_task = Some(task);
                 }
-                // 失败可重试：保留这一版的内容，等用户或调度再排一次。
                 AckOutcome::Applied {
                     saved_revision: None,
                 }
@@ -331,14 +525,16 @@ impl SaveQueue {
         outcome
     }
 
-    /// 重试最近一次失败的修订。
+    /// 重试当前目标最近一次失败的修订。
     pub fn retry(&self) -> Option<SaveTask> {
         let mut q = self.lock();
-        let mut task = q.failed_task.clone()?;
+        let key = q.current_target().cloned()?;
+        let task = q.target(&key)?.failed_task.clone()?;
+        let state = q.target_mut(&key);
+        state.clear_failure();
+        let mut task = task;
         q.next_id += 1;
         task.id = q.next_id;
-        q.last_failure = None;
-        q.failure_token = None;
         q.pending.push_front(task.clone());
         self.changed.notify_all();
         Some(task)
@@ -356,9 +552,11 @@ impl SaveQueue {
     /// 本次挂接中默认任务实际提交的记录行；切换挂接时不继承。
     pub(crate) fn default_save_id(&self, binding: &SourceBinding) -> Option<i64> {
         let q = self.lock();
-        (q.binding.as_ref() == Some(binding))
-            .then_some(q.default_save_id)
-            .flatten()
+        let key = q.current_target()?;
+        if &key.0 != binding {
+            return None;
+        }
+        q.current_state().and_then(|state| state.default_save_id)
     }
 
     fn visible_failure(
@@ -366,19 +564,24 @@ impl SaveQueue {
         binding: &SourceBinding,
         revision: u64,
     ) -> Option<FailedSave> {
-        if q.sealed || q.binding.as_ref() != Some(binding) {
+        if q.sealed {
             return None;
         }
-        let task = q.failed_task.as_ref()?;
+        let key = q.current_target()?;
+        if &key.0 != binding {
+            return None;
+        }
+        let state = q.target(key)?;
+        let task = state.failed_task.as_ref()?;
         if &task.binding != binding || task.revision != revision {
             return None;
         }
-        let (_, code) = q
+        let (_, code) = state
             .last_failure
             .as_ref()
             .filter(|(rev, _)| *rev == revision)?;
         Some(FailedSave {
-            token: q.failure_token?,
+            token: state.failure_token?,
             revision,
             variant_id: task.variant_id.clone(),
             code,
@@ -395,10 +598,12 @@ impl SaveQueue {
         let (Some(binding), Some(rev)) = (binding, confirmed) else {
             return (SaveState::Detached, None, (false, false));
         };
-        if q.binding.as_ref() != Some(binding) {
+        let Some(key) = q.current_target().filter(|key| &key.0 == binding) else {
             return (SaveState::Detached, None, (false, false));
-        }
-        let same = |task: &SaveTask| &task.binding == binding && task.revision == rev;
+        };
+        let same = |task: &SaveTask| {
+            &task.binding == binding && task.variant_id == key.1 && task.revision == rev
+        };
         let pending = q.pending.iter().any(same);
         let in_flight = q.in_flight.as_ref().is_some_and(same);
         let failure = (!pending && !in_flight && !self.should_stop())
@@ -433,29 +638,35 @@ impl SaveQueue {
         revision: u64,
     ) -> Result<SaveTask, RetryReject> {
         let mut q = self.lock();
-        if q.sealed || self.should_stop() || q.binding.as_ref() != Some(binding) {
+        let key = (binding.clone(), variant_id.to_string());
+        if q.sealed
+            || self.should_stop()
+            || q.current_target().is_none_or(|current| current != &key)
+        {
             return Err(RetryReject::Stale);
         }
-        let Some(task) = q.failed_task.as_ref() else {
+        let Some(state) = q.target(&key) else {
             return Err(RetryReject::Stale);
         };
-        if q.failure_token != Some(token) || !Self::same_target(task, binding, variant_id, revision)
+        let Some(task) = state.failed_task.as_ref() else {
+            return Err(RetryReject::Stale);
+        };
+        if state.failure_token != Some(token)
+            || !Self::same_target(task, binding, variant_id, revision)
         {
             return Err(RetryReject::Stale);
         }
         if q.pending
             .iter()
             .chain(q.in_flight.iter())
-            .any(|task| &task.binding == binding && task.revision == revision)
+            .any(|task| Self::task_on_target(task, &key) && task.revision == revision)
         {
             return Err(RetryReject::Duplicate);
         }
         let mut task = task.clone();
         q.next_id += 1;
         task.id = q.next_id;
-        q.failed_task = None;
-        q.failure_token = None;
-        q.last_failure = None;
+        q.target_mut(&key).clear_failure();
         q.pending.push_front(task.clone());
         self.changed.notify_all();
         Ok(task)
@@ -471,28 +682,34 @@ impl SaveQueue {
         versions: &ImageVersions,
     ) -> bool {
         let mut q = self.lock();
-        if q.sealed || self.should_stop() || q.binding.as_ref() != Some(binding) {
+        let key = (binding.clone(), variant_id.to_string());
+        if q.sealed
+            || self.should_stop()
+            || q.current_target().is_none_or(|current| current != &key)
+        {
             return false;
         }
         if q.pending
             .iter()
             .chain(q.in_flight.iter())
-            .any(|task| &task.binding == binding && task.revision == revision)
+            .any(|task| Self::task_on_target(task, &key) && task.revision == revision)
         {
             return true;
         }
         if Self::visible_failure(&q, binding, revision).is_some() {
-            let Some(mut task) = q.failed_task.take() else {
+            let state = q.target_mut(&key);
+            let Some(mut task) = state.failed_task.take() else {
                 return false;
             };
+            state.clear_failure();
             q.next_id += 1;
             task.id = q.next_id;
-            q.failure_token = None;
-            q.last_failure = None;
             q.pending.push_front(task);
-        } else if !Self::enqueue_locked(
+        } else if Self::enqueue_locked(
             &mut q, binding, variant_id, revision, document, versions, None,
-        ) {
+        )
+        .is_none()
+        {
             return false;
         }
         self.changed.notify_all();
@@ -506,10 +723,13 @@ impl SaveQueue {
     }
 
     fn state_locked(q: &QueueInner, confirmed: Option<u64>) -> SaveState {
-        if q.binding.is_none() {
+        let Some(key) = q.current_target() else {
             return SaveState::Detached;
-        }
-        let current = confirmed.or(q.confirmed);
+        };
+        let Some(state) = q.target(key) else {
+            return SaveState::Detached;
+        };
+        let current = confirmed.or(state.confirmed);
         let Some(current) = current else {
             return SaveState::Detached;
         };
@@ -517,13 +737,17 @@ impl SaveQueue {
             // 修订 0 是会话基线：按设计不写库，因此它天然就是"已保存"。
             return SaveState::Saved { revision: 0 };
         }
-        if q.in_flight.as_ref().is_some_and(|t| t.revision == current) {
+        if q.in_flight
+            .as_ref()
+            .is_some_and(|task| Self::task_on_target(task, key) && task.revision == current)
+        {
             return SaveState::Saving { revision: current };
         }
-        if let Some((revision, code)) = q.last_failure.filter(|(failed, _)| *failed == current) {
+        if let Some((revision, code)) = state.last_failure.filter(|(failed, _)| *failed == current)
+        {
             return SaveState::Failed { revision, code };
         }
-        if q.saved_revision.is_some_and(|saved| saved >= current) {
+        if state.saved_revision.is_some_and(|saved| saved >= current) {
             SaveState::Saved { revision: current }
         } else {
             SaveState::Unsaved { revision: current }
@@ -533,16 +757,17 @@ impl SaveQueue {
     /// 当前归属（照片＋方案）是否有待办或在途写入。
     #[must_use]
     pub fn dirty_for(&self, binding: &SourceBinding, variant_id: &str) -> bool {
+        let key = (binding.clone(), variant_id.to_string());
         let q = self.lock();
         q.pending
             .iter()
             .chain(q.in_flight.iter())
-            .any(|task| &task.binding == binding && task.variant_id == variant_id)
+            .any(|task| Self::task_on_target(task, &key))
     }
 
     #[must_use]
     pub fn attached(&self) -> bool {
-        self.lock().binding.is_some()
+        self.lock().current_target().is_some()
     }
 
     /// 是否还有未落定的编辑（离页判据）。
@@ -550,15 +775,24 @@ impl SaveQueue {
     #[must_use]
     pub fn is_dirty(&self, confirmed: Option<u64>) -> bool {
         let q = self.lock();
+        let Some(key) = q.current_target() else {
+            return false;
+        };
+        let Some(state) = q.target(key) else {
+            return false;
+        };
         // 未接入存档就没有"待保存"一说；基线（修订 0）天然不需要落库。
-        q.binding.is_some()
-            && (q.in_flight.is_some()
-                || (!q.sealed && !q.pending.is_empty())
-                || q.last_failure.is_some()
-                || {
-                    let current = confirmed.or(q.confirmed);
-                    current.is_some_and(|c| c > 0 && q.saved_revision.is_none_or(|s| s < c))
+        q.in_flight
+            .as_ref()
+            .is_some_and(|task| Self::task_on_target(task, key))
+            || (!q.sealed && q.pending.iter().any(|task| Self::task_on_target(task, key)))
+            || state.last_failure.is_some()
+            || {
+                let current = confirmed.or(state.confirmed);
+                current.is_some_and(|value| {
+                    value > 0 && state.saved_revision.is_none_or(|s| s < value)
                 })
+            }
     }
 
     /// 等待某一修订落定（成功或失败都算落定）。
@@ -569,8 +803,10 @@ impl SaveQueue {
         loop {
             // 封档后待办永远不会再写：视为已落定，否则等待方会被自己的队列卡住。
             let settled = q.sealed
-                || q.saved_revision.is_some_and(|s| s >= revision)
-                || q.last_failure.is_some_and(|(r, _)| r >= revision);
+                || q.current_state().is_none_or(|state| {
+                    state.saved_revision.is_some_and(|s| s >= revision)
+                        || state.last_failure.is_some_and(|(r, _)| r >= revision)
+                });
             let quiet = q.in_flight.is_none() && (q.sealed || q.pending.is_empty());
             if settled && quiet {
                 return true;
@@ -614,9 +850,9 @@ impl SaveQueue {
         let mut q = self.lock();
         let removed = q.pending.len();
         q.pending.clear();
-        q.failed_task = None;
-        q.failure_token = None;
-        q.last_failure = None;
+        if let Some(key) = q.current_target().cloned() {
+            q.target_mut(&key).clear_failure();
+        }
         let in_flight = q.in_flight.as_ref().map(|t| t.revision);
         self.changed.notify_all();
         AbandonOutcome { removed, in_flight }
@@ -627,9 +863,44 @@ impl SaveQueue {
         self.lock().pending.len()
     }
 
+    /// 任一目标仍有未解决的保存失败证据。
+    #[must_use]
+    pub fn has_unresolved_failure(&self) -> bool {
+        self.lock().targets.values().any(|state| {
+            state.last_failure.is_some()
+                || state.failed_task.is_some()
+                || state.failure_token.is_some()
+        })
+    }
+
     #[must_use]
     pub fn saved_revision(&self) -> Option<u64> {
-        self.lock().saved_revision
+        self.lock()
+            .current_state()
+            .and_then(|state| state.saved_revision)
+    }
+
+    /// 某绑定／版本／修订成功落盘后的权威修订令牌。
+    #[must_use]
+    pub fn saved_token_for(
+        &self,
+        binding: &SourceBinding,
+        variant_id: &str,
+        revision: u64,
+    ) -> Option<String> {
+        let q = self.lock();
+        let state = q.target(&(binding.clone(), variant_id.to_string()))?;
+        (state.saved_revision == Some(revision))
+            .then(|| state.saved_token.clone())
+            .flatten()
+    }
+
+    /// 当前挂接目标在给定绑定下的版本 ID（含首存空键已归并后的真实 ID）。
+    #[must_use]
+    pub fn current_variant_for(&self, binding: &SourceBinding) -> Option<String> {
+        let q = self.lock();
+        let key = q.current_target()?;
+        (key.0 == *binding).then(|| key.1.clone())
     }
 
     #[must_use]
@@ -669,11 +940,112 @@ impl SaveQueue {
 }
 
 /// 失败重试直接用队列里保留的 `failed_task`：不依赖 UI 还留着那份编辑状态，也不重读原片。
+/// 保存线程的可控闸门：测试用来固定「已取任务、尚未写库」与「已在途 + 新待办」时序。
+#[derive(Debug, Default)]
+pub struct SaveGate {
+    inner: Mutex<SaveGateInner>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct SaveGateInner {
+    hold_next: usize,
+    waiting: usize,
+    permits: usize,
+}
+
+impl SaveGate {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 让接下来的 `count` 次保存在线程取到任务后暂停，直到 [`Self::release`] 放行。
+    pub fn hold_next(&self, count: usize) {
+        let mut inner = self.lock();
+        inner.hold_next = inner.hold_next.saturating_add(count);
+        self.changed.notify_all();
+    }
+
+    /// 工作线程在真正写库前调用；未设置暂停时只过一把短锁。
+    pub fn before_write(&self) {
+        let mut inner = self.lock();
+        if inner.hold_next == 0 {
+            return;
+        }
+        inner.hold_next -= 1;
+        inner.waiting += 1;
+        self.changed.notify_all();
+        while inner.permits == 0 {
+            inner = match self.changed.wait(inner) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        inner.permits -= 1;
+        inner.waiting -= 1;
+        self.changed.notify_all();
+    }
+
+    /// 等待至少一次保存停在写库前。
+    #[must_use]
+    pub fn wait_paused(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut inner = self.lock();
+        loop {
+            if inner.waiting > 0 {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let Ok(next) = self.changed.wait_timeout(inner, left) else {
+                return false;
+            };
+            inner = next.0;
+        }
+    }
+
+    /// 放行指定数量的暂停保存。
+    pub fn release(&self, count: usize) {
+        let mut inner = self.lock();
+        inner.permits = inner.permits.saturating_add(count);
+        self.changed.notify_all();
+    }
+
+    /// 清除暂停并放行所有等待者（夹具退出或测试收尾用）。
+    pub fn clear(&self) {
+        let mut inner = self.lock();
+        inner.hold_next = 0;
+        inner.permits = inner.permits.saturating_add(inner.waiting.max(1));
+        self.changed.notify_all();
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SaveGateInner> {
+        match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
 /// 后台写入线程的句柄：`Drop` 即停线程。
 #[derive(Debug)]
 pub struct SaveWorker {
     thread: Option<std::thread::JoinHandle<()>>,
     queue: Arc<SaveQueue>,
+    gate: Arc<SaveGate>,
+}
+
+impl Drop for SaveWorker {
+    fn drop(&mut self) {
+        self.gate.clear();
+        self.queue.request_stop();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl SaveWorker {
@@ -681,13 +1053,25 @@ impl SaveWorker {
     /// 100 ms 的自旋上限保证即使通知丢失也不会永远搁置待办。
     #[must_use]
     pub fn start(archive: Arc<Archive>, queue: Arc<SaveQueue>) -> Self {
+        Self::start_with_gate(archive, queue, Arc::new(SaveGate::new()))
+    }
+
+    /// 带可控闸门启动；产品默认无暂停，闸门只被测试或诊断使用。
+    #[must_use]
+    pub fn start_with_gate(
+        archive: Arc<Archive>,
+        queue: Arc<SaveQueue>,
+        gate: Arc<SaveGate>,
+    ) -> Self {
         let worker_queue = Arc::clone(&queue);
+        let worker_gate = Arc::clone(&gate);
         let thread = std::thread::Builder::new()
             .name("lumicraft-archive-writer".to_string())
             .spawn(move || {
                 while !worker_queue.should_stop() {
                     match worker_queue.take_next() {
                         Some(task) => {
+                            worker_gate.before_write();
                             let variant =
                                 (!task.variant_id.is_empty()).then_some(task.variant_id.as_str());
                             let history = task.history.as_ref().map(|h| {
@@ -708,17 +1092,14 @@ impl SaveWorker {
                                     task.revision
                                 );
                             }
-                            worker_queue.complete(
-                                task.id,
-                                task.revision,
-                                result.map(|saved| saved.photo_id),
-                            );
+                            worker_queue.complete_saved(task.id, task.revision, result);
                         }
                         None => worker_queue.wait_for_work(Duration::from_millis(100)),
                     }
                 }
                 // 停机前把已排队且能写的最后一版写完（安全退出，不静默丢编辑）
                 while let Some(task) = worker_queue.take_next() {
+                    worker_gate.before_write();
                     let variant = (!task.variant_id.is_empty()).then_some(task.variant_id.as_str());
                     let history = task
                         .history
@@ -732,22 +1113,20 @@ impl SaveWorker {
                         &task.versions,
                         history,
                     );
-                    worker_queue.complete(
-                        task.id,
-                        task.revision,
-                        result.map(|saved| saved.photo_id),
-                    );
+                    worker_queue.complete_saved(task.id, task.revision, result);
                 }
             });
         Self {
             thread: thread.ok(),
             queue,
+            gate,
         }
     }
 
-    pub fn join(self) {
+    pub fn join(mut self) {
         self.queue.request_stop();
-        if let Some(handle) = self.thread {
+        self.gate.clear();
+        if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
     }
@@ -1034,12 +1413,146 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stale_enqueue_cannot_remove_newer_pending_or_rollback_confirmed() {
+        let b = binding("stale-order");
+        let q = SaveQueue::new();
+        q.attach(b.clone(), None, String::new());
+        // 先写 r11 待办，再让迟到的 r10 抵达：r10 必须整张拒绝。
+        assert!(q.enqueue(&b, "", 11, &doc(1.1), &versions()));
+        assert!(!q.enqueue(&b, "", 10, &doc(1.0), &versions()));
+        assert_eq!(q.pending_count(), 1, "待写的新修订不得被旧票删掉");
+        assert_eq!(q.state(None), SaveState::Unsaved { revision: 11 });
+        let task = q.take_next().unwrap();
+        assert_eq!(task.revision, 11, "真正写盘的必须是最新修订");
+        let ack = q.complete_saved(task.id, 11, Ok(VariantSaveLike::saved(11, 1, "t11")));
+        assert_eq!(
+            ack,
+            AckOutcome::Applied {
+                saved_revision: Some(11)
+            }
+        );
+        // 已落盘后旧票仍不得把确认头改回 10。
+        assert!(!q.enqueue(&b, "", 10, &doc(1.0), &versions()));
+        assert_eq!(q.state(None), SaveState::Saved { revision: 11 });
+        assert_eq!(q.saved_token_for(&b, "", 11).as_deref(), Some("t11"));
+    }
+
+    #[test]
+    fn stale_enqueue_preserves_failure_evidence_and_token() {
+        let b = binding("stale-failure");
+        let q = SaveQueue::new();
+        q.attach(b.clone(), None, String::new());
+        assert!(q.enqueue(&b, "", 5, &doc(1.0), &versions()));
+        let task = q.take_next().unwrap();
+        q.complete(task.id, 5, Err(ArchiveErrorLike::write()));
+        let failed = q.failed_for_binding(&b, 5).expect("失败凭据应保持");
+        // 旧票 r4 晚到：不能清掉失败凭据或删掉失败任务。
+        assert!(!q.enqueue(&b, "", 4, &doc(0.8), &versions()));
+        let still = q.failed_for_binding(&b, 5).expect("旧票不得清除失败证据");
+        assert_eq!(still, failed);
+        assert_eq!(
+            q.state(Some(5)),
+            SaveState::Failed {
+                revision: 5,
+                code: "service.archive.write_failed"
+            }
+        );
+        let retry = q
+            .retry_failed(failed.token, &b, "", 5)
+            .expect("失败仍可重试");
+        let again = q.take_next().unwrap();
+        assert_eq!(again.id, retry.id);
+        q.complete_saved(again.id, 5, Ok(VariantSaveLike::saved(5, 2, "t5")));
+        assert_eq!(q.state(Some(5)), SaveState::Saved { revision: 5 });
+        assert!(q.failed_for_binding(&b, 5).is_none());
+    }
+
+    #[test]
+    fn attach_preserves_in_flight_and_isolates_old_binding_completion() {
+        let a = binding("attach-a");
+        let b = binding("attach-b");
+        let q = SaveQueue::new();
+        q.attach(a.clone(), None, String::new());
+        assert!(q.enqueue(&a, "", 1, &doc(1.0), &versions()));
+        let running = q.take_next().unwrap();
+        // 换到另一张照片：旧目标在途不能被遗忘，维护排空仍须等它结束。
+        q.attach(b.clone(), Some(2), String::new());
+        assert_eq!(q.state(None), SaveState::Saved { revision: 2 });
+        assert_eq!(q.in_flight_revision(), Some(1));
+        assert!(
+            !q.settle(Duration::from_millis(30)),
+            "在途未结束时不得报告空闲"
+        );
+        assert!(q.enqueue(&b, "", 3, &doc(0.3), &versions()));
+        assert!(!q.settle(Duration::from_millis(30)));
+        assert_eq!(
+            q.complete_saved(
+                running.id,
+                running.revision,
+                Ok(VariantSaveLike::saved(1, 9, "t-old")),
+            ),
+            AckOutcome::Applied {
+                saved_revision: Some(1)
+            }
+        );
+        // 旧目标回执不得把新会话当前版本标成已保存。
+        assert_eq!(q.state(Some(3)), SaveState::Unsaved { revision: 3 });
+        assert_eq!(q.saved_revision(), Some(2));
+        let task = q.take_next().expect("旧在途结束后可继续新目标");
+        assert_eq!(task.revision, 3);
+        q.complete_saved(task.id, 3, Ok(VariantSaveLike::saved(3, 10, "t-new")));
+        assert_eq!(q.state(Some(3)), SaveState::Saved { revision: 3 });
+        assert!(q.settle(Duration::from_millis(30)));
+        assert_eq!(q.saved_token_for(&a, "", 1).as_deref(), Some("t-old"));
+        assert_eq!(q.saved_token_for(&b, "", 3).as_deref(), Some("t-new"));
+    }
+
+    #[test]
+    fn cross_variant_same_binding_keeps_independent_heads_and_failures() {
+        let b = binding("cross-variant");
+        let q = SaveQueue::new();
+        q.attach(b.clone(), Some(4), "v1".into());
+        assert!(q.enqueue(&b, "v1", 5, &doc(1.0), &versions()));
+        let v1 = q.take_next().unwrap();
+        q.complete(v1.id, 5, Err(ArchiveErrorLike::write()));
+        let v1_token = q.failed_for_binding(&b, 5).unwrap().token;
+
+        // 切到同照片另一版本：旧版本失败不冒充新版本状态。
+        q.attach(b.clone(), Some(1), "v2".into());
+        assert_eq!(q.state(Some(1)), SaveState::Saved { revision: 1 });
+        assert!(q.failed_for_binding(&b, 1).is_none());
+        assert!(q.enqueue(&b, "v2", 2, &doc(0.7), &versions()));
+        // v2 确认头推进后，同绑定旧版本 v1 的迟到票不得清掉 v1 失败证据。
+        assert!(!q.enqueue(&b, "v1", 4, &doc(0.4), &versions()));
+        let failed_v1 = q.retry_failed(v1_token, &b, "v1", 5);
+        assert!(failed_v1.is_err(), "当前挂接是 v2 时不得重排 v1");
+        let v2 = q.take_next().unwrap();
+        assert_eq!((v2.variant_id.as_str(), v2.revision), ("v2", 2));
+        q.complete_saved(v2.id, 2, Ok(VariantSaveLike::saved(2, 6, "t-v2")));
+        assert_eq!(q.state(Some(2)), SaveState::Saved { revision: 2 });
+        assert_eq!(q.saved_token_for(&b, "v2", 2).as_deref(), Some("t-v2"));
+    }
+
     /// 只用来造错误：队列不关心具体失败原因，只按稳定码记账。
     struct ArchiveErrorLike;
 
     impl ArchiveErrorLike {
         fn write() -> crate::archive::ArchiveError {
             crate::archive::ArchiveError::Write("injected")
+        }
+    }
+
+    struct VariantSaveLike;
+
+    impl VariantSaveLike {
+        fn saved(revision: u64, photo_id: i64, token: &str) -> crate::archive::VariantSave {
+            crate::archive::VariantSave {
+                photo_id,
+                variant_id: String::new(),
+                revision,
+                revision_token: token.to_string(),
+            }
         }
     }
 }

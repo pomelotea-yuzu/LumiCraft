@@ -100,7 +100,10 @@ pub use warp_object::{StoredWarpObject, WarpExpectedRef, assemble_warp_binding};
 
 mod history;
 pub(crate) use history::HISTORY_SCHEMA_SQL;
-pub use history::{HistoryPosition, HistorySnapshot, HistoryStepRecord, SavePointRecord};
+pub use history::{
+    HistoryLoad, HistoryPosition, HistorySnapshot, HistoryStepLookup, HistoryStepRecord,
+    SavePointRecord,
+};
 
 mod pairing;
 pub(crate) use pairing::PAIRING_SCHEMA_SQL;
@@ -461,6 +464,8 @@ pub enum ArchiveError {
     Write(&'static str),
     /// 条件更新命中零行：**不算保存成功**（设计 §2）。
     Rejected,
+    /// 历史或保存点等记录存在但无法解释（不得当成空表）。
+    Corrupt(&'static str),
     /// 该目录的存档已被判定不可解释，禁止再写。
     Sealed,
     /// 预设名称为空、过长或含控制字符。
@@ -483,6 +488,7 @@ impl ArchiveError {
             Self::Init(_) => "service.archive.init_failed",
             Self::Write(_) => "service.archive.write_failed",
             Self::Rejected => "service.archive.stale_write",
+            Self::Corrupt(_) => "service.archive.corrupt",
             Self::Sealed => "service.archive.sealed",
             Self::PresetName => "service.archive.preset_name",
             Self::PresetDuplicate => "service.archive.preset_duplicate",

@@ -90,6 +90,22 @@ pub struct HistorySnapshot {
     pub save_points: Vec<SavePointRecord>,
 }
 
+/// 读回历史的结果：区分真实缺失与可达记录损坏，孤立坏行不参与读取。
+#[derive(Debug, Clone, PartialEq)]
+pub enum HistoryLoad {
+    Loaded(Box<HistorySnapshot>),
+    Missing,
+    Corrupt(&'static str),
+}
+
+/// 按原绑定与版本读取一个历史步骤的核验结论：区分可达但损坏与不可达，供界面给出原因。
+#[derive(Debug, Clone, PartialEq)]
+pub enum HistoryStepLookup {
+    Found(Box<HistoryStepRecord>),
+    Unreachable,
+    Unreadable(&'static str),
+}
+
 /// 命名保存点。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,7 +130,29 @@ impl Archive {
         position: &HistoryPosition,
     ) -> Result<(), ArchiveError> {
         let now = super::now_seconds();
-        for (ordinal, step) in steps.iter().enumerate() {
+        // 历史步骤不可变：已落库步骤不重复序列化或覆盖，只插入本次新增步骤。
+        let mut existing: std::collections::HashSet<String> = {
+            let mut statement = tx
+                .prepare("SELECT step_id FROM edit_step WHERE variant_id = ?1")
+                .map_err(|_| ArchiveError::Write("history_existing_prepare"))?;
+            let rows = statement
+                .query_map(params![variant_id], |row| row.get::<_, String>(0))
+                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+                .map_err(|_| ArchiveError::Write("history_existing_read"))?;
+            drop(statement);
+            rows.into_iter().collect()
+        };
+        let mut ordinal: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(ordinal), -1) + 1 FROM edit_step WHERE variant_id = ?1",
+                params![variant_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("history_ordinal"))?;
+        for step in steps {
+            if existing.contains(&step.step_id) {
+                continue;
+            }
             let json = step
                 .document
                 .to_json()
@@ -122,14 +160,14 @@ impl Archive {
             let versions = serde_json::to_string(&step.versions)
                 .map_err(|_| ArchiveError::Write("history_versions"))?;
             tx.execute(
-                "INSERT OR REPLACE INTO edit_step (
+                "INSERT OR IGNORE INTO edit_step (
                      step_id, variant_id, ordinal, revision, document_schema,
                      image_versions, document, content_key, created_at
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     step.step_id,
                     variant_id,
-                    ordinal as i64,
+                    ordinal,
                     step.revision as i64,
                     i64::from(step.document.schema),
                     versions,
@@ -139,16 +177,26 @@ impl Archive {
                 ],
             )
             .map_err(|_| ArchiveError::Write("history_step_insert"))?;
+            existing.insert(step.step_id.clone());
+            ordinal = ordinal.saturating_add(1);
         }
         let undo = serde_json::to_string(&position.undo)
             .map_err(|_| ArchiveError::Write("history_undo_encode"))?;
         let redo = serde_json::to_string(&position.redo)
             .map_err(|_| ArchiveError::Write("history_redo_encode"))?;
         tx.execute(
-            "INSERT OR REPLACE INTO history_position (
+            "INSERT INTO history_position (
                  variant_id, current_step_id, undo_stack, redo_stack,
                  next_step, revision, revision_token, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(variant_id) DO UPDATE SET
+                 current_step_id = excluded.current_step_id,
+                 undo_stack = excluded.undo_stack,
+                 redo_stack = excluded.redo_stack,
+                 next_step = excluded.next_step,
+                 revision = excluded.revision,
+                 revision_token = excluded.revision_token,
+                 updated_at = excluded.updated_at",
             params![
                 variant_id,
                 position.current_step_id,
@@ -175,7 +223,10 @@ impl Archive {
         versions: &ImageVersions,
         before: Option<(&EditDocument, &ImageVersions, u64)>,
     ) -> Result<(), ArchiveError> {
-        let history = Self::load_history_in(tx, binding, variant_id)?;
+        let history = match Self::load_history_outcome_in(tx, binding, variant_id)? {
+            HistoryLoad::Loaded(snapshot) => Some(*snapshot),
+            HistoryLoad::Missing | HistoryLoad::Corrupt(_) => None,
+        };
         let mut steps = Vec::new();
         let floor: i64 = tx
             .query_row(
@@ -232,22 +283,34 @@ impl Archive {
         )
     }
 
-    /// 读回指定方案的完整历史。位置缺失或任一步骤无法解释时返回 `Ok(None)`，
-    /// 调用方据此只保留当前文档，不伪造撤销／重做栈。
+    /// 读回指定方案的可达历史；缺失或可达步骤损坏都返回 `None`（兼容调用方）。
     pub(crate) fn load_history(
         &self,
         binding: &SourceBinding,
         variant_id: &str,
     ) -> Result<Option<HistorySnapshot>, ArchiveError> {
-        let conn = self.connection()?;
-        Self::load_history_in(&conn, binding, variant_id)
+        match self.load_history_outcome(binding, variant_id)? {
+            HistoryLoad::Loaded(snapshot) => Ok(Some(*snapshot)),
+            HistoryLoad::Missing | HistoryLoad::Corrupt(_) => Ok(None),
+        }
     }
 
-    fn load_history_in(
+    /// 区分「无历史」与「可达记录损坏」的读取入口。
+    pub fn load_history_outcome(
+        &self,
+        binding: &SourceBinding,
+        variant_id: &str,
+    ) -> Result<HistoryLoad, ArchiveError> {
+        let conn = self.connection()?;
+        Self::load_history_outcome_in(&conn, binding, variant_id)
+    }
+
+    /// 仅按当前步、两栈与保存点目标读回；版本内孤立坏行不参与解析。
+    fn load_history_outcome_in(
         conn: &Connection,
         binding: &SourceBinding,
         variant_id: &str,
-    ) -> Result<Option<HistorySnapshot>, ArchiveError> {
+    ) -> Result<HistoryLoad, ArchiveError> {
         // 先核对该方案仍属于这条原片绑定，避免换片后把历史附到别的图。
         let owner: Option<String> = conn
             .query_row(
@@ -257,9 +320,9 @@ impl Archive {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|_| ArchiveError::Write("history_owner_probe"))?;
+            .map_err(|_| ArchiveError::Corrupt("history_owner_read"))?;
         if owner.as_deref() != Some(binding.sha256.as_str()) {
-            return Ok(None);
+            return Ok(HistoryLoad::Missing);
         }
         let pos: Option<(String, String, String, i64, i64, String)> = conn
             .query_row(
@@ -278,56 +341,64 @@ impl Archive {
                 },
             )
             .optional()
-            .map_err(|_| ArchiveError::Write("history_position_read"))?;
+            .map_err(|_| ArchiveError::Corrupt("history_position_read"))?;
         let Some((current_id, undo_json, redo_json, next_step, _revision, _token)) = pos else {
-            return Ok(None);
+            return Ok(HistoryLoad::Missing);
         };
-        let undo_ids: Vec<String> = serde_json::from_str(&undo_json)
-            .map_err(|_| ArchiveError::Write("history_undo_decode"))?;
-        let redo_ids: Vec<String> = serde_json::from_str(&redo_json)
-            .map_err(|_| ArchiveError::Write("history_redo_decode"))?;
+        let Ok(undo_ids) = serde_json::from_str::<Vec<String>>(&undo_json) else {
+            return Ok(HistoryLoad::Corrupt("history_position_corrupt"));
+        };
+        let Ok(redo_ids) = serde_json::from_str::<Vec<String>>(&redo_json) else {
+            return Ok(HistoryLoad::Corrupt("history_position_corrupt"));
+        };
         let mut ids = Vec::with_capacity(undo_ids.len() + redo_ids.len() + 1);
         ids.push(current_id.clone());
         ids.extend(undo_ids.iter().cloned());
         ids.extend(redo_ids.iter().cloned());
+
+        // 只读可达 ID，孤立坏行不会被解析；任一可达行缺失或损坏明确报告。
         let mut rows: std::collections::HashMap<String, HistoryStepRecord> =
             std::collections::HashMap::new();
         let mut statement = conn
             .prepare(
-                "SELECT step_id, revision, document_schema, image_versions, document, content_key
-                  FROM edit_step WHERE variant_id = ?1",
+                "SELECT revision, document_schema, image_versions, document, content_key
+                  FROM edit_step WHERE variant_id = ?1 AND step_id = ?2",
             )
-            .map_err(|_| ArchiveError::Write("history_step_prepare"))?;
-        let collected = statement
-            .query_map(params![variant_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            })
-            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-            .map_err(|_| ArchiveError::Write("history_step_read"))?;
-        drop(statement);
-        for (step_id, revision, schema, versions_json, json, content_key) in collected {
+            .map_err(|_| ArchiveError::Corrupt("history_step_prepare"))?;
+        for step_id in &ids {
+            if rows.contains_key(step_id) {
+                continue;
+            }
+            let row: Option<(i64, i64, String, String, String)> = statement
+                .query_row(params![variant_id, step_id], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })
+                .optional()
+                .map_err(|_| ArchiveError::Corrupt("history_step_read"))?;
+            let Some((revision, schema, versions_json, json, content_key)) = row else {
+                return Ok(HistoryLoad::Corrupt("history_step_missing"));
+            };
             let Ok(document) = EditDocument::from_json(&json) else {
-                return Ok(None);
+                return Ok(HistoryLoad::Corrupt("history_step_corrupt"));
             };
             let Ok(versions) = serde_json::from_str::<ImageVersions>(&versions_json) else {
-                return Ok(None);
+                return Ok(HistoryLoad::Corrupt("history_step_versions"));
             };
             if i64::from(document.schema) != schema
                 || !versions.accepts_document_schema(document.schema)
             {
-                return Ok(None);
+                return Ok(HistoryLoad::Corrupt("history_step_incompatible"));
             }
             rows.insert(
                 step_id.clone(),
                 HistoryStepRecord {
-                    step_id,
+                    step_id: step_id.clone(),
                     revision: revision as u64,
                     document,
                     versions,
@@ -335,26 +406,28 @@ impl Archive {
                 },
             );
         }
+        drop(statement);
         let take = |id: &str| -> Option<HistoryStepRecord> { rows.get(id).cloned() };
         let Some(current) = take(&current_id) else {
-            return Ok(None);
+            return Ok(HistoryLoad::Corrupt("history_step_missing"));
         };
         let Some(undo) = undo_ids
             .iter()
             .map(|id| take(id))
             .collect::<Option<Vec<_>>>()
         else {
-            return Ok(None);
+            return Ok(HistoryLoad::Corrupt("history_step_missing"));
         };
         let Some(redo) = redo_ids
             .iter()
             .map(|id| take(id))
             .collect::<Option<Vec<_>>>()
         else {
-            return Ok(None);
+            return Ok(HistoryLoad::Corrupt("history_step_missing"));
         };
-        let save_points = Self::list_save_points_in(conn, variant_id)?;
-        Ok(Some(HistorySnapshot {
+        let save_points = Self::list_save_points_in(conn, variant_id)
+            .map_err(|_| ArchiveError::Corrupt("history_save_points"))?;
+        Ok(HistoryLoad::Loaded(Box::new(HistorySnapshot {
             position: HistoryPosition {
                 current_step_id: current_id,
                 undo: undo_ids,
@@ -365,19 +438,18 @@ impl Archive {
             undo,
             redo,
             save_points,
-        }))
+        })))
     }
 
-    /// 按步骤 ID 从存档读回单个历史步骤，核对它仍属于该原片绑定与该版本。
-    /// 供「回到已离开近期两栈、但仍被保存点引用的步骤」使用。
-    pub(crate) fn load_step(
+    /// 在指定绑定与版本内读取「可达步骤」：当前步、两栈引用或命名保存点目标。
+    /// 区分不可达、记录损坏与读取失败，读取失败不会被当成空结果。
+    pub(crate) fn reachable_step(
         &self,
         binding: &SourceBinding,
         variant_id: &str,
         step_id: &str,
-    ) -> Result<Option<HistoryStepRecord>, ArchiveError> {
+    ) -> Result<HistoryStepLookup, ArchiveError> {
         let conn = self.connection()?;
-        // 归属核对：该版本行必须仍属于这条原片绑定。
         let owner: Option<String> = conn
             .query_row(
                 "SELECT source_sha256 FROM photo_edit
@@ -386,9 +458,39 @@ impl Archive {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|_| ArchiveError::Write("history_step_owner"))?;
+            .map_err(|_| ArchiveError::Corrupt("history_owner"))?;
         if owner.as_deref() != Some(binding.sha256.as_str()) {
-            return Ok(None);
+            return Ok(HistoryStepLookup::Unreachable);
+        }
+        let mut reachable: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let pos: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT current_step_id, undo_stack, redo_stack
+                  FROM history_position WHERE variant_id = ?1",
+                params![variant_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Corrupt("history_position"))?;
+        if let Some((current, undo, redo)) = pos {
+            reachable.insert(current);
+            for raw in [undo, redo] {
+                let ids: Vec<String> = serde_json::from_str(&raw)
+                    .map_err(|_| ArchiveError::Corrupt("history_position_corrupt"))?;
+                reachable.extend(ids);
+            }
+        }
+        let mut points = conn
+            .prepare("SELECT step_id FROM save_point WHERE variant_id = ?1")
+            .map_err(|_| ArchiveError::Corrupt("save_point_prepare"))?;
+        let saved_steps = points
+            .query_map(params![variant_id], |row| row.get::<_, String>(0))
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            .map_err(|_| ArchiveError::Corrupt("save_point_read"))?;
+        drop(points);
+        reachable.extend(saved_steps);
+        if !reachable.contains(step_id) {
+            return Ok(HistoryStepLookup::Unreachable);
         }
         let row: Option<(i64, i64, String, String, String)> = conn
             .query_row(
@@ -398,31 +500,31 @@ impl Archive {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
-            .map_err(|_| ArchiveError::Write("history_step_read_one"))?;
+            .map_err(|_| ArchiveError::Corrupt("history_step_read"))?;
         let Some((revision, schema, versions_json, json, content_key)) = row else {
-            return Ok(None);
+            return Ok(HistoryStepLookup::Unreachable);
         };
         let Ok(document) = EditDocument::from_json(&json) else {
-            return Ok(None);
+            return Ok(HistoryStepLookup::Unreadable("step_corrupt"));
         };
         let Ok(versions) = serde_json::from_str::<ImageVersions>(&versions_json) else {
-            return Ok(None);
+            return Ok(HistoryStepLookup::Unreadable("step_versions"));
         };
         if i64::from(document.schema) != schema
             || !versions.accepts_document_schema(document.schema)
         {
-            return Ok(None);
+            return Ok(HistoryStepLookup::Unreadable("step_incompatible"));
         }
-        Ok(Some(HistoryStepRecord {
+        Ok(HistoryStepLookup::Found(Box::new(HistoryStepRecord {
             step_id: step_id.to_string(),
             revision: revision as u64,
             document,
             versions,
             content_key,
-        }))
+        })))
     }
 
-    /// 在指定步骤上建立命名保存点。步骤必须存在、名称同一版本内唯一；失败不改库。
+    /// 在指定绑定与版本内建立命名保存点。步骤必须存在、名称同一版本内唯一；失败不改库。
     pub fn create_save_point(
         &self,
         binding: &SourceBinding,
@@ -532,6 +634,31 @@ impl Archive {
     pub fn list_save_points(&self, variant_id: &str) -> Result<Vec<SavePointRecord>, ArchiveError> {
         let conn = self.connection()?;
         Self::list_save_points_in(&conn, variant_id)
+    }
+
+    /// 按原照片绑定与版本列出保存点：先核对版本归属，再把读取失败与真实空表分开。
+    pub fn list_save_points_for_variant(
+        &self,
+        binding: &SourceBinding,
+        variant_id: &str,
+    ) -> Result<Vec<SavePointRecord>, ArchiveError> {
+        let conn = self.connection()?;
+        if variant_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let owned: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM photo_edit
+                  WHERE source_path = ?1 AND source_sha256 = ?2 AND variant_id = ?3",
+                params![binding.path_bytes(), binding.sha256, variant_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Corrupt("save_point_owner"))?;
+        if owned == 0 {
+            return Ok(Vec::new());
+        }
+        Self::list_save_points_in(&conn, variant_id)
+            .map_err(|_| ArchiveError::Corrupt("save_point_read"))
     }
 
     /// 为一个刚建成、尚无历史的版本建立起始步 s0（幂等）。
