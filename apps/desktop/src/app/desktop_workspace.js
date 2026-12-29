@@ -1070,7 +1070,10 @@ const {
   document, canvas, overlay, state, invoke, frameProbe, showHistogram, drawOverlay,
   readPanelMode: () => styleController.mode,
   onObservationMismatch: () => status("对照目标已变化，待更新；可再次点按退出对照"),
-  onBeforePlan: (report, vp) => reconcileViewForReport(report, vp),
+  onBeforePlan: (report, vp) => {
+    reconcileViewForReport(report, vp);
+    if (state.tool === "crop") updateCropSize();
+  },
   onDiagnosticsUpdated: (update) => handleWorkDiagnosticsUpdated(update),
   onFrameError: (info) => handleBackgroundPreviewError(info),
   onFrameAccepted: (accepted) => {
@@ -4292,13 +4295,17 @@ function syncSliderVisuals() {
     const value = Number(input.value);
     const span = max - min;
     const position = span > 0 ? ((value - min) / span) * 100 : 0;
-    // 双向参数从中点（0）起填，单向参数从起点起填
-    const zero = min < 0 && max > 0 ? ((0 - min) / span) * 100 : 0;
+    const baseline = Number(input.dataset.defaultValue ?? 0);
+    // 双向参数从中点（0）起填；单向参数若默认值不在起点，从默认值起填，静止时无已调整色。
+    const zero = min < 0 && max > 0
+      ? ((0 - min) / span) * 100
+      : baseline > min && baseline < max && span > 0
+        ? ((baseline - min) / span) * 100
+        : 0;
     input.style.setProperty("--fill-from", `${Math.min(zero, position)}%`);
     input.style.setProperty("--fill-to", `${Math.max(zero, position)}%`);
     const row = input.closest(".param-row, .mix-row, #local-row");
     if (row) {
-      const baseline = Number(input.dataset.defaultValue ?? 0);
       const step = Number(input.step);
       // WebKit 有时将正中格序列化成微小的非零数，半个步长内仍是同一格。
       const changed = Math.abs(value - baseline) >= (step > 0 ? step / 2 : 1e-9);
@@ -5078,8 +5085,24 @@ function syncCropBar(doc) {
   }
   for (const row of cropRows.values()) row.setDisabled(locked);
   aspectEl.disabled = locked;
-  levelBtn.textContent = state.levelling ? "拉水平中…（在画面上画一条水平线）" : "拉水平";
-  document.body.dataset.levelling = state.levelling ? "1" : "0";
+  const levelling = Boolean(state.levelling);
+  levelBtn.textContent = levelling ? "拉水平中…" : "拉水平";
+  levelBtn.setAttribute("aria-pressed", String(levelling));
+  levelBtn.dataset.active = levelling ? "1" : "0";
+  const levelHint = document.getElementById("level-hint");
+  if (levelHint) levelHint.hidden = !levelling;
+  document.body.dataset.levelling = levelling ? "1" : "0";
+  syncCropCheckButton();
+}
+
+/** 「检查成片」是开关态：文案、按下态与高亮随状态一起回显。 */
+function syncCropCheckButton() {
+  const btn = document.getElementById("check-final");
+  if (!btn) return;
+  const checking = Boolean(state.checkingFinal);
+  btn.textContent = checking ? "返回改框" : "检查成片";
+  btn.setAttribute("aria-pressed", String(checking));
+  btn.dataset.active = checking ? "1" : "0";
 }
 
 /** 当前构图候选（草稿优先）的内部值上下文，供参数行操作与复位使用。 */
@@ -5208,6 +5231,7 @@ async function composeAndApply(op) {
   }
   await applyPatches(patches);
   syncCropBar(current());
+  syncSliderVisuals();
   updateCropSize();
   await requestPreview();
 }
@@ -5331,6 +5355,7 @@ function exitCheckingFinal() {
   state.cropGView = null;
   state.checkingFinal = false;
   document.body.dataset.checkingFinal = "0";
+  syncCropCheckButton();
   syncFitZoomNow();
   syncViewTabs();
   syncPanUi();
@@ -5408,7 +5433,7 @@ function updateCropSize() {
   const el = document.getElementById("crop-size");
   if (!el || !state.geometryReport?.after) return;
   const size = outputSize(state.geometryReport.after);
-  el.textContent = `成片 ${size.width} × ${size.height}`;
+  el.textContent = `${size.width} × ${size.height}`;
 }
 
 /** `"16:9"` → 16/9；空串／非法 → null（自由框）。 */
@@ -11454,7 +11479,7 @@ document.getElementById("check-final").addEventListener("click", async () => {
   }
   state.checkingFinal = nextChecking;
   document.body.dataset.checkingFinal = state.checkingFinal ? "1" : "0";
-  document.getElementById("check-final").textContent = state.checkingFinal ? "返回改框" : "检查成片";
+  syncCropCheckButton();
   syncFitZoomNow();
   syncViewTabs();
   syncPanUi();

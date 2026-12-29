@@ -26,8 +26,8 @@
         </div>
         <div id="panel-layers" hidden>
           <fieldset id="layer-tree-box" class="tool-group">
-            <legend>图层</legend>
-            <div class="tool-row">
+            <legend>图层树</legend>
+            <div class="tool-row layer-add-row">
               <button id="layer-tree-add-photo" type="button">添加照片…</button>
               <button id="layer-tree-add-solid" type="button">添加纯色</button>
               <button id="layer-tree-add-group" type="button">新建组</button>
@@ -552,68 +552,75 @@
         </div>
       </div>
       <div id="panel-develop" hidden>
-        <p id="develop-unavailable" class="tool-hint">只有 RAW 原片提供显影参数；这张照片的曝光、色彩、锐化与降噪可在「光色」中调整。<button id="develop-to-view" type="button" class="link-button">去光色调整</button></p>
-          <fieldset id="raw-develop-box" class="tool-group" hidden>
-            <legend>显影</legend>
-            <p class="develop-meta">白平衡 <span id="raw-develop-wb"></span> <button id="raw-develop-wb-go" type="button" class="link-button">前往光色</button> · <span id="raw-develop-style"></span></p>
-            <p class="develop-meta" id="raw-develop-basis"></p>
-            <p class="develop-meta" id="raw-develop-extra"></p>
-            <p class="tool-hint develop-limits" id="raw-develop-limits" hidden></p>
-            <div class="tool-row develop-row" data-develop="highlightRecovery">
-              <label><input type="checkbox" /> 高光恢复</label>
-              <button type="button" class="develop-reset" disabled>复位</button>
-              <p class="tool-hint develop-limit" hidden></p>
+        <div id="develop-unavailable" class="develop-empty">
+          <strong>仅 RAW 原片提供显影参数</strong>
+          <p>这张照片的曝光、色彩、锐化与降噪可在「光色」中调整。</p>
+          <button id="develop-to-view" type="button" class="develop-empty-action">前往光色调整</button>
+        </div>
+          <fieldset id="raw-develop-box" class="tool-group develop-panel" hidden>
+            <legend>RAW 显影</legend>
+            <div class="develop-summary">
+              <p class="develop-meta develop-meta--wb">白平衡 <span id="raw-develop-wb"></span><button id="raw-develop-wb-go" type="button" class="link-button">前往光色</button><span id="raw-develop-style"></span></p>
+              <p class="develop-meta" id="raw-develop-basis"></p>
+              <p class="develop-meta" id="raw-develop-extra"></p>
+              <p class="tool-hint develop-limits" id="raw-develop-limits" hidden></p>
             </div>
-            <div class="tool-row develop-row" data-develop="luminanceDenoise">
-              <label>亮度降噪</label>
-              <input type="range" min="0" max="100" step="1" value="0" aria-label="亮度降噪强度" />
-              <output>0</output>
-              <input type="number" class="develop-num" min="0" max="100" step="1" aria-label="数值输入" hidden />
-              <button type="button" class="develop-reset" disabled>复位</button>
-              <p class="tool-hint develop-limit" hidden></p>
-            </div>
-            <div class="tool-row develop-row" data-develop="colorDenoise">
-              <label>彩色降噪</label>
-              <input type="range" min="0" max="100" step="1" value="0" aria-label="彩色降噪强度" />
-              <output>0</output>
-              <input type="number" class="develop-num" min="0" max="100" step="1" aria-label="数值输入" hidden />
-              <button type="button" class="develop-reset" disabled>复位</button>
-              <p class="tool-hint develop-limit" hidden></p>
-            </div>
-            <div class="tool-row develop-row" data-develop="sharpen">
-              <label>基础锐化</label>
-              <input type="range" min="0" max="100" step="1" value="0" aria-label="基础锐化强度" />
-              <output>0</output>
-              <input type="number" class="develop-num" min="0" max="100" step="1" aria-label="数值输入" hidden />
-              <button type="button" class="develop-reset" disabled>复位</button>
-              <p class="tool-hint develop-limit" hidden></p>
-            </div>
-            <div class="tool-row develop-row" data-develop="distortionCorrection">
-              <label><input type="checkbox" /> 畸变校正</label>
-              <button type="button" class="develop-reset" disabled>复位</button>
-              <p class="tool-hint develop-limit" hidden></p>
-            </div>
-            <div class="tool-row develop-row" data-develop="lateralCa">
-              <label><input type="checkbox" /> 横向色差</label>
-              <button type="button" class="develop-reset" disabled>复位</button>
-              <p class="tool-hint develop-limit" hidden></p>
-            </div>
-            <div class="tool-row develop-row" data-develop="vignette">
-              <label>暗角提亮</label>
-              <input type="range" min="0" max="100" step="1" value="0" aria-label="暗角提亮强度" />
-              <output>0</output>
-              <input type="number" class="develop-num" min="0" max="100" step="1" aria-label="数值输入" hidden />
-              <button type="button" class="develop-reset" disabled>复位</button>
-              <p class="tool-hint develop-limit" hidden></p>
-            </div>
-            <div class="tool-row develop-row" data-develop="defringe">
-              <label>去紫边</label>
-              <input type="range" min="0" max="100" step="1" value="0" aria-label="去紫边强度" />
-              <output>0</output>
-              <input type="number" class="develop-num" min="0" max="100" step="1" aria-label="数值输入" hidden />
-              <button type="button" class="develop-reset" disabled>复位</button>
-              <p class="tool-hint develop-limit" hidden></p>
-            </div>
+            <section class="tool-section" aria-labelledby="develop-base-title">
+              <h3 id="develop-base-title" class="tool-section-title">基础显影</h3>
+              <div class="tool-row develop-row develop-row--toggle" data-develop="highlightRecovery">
+                <label class="develop-toggle"><input type="checkbox" /> <span>高光恢复</span></label>
+                <button type="button" class="develop-reset" title="复位为本片初值" aria-label="高光恢复复位" disabled>↺</button>
+                <p class="tool-hint develop-limit" hidden></p>
+              </div>
+              <div class="tool-row develop-row develop-row--slider" data-develop="luminanceDenoise">
+                <label class="develop-label" for="raw-dev-luminanceDenoise">亮度降噪</label>
+                <input id="raw-dev-luminanceDenoise" type="range" min="0" max="100" step="1" value="0" aria-label="亮度降噪强度" />
+                <input type="number" class="develop-num" min="0" max="100" step="1" aria-label="数值输入" />
+                <button type="button" class="develop-reset" title="复位为本片初值" aria-label="亮度降噪复位" disabled>↺</button>
+                <p class="tool-hint develop-limit" hidden></p>
+              </div>
+              <div class="tool-row develop-row develop-row--slider" data-develop="colorDenoise">
+                <label class="develop-label" for="raw-dev-colorDenoise">彩色降噪</label>
+                <input id="raw-dev-colorDenoise" type="range" min="0" max="100" step="1" value="0" aria-label="彩色降噪强度" />
+                <input type="number" class="develop-num" min="0" max="100" step="1" aria-label="数值输入" />
+                <button type="button" class="develop-reset" title="复位为本片初值" aria-label="彩色降噪复位" disabled>↺</button>
+                <p class="tool-hint develop-limit" hidden></p>
+              </div>
+              <div class="tool-row develop-row develop-row--slider" data-develop="sharpen">
+                <label class="develop-label" for="raw-dev-sharpen">基础锐化</label>
+                <input id="raw-dev-sharpen" type="range" min="0" max="100" step="1" value="0" aria-label="基础锐化强度" />
+                <input type="number" class="develop-num" min="0" max="100" step="1" aria-label="数值输入" />
+                <button type="button" class="develop-reset" title="复位为本片初值" aria-label="基础锐化复位" disabled>↺</button>
+                <p class="tool-hint develop-limit" hidden></p>
+              </div>
+            </section>
+            <section class="tool-section" aria-labelledby="develop-lens-title">
+              <h3 id="develop-lens-title" class="tool-section-title">镜头与细节</h3>
+              <div class="tool-row develop-row develop-row--toggle" data-develop="distortionCorrection">
+                <label class="develop-toggle"><input type="checkbox" /> <span>畸变校正</span></label>
+                <button type="button" class="develop-reset" title="复位为本片初值" aria-label="畸变校正复位" disabled>↺</button>
+                <p class="tool-hint develop-limit" hidden></p>
+              </div>
+              <div class="tool-row develop-row develop-row--toggle" data-develop="lateralCa">
+                <label class="develop-toggle"><input type="checkbox" /> <span>横向色差</span></label>
+                <button type="button" class="develop-reset" title="复位为本片初值" aria-label="横向色差复位" disabled>↺</button>
+                <p class="tool-hint develop-limit" hidden></p>
+              </div>
+              <div class="tool-row develop-row develop-row--slider" data-develop="vignette">
+                <label class="develop-label" for="raw-dev-vignette">暗角提亮</label>
+                <input id="raw-dev-vignette" type="range" min="0" max="100" step="1" value="0" aria-label="暗角提亮强度" />
+                <input type="number" class="develop-num" min="0" max="100" step="1" aria-label="数值输入" />
+                <button type="button" class="develop-reset" title="复位为本片初值" aria-label="暗角提亮复位" disabled>↺</button>
+                <p class="tool-hint develop-limit" hidden></p>
+              </div>
+              <div class="tool-row develop-row develop-row--slider" data-develop="defringe">
+                <label class="develop-label" for="raw-dev-defringe">去紫边</label>
+                <input id="raw-dev-defringe" type="range" min="0" max="100" step="1" value="0" aria-label="去紫边强度" />
+                <input type="number" class="develop-num" min="0" max="100" step="1" aria-label="数值输入" />
+                <button type="button" class="develop-reset" title="复位为本片初值" aria-label="去紫边复位" disabled>↺</button>
+                <p class="tool-hint develop-limit" hidden></p>
+              </div>
+            </section>
           </fieldset>
       </div>
       <div id="panel-tool" hidden>
@@ -626,11 +633,12 @@
             <button id="crop-leave-stay" type="button">继续编辑</button>
           </div>
         </dialog>
-        <fieldset id="crop-controls" class="tool-group" hidden>
-          <legend>裁剪构图</legend>
-          <div class="tool-row"><button type="button" data-shaping-tool="refineLiquify">自由液化</button></div>
-          <div class="tool-row">
-            <label>比例
+        <fieldset id="crop-controls" class="tool-group crop-panel" hidden>
+          <legend>构图参数</legend>
+          <section class="crop-section crop-section--first" aria-labelledby="crop-frame-title">
+            <h3 id="crop-frame-title" class="crop-section-title">取景</h3>
+            <div class="crop-select-row">
+              <label for="aspect">比例</label>
               <select id="aspect">
                 <option value="">自由</option>
                 <option value="1:1">1:1</option>
@@ -641,42 +649,55 @@
                 <option value="2:3">2:3</option>
                 <option value="9:16">9:16</option>
               </select>
-            </label>
-            <button id="crop-reset">重置构图</button>
-          </div>
-          <div class="tool-row">
-            <button id="rotate-left" title="逆时针转 90°">↺ 左转</button>
-            <button id="rotate-right" title="顺时针转 90°">↻ 右转</button>
-            <button id="level" title="在画面上拉一条应当水平的线">拉水平</button>
-          </div>
-          <div id="crop-row-angle" class="crop-param-rows"></div>
-          <div class="tool-row">
-            <button id="flip-h" title="水平翻转">⇋ 水平翻转</button>
-            <button id="flip-v" title="垂直翻转">⇅ 垂直翻转</button>
-          </div>
-          <div id="crop-row-perspective" class="crop-param-rows"></div>
-          <div id="crop-row-scale" class="crop-param-rows"></div>
-          <div id="crop-row-offset" class="crop-param-rows"></div>
-          <div class="tool-row">
-            <label>空白
+            </div>
+            <div class="crop-action-grid crop-action-grid--3" role="group" aria-label="旋转与拉水平">
+              <button id="rotate-left" type="button" title="逆时针转 90°">左转</button>
+              <button id="rotate-right" type="button" title="顺时针转 90°">右转</button>
+              <button id="level" type="button" title="在画面上拉一条应当水平的线" aria-pressed="false">拉水平</button>
+            </div>
+            <div id="crop-row-angle" class="crop-param-rows"></div>
+            <p id="level-hint" class="tool-hint crop-level-hint" hidden>在画面上沿水平方向拖一条线；再次点击取消。</p>
+            <div class="crop-action-grid crop-action-grid--2" role="group" aria-label="翻转">
+              <button id="flip-h" type="button" title="水平翻转">水平翻转</button>
+              <button id="flip-v" type="button" title="垂直翻转">垂直翻转</button>
+            </div>
+          </section>
+          <section class="crop-section" aria-labelledby="crop-geometry-title">
+            <div class="crop-section-head">
+              <h3 id="crop-geometry-title" class="crop-section-title">几何校正</h3>
+              <button type="button" class="crop-entry" data-shaping-tool="refineLiquify" title="进入自由液化，推拉局部轮廓">自由液化</button>
+            </div>
+            <div id="crop-row-perspective" class="crop-param-rows"></div>
+            <div id="crop-row-scale" class="crop-param-rows"></div>
+            <div id="crop-row-offset" class="crop-param-rows"></div>
+            <div class="crop-select-row">
+              <label for="blank-policy">空白</label>
               <select id="blank-policy">
                 <option value="crop">裁切空白</option>
                 <option value="keep">保留空白</option>
               </select>
-            </label>
-          </div>
-          <div class="tool-row">
-            <button id="check-final" title="适窗/100% 检查裁后画面">检查成片</button>
-            <span id="crop-size">成片 — × —</span>
-          </div>
-          <div class="tool-row">
-            <button id="crop-done" title="确认整次构图">完成</button>
-            <button id="clear-crop">清除构图</button>
-            <button id="crop-cancel">取消</button>
+            </div>
+          </section>
+          <section class="crop-output" aria-label="成片检查">
+            <div class="crop-output-info">
+              <span class="crop-output-label">成片</span>
+              <span id="crop-size" aria-live="polite">— × —</span>
+            </div>
+            <button id="check-final" type="button" title="适窗/100% 检查裁后画面" aria-pressed="false">检查成片</button>
+          </section>
+          <div class="crop-actions">
+            <div class="crop-actions-main">
+              <button id="crop-cancel" type="button">取消</button>
+              <button id="crop-done" type="button" title="确认整次构图">完成</button>
+            </div>
+            <div class="crop-actions-quiet">
+              <button id="crop-reset" type="button" title="重置构图">重置构图</button>
+              <button id="clear-crop" type="button">清除构图</button>
+            </div>
           </div>
         </fieldset>
         <fieldset id="local-controls" class="tool-group" hidden>
-          <legend>局部 · 选区</legend>
+          <legend>选区</legend>
           <div id="local-context" class="tool-context" role="status" aria-live="polite">
             <div class="context-line">
               <strong id="local-context-tool">局部 · 线性渐变</strong>
@@ -785,8 +806,9 @@
             </div>
             <p class="tool-hint" id="range-hint" hidden></p>
             <div class="tool-row" id="mask-brush-row">
-              <label>笔刷半径 <output id="mask-brush-size">12</output>
+              <label>笔刷半径
                 <input id="mask-brush-radius" type="range" min="1" max="512" step="1" value="12" aria-label="蒙版笔刷半径" />
+                <output id="mask-brush-size">12</output>
               </label>
               <select id="mask-brush-presets" aria-label="画笔预设"><option value="">预设…</option></select>
               <button id="mask-brush-save" type="button">保存预设</button>
@@ -1072,7 +1094,7 @@
           <!-- V4-17：正式「人像」八类入口：肤质、肤色、祛瑕、五官、头发、妆容、脸形、身形。
                人物、范围状态与下一步常驻上下文栏；蒙版精细设置按需展开。 -->
           <fieldset id="portrait-workspace" class="tool-group" hidden>
-            <legend>人像精修</legend>
+            <legend>精修</legend>
             <div id="pw-context" class="tool-context" role="status" aria-live="polite">
               <div class="context-line">
                 <strong id="pw-context-tool">人像 · 肤质</strong>
@@ -1136,7 +1158,7 @@
             <p class="tool-hint" id="pw-status"></p>
           </fieldset>
           <div id="repair-controls" class="tool-group" hidden>
-            <legend>修复</legend>
+            <legend>修复工具</legend>
             <div id="repair-context" class="tool-context" role="status" aria-live="polite">
               <div class="context-line">
                 <strong id="repair-context-tool">修复 · 点修</strong>

@@ -116,6 +116,18 @@
   - 根因：① `#grid-compare` 同时被 `curation_panel.js` 与 `workspace_view.js` 绑定 click，一次点击触发两次 `enterMultiCompare`，第二次 `clearCompareFrames` 清掉在途表并重复发起请求；交互任务槽仅 1 个且等待超时 3 秒，第二格 `admit_task` 报 `task_wait` 显示「此格暂不可用」（09/04 这对实测出现）。② 比较帧 PNG 编码在 dev profile 下未优化 flate2/miniz_oxide，单帧 PNG 编码约 1.4s；大 JPEG 走 `image`/`zune-jpeg` 未优化，单帧 2–4s。③ 4 张 macOS 导出 JPEG（03/06/07/08 剑道服）带紧凑 v4 sRGB ICC（描述仅 "sRGB"、para 函数 3 TRC），未被识别为 sRGB 却与 EXIF ColorSpace=1 判冲突，报 `io.decode.unsupported_color`。
   - 结果：移除 `workspace_view.js` 重复的 compare 监听与 `onCompareSelected` 传参，仅保留 `curation_panel` 入口；`compare_browse_frame` 任务等待超时 3s→8s；`Cargo.toml` dev profile 为 `flate2`/`miniz_oxide`/`lumicraft-io`/`lumicraft-core`/`image`/`zune-jpeg`/`zune-core` 设置 `opt-level=3`；`icc.rs` 新增 `RgbProfile::is_srgb()` 数值等价判定（矩阵/wtpt/TRC 采样对比标准 sRGB），`declarations.rs::is_srgb_profile` 对描述不匹配时回退数值判定；比较格失败页脚显示「读取失败，可重试」。验证：全量 28 张样片 `compare_browse_frame` 均成功（含 4 张紧凑 ICC JPEG，不再报 unsupported_color）；另将对照帧渲染完成后提前归还交互工作位，并用 zlib level 1 无损 PNG 编码缩短编码等待；dev 实屏 09/04 两格 0.82s、03/06 两张 42MP JPEG 两格 1.55s 内全部加载完成（此前 3.53s），且不再出现「此格暂不可用」；`cargo fmt --all -- --check`、`cargo clippy -p lumicraft-io -p lumicraft-service --all-targets -- -D warnings`、icc/declarations 单测、`browse_compare`、紧凑 sRGB JPEG ignored 回归与全量 node 测试 1234/1234 通过。
 
+- [x] 48. 按油 UI 重整「构图」工具页布局：按任务分区、动作分主次、状态回显清晰，不改裁剪/几何语义。
+  - 结果：`develop_panel.html` 将 `#crop-controls` 重组为「取景」（比例、左转/右转/拉水平、水平/垂直翻转、角度）与「几何校正」（透视、长宽/缩放/位移、空白、自由液化入口）两区，底部独立成片区（取消 + 完成主按钮、重置构图/清除构图次级），「成片」尺寸与「检查成片」为独立检查行；全部原控件 id 保留。`stage.css` 新增 `.crop-panel` 样式：动作成组块按钮、统一 28px 选择器与 26px 参数行、默认值不在起点时滑杆静止无已调整色、底部动作区 sticky 以在短窗保持主操作可见；`desktop_workspace.js` 让「拉水平」「检查成片」回显 `aria-pressed` 与高亮/提示行，几何回执到达时即时刷新成片尺寸（修复原来滞后一次操作），构图变更后刷新滑杆已调整态，`#crop-size` 只输出 `宽 × 高`。验证：前端构建通过（417 正式文件）、全量 node 测试 1234/1234 通过；dev 实屏核对亮/暗主题下的分区布局、比例/空白选择器、旋转/翻转/拉水平（含激活提示与退出）、检查成片/返回改框、成片尺寸随旋转/重置即时更新、自由液化入口切换与返回。
+
+- [x] 49. 按油 UI 统一显影、局部、人像、修复四个工具页的层级、动作块与参数行，不改各工具行为与状态机。
+  - 结果：`develop_panel.html` 重排 `#raw-develop-box`（摘要块 + 基础显影 / 镜头与细节两组，显影滑杆显示可编辑数值框并把复位改为 ↺ 图标）与 `#develop-unavailable` 空态块；顶层工具页图例统一为 13px 强标题（选区 / 精修 / 修复工具 / RAW 显影），局部与蒙版笔刷行的数值顺序同步修正；全部原控件 id、controller 选择器（`.develop-row`/`.develop-num`/`.develop-reset`/`.develop-limit`）保留。`tasks_export.css` 追加工具页样式：上下文条改为 13px 标题 + 胶囊状态 + 12px 说明的贴顶块；显式动作恢复为软块按钮并统一按下态；`#local-tools` 3 列、`#repair-tools` 4 列、`#pw-categories` 4 列工具选择块；人像范围采用/局部应用类主操作 accent-soft；选区/蒙版/修复列表、蒙版组成区与共享参数行统一节奏；范围滑杆行按「名称 + 滑杆 + 读数」对齐；显影页补足数字输入框样式。验证：前端构建通过（417 正式文件）、全量 node 测试 1234/1234 通过；dev 实屏核对亮/暗主题下显影 RAW/非 RAW 两态、局部工具块与蒙版参数、人像类别/范围/参数行、修复工具块/参数/操作行及自由液化入口返回。
+
+- [x] 50. 补齐「风格」「图层」两页按油 UI 优化，使七个工具页（显影/构图/局部/人像/修复/风格/图层）视觉规则一致。
+  - 结果：`develop_panel.html` 将图层图例改为「图层树」并标出添加工具条；`tasks_export.css` 追加风格页样式：入口三按钮成组（浏览风格主操作强调）、拖入区改软底块并成组导入、跳转行三列、放入参考图为整宽虚线块；胶片行与创意行统一为「标签 + 滑杆 + 读数/可编辑数值 + 复位 ↺」一行网格，LUT 组/参考匹配为软块，参数折叠收为安静入口，景深/动态模糊参数行沿用统一节奏；图层页添加图层三列成块、空态改软块、图层行/选中/拖放态、所选对象条、详细属性行与旧合成栈折叠均统一按钮/输入/层次。验证：前端构建通过（417 正式文件）、全量 node 测试 1234/1234 通过；dev 实屏核对风格页入口/拖入区/胶片/创意（含滚动到质感与光效、镜头虚化）、图层页空态与亮/暗主题。
+
+- [x] 51. 构图页去杂乱：统一无框软块动作、理顺旋转/角度/翻转顺序并收拢自由液化入口。
+  - 结果：`develop_panel.html` 去掉旋转/翻转按钮字形图标改为纯文字，把角度移到旋转按钮之后、翻转之前（与拉水平相邻），自由液化由独立灰底整行改为「几何校正」标题右侧的安静入口，拉水平提示缩短为单行；`stage.css` 将比例/空白选择器、旋转/翻转按钮、检查成片与取消统一为无边框软块（悬停/按下态一致），数值框保留下沉白底，移除「取景」上方多余分隔线、放大分区留白与行距。前端构建通过（417 正式文件）、全量 node 测试 1234/1234 通过；dev 实屏核对亮/暗主题与拉水平激活/退出，主操作仍完整可见。
+
 ## 验证与归档
 
 > 用户指示：首页仍在迭代、后续还有内容要加，验证走查与归档暂缓。
