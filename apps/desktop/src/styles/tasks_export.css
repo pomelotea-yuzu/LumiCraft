@@ -209,7 +209,7 @@
 .tool-context .context-exit { margin: 0; font-size: 11px; color: var(--muted); line-height: 1.4; overflow-wrap: anywhere; }
 .tool-context p { min-width: 0; }
 .tool-params { display: flex; flex-direction: column; gap: 2px; margin: 4px 0 6px; }
-.tool-params .param-row { grid-template-columns: minmax(62px, max-content) 1fr 44px 16px; }
+.tool-params .param-row { grid-template-columns: minmax(62px, max-content) minmax(0, 1fr) 44px 16px; }
 .tool-params .param-name { word-break: keep-all; }
 .tool-params .param-row[hidden] { display: none !important; }
 .tool-params .param-row .param-error { grid-column: 1 / -1; font-size: 11px; color: var(--danger, #d33); margin: 0; }

@@ -743,6 +743,67 @@ fn gesture_checked_confirmation_validates_baseline_and_issues_ticket() {
 }
 
 #[test]
+fn confirm_after_save_turnover_accepts_pre_save_session_token() {
+    let root = Fix10Root::new("confirm-token-turnover");
+    let service = root.service();
+    let photo = root.write_png("photo.png", 21, 32, 24);
+    root.open_group(&service, &[photo]);
+
+    // 先建立已落盘的方案与修订 1。
+    let first = service
+        .confirm_layer_tree(
+            Some(renamed_tree("一")),
+            &context_for(&service, Some(0), Some(1)),
+        )
+        .unwrap();
+    assert_eq!(first.revision, 1);
+    root.flush_saved(&service, 1);
+
+    // 修订 2 确认后、保存尚未落盘时，前端立刻刷新到的是会话令牌（仍沿用修订 1 的令牌）。
+    let second = service
+        .confirm_layer_tree(
+            Some(renamed_tree("二")),
+            &context_for(&service, Some(1), Some(2)),
+        )
+        .unwrap();
+    assert_eq!(second.revision, 2);
+    let pre_save = service.variant_info().expect("应有方案身份");
+    assert_eq!(pre_save.revision, 2);
+    assert_eq!(
+        pre_save.revision_token, second.revision_token,
+        "保存前刷新到的是确认回执的会话令牌"
+    );
+
+    // 保存落盘后档库为该修订签发新令牌，与确认当时刷到的令牌不同。
+    root.flush_saved(&service, 2);
+    let saved = service.variant_info().expect("落盘后应有方案身份");
+    assert_eq!(saved.revision, 2);
+    assert_ne!(
+        saved.revision_token, pre_save.revision_token,
+        "保存完成后权威令牌推进"
+    );
+
+    // 下一笔确认仍携带保存前刷到的会话令牌：同一修订的新旧令牌都有效，确认成功。
+    let mut ctx = context_for(&service, Some(2), Some(3));
+    ctx.revision_token = Some(pre_save.revision_token.clone());
+    let third = service
+        .confirm_layer_tree(Some(renamed_tree("三")), &ctx)
+        .unwrap();
+    assert_eq!(third.revision, 3);
+    assert_eq!(service.revision(), Some(3));
+
+    // 其它非法令牌仍被拒绝且不推进确认头。
+    let mut bad = context_for(&service, Some(3), Some(4));
+    bad.revision_token = Some("wrong-token".into());
+    let refused = service
+        .confirm_layer_tree(Some(renamed_tree("四")), &bad)
+        .unwrap_err();
+    assert_eq!(refused.stable_code(), "service.stale.revision_token");
+    assert_eq!(service.revision(), Some(3));
+    service.close_archive().unwrap();
+}
+
+#[test]
 fn helper_diagnostic_type_is_nameable() {
     // 仅确认公开诊断类型仍可构造（接口稳定性）。
     let item = LayerNodeDiagnostic {

@@ -362,7 +362,19 @@ export function createGestureController(deps: GestureControllerDeps): GestureCon
       result = interpret(raw, g, "commit");
     } catch (error) {
       const queried = await querySettlement(g);
-      result = queried ?? makeResult(g, "unknown", { reason: errorCode(error), from: "query" });
+      const reason = errorCode(error);
+      if (queried && queried.status !== "unknown") {
+        result = queried;
+      } else if (reason.startsWith("service.")) {
+        // 服务侧明确拒绝（基线/身份过期等）时账本尚未写入；按拒绝收尾并撤销仍持有的意图，
+        // 不能让未明闸门永久拦住后续输入。
+        void deps.invoke("prod_gesture_cancel_intent", {
+          req: { intent: g.intent, activation: g.activation },
+        }).catch(() => undefined);
+        result = makeResult(g, "rejected", { reason, from: "query" });
+      } else {
+        result = queried ?? makeResult(g, "unknown", { reason, from: "query" });
+      }
     }
     if (result.status === "unsettled") {
       // 账本已推进但快照未发布：再按原身份查一次，可由服务补齐发布。

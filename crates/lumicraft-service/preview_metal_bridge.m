@@ -25,6 +25,39 @@ enum {
     LC_PM_PIPELINE_FAIL = 6,
 };
 
+/// 纹理存储模式：统一内存（Apple 芯片 / Intel 集显）可直接共享；独立显卡（AMD 等）不支持共享纹理，
+/// 必须使用托管模式并在 GPU 写入后经 blit 同步，否则上传与回读都会静默得到零值。
+static MTLStorageMode LCTextureStorageMode(id<MTLDevice> device) {
+    return device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
+}
+
+/// 二维线程组调度：始终按 16×16 向上取整派发，不依赖非均匀线程组特性；
+/// 各内核均带 gid 越界返回，多派发的边缘线程不会越界读写。
+static void LCDispatch2D(id<MTLComputeCommandEncoder> enc, uint32_t w, uint32_t h) {
+    if (w == 0u || h == 0u) return;
+    const uint32_t tile = 16u;
+    MTLSize groups = MTLSizeMake(((NSUInteger)w + tile - 1u) / tile,
+                                 ((NSUInteger)h + tile - 1u) / tile, 1);
+    [enc dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(tile, tile, 1)];
+}
+
+/// 托管纹理的 GPU 写入在 CPU getBytes 之前必须显式同步；共享纹理本身一致性由系统保证。
+static int LCSyncTextureForCPURead(id<MTLTexture> tex) {
+    if (tex == nil) return LC_PM_BAD_ARG;
+    if (tex.storageMode != MTLStorageModeManaged) return LC_PM_OK;
+    id<MTLDevice> device = tex.device;
+    id<MTLCommandQueue> queue = device != nil ? [device newCommandQueue] : nil;
+    if (queue == nil) return LC_PM_RENDER_FAIL;
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = cb != nil ? [cb blitCommandEncoder] : nil;
+    if (cb == nil || blit == nil) return LC_PM_RENDER_FAIL;
+    [blit synchronizeResource:tex];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    return cb.status == MTLCommandBufferStatusCompleted ? LC_PM_OK : LC_PM_RENDER_FAIL;
+}
+
 @interface LCPreviewSession : NSObject
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
@@ -1080,7 +1113,7 @@ static id<MTLTexture> LCMakeFloatTexture(id<MTLDevice> device, uint32_t w, uint3
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
                                                                                   width:w height:h mipmapped:NO];
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    td.storageMode = MTLStorageModeShared;
+    td.storageMode = LCTextureStorageMode(device);
     return [device newTextureWithDescriptor:td];
 }
 
@@ -1095,7 +1128,7 @@ static int LCNeighborhoodEncode(id<MTLCommandBuffer> cb, id<MTLComputePipelineSt
     if (t2 != nil) [enc setTexture:t2 atIndex:2];
     if (t3 != nil) [enc setTexture:t3 atIndex:3];
     if (params != NULL) [enc setBytes:params length:paramsLen atIndex:0];
-    [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    LCDispatch2D(enc, w, h);
     [enc endEncoding];
     return LC_PM_OK;
 }
@@ -1316,8 +1349,7 @@ int lc_preview_area_scale(void *session_handle, void *src_tex_handle, const LcrS
         [enc setTexture:srcTex atIndex:0];
         [enc setTexture:dstTex atIndex:1];
         [enc setBytes:params length:sizeof(LcrScaleParams) atIndex:0];
-        [enc dispatchThreads:MTLSizeMake(params->dst_w, params->dst_h, 1)
-            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        LCDispatch2D(enc, params->dst_w, params->dst_h);
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -1412,7 +1444,7 @@ int lc_preview_sample_pixels(void *session_handle, void *tex_handle, uint32_t rx
         [enc setTexture:tex atIndex:0];
         [enc setBuffer:buf offset:0 atIndex:0];
         [enc setBytes:&params length:sizeof(params) atIndex:1];
-        [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        LCDispatch2D(enc, w, h);
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -1606,7 +1638,7 @@ void *lc_raw_develop_texture(void *session_handle, void *raw_handle, const LCRaw
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
                                                                                       width:outW height:outH mipmapped:NO];
         td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-        td.storageMode = MTLStorageModeShared;
+        td.storageMode = LCTextureStorageMode(session.device);
         id<MTLTexture> tex = [session.device newTextureWithDescriptor:td];
         if (tex == nil) {
             if (status != NULL) *status = LC_PM_TEXTURE_FAIL;
@@ -1651,7 +1683,7 @@ void *lc_preview_texture_upload_f32(void *session_handle, const float *data, uin
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
                                                                                       width:width height:height mipmapped:NO];
         td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-        td.storageMode = MTLStorageModeShared;
+        td.storageMode = LCTextureStorageMode(session.device);
         id<MTLTexture> tex = [session.device newTextureWithDescriptor:td];
         if (tex == nil) {
             if (status != NULL) *status = LC_PM_TEXTURE_FAIL;
@@ -1702,6 +1734,8 @@ int lc_preview_texture_read_f32(void *tex_handle, uint32_t x, uint32_t y, uint32
     if (tex_handle == NULL || out == NULL || w == 0 || h == 0) return LC_PM_BAD_ARG;
     LCPreviewTextureBox *box = (__bridge LCPreviewTextureBox *)tex_handle;
     if (!box.isFloat || (uint64_t)x + w > box.width || (uint64_t)y + h > box.height) return LC_PM_BAD_ARG;
+    int sync_rc = LCSyncTextureForCPURead(box.texture);
+    if (sync_rc != LC_PM_OK) return sync_rc;
     [box.texture getBytes:out bytesPerRow:(NSUInteger)w * 4 * sizeof(float)
                fromRegion:MTLRegionMake2D(x, y, w, h) mipmapLevel:0];
     return LC_PM_OK;
@@ -1725,7 +1759,7 @@ int lc_preview_texture_to_srgb8(void *session_handle, void *tex_handle, uint8_t 
         [enc setComputePipelineState:pipe];
         [enc setTexture:box.texture atIndex:0];
         [enc setBuffer:buffer offset:0 atIndex:0];
-        [enc dispatchThreads:MTLSizeMake(box.width, box.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        LCDispatch2D(enc, box.width, box.height);
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -1762,7 +1796,7 @@ int lc_preview_color_chain(void *session_handle, void *src_tex_handle, const Lcr
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
                                                                                       width:dst_width height:dst_height mipmapped:NO];
         td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-        td.storageMode = MTLStorageModeShared;
+        td.storageMode = LCTextureStorageMode(session.device);
         id<MTLTexture> dstTex = [session.device newTextureWithDescriptor:td];
         if (dstTex == nil) return LC_PM_TEXTURE_FAIL;
         id<MTLCommandBuffer> cb = [session.queue commandBuffer];
@@ -1814,7 +1848,7 @@ int lc_preview_color_chain(void *session_handle, void *src_tex_handle, const Lcr
             if (stopBuf == nil) return LC_PM_TEXTURE_FAIL;
             [enc setBuffer:stopBuf offset:0 atIndex:5];
         }
-        [enc dispatchThreads:MTLSizeMake(dst_width, dst_height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        LCDispatch2D(enc, dst_width, dst_height);
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -2060,7 +2094,7 @@ static id<MTLTexture> LCMakeR32Texture(id<MTLDevice> device, uint32_t w, uint32_
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
                                                                                   width:w height:h mipmapped:NO];
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    td.storageMode = MTLStorageModeShared;
+    td.storageMode = LCTextureStorageMode(device);
     return [device newTextureWithDescriptor:td];
 }
 
@@ -2082,7 +2116,7 @@ static int LCGlowEncode(id<MTLDevice> device, id<MTLCommandBuffer> cb, id<MTLCom
         if (wb == nil) return LC_PM_TEXTURE_FAIL;
         [enc setBuffer:wb offset:0 atIndex:1];
     }
-    [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    LCDispatch2D(enc, w, h);
     [enc endEncoding];
     return LC_PM_OK;
 }
@@ -2164,7 +2198,7 @@ int lc_preview_finish(void *session_handle, void *src_tex_handle, const LcrFinis
         [enc setTexture:srcTex atIndex:0];
         [enc setTexture:dstTex atIndex:1];
         [enc setBytes:params length:sizeof(LcrFinishParams) atIndex:0];
-        [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        LCDispatch2D(enc, w, h);
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -2285,7 +2319,7 @@ int lc_preview_raw_postprocess(void *session_handle, void *src_tex_handle, const
         [enc setTexture:srcTex atIndex:0];
         [enc setTexture:dstTex atIndex:1];
         [enc setBytes:params length:sizeof(LcrRawPostParams) atIndex:0];
-        [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        LCDispatch2D(enc, w, h);
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -2485,7 +2519,7 @@ int lc_preview_display_texture(void *session_handle, void *src_tex_handle, uint3
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                                       width:width height:height mipmapped:NO];
         td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-        td.storageMode = MTLStorageModeShared;
+        td.storageMode = LCTextureStorageMode(session.device);
         id<MTLTexture> dstTex = [session.device newTextureWithDescriptor:td];
         if (dstTex == nil) return LC_PM_TEXTURE_FAIL;
         LcrDisplayTextureParams params;
@@ -2498,7 +2532,7 @@ int lc_preview_display_texture(void *session_handle, void *src_tex_handle, uint3
         [enc setTexture:srcTex atIndex:0];
         [enc setTexture:dstTex atIndex:1];
         [enc setBytes:&params length:sizeof(params) atIndex:0];
-        [enc dispatchThreads:MTLSizeMake(width, height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        LCDispatch2D(enc, width, height);
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -2537,7 +2571,7 @@ int lc_preview_display_edr_texture(void *session_handle, void *src_tex_handle,
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
                                                                                       width:width height:height mipmapped:NO];
         td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-        td.storageMode = MTLStorageModeShared;
+        td.storageMode = LCTextureStorageMode(session.device);
         id<MTLTexture> dstTex = [session.device newTextureWithDescriptor:td];
         if (dstTex == nil) return LC_PM_TEXTURE_FAIL;
         LcrDisplayTextureParams params;
@@ -2550,7 +2584,7 @@ int lc_preview_display_edr_texture(void *session_handle, void *src_tex_handle,
         [enc setTexture:srcTex atIndex:0];
         [enc setTexture:dstTex atIndex:1];
         [enc setBytes:&params length:sizeof(params) atIndex:0];
-        [enc dispatchThreads:MTLSizeMake(width, height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        LCDispatch2D(enc, width, height);
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -2600,6 +2634,8 @@ int lc_preview_texture_read_rgba8(void *tex_handle, uint8_t *out) {
     if (tex_handle == NULL || out == NULL) return LC_PM_BAD_ARG;
     LCPreviewTextureBox *box = (__bridge LCPreviewTextureBox *)tex_handle;
     if (box.texture == nil || box.isFloat) return LC_PM_BAD_ARG;
+    int sync_rc = LCSyncTextureForCPURead(box.texture);
+    if (sync_rc != LC_PM_OK) return sync_rc;
     [box.texture getBytes:out bytesPerRow:(NSUInteger)box.width * 4
                fromRegion:MTLRegionMake2D(0, 0, box.width, box.height) mipmapLevel:0];
     return LC_PM_OK;
@@ -2610,6 +2646,8 @@ int lc_preview_texture_read_u16(void *tex_handle, uint16_t *out) {
     if (tex_handle == NULL || out == NULL) return LC_PM_BAD_ARG;
     LCPreviewTextureBox *box = (__bridge LCPreviewTextureBox *)tex_handle;
     if (box.texture == nil || !box.isFloat) return LC_PM_BAD_ARG;
+    int sync_rc = LCSyncTextureForCPURead(box.texture);
+    if (sync_rc != LC_PM_OK) return sync_rc;
     [box.texture getBytes:out bytesPerRow:(NSUInteger)box.width * 8
                fromRegion:MTLRegionMake2D(0, 0, box.width, box.height) mipmapLevel:0];
     return LC_PM_OK;

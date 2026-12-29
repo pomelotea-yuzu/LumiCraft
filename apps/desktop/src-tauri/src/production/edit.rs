@@ -1198,11 +1198,24 @@ pub fn prod_gesture_apply_intent(
         .guard_activation(req.activation)
         .map_err(|e| state.fail(e))?;
     if req.patches.is_empty() || req.patches.len() > 8 {
+        if req.seq == 1 {
+            let _ = state.service.draft_cancel_intent(req.intent);
+        }
         return Err(state.fail(ServiceError::Fault("bad_patch_batch")));
     }
     let mut built = Vec::with_capacity(req.patches.len());
     for patch in req.patches {
-        built.push(to_patch(patch).map_err(|code| state.fail(ServiceError::Fault(code)))?);
+        match to_patch(patch) {
+            Ok(patch) => built.push(patch),
+            Err(code) => {
+                // 首批补丁形状非法：服务侧 pending 意图由 begin_intent 登记，必须在返回错误前清掉，
+                // 否则后续手势 begin_intent 会一直被 GestureOwned 挡住。
+                if req.seq == 1 {
+                    let _ = state.service.draft_cancel_intent(req.intent);
+                }
+                return Err(state.fail(ServiceError::Fault(code)));
+            }
+        }
     }
     let start = state.service.observe_log().start_work();
     let draft = state

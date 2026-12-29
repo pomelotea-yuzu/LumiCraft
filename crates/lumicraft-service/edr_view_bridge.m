@@ -112,7 +112,9 @@ static WKWebView *LCEdrFindWebView(NSView *root) {
     return nil;
 }
 
-/// 网页视口 CSS 坐标 → 宿主 NSView 坐标（与照片原生层同一换算：WebView 内缩与安全区）。
+/// 网页视口 CSS 坐标 → 宿主 NSView 坐标（与照片原生层同一换算：WebView 位置）。
+/// Overlay 标题栏下网页自绘顶栏，CSS 视口从 WebView 顶边开始，safeAreaInsets.top
+/// 只是标题栏重叠区，不能再叠加，否则整层会下移一个标题栏高度并露出白边。
 static NSRect LCEdrHostRect(NSView *host, double x, double y, double w, double h) {
     WKWebView *web = LCEdrFindWebView(host);
     NSRect webRect = (web != nil && (web == host || web.superview == host))
@@ -121,12 +123,8 @@ static NSRect LCEdrHostRect(NSView *host, double x, double y, double w, double h
     double webTopInHost = host.isFlipped
         ? webRect.origin.y
         : NSHeight(host.bounds) - (webRect.origin.y + webRect.size.height);
-    NSEdgeInsets safe = NSEdgeInsetsMake(0, 0, 0, 0);
-    if (@available(macOS 11.0, *)) {
-        safe = web != nil ? web.safeAreaInsets : safe;
-    }
     double left = webRect.origin.x + x;
-    double topFromHostTop = webTopInHost + safe.top + y;
+    double topFromHostTop = webTopInHost + y;
     double top = host.isFlipped ? topFromHostTop : NSHeight(host.bounds) - topFromHostTop - h;
     return NSMakeRect(left, top, w, h);
 }
@@ -255,7 +253,8 @@ static NSRect LCEdrHostRect(NSView *host, double x, double y, double w, double h
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
                                                                                   width:w height:h mipmapped:NO];
     td.usage = MTLTextureUsageShaderRead;
-    td.storageMode = MTLStorageModeShared;
+    // 独立显卡不支持共享纹理，改用托管模式（上传经 replaceRegion 自动同步到 GPU）。
+    td.storageMode = self.device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
     id<MTLTexture> tex = [self.device newTextureWithDescriptor:td];
     if (tex == nil) return NO;
     [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:bytes bytesPerRow:w * 8];

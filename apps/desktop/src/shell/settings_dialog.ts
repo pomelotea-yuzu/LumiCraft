@@ -3,6 +3,8 @@
 // 关闭后还原触发位置与编辑上下文。
 
 import { loadAutoAdvance, saveAutoAdvance } from "../culling/auto_advance.js";
+import { setMarkKeys } from "../culling/culling_keys.js";
+import { loadMarkKeys, saveMarkKeys } from "../culling/mark_keys.js";
 import {
   THUMB_DEFAULT,
   THUMB_MAX,
@@ -24,6 +26,21 @@ import { ZH } from "./i18n_zh.js";
 
 const RESERVED_SHORTCUTS = ["⌘K", "⌘Z", "⌘⇧Z", "⌘Y", "⌘S", "⌘O", "⌘P", "⌘0", "⌘1", "⌘2"];
 
+const MARK_ACTIONS: Array<{ flag: "0" | "1" | "2" | "3"; label: string }> = [
+  { flag: "1", label: "初选" },
+  { flag: "2", label: "精选" },
+  { flag: "3", label: "淘汰" },
+  { flag: "0", label: "清除" },
+];
+
+export interface WorkspacePrefsView {
+  histogramVisible: boolean;
+  endpointsVisible: boolean;
+  historyOpen: boolean;
+}
+
+export type WorkspacePrefKey = "histogramVisible" | "endpointsVisible" | "historyOpen";
+
 export interface SettingsDeps {
   document: Document;
   theme: ThemeController;
@@ -32,6 +49,9 @@ export interface SettingsDeps {
   readCuration: () => { setAutoAdvance: (on: boolean) => void } | null;
   onOpen: () => void;
   onResetLayout?: () => void;
+  invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+  readWorkspacePrefs?: () => WorkspacePrefsView | null;
+  setWorkspacePref?: (key: WorkspacePrefKey, value: boolean) => void;
 }
 
 export interface SettingsDialog {
@@ -47,6 +67,9 @@ export function createSettingsDialog({
   readCuration,
   onOpen,
   onResetLayout,
+  invoke,
+  readWorkspacePrefs,
+  setWorkspacePref,
 }: SettingsDeps): SettingsDialog {
   const get = (id: string) => doc.getElementById(id);
   const view = doc.defaultView;
@@ -59,6 +82,62 @@ export function createSettingsDialog({
   const autoAdvance = get("settings-auto-advance") as HTMLInputElement | null;
   const thumbSize = get("settings-thumb-size") as HTMLInputElement | null;
   const thumbValue = get("settings-thumb-size-value");
+  const histogramVisible = get("settings-histogram-visible") as HTMLInputElement | null;
+  const endpointsVisible = get("settings-endpoints-visible") as HTMLInputElement | null;
+  const historyOpen = get("settings-history-open") as HTMLInputElement | null;
+  const backupAuto = get("settings-backup-auto");
+  const bootStatus = get("settings-boot-status");
+  const modelsStatus = get("settings-models-status");
+  const markKeysContainer = get("settings-mark-keys");
+  const markKeyRowList = get("settings-mark-key-list");
+  const pageTitle = get("settings-title");
+  const search = get("settings-search") as HTMLInputElement | null;
+  const searchEmpty = get("settings-search-empty");
+  const navItems = Array.from(doc.querySelectorAll<HTMLButtonElement>(".settings-nav-item"));
+  const panels = Array.from(doc.querySelectorAll<HTMLElement>("[data-settings-panel]"));
+  let activePage = navItems.find((item) => item.getAttribute("aria-current") === "true")?.dataset.settingsPage ?? "appearance";
+
+  function activatePage(page: string) {
+    if (!panels.some((panel) => panel.dataset.settingsPanel === page)) return;
+    activePage = page;
+    for (const item of navItems) {
+      item.setAttribute("aria-current", String(item.dataset.settingsPage === page));
+    }
+    for (const panel of panels) {
+      panel.hidden = panel.dataset.settingsPanel !== page;
+    }
+    const label = navItems.find((item) => item.dataset.settingsPage === page)?.textContent ?? "";
+    if (pageTitle) pageTitle.textContent = label;
+    if (page === "generative") {
+      doc.dispatchEvent(new CustomEvent("lumicraft:settings-generative"));
+    }
+  }
+
+  function applySearch() {
+    const query = (search?.value ?? "").trim().toLowerCase();
+    let visible = 0;
+    for (const item of navItems) {
+      const page = item.dataset.settingsPage ?? "";
+      const panel = panels.find((candidate) => candidate.dataset.settingsPanel === page);
+      const haystack = `${item.textContent ?? ""}\n${panel?.textContent ?? ""}`.toLowerCase();
+      const match = !query || haystack.includes(query);
+      item.hidden = !match;
+      if (match) visible += 1;
+    }
+    for (const group of Array.from(doc.querySelectorAll<HTMLElement>(".settings-nav-group"))) {
+      const anyVisible = Array.from(group.querySelectorAll<HTMLButtonElement>(".settings-nav-item"))
+        .some((item) => !item.hidden);
+      group.hidden = !anyVisible;
+    }
+    if (searchEmpty) searchEmpty.hidden = visible > 0;
+    if (visible === 0) {
+      for (const panel of panels) panel.hidden = true;
+      return;
+    }
+    const currentVisible = navItems.some((item) => item.dataset.settingsPage === activePage && !item.hidden);
+    const next = currentVisible ? activePage : (navItems.find((item) => !item.hidden)?.dataset.settingsPage ?? activePage);
+    activatePage(next);
+  }
 
   const prefStorage = () => {
     try {
@@ -105,6 +184,86 @@ export function createSettingsDialog({
       btn?.setAttribute("aria-checked", String(theme.mode === mode));
     }
     if (note) note.textContent = theme.warning;
+    const themeOut = get("settings-about-theme");
+    if (themeOut) {
+      const resolved = theme.resolved === "dark" ? ZH.settings.dark : ZH.settings.light;
+      themeOut.textContent = theme.mode === "system" ? `${resolved}（${ZH.settings.system}）` : resolved;
+    }
+  }
+
+  async function renderAbout() {
+    const version = get("settings-about-version");
+    const dataDir = get("settings-about-data-dir");
+    if (!invoke) return;
+    try {
+      const boot = await invoke("prod_boot_hint") as { version?: string; dataDir?: string } | null;
+      if (version) version.textContent = boot?.version || "未知";
+      if (dataDir) dataDir.textContent = boot?.dataDir || "未知";
+    } catch {
+      if (version) version.textContent = "未知";
+      if (dataDir) dataDir.textContent = "未知";
+    }
+  }
+
+  function renderWorkspacePrefs() {
+    const prefs = readWorkspacePrefs?.();
+    if (!prefs) return;
+    if (histogramVisible) histogramVisible.checked = prefs.histogramVisible;
+    if (endpointsVisible) endpointsVisible.checked = prefs.endpointsVisible;
+    if (historyOpen) historyOpen.checked = prefs.historyOpen;
+  }
+
+  async function renderBackupStatus() {
+    if (!invoke) return;
+    try {
+      const status = await invoke("prod_auto_backup_status") as {
+        lastSuccess?: { createdAt?: number } | null;
+        lastFailure?: unknown;
+        busy?: boolean;
+      } | null;
+      if (backupAuto) {
+        const when = status?.lastSuccess?.createdAt
+          ? new Date(Number(status.lastSuccess.createdAt) * 1000).toLocaleString()
+          : "";
+        const parts = [status?.lastSuccess ? `最近成功 ${when || "刚刚"}` : "尚无已验证的自动副本"];
+        if (status?.busy) parts.push("正在创建");
+        if (status?.lastFailure) parts.push("最近尝试失败");
+        backupAuto.textContent = parts.join(" · ");
+      }
+    } catch {
+      if (backupAuto) backupAuto.textContent = "状态读取失败";
+    }
+    try {
+      const boot = await invoke("prod_boot_status") as {
+        blocked?: boolean;
+        code?: string;
+        archiveAttached?: boolean;
+      } | null;
+      if (bootStatus) {
+        bootStatus.textContent = boot?.blocked
+          ? `未通过（${boot.code || "受阻"}）`
+          : (boot?.archiveAttached ? "已通过，档库已接入" : "已通过");
+      }
+    } catch {
+      if (bootStatus) bootStatus.textContent = "状态读取失败";
+    }
+  }
+
+  async function renderModelsStatus() {
+    if (!invoke || !modelsStatus) return;
+    try {
+      const result = await invoke("prod_local_model_catalog") as {
+        capabilities?: Array<{ readiness?: string }>;
+      } | null;
+      const caps = Array.isArray(result?.capabilities) ? result.capabilities : [];
+      const ready = caps.filter((cap) => cap.readiness === "ready").length;
+      const pending = caps.filter((cap) => cap.readiness === "missing" || cap.readiness === "pending_verify").length;
+      modelsStatus.textContent = caps.length
+        ? `已就绪 ${ready} / ${caps.length} 项${pending ? ` · ${pending} 项待准备` : ""}`
+        : "暂无能力条目";
+    } catch {
+      modelsStatus.textContent = "状态读取失败";
+    }
   }
 
   function renderCulling() {
@@ -137,29 +296,78 @@ export function createSettingsDialog({
     }
     if (!shortcutList) return;
     shortcutList.replaceChildren();
-    const rows: Array<[string, string]> = [...ZH.shortcutRows];
-    for (const [combo, label] of rows) {
-      const row = doc.createElement("div");
-      row.className = "settings-shortcut-item";
-      row.setAttribute("role", "listitem");
-      const name = doc.createElement("span");
-      name.textContent = label;
-      const key = doc.createElement("span");
-      key.textContent = combo;
-      row.append(name, key);
-      shortcutList.append(row);
-    }
     const occupied = Object.entries(prefs.shortcuts);
+    if (!occupied.length) {
+      const empty = doc.createElement("span");
+      empty.className = "settings-help";
+      empty.textContent = "暂无自定义工具定位键。";
+      shortcutList.append(empty);
+      return;
+    }
     for (const [toolId, combo] of occupied) {
       const row = doc.createElement("div");
-      row.className = "settings-shortcut-item";
+      row.className = "settings-key-row";
       row.setAttribute("role", "listitem");
       const name = doc.createElement("span");
       name.textContent = tools.find((t) => t.key === toolId)?.label ?? toolId;
       const key = doc.createElement("span");
+      key.className = "settings-key-combo";
       key.textContent = combo;
       row.append(name, key);
       shortcutList.append(row);
+    }
+  }
+
+  function onMarkKeyInput(action: { flag: string; label: string }, input: HTMLInputElement) {
+    const raw = input.value.trim().toLowerCase();
+    const current = loadMarkKeys(prefStorage());
+    if (!/^[a-z0-9]$/.test(raw)) {
+      if (note) note.textContent = "打标键只能是单个字母或数字";
+      input.value = current[action.flag] ?? "";
+      return;
+    }
+    const duplicate = MARK_ACTIONS.find((other) => other.flag !== action.flag && current[other.flag] === raw);
+    if (duplicate) {
+      if (note) note.textContent = `“${raw}” 已被「${duplicate.label}」使用`;
+      input.value = current[action.flag] ?? "";
+      return;
+    }
+    const next = { ...current, [action.flag]: raw };
+    const ok = saveMarkKeys(prefStorage(), next);
+    setMarkKeys(next);
+    if (note) note.textContent = ok ? "" : ZH.settings.storageWarning;
+    for (const other of Array.from(doc.querySelectorAll<HTMLInputElement>("[data-mark-flag]"))) {
+      if (other === input) continue;
+      const flag = other.dataset.markFlag ?? "";
+      if (flag && next[flag]) other.value = next[flag];
+    }
+  }
+
+  function renderMarkKeyInputs() {
+    const keys = loadMarkKeys(prefStorage());
+    const containers: Array<HTMLElement | null> = [markKeysContainer, markKeyRowList];
+    for (const container of containers) {
+      if (!container) continue;
+      const asRow = container === markKeyRowList;
+      container.replaceChildren();
+      for (const action of MARK_ACTIONS) {
+        const row = doc.createElement("label");
+        row.className = asRow ? "settings-key-row" : "settings-mark-key";
+        const name = doc.createElement("span");
+        name.textContent = action.label;
+        const input = doc.createElement("input");
+        input.type = "text";
+        input.maxLength = 1;
+        input.size = 2;
+        input.className = "settings-mark-key-input";
+        input.value = keys[action.flag] ?? "";
+        input.setAttribute("aria-label", `${action.label}快捷键`);
+        input.title = `${action.label}快捷键，点击修改`;
+        input.dataset.markFlag = action.flag;
+        input.addEventListener("input", () => onMarkKeyInput(action, input));
+        row.append(name, input);
+        container.append(row);
+      }
     }
   }
 
@@ -197,10 +405,18 @@ export function createSettingsDialog({
   }
 
   function sync() {
+    if (search) search.value = "";
+    applySearch();
+    activatePage(activePage);
     renderAppearance();
     renderCulling();
+    renderWorkspacePrefs();
+    renderMarkKeyInputs();
     renderShortcuts();
     renderFavorites();
+    void renderAbout();
+    void renderBackupStatus();
+    void renderModelsStatus();
     if (shortcutHelp) shortcutHelp.textContent = "";
   }
 
@@ -217,8 +433,23 @@ export function createSettingsDialog({
     });
   }
 
+  for (const item of navItems) {
+    on(item, "click", () => activatePage(item.dataset.settingsPage ?? ""));
+  }
+  on(search, "input", () => applySearch());
+
   on(get("settings-reset-layout"), "click", () => {
     onResetLayout?.();
+  });
+
+  on(histogramVisible, "change", () => {
+    if (histogramVisible) setWorkspacePref?.("histogramVisible", histogramVisible.checked);
+  });
+  on(endpointsVisible, "change", () => {
+    if (endpointsVisible) setWorkspacePref?.("endpointsVisible", endpointsVisible.checked);
+  });
+  on(historyOpen, "change", () => {
+    if (historyOpen) setWorkspacePref?.("historyOpen", historyOpen.checked);
   });
 
   on(autoAdvance, "change", () => {

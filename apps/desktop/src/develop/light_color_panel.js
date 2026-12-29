@@ -94,7 +94,8 @@ export function segmentIsNeutral(seg) {
 /** 把候选文档的段归一（去空子段）；用于避免提交无意义的中性段。 */
 export function normalizeSegment(seg) {
   if (!seg || segmentIsNeutral(seg)) return null;
-  const out = { ...seg };
+  // 与 Rust LightColorSegment.version 对齐：缺版本会被服务端判为 malformed 并拒绝整段补丁。
+  const out = { version: 1, ...seg };
   if (out.luma_curve) {
     const pts = out.luma_curve.points;
     if (Array.isArray(pts) && pts.length === 2 && pts[0].x === 0 && pts[0].y === 0 && pts[1].x === 4096 && pts[1].y === 4096) {

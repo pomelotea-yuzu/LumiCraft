@@ -15,11 +15,14 @@ export function createDesktopChrome({
   readPanelModel,
   readWorkspaceView,
   readCuration,
+  readWorkspacePrefs,
+  setWorkspacePref,
   resetWorkspaceLayout,
   onSelectCulling,
   onSelectEditor,
   onSelectLayout,
   onDirectJpeg,
+  onGoHome,
 }) {
   let settingsDialog = null;
   let theme = null;
@@ -49,10 +52,13 @@ export function createDesktopChrome({
     });
     settingsDialog = createSettingsDialog({
       document,
+      invoke,
       theme,
       readPanelModel,
       readWorkspaceView,
       readCuration,
+      readWorkspacePrefs,
+      setWorkspacePref,
       onOpen: () => {},
       onResetLayout: resetWorkspaceLayout,
     });
@@ -64,6 +70,7 @@ export function createDesktopChrome({
       onSelectLayout,
       onThemeChange: () => { refreshAppearance?.(); },
       onDirectJpeg,
+      onGoHome,
     });
     lifecycle?.add(() => shell?.dispose?.());
     return { theme, settingsDialog, shell };

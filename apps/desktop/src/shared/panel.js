@@ -70,7 +70,6 @@ function make(doc, tag, className) {
 export function createPanel(doc, model, handlers = {}) {
   const root = make(doc, "div", "panel-root");
   const inputs = new Map();
-  const outputs = new Map();
   const numbers = new Map();
   const resets = new Map();
   const rows = new Map();
@@ -94,7 +93,6 @@ export function createPanel(doc, model, handlers = {}) {
       });
       rows.set(item.key, created);
       inputs.set(item.key, created.input);
-      outputs.set(item.key, created.output);
       numbers.set(item.key, created.number);
       resets.set(item.key, created.reset);
       fieldset.appendChild(created.row);
@@ -129,5 +127,5 @@ export function createPanel(doc, model, handlers = {}) {
     for (const row of rows.values()) row.dispose();
   }
 
-  return { root, model, inputs, outputs, numbers, setValues, setDisabled, dispose };
+  return { root, model, inputs, numbers, setValues, setDisabled, dispose };
 }

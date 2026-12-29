@@ -8,8 +8,7 @@ import {
   statusSummary,
 } from "./generative_prefs.js";
 
-export function createGenerativePrefsController({ document, invoke, openTopLayer, closeTopLayer, fail }) {
-  const root = document.getElementById("generative-dialog");
+export function createGenerativePrefsController({ document, invoke, fail }) {
   const statusEl = document.getElementById("generative-status");
   const enabledBtn = document.getElementById("generative-enabled");
   const keyInput = document.getElementById("generative-key");
@@ -23,7 +22,7 @@ export function createGenerativePrefsController({ document, invoke, openTopLayer
   let busy = false;
 
   function render() {
-    if (!root) return;
+    if (!statusEl && !enabledBtn && !opsEl) return;
     if (statusEl) statusEl.textContent = statusSummary(view);
     if (enabledBtn) {
       enabledBtn.textContent = view?.enabled ? "停用外部服务" : "启用外部服务";
@@ -124,24 +123,14 @@ export function createGenerativePrefsController({ document, invoke, openTopLayer
     }
   }
 
-  function open() {
-    if (!root) return;
-    root.hidden = false;
-    openTopLayer(root, keyInput, close);
+  // FIX11：设置页切到「生成式处理」时按需读取状态（启动与开图不触碰凭据或网络）。
+  document.addEventListener("lumicraft:settings-generative", () => {
     if (noteEl) noteEl.textContent = "";
     void refresh();
-  }
-
-  function close() {
-    if (root) root.hidden = true;
-    closeTopLayer(root);
-  }
-
-  document.getElementById("generative-open")?.addEventListener("click", open);
-  document.getElementById("generative-dialog-close")?.addEventListener("click", close);
+  });
   enabledBtn?.addEventListener("click", () => { void toggleEnabled(); });
   saveBtn?.addEventListener("click", () => { void saveKey(); });
   removeBtn?.addEventListener("click", () => { void removeKey(); });
 
-  return { open, close };
+  return { refresh };
 }

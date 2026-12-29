@@ -140,7 +140,7 @@ export function createRecentThumbLoader({
           });
           if (!job.canceled && !job.settled && isCurrent(job.generation)
             && latestByKey.get(job.key) === job.slot && !(bytes instanceof Error)) {
-            const blob = new Blob([bytes as BlobPart], { type: "image/png" });
+            const blob = new Blob([bytes as BlobPart], { type: "image/jpeg" });
             url = URL.createObjectURL(blob);
           }
         } catch {

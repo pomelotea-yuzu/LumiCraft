@@ -240,8 +240,7 @@ test("控制器：已有肤质条目直接显示参数、范围已确认并可�
   // 肤质首屏直接呈现参数行（柔肤滑杆），前一行是组停用/复位/恢复笔控件。
   const row = nodes.get("pw-params").children.find((child) => child.dataset?.param === "portrait.texture.smooth");
   assert.ok(row, "应有保纹理柔肤参数行");
-  const range = row.children[1];
-  const input = range.children[0];
+  const input = row.children[1];
   assert.equal(input.value, "0.3");
   input.value = "0.8";
   input.fire("input");
@@ -859,13 +858,13 @@ test("控制器：两人不同值换人改一项、停用复位与恢复笔", as
   workspace.setVisible(true);
   workspace.setCategory("tone");
   const findRow = (key) => nodes.get("pw-params").children.find((child) => child.dataset?.param === key);
-  const coolInput = () => findRow("portrait.tone.cool_warm").children[1].children[0];
+  const coolInput = () => findRow("portrait.tone.cool_warm").children[1];
   assert.equal(coolInput().value, "0.8");
 
   // 换到第二人：显示其不同值，改一个字段只写第二人。
   nodes.get("pw-people").children[1].fire("click");
   assert.equal(coolInput().value, "-0.8");
-  const evenInput = findRow("portrait.tone.even").children[1].children[0];
+  const evenInput = findRow("portrait.tone.even").children[1];
   evenInput.value = "0.4";
   evenInput.fire("change");
   await new Promise((resolve) => setTimeout(resolve, 0));
@@ -1405,11 +1404,11 @@ test("控制器：五官/头发/妆容范围保护入口、缺范围禁用、启
   // 缺范围：明确提示且参数禁用、尝试调节不提交。
   assert.match(findById(params(), "pw-feature-range-hint").textContent, /缺范围|尚未建立|无范围时参数禁用/);
   const whitenRow = findRow("portrait.facial.left_eye.whiten");
-  assert.equal(whitenRow.children[1].children[0].disabled, true);
+  assert.equal(whitenRow.children[1].disabled, true);
   const applyCount = () => calls.filter(([name]) => name === "prod_portrait_apply").length;
   const before = applyCount();
-  whitenRow.children[1].children[0].value = "0.5";
-  whitenRow.children[1].children[0].fire("change");
+  whitenRow.children[1].value = "0.5";
+  whitenRow.children[1].fire("change");
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(applyCount(), before, "无范围时不得只调参数");
 
@@ -1434,10 +1433,10 @@ test("控制器：五官/头发/妆容范围保护入口、缺范围禁用、启
   assert.equal(paintCall[1].req.protection, false);
   assert.equal(docState.portrait.entries[0].features.facial.lips.range_object_id, "feat-range-1");
   assert.match(findById(params(), "pw-feature-range-hint").textContent, /范围已确认/);
-  assert.equal(findRow("portrait.facial.lips.saturation").children[1].children[0].disabled, false);
+  assert.equal(findRow("portrait.facial.lips.saturation").children[1].disabled, false);
 
   // 调一个字段后复位该部位。
-  const satInput = findRow("portrait.facial.lips.saturation").children[1].children[0];
+  const satInput = findRow("portrait.facial.lips.saturation").children[1];
   satInput.value = "0.5";
   satInput.fire("change");
   await new Promise((resolve) => setTimeout(resolve, 0));
@@ -1767,15 +1766,15 @@ test("控制器：脸形/身形候选核对、手工标定、取消重标定、�
   // 调位移量：折叠风险拒绝保留原值并显示上限提示；正常值写入。
   adjustReject = true;
   const amountRow = findDeep((node) => node.dataset?.param === "portrait.shape.jaw");
-  amountRow.children[1].children[0].value = "0.9";
-  amountRow.children[1].children[0].fire("change");
+  amountRow.children[1].value = "0.9";
+  amountRow.children[1].fire("change");
   await wait();
   assert.equal(findShapingPart("se1", "jaw").params.amount, 0);
   assert.match(findById(params(), "pw-shape-hint").textContent, /折叠|0\.25/);
   adjustReject = false;
   const amountRow2 = findDeep((node) => node.dataset?.param === "portrait.shape.jaw");
-  amountRow2.children[1].children[0].value = "0.4";
-  amountRow2.children[1].children[0].fire("change");
+  amountRow2.children[1].value = "0.4";
+  amountRow2.children[1].fire("change");
   await wait();
   assert.equal(findShapingPart("se1", "jaw").params.amount, 0.4);
 
@@ -1961,10 +1960,11 @@ test("控制器：多人共同调整标量、混合、显式绝对值、缺范�
   assert.match(findById(params(), "pw-shared-summary").textContent, /共同调整 2 人/);
   const smoothRow = () => findRow("portrait.texture.smooth");
   assert.equal(smoothRow().dataset.mixed, "1");
-  assert.equal(smoothRow().children[1].children[1].textContent, "混合");
-  assert.equal(smoothRow().children[1].children[0].disabled, false);
-  smoothRow().children[1].children[0].value = "0.45";
-  smoothRow().children[1].children[0].fire("change");
+  assert.equal(smoothRow().children[2].value, "");
+  assert.equal(smoothRow().children[2].placeholder, "混合");
+  assert.equal(smoothRow().children[1].disabled, false);
+  smoothRow().children[1].value = "0.45";
+  smoothRow().children[1].fire("change");
   await wait();
   let sharedCall = calls.filter(([name]) => name === "prod_portrait_shared_adjust").at(-1);
   assert.deepEqual(sharedCall[1].req.entryIds, ["e1", "e2"]);
@@ -1975,16 +1975,17 @@ test("控制器：多人共同调整标量、混合、显式绝对值、缺范�
   assert.equal(docState.portrait.entries[1].texture.smooth, 0.45);
   assert.equal(docState.portrait.entries[2].texture.smooth, 0.4, "未选第三人保持原值");
   assert.notEqual(smoothRow().dataset.mixed, "1");
-  assert.equal(smoothRow().children[1].children[1].textContent, "0.45");
+  assert.equal(smoothRow().children[2].value, "0.45");
 
   // 肤色类别：三人不同值显示混合；改一个字段只写该字段，其余字段保留。
   nodes.get("pw-people").children[2].fire("click");
   workspace.setCategory("tone");
   const coolRow = () => findRow("portrait.tone.cool_warm");
   assert.equal(coolRow().dataset.mixed, "1");
-  assert.equal(coolRow().children[1].children[1].textContent, "混合");
-  coolRow().children[1].children[0].value = "0.3";
-  coolRow().children[1].children[0].fire("change");
+  assert.equal(coolRow().children[2].value, "");
+  assert.equal(coolRow().children[2].placeholder, "混合");
+  coolRow().children[1].value = "0.3";
+  coolRow().children[1].fire("change");
   await wait();
   assert.deepEqual(docState.portrait.entries.map((item) => item.tone.cool_warm), [0.3, 0.3, 0.3]);
   const evenRow = () => findRow("portrait.tone.even");
@@ -2006,7 +2007,7 @@ test("控制器：多人共同调整标量、混合、显式绝对值、缺范�
   assert.match(targetsText, /肤色组已停用/);
   assert.match(targetsText, /缺皮肤范围/);
   const disabledEven = findRow("portrait.tone.even");
-  assert.equal(disabledEven.children[1].children[0].disabled, true);
+  assert.equal(disabledEven.children[1].disabled, true);
   assert.match(disabledEven.title, /肤色组已停用/);
   assert.match(disabledEven.title, /缺皮肤范围/);
 
@@ -2025,28 +2026,28 @@ test("控制器：多人共同调整标量、混合、显式绝对值、缺范�
   workspace.syncFromDocument();
   rejectOnce = true;
   const beforeReject = JSON.parse(JSON.stringify(docState.portrait));
-  coolRow().children[1].children[0].value = "0.6";
-  coolRow().children[1].children[0].fire("change");
+  coolRow().children[1].value = "0.6";
+  coolRow().children[1].fire("change");
   await wait();
   assert.deepEqual(docState.portrait, beforeReject, "服务拒绝时不得部分写入");
   assert.match(findById(params(), "pw-shared-hint").textContent, /未写入任何人物/);
   assert.match(findById(params(), "pw-shared-service-issues").textContent, /缺皮肤范围/);
-  coolRow().children[1].children[0].value = "0.6";
-  coolRow().children[1].children[0].fire("change");
+  coolRow().children[1].value = "0.6";
+  coolRow().children[1].fire("change");
   await wait();
   assert.deepEqual(docState.portrait.entries.map((item) => item.tone.cool_warm), [0.6, 0.6, 0.6]);
 
   // 修订冲突：保留原值并提示重试；下一次按新基线成功。
   staleOnce = true;
   const beforeStale = JSON.parse(JSON.stringify(docState.portrait));
-  evenRow().children[1].children[0].value = "0.33";
-  evenRow().children[1].children[0].fire("change");
+  evenRow().children[1].value = "0.33";
+  evenRow().children[1].fire("change");
   await wait();
   assert.deepEqual(docState.portrait, beforeStale, "修订冲突不得写入");
   assert.match(findById(params(), "pw-shared-hint").textContent, /修订已变化.*重试/);
   const retryRevision = revision;
-  evenRow().children[1].children[0].value = "0.33";
-  evenRow().children[1].children[0].fire("change");
+  evenRow().children[1].value = "0.33";
+  evenRow().children[1].fire("change");
   await wait();
   sharedCall = calls.filter(([name]) => name === "prod_portrait_shared_adjust").at(-1);
   assert.equal(sharedCall[1].req.revision, retryRevision, "重试使用刷新后的共同基线");
@@ -2060,9 +2061,9 @@ test("控制器：多人共同调整标量、混合、显式绝对值、缺范�
   // 退出多选回到单人：显示所选人自己的值，可继续独立修改且不影响另一人。
   nodes.get("pw-people-multi").fire("click");
   const singleEven = findRow("portrait.tone.even");
-  assert.equal(singleEven.children[1].children[0].value, "0.33");
-  singleEven.children[1].children[0].value = "0.9";
-  singleEven.children[1].children[0].fire("change");
+  assert.equal(singleEven.children[1].value, "0.33");
+  singleEven.children[1].value = "0.9";
+  singleEven.children[1].fire("change");
   await wait();
   const applyCall = calls.filter(([name]) => name === "prod_portrait_apply").at(-1);
   assert.ok(applyCall, "回到单人后走单人提交");
@@ -2172,8 +2173,8 @@ test("控制器：单项字段/当前人物/修复/部位对照的观察身份�
 
   // 选中冷暖参数后开启单项对照：观察固定到该人该字段。
   const coolRow = findRow("portrait.tone.cool_warm");
-  coolRow.children[1].children[0].value = "0.8";
-  coolRow.children[1].children[0].fire("change");
+  coolRow.children[1].value = "0.8";
+  coolRow.children[1].fire("change");
   await wait();
   const applyBeforeCompare = calls.filter(([name]) => name === "prod_portrait_apply").length;
   const revisionBeforeCompare = revision;

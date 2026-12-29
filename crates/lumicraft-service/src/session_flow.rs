@@ -403,6 +403,7 @@ impl EditorService {
         state.ledger = Some(ledger);
         state.binding = Some(binding.clone());
         state.variant = Some(identity.clone());
+        state.variant_token_aliases.clear();
         state.default_alias = None;
         state.archive_note = Some(note.clone());
         state.activation_id = activation_id;
@@ -434,6 +435,7 @@ impl EditorService {
             state = lock(&self.state)?;
             state.binding = None;
             state.variant = None;
+            state.variant_token_aliases.clear();
             state.default_alias = None;
             drop(state);
             self.queue.detach();
@@ -1038,6 +1040,7 @@ impl EditorService {
 
     /// V4-06/1.4：冷启动最近工作小图。按记录核验原片并用同一份输入字节生成小图，
     /// 与活动工作区无关：不接纳会话、不写档、不改当前画布。
+    /// FIX11：最长边 512 的 JPEG 封面，macOS 走 `ImageIO` 降采样。
     ///
     /// # Errors
     ///
@@ -1056,7 +1059,8 @@ impl EditorService {
         // FIX10：一次读取同时完成身份核对与缩略图解码，不再按路径重开。
         let (verified, binding, _source_lease) =
             self.read_thumbnail_source(path, expected.as_ref())?;
-        let bytes = lumicraft_io::thumbnail_png_from_verified(&verified, &binding.canonical_path)?;
+        let bytes =
+            lumicraft_io::recent_thumbnail_jpeg_from_verified(&verified, &binding.canonical_path)?;
         let lease = self.budget.try_acquire(
             BudgetKind::IpcCopy,
             u64::try_from(bytes.len()).unwrap_or(u64::MAX),

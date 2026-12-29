@@ -173,19 +173,29 @@ fn parse_hex_color(text: &str) -> Option<(f32, f32, f32)> {
 /// V4-12/9：新照片/新上下文接管原生照片层；先撤下旧层并作废旧帧。
 #[tauri::command]
 pub fn prod_photo_claim(
+    window: tauri::WebviewWindow,
     state: State<'_, ProdState>,
     owner: String,
     display_generation: u64,
+    background: Option<String>,
 ) -> bool {
     let claimed = state
         .photo_lease
         .lock()
         .map(|mut lease| lease.claim(&owner, display_generation))
         .unwrap_or(false);
+    if std::env::var_os("LUMICRAFT_PHOTO_DEBUG").is_some() {
+        eprintln!("photo_claim owner={owner} gen={display_generation} claimed={claimed}");
+    }
     if !claimed {
         return false;
     }
     state.photo_stage.clear();
+    if let Some(color) = background.as_deref().and_then(parse_hex_color)
+        && let Ok(host) = window.ns_view()
+    {
+        PhotoLayer::set_window_background(host, color.0, color.1, color.2);
+    }
     if let Ok(slot) = state.photo_layer.lock()
         && let Some(layer) = slot.as_ref()
     {
@@ -278,6 +288,9 @@ pub fn prod_photo_hide(
         .lock()
         .map(|lease| lease.allows_hide(&owner, display_generation))
         .unwrap_or(false);
+    if std::env::var_os("LUMICRAFT_PHOTO_DEBUG").is_some() {
+        eprintln!("photo_hide owner={owner} gen={display_generation} allowed={allowed}");
+    }
     if !allowed {
         // 旧照片/旧面板的晚到隐藏不得撤下新层，也不得清掉新层待呈现帧。
         return false;

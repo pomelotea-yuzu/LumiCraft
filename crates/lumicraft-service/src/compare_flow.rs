@@ -295,17 +295,7 @@ impl EditorService {
     ///
     /// 无会话、无上一步、参数非法或附件准备失败。
     pub fn compare_open_self(&self, base: &str) -> Result<CompareOpen, ServiceError> {
-        let (
-            binding,
-            session,
-            archive,
-            activation,
-            photo_id,
-            file_name,
-            base_doc,
-            current_doc,
-            base_label,
-        ) = {
+        let (binding, session, archive, activation, photo_id, file_name, confirmed, export) = {
             let state = lock(&self.state)?;
             let group = state.workspace.clone();
             let current = group
@@ -317,28 +307,6 @@ impl EditorService {
                 .and_then(|g| g.find(&current))
                 .map_or_else(|| current.clone(), |e| e.name.clone());
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
-            let confirmed = ledger.confirmed().clone();
-            let export = ledger.history_export();
-            // V4-08/4.1："step:<id>" 供历史步骤临时查看（只读；不改账本与取景）。
-            let mut baseline_label = "原图";
-            let baseline_doc = if let Some(step_id) = base.strip_prefix("step:") {
-                baseline_label = "查看步骤";
-                self.history_step_document(step_id)?
-            } else {
-                match base {
-                    "original" => original_compare_document(&confirmed),
-                    "before" => {
-                        // 本次修改前：撤销栈顶（最近一步之前的确认文档）。
-                        let prev = export
-                            .undo
-                            .last()
-                            .ok_or(ServiceError::Fault("compare.no_before"))?;
-                        baseline_label = "本次修改前";
-                        prev.document.clone()
-                    }
-                    _ => return Err(ServiceError::Fault("compare.unknown_base")),
-                }
-            };
             (
                 state
                     .binding
@@ -350,14 +318,31 @@ impl EditorService {
                 state.activation_id,
                 current,
                 name,
-                baseline_doc,
-                confirmed,
-                baseline_label,
+                ledger.confirmed().clone(),
+                ledger.history_export(),
             )
+        };
+        // V4-08/4.1："step:<id>" 供历史步骤临时查看（只读；不改账本与取景）。
+        // history_step_document 内部要加 self.state 锁，必须在锁外解析，否则自死锁。
+        let (base_label, base_doc) = if let Some(step_id) = base.strip_prefix("step:") {
+            ("查看步骤", self.history_step_document(step_id)?)
+        } else {
+            match base {
+                "original" => ("原图", original_compare_document(&confirmed)),
+                "before" => {
+                    // 本次修改前：撤销栈顶（最近一步之前的确认文档）。
+                    let prev = export
+                        .undo
+                        .last()
+                        .ok_or(ServiceError::Fault("compare.no_before"))?;
+                    ("本次修改前", prev.document.clone())
+                }
+                _ => return Err(ServiceError::Fault("compare.unknown_base")),
+            }
         };
         let _ = (&binding, &archive); // 附件准备走 service 绑定，这里仅确保已挂载会话
         let mut views = Vec::with_capacity(2);
-        for (doc, rev, name) in [(&base_doc, 0u64, base_label), (&current_doc, 1u64, "当前")] {
+        for (doc, rev, name) in [(&base_doc, 0u64, base_label), (&confirmed, 1u64, "当前")] {
             let snapshot = lumicraft_io::snapshot_with_document(&session.source, doc, rev);
             snapshot.validate_params()?;
             // V4-08/4.2：基准与当前各自按冻结构图求成片边界（裁切不同也可区分）。

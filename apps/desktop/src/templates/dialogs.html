@@ -1,9 +1,9 @@
   <!-- C26 方案另存：命名后走 prod_variant_save_as -->
-  <div id="variant-name-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="另存方案" hidden>
+  <div id="variant-name-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="另存版本" hidden>
     <div class="dlg-card">
-      <p class="dlg-title">另存方案</p>
+      <p class="dlg-title">另存版本</p>
       <label>名称
-        <input id="variant-name-input" maxlength="64" aria-label="新方案名称" />
+        <input id="variant-name-input" maxlength="64" aria-label="新版本名称" />
       </label>
       <div class="dlg-actions">
         <button id="variant-name-cancel">取消</button>
@@ -332,56 +332,291 @@
       </div>
     </div>
   </div>
-  <!-- V4-06/3.1：统一设置，启动页与工作区共用；由正式对话框层管理焦点 -->
-  <div id="settings-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-labelledby="settings-title" hidden>
-    <div class="dlg-card settings-card">
+  <!-- FIX11：独立设置页（左侧分类 + 搜索，右侧内容卡片）；由统一对话框层管理 Esc 与焦点循环 -->
+  <section id="settings-dialog" class="dialog-shell settings-page" role="dialog" aria-modal="true" aria-labelledby="settings-title" hidden>
+    <aside class="settings-side">
+      <button id="settings-back" class="settings-back" type="button">← 返回应用</button>
+      <input id="settings-search" class="settings-search" type="search" placeholder="搜索设置…" aria-label="搜索设置">
+      <nav id="settings-nav" class="settings-nav" aria-label="设置分类">
+        <div class="settings-nav-group">
+          <p class="settings-nav-title">偏好</p>
+          <button type="button" class="settings-nav-item" data-settings-page="appearance" aria-current="true">外观</button>
+          <button type="button" class="settings-nav-item" data-settings-page="culling">选片</button>
+          <button type="button" class="settings-nav-item" data-settings-page="shortcuts">快捷键</button>
+          <button type="button" class="settings-nav-item" data-settings-page="workspace">工作区</button>
+        </div>
+        <div class="settings-nav-group">
+          <p class="settings-nav-title">功能与数据</p>
+          <button type="button" class="settings-nav-item" data-settings-page="backup">备份与恢复</button>
+          <button type="button" class="settings-nav-item" data-settings-page="models">本机模型</button>
+          <button type="button" class="settings-nav-item" data-settings-page="generative">生成式处理</button>
+        </div>
+        <div class="settings-nav-group">
+          <p class="settings-nav-title">其他</p>
+          <button type="button" class="settings-nav-item" data-settings-page="about">关于 LumiCraft</button>
+        </div>
+      </nav>
+    </aside>
+    <div class="settings-main">
       <header class="settings-head">
-        <h2 id="settings-title">设置</h2>
-        <button id="settings-close" type="button" aria-label="关闭设置">关闭</button>
+        <h2 id="settings-title">外观</h2>
       </header>
       <p class="dlg-note" id="settings-note" role="status" aria-live="polite"></p>
+      <p id="settings-search-empty" class="settings-help" hidden>没有匹配的设置。</p>
       <div class="settings-body">
-        <section class="settings-section" aria-labelledby="settings-appearance-title">
-          <h3 id="settings-appearance-title">外观</h3>
-          <div class="settings-row" role="radiogroup" aria-label="外观">
-            <button id="settings-theme-light" type="button" role="radio" aria-checked="false">浅色</button>
-            <button id="settings-theme-dark" type="button" role="radio" aria-checked="false">深色</button>
-            <button id="settings-theme-system" type="button" role="radio" aria-checked="false">跟随系统</button>
-          </div>
-          <p class="settings-help" id="settings-theme-help">跟随系统时，界面随 macOS 外观变化；选择浅色或深色则始终使用所选外观。</p>
-        </section>
-        <section class="settings-section" aria-labelledby="settings-culling-title">
-          <h3 id="settings-culling-title">选片</h3>
-          <label class="settings-check"><input id="settings-auto-advance" type="checkbox"> 打标后自动前进</label>
-          <label class="settings-range">缩略图大小 <input id="settings-thumb-size" type="range" min="120" max="320" step="20" value="180" aria-label="缩略图大小"><output id="settings-thumb-size-value" for="settings-thumb-size"></output></label>
-        </section>
-        <section class="settings-section" aria-labelledby="settings-shortcuts-title">
-          <h3 id="settings-shortcuts-title">快捷键</h3>
-          <p class="settings-help">常用浏览与选片键位固定可用；工具定位键可在这里修改或清除。</p>
-          <div id="settings-shortcut-list" class="settings-shortcut-list" role="list"></div>
-          <div class="settings-row">
-            <select id="settings-shortcut-tool" aria-label="选择要配置的工具定位键"></select>
-            <input id="settings-shortcut-input" type="text" aria-label="输入快捷键组合" placeholder="如 ⌥1" size="12">
-            <button id="settings-shortcut-apply" type="button">应用</button>
-            <button id="settings-shortcut-clear" type="button">清除</button>
-          </div>
-          <p class="settings-help" id="settings-shortcut-help" role="status" aria-live="polite"></p>
-        </section>
-        <section class="settings-section" aria-labelledby="settings-workspace-title">
-          <h3 id="settings-workspace-title">工作区</h3>
-          <p class="settings-help">常用工具固定在工具查找表中，便于快速定位。</p>
-          <div id="settings-favorite-list" class="settings-favorite-list" role="list"></div>
-          <div class="settings-row">
-            <button id="settings-reset-layout" type="button">恢复默认布局</button>
-            <span class="settings-help">重置栏宽、显隐与工具展开位置；已固定项目用各自的取消固定入口管理。</span>
+        <section class="settings-page-panel" data-settings-panel="appearance" aria-label="外观">
+          <div class="settings-card">
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">界面主题</span>
+                <p class="settings-help" id="settings-theme-help">跟随系统时，界面随 macOS 外观变化；选择浅色或深色则始终使用所选外观。</p>
+              </div>
+              <div class="settings-row" role="radiogroup" aria-label="界面主题">
+                <button id="settings-theme-light" type="button" role="radio" aria-checked="false">浅色</button>
+                <button id="settings-theme-dark" type="button" role="radio" aria-checked="false">深色</button>
+                <button id="settings-theme-system" type="button" role="radio" aria-checked="false">跟随系统</button>
+              </div>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">菜单语言与快捷切换</span>
+                <p class="settings-help">系统菜单跟随 macOS 首选语言显示中文或英文；顶栏的月亮/太阳按钮可快速切换浅色与深色。</p>
+              </div>
+              <span class="settings-about-value">跟随系统（中文 / English）</span>
+            </div>
           </div>
         </section>
-      </div>
-      <div class="dlg-actions">
-        <button id="settings-done" type="button">完成</button>
+        <section class="settings-page-panel" data-settings-panel="culling" aria-label="选片" hidden>
+          <div class="settings-card">
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">打标后自动前进</span>
+                <p class="settings-help">给照片打上初选、精选或淘汰后自动移到下一张。</p>
+              </div>
+              <label class="settings-check"><input id="settings-auto-advance" type="checkbox"><span class="check-on">开启</span><span class="check-off">关闭</span></label>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">缩略图大小</span>
+                <p class="settings-help">影响选片网格与照片带的缩略图显示尺寸。</p>
+              </div>
+              <label class="settings-range"><input id="settings-thumb-size" type="range" min="120" max="320" step="20" value="180" aria-label="缩略图大小"><output id="settings-thumb-size-value" for="settings-thumb-size"></output></label>
+            </div>
+            <div class="settings-item settings-item-stack">
+              <div class="settings-item-info">
+                <span class="settings-item-title">常用打标键</span>
+                <p class="settings-help">每个动作一个按键（单个字母或数字，不可重复）；在选片网格、单张复核与比较中生效，与「快捷键」页共用同一设置。</p>
+              </div>
+              <div id="settings-mark-keys" class="settings-row settings-mark-keys" role="group" aria-label="常用打标键"></div>
+            </div>
+          </div>
+        </section>
+        <section class="settings-page-panel" data-settings-panel="shortcuts" aria-label="快捷键" hidden>
+          <div class="settings-card">
+            <div class="settings-item settings-item-stack">
+              <div class="settings-item-info">
+                <span class="settings-item-title">常用键位</span>
+                <p class="settings-help">打标键可在右侧输入框自定义（单个字母或数字，不可重复）；其余为固定键位或系统菜单键。</p>
+              </div>
+              <div id="settings-mark-key-list" class="settings-key-list" role="list" aria-label="打标键"></div>
+              <div class="settings-key-list" role="list" aria-label="固定键位">
+                <div class="settings-key-row"><span>前后浏览</span><span class="settings-key-combo">← / →</span></div>
+                <div class="settings-key-row"><span>工具查找</span><span class="settings-key-combo">⌘K</span></div>
+                <div class="settings-key-row"><span>撤销 / 重做（选片网格中 ⌘Z 撤回改标）</span><span class="settings-key-combo">⌘Z / ⇧⌘Z</span></div>
+                <div class="settings-key-row"><span>适窗 / 100% 查看</span><span class="settings-key-combo">⌘0 / ⌘1</span></div>
+                <div class="settings-key-row"><span>看原图 / 看编辑后</span><span class="settings-key-combo">B</span></div>
+                <div class="settings-key-row"><span>分割对照（当前 vs 原图）</span><span class="settings-key-combo">C</span></div>
+                <div class="settings-key-row"><span>并排比较版本</span><span class="settings-key-combo">V</span></div>
+                <div class="settings-key-row"><span>另存版本</span><span class="settings-key-combo">S</span></div>
+                <div class="settings-key-row"><span>专注查看 / 退出专注</span><span class="settings-key-combo">F</span></div>
+                <div class="settings-key-row"><span>收起调整 / 展开调整</span><span class="settings-key-combo">H</span></div>
+                <div class="settings-key-row"><span>历史与保存点</span><span class="settings-key-combo">L</span></div>
+                <div class="settings-key-row"><span>按住临时看当前</span><span class="settings-key-combo">\</span></div>
+                <div class="settings-key-row"><span>单张导出</span><span class="settings-key-combo">⌘E</span></div>
+                <div class="settings-key-row"><span>打开照片 / 打开文件夹</span><span class="settings-key-combo">⌘O / ⇧⌘O</span></div>
+                <div class="settings-key-row"><span>打开设置</span><span class="settings-key-combo">⌘,</span></div>
+                <div class="settings-key-row"><span>关闭窗口 / 退出 LumiCraft</span><span class="settings-key-combo">⌘W / ⌘Q</span></div>
+              </div>
+            </div>
+            <div class="settings-item settings-item-stack">
+              <div class="settings-item-info">
+                <span class="settings-item-title">工具定位键</span>
+                <p class="settings-help">为常用工具设置定位快捷键，可在这里修改或清除。</p>
+              </div>
+              <div id="settings-shortcut-list" class="settings-key-list" role="list"></div>
+              <div class="settings-row">
+                <select id="settings-shortcut-tool" aria-label="选择要配置的工具定位键"></select>
+                <input id="settings-shortcut-input" type="text" aria-label="输入快捷键组合" placeholder="如 ⌥1" size="12">
+                <button id="settings-shortcut-apply" type="button">应用</button>
+                <button id="settings-shortcut-clear" type="button">清除</button>
+              </div>
+              <p class="settings-help" id="settings-shortcut-help" role="status" aria-live="polite"></p>
+            </div>
+          </div>
+        </section>
+        <section class="settings-page-panel" data-settings-panel="workspace" aria-label="工作区" hidden>
+          <div class="settings-card">
+            <div class="settings-item settings-item-stack">
+              <div class="settings-item-info">
+                <span class="settings-item-title">常用工具固定</span>
+                <p class="settings-help">固定的工具会出现在工具查找表（⌘K）顶部，便于快速定位；可在查找表中继续固定其他工具。</p>
+              </div>
+              <div id="settings-favorite-list" class="settings-favorite-list" role="list"></div>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">显示直方图</span>
+                <p class="settings-help">在光色面板显示亮度 / RGB 直方图。</p>
+              </div>
+              <label class="settings-check"><input id="settings-histogram-visible" type="checkbox"><span class="check-on">开启</span><span class="check-off">关闭</span></label>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">直方图黑白端点</span>
+                <p class="settings-help">在直方图显示黑白场端点标记。</p>
+              </div>
+              <label class="settings-check"><input id="settings-endpoints-visible" type="checkbox"><span class="check-on">开启</span><span class="check-off">关闭</span></label>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">历史记录默认展开</span>
+                <p class="settings-help">打开或切换照片时展开历史记录面板。</p>
+              </div>
+              <label class="settings-check"><input id="settings-history-open" type="checkbox"><span class="check-on">开启</span><span class="check-off">关闭</span></label>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">恢复默认布局</span>
+                <p class="settings-help">重置栏宽、显隐与工具展开位置；已固定项目用各自的取消固定入口管理。</p>
+              </div>
+              <button id="settings-reset-layout" type="button">恢复默认布局</button>
+            </div>
+          </div>
+        </section>
+        <section class="settings-page-panel" data-settings-panel="backup" aria-label="备份与恢复" hidden>
+          <div class="settings-card">
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">备份与恢复</span>
+                <p class="settings-help">创建完整备份、从已验证副本恢复、导入编辑副本；自动副本状态与启动检查受阻信息在那里查看。</p>
+              </div>
+              <button id="backup-open" type="button">打开备份与恢复…</button>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">自动副本</span>
+                <p class="settings-help">最近自动轮换副本的状态。</p>
+              </div>
+              <output id="settings-backup-auto" class="settings-about-path">—</output>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">启动检查</span>
+                <p class="settings-help">档库恢复裁决与升级检查的当前结果。</p>
+              </div>
+              <output id="settings-boot-status">—</output>
+            </div>
+          </div>
+        </section>
+        <section class="settings-page-panel" data-settings-panel="models" aria-label="本机模型" hidden>
+          <div class="settings-card">
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">本机模型</span>
+                <p class="settings-help">查看本机离线模型能力，校验、安装、更新或移除模型包。</p>
+              </div>
+              <button id="model-open" type="button">打开本机模型…</button>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">模型状态</span>
+                <p class="settings-help">本机离线选片与主体识别能力的就绪情况。</p>
+              </div>
+              <output id="settings-models-status">—</output>
+            </div>
+          </div>
+        </section>
+        <section class="settings-page-panel" data-settings-panel="generative" aria-label="生成式处理" hidden>
+          <div class="settings-card">
+            <div class="settings-item settings-item-stack">
+              <div class="settings-item-info">
+                <span class="settings-item-title">外部服务</span>
+                <p class="settings-help">外部服务默认停用。启用并配置密钥后，可在修复、图层与构图入口主动发起生成；每次发送前都会确认范围、费用、留存与数据用途。常规修复、本机换底、裁剪与离线交付不受影响。</p>
+                <p class="settings-help" id="generative-status"></p>
+              </div>
+              <div class="settings-row">
+                <button id="generative-enabled" type="button" aria-pressed="false">启用外部服务</button>
+                <button id="generative-key-remove" type="button">移除密钥</button>
+              </div>
+            </div>
+            <div class="settings-item settings-item-stack">
+              <div class="settings-item-info">
+                <span class="settings-item-title">OpenAI API 密钥</span>
+                <p class="settings-help">密钥保存在系统钥匙串，不写入档库或日志；保存或移除后旧的发送确认自动失效。</p>
+              </div>
+              <div class="settings-row">
+                <input id="generative-key" type="password" autocomplete="off" placeholder="粘贴 OpenAI API 密钥" aria-label="OpenAI API 密钥" />
+                <button id="generative-key-save" type="button">保存密钥</button>
+              </div>
+            </div>
+            <div class="settings-item settings-item-stack">
+              <div class="settings-item-info">
+                <span class="settings-item-title">逐操作可用状态</span>
+                <p class="settings-help">每项能力当前是否可用与原因。</p>
+              </div>
+              <div id="generative-ops" role="list" aria-label="逐操作可用状态"></div>
+            </div>
+            <div class="settings-item settings-item-stack">
+              <div class="settings-item-info">
+                <span class="settings-item-title">服务与计费</span>
+              </div>
+              <div id="generative-info"></div>
+            </div>
+            <p class="dlg-note" id="generative-note" role="status"></p>
+          </div>
+        </section>
+        <section class="settings-page-panel" data-settings-panel="about" aria-label="关于 LumiCraft" hidden>
+          <div class="settings-card">
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">应用</span>
+                <p class="settings-help">产品名称。</p>
+              </div>
+              <span class="settings-about-value">LumiCraft</span>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">版本</span>
+                <p class="settings-help">当前安装的 LumiCraft 版本。</p>
+              </div>
+              <output id="settings-about-version">—</output>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">界面主题</span>
+                <p class="settings-help">当前生效的外观。</p>
+              </div>
+              <output id="settings-about-theme">—</output>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">支持格式</span>
+                <p class="settings-help">启动页「打开照片」与选片可读取的常见格式。</p>
+              </div>
+              <span class="settings-about-value">JPEG、PNG、HEIC、TIFF、WebP、AVIF 和常见 RAW</span>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">数据位置</span>
+                <p class="settings-help">本机档库、备份与最近记录所在目录。</p>
+              </div>
+              <output id="settings-about-data-dir" class="settings-about-path">—</output>
+            </div>
+          </div>
+        </section>
       </div>
     </div>
-  </div>
+  </section>
   <!-- V4-06/2.4-2.5：最近工作重新定位的影响确认（原生可聚焦控件，不依赖浏览器 confirm） -->
   <div id="recent-confirm-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-labelledby="recent-confirm-title" hidden>
     <div class="dlg-card">
@@ -421,29 +656,6 @@
     </div>
   </div>
   <!-- V3-25 · 偏好 → 生成式处理：启停外部服务与钥匙串密钥 -->
-  <div id="generative-dialog" class="dialog-shell" hidden>
-    <div class="dlg-card" role="dialog" aria-modal="true" aria-labelledby="generative-dialog-title">
-      <header class="model-header">
-        <div>
-          <h2 id="generative-dialog-title">生成式处理</h2>
-          <p class="dlg-note" id="generative-status"></p>
-        </div>
-        <button id="generative-dialog-close" type="button">关闭</button>
-      </header>
-      <p class="dlg-note">外部服务默认停用。启用并配置密钥后，可在修复、图层与构图入口主动发起生成；每次发送前都会确认范围、费用、留存与数据用途。常规修复、本机换底、裁剪与离线交付不受影响。</p>
-      <div class="dlg-actions">
-        <button id="generative-enabled" type="button" aria-pressed="false">启用外部服务</button>
-        <button id="generative-key-remove" type="button">移除密钥</button>
-      </div>
-      <div class="model-filters">
-        <input id="generative-key" type="password" autocomplete="off" placeholder="粘贴 OpenAI API 密钥" aria-label="OpenAI API 密钥" />
-        <button id="generative-key-save" type="button">保存密钥</button>
-      </div>
-      <div id="generative-ops" role="list" aria-label="逐操作可用状态"></div>
-      <div id="generative-info"></div>
-      <p class="dlg-note" id="generative-note" role="status"></p>
-    </div>
-  </div>
   <!-- V3-25 · 发送确认：实际编码输入、位置、蒙版、描述、费用与数据规则 -->
   <div id="generative-confirm-dialog" class="dialog-shell" hidden>
     <div class="dlg-card gc-card" role="dialog" aria-modal="true" aria-labelledby="gc-title">
@@ -579,15 +791,6 @@
         <button id="backup-confirm-apply">替换本机编辑档库</button>
       </div>
       <p class="dlg-note" id="backup-confirm-note"></p>
-    </div>
-  </div>
-  <!-- V3-03/1.3：⌘K 工具查找——选结果只定位控件，不应用效果 -->
-  <div id="find-dialog" class="dialog-shell" hidden role="dialog" aria-modal="true" aria-label="查找工具或参数">
-    <div class="dlg-card find-card">
-      <p class="dlg-title">查找工具或参数</p>
-      <input id="find-input" type="search" placeholder="输入中文名或别名，如「曝光」「曲线」「色温」" aria-label="查找工具或参数" autocomplete="off" />
-      <div id="find-results" role="listbox" aria-label="工具结果"></div>
-      <p class="dlg-note" id="find-hint">↑↓ 选择 · 回车定位 · Esc 关闭 · 查找不会修改照片</p>
     </div>
   </div>
   <script type="module" src="production.js"></script>

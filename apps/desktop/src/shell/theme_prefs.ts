@@ -87,8 +87,13 @@ export function createThemeController({
     if (document.body.dataset.theme !== resolved) {
       document.body.dataset.theme = resolved;
     }
-    const button = document.getElementById("theme");
-    if (button) button.textContent = resolved === "dark" ? "切换亮色" : "切换暗色";
+    // FIX11：顶栏快捷切换按钮的提示与可访问名称随生效外观变化（图标由 body[data-theme] 控制）。
+    const quick = document.getElementById("theme-toggle");
+    if (quick) {
+      const label = resolved === "dark" ? "切换亮色" : "切换暗色";
+      quick.title = label;
+      quick.setAttribute("aria-label", label);
+    }
     // 原生标题栏与交通灯按钮必须和界面外观同步，避免浅色界面配深色标题栏。
     onNativeTheme?.(mode);
     onThemeChange?.(resolved);

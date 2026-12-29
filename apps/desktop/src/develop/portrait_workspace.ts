@@ -1942,12 +1942,10 @@ export function createPortraitWorkspace(deps: PortraitWorkspaceDeps): PortraitWo
   function applySharedRowDisplay(row: ParamRow, item: SliderSpec): void {
     const fieldGroup = fieldGroupOf(item.path);
     const state = sharedRowState(item.path, fieldGroup);
-    const output = row.output as any;
     const number = row.number as any;
     if (state.mixed) {
       (row.row as any).dataset.mixed = "1";
-      output.textContent = "混合";
-      if (number && doc.activeElement !== row.input && doc.activeElement !== row.number) {
+      if (number) {
         number.value = "";
         number.placeholder = "混合";
       }

@@ -168,16 +168,24 @@ int lc_photo_make_webview_transparent(void *host_view) {
     return LC_PHOTO_OK;
 }
 
-/// 兼容旧调用：内容视图底色保持透明，画布留边改由网页 canvas 自身绘制。
-/// 任何给窗口/内容视图设置画布深灰的做法都会透到 macOS 标题栏，导致浅色界面标题栏变灰黑。
+/// 宿主视图底色：原生照片层在 WKWebView 下方，网页画布透明处先露出宿主底色。
+/// Overlay 标题栏下顶栏由网页自绘且不透明，设置宿主底色不会再染到标题栏；
+/// 画布重建/层切换的透明间隙显示画布色，而不是窗口默认白底（边沿闪烁）。
 void lc_photo_set_window_background(void *host_view, double r, double g, double b) {
-    (void)r; (void)g; (void)b;
     if (host_view == NULL) return;
     NSView *host = (__bridge NSView *)host_view;
     host.wantsLayer = YES;
-    if (host.layer != nil) {
-        host.layer.backgroundColor = [NSColor clearColor].CGColor;
-    }
+    if (host.layer == nil) return;
+    // 逐帧呈现都会带同一个画布底色，同色同宿主不重复换层背景。
+    uint32_t rgb = ((uint32_t)(r * 255.0 + 0.5) << 16)
+                 | ((uint32_t)(g * 255.0 + 0.5) << 8)
+                 | (uint32_t)(b * 255.0 + 0.5);
+    static __weak NSView *lastHost = nil;
+    static uint32_t lastRGB = 0;
+    if (lastHost == host && lastRGB == rgb) return;
+    lastHost = host;
+    lastRGB = rgb;
+    host.layer.backgroundColor = [NSColor colorWithSRGBRed:r green:g blue:b alpha:1.0].CGColor;
 }
 
 void lc_photo_view_place(void *handle, double x, double y, double w, double h) {
@@ -187,6 +195,8 @@ void lc_photo_view_place(void *handle, double x, double y, double w, double h) {
     if (host == nil) return;
     // x/y 来自网页视口的 CSS 坐标，以 WKWebView 左上角为原点；宿主的 bounds 可能包含
     // 标题栏或 WebView 内缩，必须先换算到宿主坐标，否则整层会偏移并露出窗口底色。
+    // Overlay 标题栏下网页自绘顶栏，CSS 视口从 WebView 顶边开始，safeAreaInsets.top
+    // 只是标题栏重叠区，不能再叠加，否则整层会下移一个标题栏高度并露出白边。
     WKWebView *web = LCFindWebView(host);
     NSRect webRect = (web != nil && (web == host || web.superview == host))
         ? web.frame
@@ -194,12 +204,8 @@ void lc_photo_view_place(void *handle, double x, double y, double w, double h) {
     double webTopInHost = host.isFlipped
         ? webRect.origin.y
         : NSHeight(host.bounds) - (webRect.origin.y + webRect.size.height);
-    NSEdgeInsets safe = NSEdgeInsetsMake(0, 0, 0, 0);
-    if (@available(macOS 11.0, *)) {
-        safe = web != nil ? web.safeAreaInsets : safe;
-    }
     double left = webRect.origin.x + x;
-    double topFromHostTop = webTopInHost + safe.top + y;
+    double topFromHostTop = webTopInHost + y;
     double top = host.isFlipped ? topFromHostTop : NSHeight(host.bounds) - topFromHostTop - h;
     [view setFrame:NSMakeRect(left, top, w, h)];
     if (getenv("LUMICRAFT_PHOTO_DEBUG") != NULL) {
@@ -210,7 +216,7 @@ void lc_photo_view_place(void *handle, double x, double y, double w, double h) {
         fprintf(stderr,
                 "photo_place host=%s hf=(%.1f,%.1f,%.1f,%.1f) hb=(%.1f,%.1f,%.1f,%.1f) hflip=%d "
                 "web=%s wf=(%.1f,%.1f,%.1f,%.1f) wb=(%.1f,%.1f,%.1f,%.1f) wflip=%d "
-                "safe=(%.1f,%.1f,%.1f,%.1f) in=(%.1f,%.1f,%.1f,%.1f) out=(%.1f,%.1f,%.1f,%.1f)\n",
+                "in=(%.1f,%.1f,%.1f,%.1f) out=(%.1f,%.1f,%.1f,%.1f)\n",
                 host.className.UTF8String,
                 hf.origin.x, hf.origin.y, hf.size.width, hf.size.height,
                 hb.origin.x, hb.origin.y, hb.size.width, hb.size.height,
@@ -219,7 +225,6 @@ void lc_photo_view_place(void *handle, double x, double y, double w, double h) {
                 wf.origin.x, wf.origin.y, wf.size.width, wf.size.height,
                 wb.origin.x, wb.origin.y, wb.size.width, wb.size.height,
                 web != nil ? web.isFlipped : 0,
-                safe.top, safe.left, safe.bottom, safe.right,
                 x, y, w, h, left, top, w, h);
     }
     CAMetalLayer *layer = (CAMetalLayer *)[view layer];
@@ -245,7 +250,8 @@ int lc_photo_view_present(void *handle, const char *key, const uint8_t *rgba, ui
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                                       width:w height:h mipmapped:NO];
         td.usage = MTLTextureUsageShaderRead;
-        td.storageMode = MTLStorageModeShared;
+        // 独立显卡不支持共享纹理，改用托管模式（上传经 replaceRegion 自动同步到 GPU）。
+        td.storageMode = view.device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
         view.texture = [view.device newTextureWithDescriptor:td];
         if (view.texture == nil) return LC_PHOTO_UPLOAD_FAIL;
         view.texWidth = w;

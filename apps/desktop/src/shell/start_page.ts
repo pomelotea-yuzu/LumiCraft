@@ -35,7 +35,11 @@ export function createStartPage({ document, openTopLayer, closeTopLayer, onOpenS
     if (!settings || !settings.hidden) return;
     settings.hidden = false;
     onOpenSettings?.();
-    openTopLayer(settings, get("settings-close"), closeSettings);
+    openTopLayer(
+      settings,
+      settings.querySelector<HTMLElement>('.settings-nav-item[aria-current="true"]') ?? get("settings-back"),
+      closeSettings,
+    );
   }
 
   function setHasRecent(has: boolean, showEmpty = false) {
@@ -52,11 +56,10 @@ export function createStartPage({ document, openTopLayer, closeTopLayer, onOpenS
     cleanups.push(() => el.removeEventListener(event, fn));
   };
   const iconText = () => {
-    for (const id of ["blank-settings", "settings-open", "topbar-settings"]) {
+    for (const id of ["topbar-settings"]) {
       on(get(id), "click", openSettings);
     }
-    on(get("settings-close"), "click", closeSettings);
-    on(get("settings-done"), "click", closeSettings);
+    on(get("settings-back"), "click", closeSettings);
   };
   iconText();
 

@@ -477,6 +477,27 @@ test("2.1 ensure() 等待 begin 回执并给出带令牌的激活视图", async 
   await controller.cancel();
 });
 
+test("2.2 服务侧明确拒绝：按拒绝收尾并撤销意图，不阻塞后续输入", async () => {
+  const h = createHarness();
+  h.override("prod_gesture_commit_intent", (_args, index) => {
+    if (index === 1) throw new Error("service.stale.revision_token");
+    return undefined;
+  });
+  const { controller, events } = h.controller();
+  controller.apply([patch(1.0)]);
+  const first = await controller.finish();
+  assert.equal(first.status, "rejected");
+  assert.equal(first.reason, "service.stale.revision_token");
+  assert.equal(h.count("prod_gesture_cancel_intent"), 1, "清理残留意图");
+  assert.equal(events.unknown.length, 0, "不进入未明闸门");
+  assert.equal(controller.uncertainResult, null);
+  // 下一笔手势按新意图重新登记并成功。
+  const second = await controller.apply([patch(0.5)], { commit: true });
+  assert.equal(second.status, "confirmed");
+  assert.equal(second.revision, 1);
+  assert.equal(events.confirmed.length, 1);
+});
+
 test("2.1 曲线/混色/光色/高光保持全局手势候选作用域，几何补丁退出", async () => {
   const globalPatches = [
     { kind: "curve", channel: "rgb", curve: null },

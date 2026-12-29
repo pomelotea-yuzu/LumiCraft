@@ -4,14 +4,14 @@
 export const ZH = {
   brand: {
     name: "LumiCraft",
-    titleEmpty: "打开照片开始工作",
-    titleHasRecent: "从最近工作继续，或打开新照片",
+    titleEmpty: "今天修哪一张？",
+    titleHasRecent: "今天修哪一张？",
     formats: "支持 JPEG、PNG、HEIC、TIFF、WebP、AVIF 和常见 RAW 格式",
   },
   actions: {
-    openPhoto: "打开照片…",
-    openFolder: "打开文件夹…",
-    newLayout: "新建排版…",
+    openPhoto: "打开照片",
+    openFolder: "打开文件夹",
+    newLayout: "新建排版",
     settings: "设置…",
     openGroup: "打开多张…",
     openProject: "打开项目…",
@@ -26,6 +26,7 @@ export const ZH = {
     retry: "重试读取",
     remove: "从最近工作移除",
     more: "更多操作",
+    closeMenu: "关闭菜单",
     relocate: "重新定位",
     openOriginal: "打开原片",
     continueEdit: "继续修图",
@@ -34,6 +35,7 @@ export const ZH = {
     continueSet: "继续组图",
     continueLayout: "继续排版",
     thumbnailAlt: "原片预览",
+    folderImageMissing: "文件夹图片不存在",
     legacyPathNote: "旧记录只有原片路径，将从「打开原片」核验",
     unverifiedNote: "旧记录尚未核验原片内容",
     variantLine: "已保存",
@@ -112,12 +114,6 @@ export const ZH = {
     unfavorite: "解除固定",
     storageWarning: "本机存储不可用，本次修改已生效，但下次启动可能恢复旧值",
   },
-  shortcutRows: [
-    ["1 / 2 / X / D", "初选 / 精选 / 淘汰 / 清除"],
-    ["⌘Z", "撤回上次改标"],
-    ["← / →", "前后浏览"],
-    ["⌘K", "工具查找"],
-  ] as Array<[string, string]>,
 } as const;
 
 export function typeLabelZh(kind: string): string {

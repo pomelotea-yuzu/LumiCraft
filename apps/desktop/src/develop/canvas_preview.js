@@ -192,15 +192,26 @@ export function createCanvasPreview({
   }
 
   /** 先发布视口，再允许预览取票；只有最新意图的回执会写进状态。 */
-  async function publishViewport() {
-    const intent = ++state.viewIntent;
-    const activation = state.activationId;
-    const viewport = currentViewport();
-    const ack = await invoke("prod_viewport_publish", { req: { intent, viewport, activation } });
-    if (activation !== state.activationId || intent !== state.viewIntent) return state.publishedView;
-    state.publishedView = ack;
-    state.viewGeneration = ack.generation;
-    return ack;
+  // 视口发布串行化：开图末尾取景与窗口/布局刷新可能同时请求预览，并发发布意图
+  // 若后发先至会被服务判成 stale.view_intent；排队后一次只有一个在途，意图单调到达。
+  let publishChain = Promise.resolve();
+  function publishViewport() {
+    const run = async () => {
+      const activation = state.activationId;
+      const viewport = currentViewport();
+      if (state.publishedView && viewportKey(state.publishedView.viewport) === viewportKey(viewport)) {
+        return state.publishedView;
+      }
+      const intent = ++state.viewIntent;
+      const ack = await invoke("prod_viewport_publish", { req: { intent, viewport, activation } });
+      if (activation !== state.activationId || intent !== state.viewIntent) return state.publishedView;
+      state.publishedView = ack;
+      state.viewGeneration = ack.generation;
+      return ack;
+    };
+    const next = publishChain.then(run, run);
+    publishChain = next.then(() => {}, () => {});
+    return next;
   }
 
   async function ensurePublishedView() {
@@ -480,13 +491,18 @@ export function createCanvasPreview({
       const published = await ensurePublishedView();
       if (deadline.expired || !published || activation !== state.activationId || !canvas.clientWidth || !canvas.clientHeight) return;
       const seq = ++state.seq;
-      const diagActive = Boolean(state.diagnostics?.exposure || state.diagnostics?.gamut);
+      // 交互手势期间跳过全分辨率工作图诊断（会禁用 GPU 快路并逐像素扫描），
+      // 松手后的清晰帧自动补算；警示叠层与统计在手势中沿用上一帧，避免闪烁。
+      const diagRequested = state.gesture
+        ? null
+        : (state.diagnostics?.exposure || state.diagnostics?.gamut ? { ...state.diagnostics } : null);
+      const diagActive = Boolean(diagRequested);
       if (diagActive) {
         onDiagnosticsUpdated?.({
           pending: true,
           selection: {
-            exposure: Boolean(state.diagnostics?.exposure),
-            gamut: Boolean(state.diagnostics?.gamut),
+            exposure: Boolean(diagRequested.exposure),
+            gamut: Boolean(diagRequested.gamut),
           },
           scope: state.view,
         });
@@ -536,7 +552,7 @@ export function createCanvasPreview({
         ...displayReqFields(),
         gestureIntent,
         edrHeadroom,
-        diagnostics: state.diagnostics ?? null,
+        diagnostics: diagRequested,
         // V4-15/4：候选景深预览——用服务端候选段 + 临时深度附件替换确认配方。
         blurCandidate: Boolean(state.blurCandidateActive && !state.compare && plan.observe !== "before"),
         backgroundCandidate: backgroundGeneration > 0,
@@ -629,8 +645,8 @@ export function createCanvasPreview({
         let nativePresented = false;
         if (state.nativePhoto) {
           // V4-5.5/1.4 + V4-06：照片由 WebView 下方的原生照片层呈现；
-          // 画布留边由 canvas 自身绘制深灰，只清空照片矩形露出原生层。
-          // 不再把深灰写到窗口/内容视图底色，避免 macOS 标题栏跟着变成灰黑。
+          // 画布留边由 canvas 自身绘制深灰，只清空照片矩形露出原生层；
+          // 同步把画布底色交给原生层作宿主兜底，画布重建/层切换的透明间隙不露窗口白底。
           const rectCss = canvas.getBoundingClientRect();
           // 画布离屏尺寸为物理像素，原生层矩形与清空后的照片矩形都按 CSS 点提交。
           const cssPerBacking = rectCss.width ? rectCss.width / canvas.width : 1;
@@ -638,7 +654,8 @@ export function createCanvasPreview({
           const py = Math.round((canvas.height - meta.height) / 2);
           const fx = rectCss.left + px * cssPerBacking;
           const fy = rectCss.top + py * cssPerBacking;
-          ctx.fillStyle = doc.defaultView.getComputedStyle(doc.body).getPropertyValue("--canvas-bg").trim();
+          const canvasBg = doc.defaultView.getComputedStyle(doc.body).getPropertyValue("--canvas-bg").trim();
+          ctx.fillStyle = canvasBg;
           ctx.fillRect(0, 0, canvas.width, canvas.height);
           ctx.clearRect(px, py, meta.width, meta.height);
           nativePresented = Boolean(await invoke("prod_photo_present", {
@@ -650,6 +667,7 @@ export function createCanvasPreview({
                 width: meta.width * cssPerBacking,
                 height: meta.height * cssPerBacking,
               },
+              background: canvasBg,
               owner: `editor:${state.activationId}:${state.sessionToken}`,
               displayGeneration: requestedDisplay.displayGeneration,
             },
@@ -754,10 +772,10 @@ export function createCanvasPreview({
         // V3-08：直方图随帧到达，按双开关与对照状态绘制。
         state.lastHistogram = meta.histogram ?? null;
         showHistogram(meta);
-        if (diagActive && state.diagnostics) {
+        if (diagActive && diagRequested) {
           const selection = {
-            exposure: Boolean(state.diagnostics.exposure),
-            gamut: Boolean(state.diagnostics.gamut),
+            exposure: Boolean(diagRequested.exposure),
+            gamut: Boolean(diagRequested.gamut),
           };
           const diagKey = `${selection.exposure ? 1 : 0}${selection.gamut ? 1 : 0}`;
           const diagSeq = meta.seq;

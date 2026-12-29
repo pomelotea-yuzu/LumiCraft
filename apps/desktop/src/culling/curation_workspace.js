@@ -36,8 +36,10 @@ import {
 import {
   classifyCullingKey,
   gridFocusStep,
+  setMarkKeys,
   singleReviewStep,
 } from "./culling_keys.js";
+import { loadMarkKeys } from "./mark_keys.js";
 import {
   applySaveReceipt,
   contentSignature,
@@ -151,6 +153,8 @@ export function createCurationWorkspace({
   })();
   // V4-04/2.3：打标后自动前进默认开启，本机偏好保存；记录上次自动前进落点供撤回回退焦点。
   let autoAdvance = loadAutoAdvance(prefStorage);
+  // FIX11：启动时载入自定义打标键（未设置时使用默认 1/2/X/D）。
+  setMarkKeys(loadMarkKeys(prefStorage));
   let lastAdvance = null;
 
   const markCoordinator = createMarkCoordinator({

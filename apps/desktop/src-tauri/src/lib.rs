@@ -1136,32 +1136,9 @@ pub fn run() {
             production::prod_boot_retry
         ])
         // C04 2.3：退出确认由 Rust 拦截，未落定的编辑把窗口留在当前页。
-        // macOS 默认 Quit 菜单项直接调用 AppKit terminate:；换成同样的原生
-        // 菜单入口和 ⌘Q 快捷键，使两者先走可异步完成的退出守门。
-        .menu(|app| {
-            let menu = tauri::menu::Menu::default(app)?;
-            #[cfg(target_os = "macos")]
-            if let Some(tauri::menu::MenuItemKind::Submenu(app_menu)) = menu.items()?.first() {
-                let last = app_menu.items()?.len().saturating_sub(1);
-                app_menu.remove_at(last)?;
-                // V4-06/1.1：全局应用菜单的统一设置入口。
-                app_menu.append(&tauri::menu::MenuItem::with_id(
-                    app,
-                    "lumicraft-settings",
-                    "设置…",
-                    true,
-                    Some("Cmd+,"),
-                )?)?;
-                app_menu.append(&tauri::menu::MenuItem::with_id(
-                    app,
-                    "lumicraft-quit",
-                    "退出 LumiCraft",
-                    true,
-                    Some("Cmd+Q"),
-                )?)?;
-            }
-            Ok(menu)
-        })
+        // FIX11：macOS 窗口菜单按系统首选语言（中/英）自建；设置… 与退出 LumiCraft
+        // 沿用自定义 id 事件，使两者先走可异步完成的退出守门与统一设置入口。
+        .menu(app_menu)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "lumicraft-quit" => {
                 if let Some(state) = app.try_state::<production::ProdState>() {
@@ -1174,7 +1151,15 @@ pub fn run() {
                     let _ = window.emit("prod-open-settings", ());
                 }
             }
-            _ => {}
+            other => {
+                // FIX11：系统「文件」菜单命令转发给前端隐藏命令按钮，沿用既有处理。
+                if let Some(dom_id) = menu_command_target(other) {
+                    use tauri::Emitter;
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.emit("prod-menu-command", dom_id);
+                    }
+                }
+            }
         })
         .on_window_event(production::on_window_event)
         .build(tauri::generate_context!())
@@ -1189,4 +1174,368 @@ pub fn run() {
                 production::exit::request_app_exit(app, &state);
             }
         });
+}
+
+/// FIX11：窗口菜单的两套语言词条（仅中/英）。
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy)]
+struct MenuText {
+    file: &'static str,
+    edit: &'static str,
+    view: &'static str,
+    window: &'static str,
+    help: &'static str,
+    close_window: &'static str,
+    home: &'static str,
+    open_photo: &'static str,
+    open_group: &'static str,
+    open_folder: &'static str,
+    project_open: &'static str,
+    project_save: &'static str,
+    reconnect: &'static str,
+    recent_saved: &'static str,
+    undo: &'static str,
+    redo: &'static str,
+    cut: &'static str,
+    copy: &'static str,
+    paste: &'static str,
+    select_all: &'static str,
+    fullscreen: &'static str,
+    minimize: &'static str,
+    zoom: &'static str,
+    about: &'static str,
+    services: &'static str,
+    hide: &'static str,
+    hide_others: &'static str,
+    show_all: &'static str,
+    settings: &'static str,
+    quit: &'static str,
+}
+
+#[cfg(any(target_os = "macos", test))]
+const MENU_TEXT_ZH: MenuText = MenuText {
+    file: "文件",
+    edit: "编辑",
+    view: "显示",
+    window: "窗口",
+    help: "帮助",
+    close_window: "关闭窗口",
+    home: "返回首页",
+    open_photo: "打开照片…",
+    open_group: "打开多张…",
+    open_folder: "打开文件夹…",
+    project_open: "打开项目…",
+    project_save: "保存为项目…",
+    reconnect: "重连原片…",
+    recent_saved: "最近保存…",
+    undo: "撤销",
+    redo: "重做",
+    cut: "剪切",
+    copy: "复制",
+    paste: "粘贴",
+    select_all: "全选",
+    fullscreen: "进入全屏幕",
+    minimize: "最小化",
+    zoom: "缩放",
+    about: "关于 LumiCraft",
+    services: "服务",
+    hide: "隐藏 LumiCraft",
+    hide_others: "隐藏其他",
+    show_all: "显示全部",
+    settings: "设置…",
+    quit: "退出 LumiCraft",
+};
+
+#[cfg(any(target_os = "macos", test))]
+const MENU_TEXT_EN: MenuText = MenuText {
+    file: "File",
+    edit: "Edit",
+    view: "View",
+    window: "Window",
+    help: "Help",
+    close_window: "Close Window",
+    home: "Home",
+    open_photo: "Open Photo…",
+    open_group: "Open Multiple…",
+    open_folder: "Open Folder…",
+    project_open: "Open Project…",
+    project_save: "Save as Project…",
+    reconnect: "Reconnect Originals…",
+    recent_saved: "Recent Saved Versions…",
+    undo: "Undo",
+    redo: "Redo",
+    cut: "Cut",
+    copy: "Copy",
+    paste: "Paste",
+    select_all: "Select All",
+    fullscreen: "Enter Full Screen",
+    minimize: "Minimize",
+    zoom: "Zoom",
+    about: "About LumiCraft",
+    services: "Services",
+    hide: "Hide LumiCraft",
+    hide_others: "Hide Others",
+    show_all: "Show All",
+    settings: "Settings…",
+    quit: "Quit LumiCraft",
+};
+
+/// FIX11：系统「文件」菜单命令到前端隐藏命令按钮的映射（沿用原有处理与可用性判断）。
+fn menu_command_target(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "lumicraft-home" => "home-menu-item",
+        "lumicraft-open" => "open",
+        "lumicraft-open-group" => "open-group",
+        "lumicraft-open-folder" => "open-folder",
+        "lumicraft-project-open" => "project-open",
+        "lumicraft-project-save" => "project-save",
+        "lumicraft-reconnect" => "menu-reconnect",
+        "lumicraft-recent-saved" => "menu-recent-saved",
+        _ => return None,
+    })
+}
+
+/// FIX11：首选语言首项以 zh 开头用中文，其余用英文；缺失时回退中文（与界面其余文案一致）。
+#[cfg(any(target_os = "macos", test))]
+fn menu_text_for(preferred: Option<&str>) -> &'static MenuText {
+    match preferred {
+        Some(lang) if lang.to_lowercase().starts_with("zh") => &MENU_TEXT_ZH,
+        Some(_) => &MENU_TEXT_EN,
+        None => &MENU_TEXT_ZH,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn system_preferred_language() -> Option<String> {
+    use objc2_foundation::NSLocale;
+    let languages = NSLocale::preferredLanguages();
+    languages.iter().next().map(|lang| lang.to_string())
+}
+
+fn app_menu<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
+    #[cfg(target_os = "macos")]
+    {
+        build_macos_menu(app)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tauri::menu::Menu::default(app)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_menu<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
+    use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
+    let text = menu_text_for(system_preferred_language().as_deref());
+    let package = app.package_info();
+    let config = app.config();
+    let about_metadata = AboutMetadata {
+        name: Some(package.name.clone()),
+        version: Some(package.version.to_string()),
+        copyright: config.bundle.copyright.clone(),
+        authors: config.bundle.publisher.clone().map(|p| vec![p]),
+        ..Default::default()
+    };
+    let settings = MenuItem::with_id(
+        app,
+        "lumicraft-settings",
+        text.settings,
+        true,
+        Some("Cmd+,"),
+    )?;
+    let quit = MenuItem::with_id(app, "lumicraft-quit", text.quit, true, Some("Cmd+Q"))?;
+    let app_submenu = Submenu::with_items(
+        app,
+        &package.name,
+        true,
+        &[
+            &PredefinedMenuItem::about(app, Some(text.about), Some(about_metadata))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::services(app, Some(text.services))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, Some(text.hide))?,
+            &PredefinedMenuItem::hide_others(app, Some(text.hide_others))?,
+            &PredefinedMenuItem::show_all(app, Some(text.show_all))?,
+            &PredefinedMenuItem::separator(app)?,
+            &settings,
+            &quit,
+        ],
+    )?;
+    let file_submenu = Submenu::with_items(
+        app,
+        text.file,
+        true,
+        &[
+            &MenuItem::with_id(app, "lumicraft-home", text.home, true, None::<&str>)?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, "lumicraft-open", text.open_photo, true, Some("Cmd+O"))?,
+            &MenuItem::with_id(
+                app,
+                "lumicraft-open-group",
+                text.open_group,
+                true,
+                None::<&str>,
+            )?,
+            &MenuItem::with_id(
+                app,
+                "lumicraft-open-folder",
+                text.open_folder,
+                true,
+                Some("Cmd+Shift+O"),
+            )?,
+            &MenuItem::with_id(
+                app,
+                "lumicraft-project-open",
+                text.project_open,
+                true,
+                None::<&str>,
+            )?,
+            &MenuItem::with_id(
+                app,
+                "lumicraft-project-save",
+                text.project_save,
+                true,
+                None::<&str>,
+            )?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(
+                app,
+                "lumicraft-reconnect",
+                text.reconnect,
+                true,
+                None::<&str>,
+            )?,
+            &MenuItem::with_id(
+                app,
+                "lumicraft-recent-saved",
+                text.recent_saved,
+                true,
+                None::<&str>,
+            )?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, Some(text.close_window))?,
+        ],
+    )?;
+    let edit_submenu = Submenu::with_items(
+        app,
+        text.edit,
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, Some(text.undo))?,
+            &PredefinedMenuItem::redo(app, Some(text.redo))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, Some(text.cut))?,
+            &PredefinedMenuItem::copy(app, Some(text.copy))?,
+            &PredefinedMenuItem::paste(app, Some(text.paste))?,
+            &PredefinedMenuItem::select_all(app, Some(text.select_all))?,
+        ],
+    )?;
+    let view_submenu = Submenu::with_items(
+        app,
+        text.view,
+        true,
+        &[&PredefinedMenuItem::fullscreen(app, Some(text.fullscreen))?],
+    )?;
+    let window_submenu = Submenu::with_items(
+        app,
+        text.window,
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, Some(text.minimize))?,
+            &PredefinedMenuItem::maximize(app, Some(text.zoom))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, Some(text.close_window))?,
+        ],
+    )?;
+    let help_submenu = Submenu::with_items(app, text.help, true, &[])?;
+    Menu::with_items(
+        app,
+        &[
+            &app_submenu,
+            &file_submenu,
+            &edit_submenu,
+            &view_submenu,
+            &window_submenu,
+            &help_submenu,
+        ],
+    )
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod menu_text_tests {
+    use super::{MENU_TEXT_EN, MENU_TEXT_ZH, menu_command_target, menu_text_for};
+
+    #[test]
+    fn menu_labels_follow_preferred_language() {
+        let zh = menu_text_for(Some("zh-Hans-CN"));
+        assert_eq!(zh.file, "文件");
+        assert_eq!(zh.edit, "编辑");
+        assert_eq!(zh.view, "显示");
+        assert_eq!(zh.window, "窗口");
+        assert_eq!(zh.help, "帮助");
+        assert_eq!(zh.settings, "设置…");
+        assert_eq!(zh.quit, "退出 LumiCraft");
+        assert_eq!(zh.about, "关于 LumiCraft");
+        assert_eq!(zh.fullscreen, "进入全屏幕");
+        assert_eq!(zh.close_window, "关闭窗口");
+        assert_eq!(zh.select_all, "全选");
+        assert_eq!(zh.home, "返回首页");
+        assert_eq!(zh.open_photo, "打开照片…");
+        assert_eq!(zh.open_folder, "打开文件夹…");
+
+        let en = menu_text_for(Some("en-US"));
+        assert_eq!(en.file, "File");
+        assert_eq!(en.edit, "Edit");
+        assert_eq!(en.view, "View");
+        assert_eq!(en.window, "Window");
+        assert_eq!(en.help, "Help");
+        assert_eq!(en.settings, "Settings…");
+        assert_eq!(en.quit, "Quit LumiCraft");
+        assert_eq!(en.about, "About LumiCraft");
+        assert_eq!(en.fullscreen, "Enter Full Screen");
+        assert_eq!(en.close_window, "Close Window");
+        assert_eq!(en.home, "Home");
+        assert_eq!(en.open_photo, "Open Photo…");
+
+        // 其他语言回退英文，缺失回退中文。
+        assert_eq!(menu_text_for(Some("ja-JP")).file, "File");
+        assert_eq!(menu_text_for(None).file, MENU_TEXT_ZH.file);
+        assert_eq!(menu_text_for(Some("ZH")).file, MENU_TEXT_ZH.file);
+        assert_eq!(MENU_TEXT_EN.copy, "Copy");
+        assert_eq!(MENU_TEXT_ZH.copy, "复制");
+    }
+
+    #[test]
+    fn file_menu_commands_map_to_hidden_buttons() {
+        assert_eq!(
+            menu_command_target("lumicraft-home"),
+            Some("home-menu-item")
+        );
+        assert_eq!(menu_command_target("lumicraft-open"), Some("open"));
+        assert_eq!(
+            menu_command_target("lumicraft-open-group"),
+            Some("open-group")
+        );
+        assert_eq!(
+            menu_command_target("lumicraft-open-folder"),
+            Some("open-folder")
+        );
+        assert_eq!(
+            menu_command_target("lumicraft-project-open"),
+            Some("project-open")
+        );
+        assert_eq!(
+            menu_command_target("lumicraft-project-save"),
+            Some("project-save")
+        );
+        assert_eq!(
+            menu_command_target("lumicraft-reconnect"),
+            Some("menu-reconnect")
+        );
+        assert_eq!(
+            menu_command_target("lumicraft-recent-saved"),
+            Some("menu-recent-saved")
+        );
+        assert_eq!(menu_command_target("lumicraft-quit"), None);
+    }
 }

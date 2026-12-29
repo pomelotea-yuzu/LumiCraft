@@ -100,7 +100,10 @@ pub use source::{
     AppliedBy, ColorInfo, ColorLabel, HdrDetection, OrientationState, RawInfo, SourceRef,
     VersionTags,
 };
-pub use thumbnail::{THUMBNAIL_MAX_EDGE, thumbnail_png, thumbnail_png_from_verified};
+pub use thumbnail::{
+    RECENT_THUMBNAIL_MAX_EDGE, THUMBNAIL_MAX_EDGE, recent_thumbnail_jpeg_from_verified,
+    thumbnail_png, thumbnail_png_from_verified,
+};
 pub use tiff_encode::{encode_tiff_8, encode_tiff_16};
 pub use verify::{VerifiedBytes, reopen_and_verify, reuse_session};
 pub use watermark::{

@@ -272,7 +272,6 @@ import {
   PANEL_PROJECTS,
   PROJECT_TITLES,
   activateProject,
-  projectForFold,
   projectOpenMap,
   projectOrder,
   setProjectOpen,
@@ -535,10 +534,6 @@ const toolNavigation = createToolNavigation({
     : selectLocalTool(tool)),
   setPanelMode: (mode) => styleController.setPanelMode(mode),
   fail: (error) => fail(error?.message || String(error)),
-  openFold: (foldId) => {
-    const project = projectForFold(foldId);
-    if (project) openPanelProject(project);
-  },
 });
 const { select: selectToolCategory, show: setActiveToolAction } = toolNavigation;
 
@@ -763,8 +758,7 @@ const state = {
   viewActual: null,
   pendingObservation: null,
   observationSlot: "",
-  // V4-08/2.2：临时抓手（下次按下起接管平移）与在途平移。
-  tempHand: false,
+  // V4-08/2.2：在途平移。
   panDrag: null,
   // 构图工具：比例锁只在本次操作生效，不入档；拉水平是一次两点手势
   cropAspect: "",
@@ -881,7 +875,7 @@ let spaceHeld = false;
 
 function syncCanvasCursor() {
   if (!canvas) return;
-  canvas.style.cursor = canvasModes.cursor(spaceHeld || state.tempHand);
+  canvas.style.cursor = canvasModes.cursor(spaceHeld);
 }
 
 /** 「局部」上下文栏：滚动、窄窗或切换工具后仍显示当前对象、动作与退出方式。 */
@@ -1047,6 +1041,12 @@ const leaveController = createLeaveController({
 lifecycle?.subscribe(listen, "prod-leave", () => {
   if (state.cropDraft) void completeCropDraft().catch(() => {});
 });
+// FIX11：系统「文件」菜单命令转发到隐藏命令按钮，沿用现有处理与可用性（自身隐藏的按钮不触发）。
+listen("prod-menu-command", (event) => {
+  const domId = String(event?.payload ?? "");
+  const target = domId ? document.getElementById(domId) : null;
+  if (target instanceof HTMLElement && !target.hidden) target.click();
+});
 
 // FIX10 · 任务25：退出确认会话由 shell/exit_session.js 持有状态与监听。
 const exitSession = createExitSession({
@@ -1173,6 +1173,23 @@ const {
     syncColorStatus();
   },
 });
+// V4-12/9（FIX11 补回）：原生显示变化与周期性环境快照一起推进显示代次，
+// 覆盖同 DPR/同 headroom 的换屏与显示配置变化。
+listen("prod-display-change", async () => {
+  const snapshot = await invoke("prod_display_environment").catch(() => null);
+  refreshDisplayEnvironment({ snapshot });
+});
+let displayPollBusy = false;
+async function pollDisplayEnvironment() {
+  if (displayPollBusy) return;
+  displayPollBusy = true;
+  try {
+    const snapshot = await invoke("prod_display_environment").catch(() => null);
+    refreshDisplayEnvironment({ snapshot });
+  } finally {
+    displayPollBusy = false;
+  }
+}
 invoke("prod_fix07_probe_config")
   .then((config) => frameProbe.configure(config))
   .catch(() => {});
@@ -4196,10 +4213,12 @@ function syncSliderVisuals() {
   }
 }
 
-/** 「前／后」是开关态：文案与按下态一起回显。 */
+/** 「前／后」是开关态：标题、可访问名称与按下态一起回显。 */
 function syncCompareButton() {
   const button = document.getElementById("compare");
-  button.textContent = state.compare ? "看编辑后" : "看原图";
+  const label = state.compare ? "看编辑后" : "看原图";
+  button.title = `${label}（B）`;
+  button.setAttribute("aria-label", label);
   button.dataset.active = state.compare ? "1" : "0";
   button.setAttribute("aria-pressed", String(state.compare));
 }
@@ -4295,7 +4314,6 @@ async function setTool(tool) {
   if (previous === "crop" && state.cropDraft) await abandonCropDraft();
   await invalidateContext();
   state.tool = tool;
-  state.tempHand = false;
   if (state.panDrag) endPanDrag(true);
   if (previous === "crop" && tool !== "crop") restoreSavedViewAfterCrop();
   if (tool === "crop" && !state.cropDraft) enterCropDraft();
@@ -4469,7 +4487,7 @@ function syncProjectFolds() {
       const pinned = state.projects.pinned.includes(id);
       pin.setAttribute("aria-pressed", pinned ? "true" : "false");
       pin.textContent = pinned ? "已固定" : "固定";
-      const title = pinned ? `取消固定${PROJECT_TITLES[id]}` : `固定${PROJECT_TITLES[id]}：靠前并在切换时保持展开`;
+      const title = pinned ? `取消固定${PROJECT_TITLES[id]}` : `固定${PROJECT_TITLES[id]}：靠前并保持展开`;
       pin.title = title;
       pin.setAttribute("aria-label", title);
     }
@@ -4675,7 +4693,7 @@ function wireResizers() {
 /** 恢复默认布局：尺寸、显隐与工具展开位置复位；已固定项目由各自取消固定入口管理。 */
 function resetWorkspaceLayout() {
   state.prefs = { ...defaultWorkspacePrefs(), pinnedProjects: [...state.projects.pinned] };
-  state.projects = { ...state.projects, active: null };
+  state.projects = { open: [], pinned: [...state.projects.pinned] };
   state.layout = applyNarrowRules(
     { ...initialLayout(), panelCollapsed: false, stripCollapsed: false }, window.innerWidth,
   );
@@ -4699,8 +4717,8 @@ function applyLayout() {
   document.body.dataset.stripCollapsed = l.stripCollapsed ? "1" : "0";
   const panelExpand = document.getElementById("panel-expand");
   const stripExpand = document.getElementById("strip-expand");
-  panelExpand.title = l.panelCollapsed ? "展开调整" : "收起调整";
-  panelExpand.setAttribute("aria-label", panelExpand.title);
+  panelExpand.title = l.panelCollapsed ? "展开调整（H）" : "收起调整（H）";
+  panelExpand.setAttribute("aria-label", l.panelCollapsed ? "展开调整" : "收起调整");
   panelExpand.setAttribute("aria-expanded", String(!l.panelCollapsed));
   stripExpand.hidden = !isGroup(state.workspaceState);
   stripExpand.textContent = l.stripCollapsed ? "展开照片带" : "收起照片带";
@@ -4708,9 +4726,9 @@ function applyLayout() {
   const focusBtn = document.getElementById("focus-toggle");
   if (focusBtn) {
     focusBtn.setAttribute("aria-pressed", l.focus ? "true" : "false");
-    // aria-label 必须与可见文字同步，否则 AX 读到的还是旧标签（可访问性 + 自动化契约）。
+    // aria-label 必须与提示同步，否则 AX 读到的还是旧标签（可访问性 + 自动化契约）。
     focusBtn.setAttribute("aria-label", l.focus ? "退出专注" : "专注查看");
-    focusBtn.title = l.focus ? "退出专注查看" : "专注查看（隐藏面板，保留退出入口）";
+    focusBtn.title = l.focus ? "退出专注查看（F）" : "专注查看（F，隐藏面板，保留退出入口）";
   }
   applyWorkspaceWidths();
   syncPanUi();
@@ -5239,7 +5257,6 @@ function enterCropDraft() {
     state.view = "fit";
     state.pan = { x: 0, y: 0 };
     state.viewAnchor = null;
-    state.tempHand = false;
     state.panDrag = null;
     state.viewGeometry = null;
     state.viewActual = null;
@@ -8297,6 +8314,7 @@ function syncWorkDiagnosticsUi() {
   }
   syncWorkDiagnosticsLegend(selection);
   if (diagStatsEl) {
+    diagStatsEl.hidden = !selectionAny(selection);
     if (!selectionAny(selection)) {
       diagStatsEl.textContent = "";
     } else if (state.workDiagnosticsPending) {
@@ -9976,10 +9994,6 @@ window.addEventListener("keydown", async (event) => {
 // V4-08/2.2：画布平移（普通查看直接拖动 + 可见临时抓手/空格），统一限位与取消语义。
 // V4-16/2：spaceHeld 声明随画布模式控制器提前，指针形状同步见 syncCanvasCursor。
 
-function tempHandActive() {
-  return spaceHeld || state.tempHand;
-}
-
 /** 当前观察网格（G 改框 / O 成片）与是否裁剪改框视图。 */
 function activeViewGrid() {
   const cropMode = state.tool === "crop" && !state.checkingFinal;
@@ -10006,37 +10020,14 @@ function canvasToolBusy() {
   );
 }
 
-/** 抓手/平移提示：至少一轴可移动才显示抓手；适窗或两轴都容纳时提示先放大。 */
+/** 画布平移状态与指针同步：至少一轴可移动才进入抓手光标。 */
 function syncPanUi() {
-  const handBtn = document.getElementById("hand-toggle");
-  const hintEl = document.getElementById("pan-hint");
   const eligible = Boolean(state.sourceId) && !state.compare;
   const ctx = eligible && state.view !== "fit" ? panContext() : null;
   const canPan = Boolean(ctx?.range?.canPan);
-  const temp = tempHandActive();
   document.body.dataset.panReady = canPan ? "1" : "0";
-  document.body.dataset.tempHand = temp ? "1" : "0";
+  document.body.dataset.tempHand = spaceHeld ? "1" : "0";
   document.body.dataset.panning = state.panDrag ? "1" : "0";
-  if (handBtn) {
-    // 至少一轴可移动才显示抓手；不可移动时由下方就近提示先放大。
-    handBtn.hidden = !eligible || !canPan;
-    handBtn.disabled = !canPan;
-    handBtn.setAttribute("aria-pressed", temp ? "true" : "false");
-    handBtn.title = canPan
-      ? (temp ? "退出临时抓手（Esc）" : "临时抓手：拖动平移查看（也可按住空格）")
-      : "先放大后再用抓手平移";
-  }
-  if (hintEl) {
-    let text = "";
-    if (eligible) {
-      if (state.view === "fit") text = "适窗显示整幅 · 放大或 1:1 后可平移";
-      else if (!canPan) text = "画面已完整容纳 · 先放大后可平移";
-      else if (temp) text = "抓手已启用：拖动平移，不改变原工具设置";
-      else if (state.tool === "view" && !state.sampleMode) text = "按住照片拖动平移 · 空格临时抓手";
-      else text = "空格或抓手可临时平移查看";
-    }
-    hintEl.textContent = text;
-  }
   syncCanvasCursor();
 }
 
@@ -10089,11 +10080,6 @@ window.addEventListener("keydown", (event) => {
       syncPanUi();
     }
     event.preventDefault();
-  }
-  if (event.key === "Escape" && state.tempHand) {
-    state.tempHand = false;
-    if (state.panDrag) endPanDrag(true);
-    syncPanUi();
   }
 });
 window.addEventListener("keyup", (event) => {
@@ -10150,7 +10136,7 @@ canvas.addEventListener("pointerdown", (event) => {
     }
   }
   if (canvasToolBusy()) return; // 进行中的笔迹/取样/变换不被中途接管
-  const hand = tempHandActive();
+  const hand = spaceHeld;
   const direct = state.tool === "view" && !state.sampleMode;
   if (!hand && !direct) return;
   const ctx = panContext();
@@ -10243,12 +10229,6 @@ canvas.addEventListener("lostpointercapture", (event) => {
   if (!drag || event.pointerId !== drag.pointerId) return;
   endPanDrag(true);
 }, true);
-
-document.getElementById("hand-toggle")?.addEventListener("click", () => {
-  state.tempHand = !state.tempHand;
-  if (!state.tempHand && state.panDrag) endPanDrag(true);
-  syncPanUi();
-});
 
 canvas.addEventListener("wheel", async (event) => {
   if (state.compare) return;
@@ -10646,6 +10626,11 @@ function syncColorStatus() {
   }
 }
 
+/** 画布留边底色：原生照片层宿主兜底与网页画布共用同一 --canvas-bg。 */
+function canvasBackgroundColor() {
+  return getComputedStyle(document.body).getPropertyValue("--canvas-bg").trim() || "#363636";
+}
+
 /** V4-12/9：显示代次推进：撤下/重领原生层，按所选 HDR 查看模式重新申请。 */
 function handleDisplayEnvironmentChanged(env) {
   state.presentationUpdating = true;
@@ -10654,6 +10639,7 @@ function handleDisplayEnvironmentChanged(env) {
       void invoke("prod_photo_claim", {
         owner: editorLayerOwner(),
         displayGeneration: env.generation,
+        background: canvasBackgroundColor(),
       }).catch(() => {});
     }
     if (!dialogs.active) {
@@ -11028,6 +11014,61 @@ document.getElementById("compare").addEventListener("click", async () => {
   }
 });
 
+// 键盘快捷：B 看原图/看编辑后，C 分割对照，V 并排比较版本，S 另存版本，F 专注查看，
+// H 收起/展开调整，L 历史与保存点（输入中、弹层与选片网格不穿透）。
+window.addEventListener("keydown", (event) => {
+  if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+  const target = event.target;
+  const tag = target?.tagName;
+  const input = tag === "INPUT" ? target : null;
+  const nonTextInput = Boolean(input && ["range", "checkbox", "radio", "button", "submit"].includes(input.type));
+  if ((tag === "INPUT" && !nonTextInput) || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+  if (!state.sourceId) return;
+  // 并排比较本身占用顶层（供 V 关闭）；其它顶层弹窗打开时不响应画布快捷键。
+  const overlayOpen = dialogs.active && dialogs.top !== document.getElementById("variant-pair");
+  if (state.gridOpen || overlayOpen || document.querySelector("dialog[open]")) return;
+  const key = event.key.toLowerCase();
+  if (key === "b") {
+    if (comparison.comparing || comparison.splitActive) return;
+    event.preventDefault();
+    document.getElementById("compare").click();
+    return;
+  }
+  if (state.compare) return;
+  if (key === "c") {
+    if (comparison.comparing) return;
+    event.preventDefault();
+    document.getElementById("split-compare-open").click();
+    return;
+  }
+  if (key === "v") {
+    if (comparison.splitActive) return;
+    event.preventDefault();
+    document.getElementById("variant-compare").click();
+    return;
+  }
+  if (comparison.splitActive) return;
+  if (key === "s") {
+    event.preventDefault();
+    document.getElementById("variant-save-as").click();
+    return;
+  }
+  if (key === "f") {
+    event.preventDefault();
+    document.getElementById("focus-toggle").click();
+    return;
+  }
+  if (key === "h") {
+    event.preventDefault();
+    document.getElementById("panel-expand").click();
+    return;
+  }
+  if (key === "l") {
+    event.preventDefault();
+    document.getElementById("history-open").click();
+  }
+});
+
 toolBackBtn.addEventListener("click", () => selectToolCategory("view").catch((error) => fail(error?.message || String(error))));
 // V4-08/1.2 / V4-12/3：显影页直达光色实际控件（普通 JPEG 与 RAW 白平衡依据入口）。
 async function goToLightColorControl(key = "color.temperature") {
@@ -11364,6 +11405,7 @@ async function adoptOpenInfo(info, path) {
       void invoke("prod_photo_claim", {
         owner: editorLayerOwner(),
         displayGeneration: currentDisplayGeneration(),
+        background: canvasBackgroundColor(),
       }).catch(() => {});
     }
     // V3-09：切图后刷新 LUT 失联恢复标注（画布明确提示未应用 LUT）。
@@ -11398,9 +11440,12 @@ async function adoptOpenInfo(info, path) {
     }
   }
   state.size = { width: info.width, height: info.height };
-    state.viewIntent = 0;
+    // viewIntent 跨激活单调递增：服务按激活重置高位，但旧的迟到发布可能晚到；
+    // 保持单调可避免新会话的意图号被旧发布抬高后判成 stale.view_intent。
     state.publishedView = null;
-    state.seq = 0;
+    // 预览帧序号跨激活保持单调：prod_variant_receipt / 历史回到此步不重置服务侧
+    // PreviewGate.latest_seq，若在此清零，后续预览请求会被判 service.stale.seq。
+    // 服务在打开新源时归零 latest_seq，单调序号仍大于它，不影响新会话首帧。
     state.lastFrameSeq = 0;
     // 切图即作废旧几何与旧映射：新图的第一帧必须先拿到自己的尺寸
     state.geometryReport = null;
@@ -11412,7 +11457,6 @@ async function adoptOpenInfo(info, path) {
     state.compareOverlay = false;
     state.pan = { x: 0, y: 0 };
     state.viewAnchor = null;
-    state.tempHand = false;
     state.panDrag = null;
     state.cropSavedView = null;
     state.cropGView = null;
@@ -11446,7 +11490,6 @@ async function adoptOpenInfo(info, path) {
     styleController.setPanelMode("adjust");
     document.getElementById("panel-home").hidden = false;
     document.getElementById("panel-develop").hidden = true;
-    document.getElementById("panel-dock").hidden = false;
     setActiveToolAction("view");
     state.doc = info.document ?? { global: {}, crop: null, local_regions: [], repair_spots: [] };
     // V3-11：打开新照片时以已确认文档重置蒙版段镜像与绘制目标。
@@ -11541,7 +11584,8 @@ async function adoptOpenInfo(info, path) {
     workspaceView.render();
     // V4-04/3.1：进入修图即按当前工作区接续标记投影（照片带精选不依赖窗口是否仍在纯浏览态）。
     curation.ensureMarksLoaded();
-    await requestPreview();
+    // 预览失败（取景/预算等瞬时错误）不应推翻已完成的接纳，否则 openPath 的 catch 会回滚 sourcePath。
+    await requestPreview().catch((error) => fail(error?.message || String(error)));
     void workspaceView.refreshThumbs();
     comparison.syncViewDirectButton();
     requestAnimationFrame(() => theme.syncNative());
@@ -11575,6 +11619,60 @@ function returnToEditor() {
 }
 function setGridOpen(on) {
   workspaceNavigation.setGridOpen(on);
+}
+
+/** FIX11：从修图、选片或排版回到启动页；有活动照片会话时先走既有离页守门。 */
+async function goHome() {
+  const active = Boolean(state.sourceId) || state.gridOpen || !layoutPanelEl.hidden;
+  if (!active) return;
+  if (state.sourceId) {
+    const resume = () => {
+      resetToStartPage();
+      return true;
+    };
+    if (!(await mayLeaveWithSettle("switch", resume))) return;
+  }
+  resetToStartPage();
+}
+
+/** FIX11：清空当前会话、浏览与排版状态并回到空白启动页（已通过离页守门后调用）。 */
+function resetToStartPage() {
+  if (state.browseMode && state.gridOpen) void saveBrowseState();
+  if (!layoutPanelEl.hidden) closeLayoutPanel();
+  if (nativeEdrActive || hdrProbing) void hideNativeHdr(false);
+  if (state.nativePhoto) {
+    void invoke("prod_photo_hide", {
+      owner: editorLayerOwner(),
+      displayGeneration: currentDisplayGeneration(),
+    }).catch(() => {});
+  }
+  comparison.reset();
+  exitLevelMode();
+  closeColorInfo();
+  curation.reset();
+  state.workspaceState = createWorkspaceState(null);
+  state.browsePairs = createPairView({ pairs: [] }, []);
+  state.editSides = {};
+  browseEpoch += 1;
+  activationQueue.clear();
+  state.sourceId = null;
+  state.sourceSha256 = null;
+  state.sourcePath = null;
+  state.sourceDir = null;
+  state.sourceLabel = null;
+  state.variant = null;
+  state.workspaceExportId = "";
+  state.currentPhotoId = "";
+  state.sessionToken = null;
+  state.browseMode = false;
+  state.browsePath = "";
+  state.gridOpen = false;
+  curation.setVisible(false);
+  workspaceView.reset();
+  workspaceView.render();
+  setBlank(true);
+  syncWorkspaceNavigation();
+  document.getElementById("blank-open")?.focus?.();
 }
 
 /** 原生两种组图入口：只把路径交给服务，清单、排序与验证全在 Rust 侧。 */
@@ -11855,7 +11953,6 @@ document.getElementById("open").addEventListener("click", pickAndOpen);
 document.getElementById("blank-open").addEventListener("click", pickAndOpen);
 document.getElementById("open-group").addEventListener("click", () => pickGroup(false));
 document.getElementById("open-folder").addEventListener("click", () => pickGroup(true));
-document.getElementById("open-group").addEventListener("click", () => pickGroup(false));
 document.getElementById("blank-open-folder").addEventListener("click", () => pickGroup(true));
 // V3-23/1.2：启动页新建排版——从空白画布直接进排版工作区，不依赖先打开照片。
 document.getElementById("blank-new-layout").addEventListener("click", () => {
@@ -12100,6 +12197,26 @@ const chrome = createDesktopChrome({
   readPanelModel: () => state.panelModel,
   readWorkspaceView: () => workspaceView,
   readCuration: () => curation,
+  readWorkspacePrefs: () => ({
+    histogramVisible: state.prefs.histogramVisible !== false,
+    endpointsVisible: state.prefs.endpointsVisible === true,
+    historyOpen: state.prefs.historyOpen === true,
+  }),
+  setWorkspacePref: (key, value) => {
+    if (key === "histogramVisible") {
+      state.prefs.histogramVisible = Boolean(value);
+    } else if (key === "endpointsVisible") {
+      state.prefs.endpointsVisible = Boolean(value);
+    } else if (key === "historyOpen") {
+      versions.setHistoryOpen(Boolean(value), { focus: false });
+      return;
+    } else {
+      return;
+    }
+    persistWorkspacePrefs();
+    applyHistogramHeight();
+    showHistogram({ histogram: state.lastHistogram });
+  },
   resetWorkspaceLayout: () => resetWorkspaceLayout(),
   onSelectCulling: () => {
     if (isGroup(state.workspaceState)) setGridOpen(true);
@@ -12108,6 +12225,7 @@ const chrome = createDesktopChrome({
   onSelectEditor: () => { if (state.gridOpen) returnToEditor(); },
   onSelectLayout: () => openLayoutPanel(),
   onDirectJpeg: () => comparison.viewDirectJpeg(),
+  onGoHome: () => { void goHome(); },
 });
 const { startPage } = chrome;
 // FIX10 · 任务25：最近工作刷新、打开、重定位与记录由 shell/recent_session.js 持有。
@@ -12152,7 +12270,7 @@ const { theme } = chrome.bindAppearance();
 toolNavigation.bind();
 wireLayoutPanel();
 createToolFinder({
-  document, openTopLayer, closeTopLayer, locateTool, status, fail,
+  document, locateTool, status, fail,
   readPanelModel: () => state.panelModel,
   readDocument: current,
   canLocate: () => Boolean(state.sourceId) && !state.gridOpen && !dialogs.active

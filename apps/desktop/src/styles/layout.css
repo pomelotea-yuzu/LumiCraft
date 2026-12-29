@@ -1,5 +1,5 @@
 /* V3-23 · 排版工作区。用 [hidden]{display:none!important} 防 display:flex 覆盖隐藏。 */
-#layout-panel { display: flex; flex-direction: column; min-height: 0; height: 100%; }
+#layout-panel { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; height: 100%; background: var(--bg); }
 #layout-panel[hidden] { display: none !important; }
 #layout-panel > header {
   display: flex; align-items: center; gap: 10px; padding: 8px 12px;
@@ -59,24 +59,27 @@ body[data-layout="1"] :is(#stage-wrap, #grid-view, #panel, #history-panel, #work
 @container (max-width: 190px) {
   .param-row, #panel-adjust .param-row {
     grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas: "name reset" "range range";
+    grid-template-areas: "name reset" "range value";
     min-height: 0; height: auto; row-gap: 2px;
   }
   .param-name { grid-area: name; }
-  .param-reset { grid-area: reset; justify-self: end; }
-  .param-range, .param-number { grid-area: range; grid-column: auto; width: 100%; }
+  .param-row > .param-reset { grid-area: reset; justify-self: end; }
+  .param-row > input[type="range"] { grid-area: range; min-width: 0; width: 100%; }
+  .param-row > .param-number, .param-row > output { grid-area: value; justify-self: end; width: 52px; text-align: right; }
 }
 
 /* V4-08/1.2：右栏项目固定入口、查找分组与显影跳转链接 */
-details.fold > summary .project-pin {
-  margin-left: auto; height: 18px; padding: 0 6px; border: 1px solid var(--line);
-  border-radius: 4px; background: transparent; color: var(--muted); font-size: 10px;
-  line-height: 1; flex: none;
+#panel details.fold > summary .project-pin {
+  margin-left: auto; height: 22px; padding: 0 8px; border: 1px solid var(--line);
+  border-radius: 6px; background: var(--raised); color: var(--text-2); font-size: 11px;
+  font-weight: 500; line-height: 1; flex: none;
 }
-details.fold > summary .project-pin[aria-pressed="true"] {
+#panel details.fold > summary .project-pin:hover {
+  background: var(--control-hover); border-color: var(--line); color: var(--text);
+}
+#panel details.fold > summary .project-pin[aria-pressed="true"] {
   border-color: var(--accent); color: var(--gold-text); background: var(--accent-soft);
 }
-details.fold > summary .project-pin:hover { color: var(--text); }
 .find-section {
   padding: 4px 4px 2px; font-size: 10px; font-weight: 600; color: var(--muted);
 }
@@ -97,8 +100,6 @@ details.fold > summary .project-pin:hover { color: var(--text); }
 }
 
 /* V4-08/2.2：平移抓手提示与光标 */
-#hand-toggle[aria-pressed="true"] { color: var(--gold-text); border-color: var(--gold-text); background: var(--accent-soft); }
-#pan-hint { font-size: 10px; color: var(--muted); }
 body[data-temp-hand="1"] #view-canvas,
 body[data-pan-ready="1"] #stage-wrap[data-tool="view"] #view-canvas { cursor: grab; }
 body[data-panning="1"] #view-canvas { cursor: grabbing !important; }

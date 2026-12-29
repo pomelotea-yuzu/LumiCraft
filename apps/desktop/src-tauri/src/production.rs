@@ -394,8 +394,14 @@ fn freeze_json(service: &lumicraft_service::EditorService) -> serde_json::Value 
 /// 系统文件面板（CGEvent 键盘在 Go-to 工作表里不可达）。前端仍走同一个 `prod_open`。
 /// `LUMICRAFT_DEV=1` 时前端才显示原型跳转与诊断取证入口（UI01 D1：不与用户主操作同层）。
 #[tauri::command]
-pub fn prod_boot_hint() -> serde_json::Value {
+pub fn prod_boot_hint(state: State<'_, ProdState>) -> serde_json::Value {
     json!({
+        // FIX11：设置页「关于」显示版本与本机数据目录。
+        "version": env!("CARGO_PKG_VERSION"),
+        "dataDir": state
+            .app_data_dir()
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_default(),
         "autoOpen": std::env::var("LUMICRAFT_AUTOOPEN").unwrap_or_default(),
         // 自动化只注入路径；选图、清单、接纳与校验仍走与面板相同的 prod_workspace_open。
         "autoWorkspace": std::env::var("LUMICRAFT_AUTOWORKSPACE").unwrap_or_default(),

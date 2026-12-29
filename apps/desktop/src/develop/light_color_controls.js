@@ -25,6 +25,16 @@ const AXIS_LABELS = {
   saturation: "饱和度",
   lightness: "明度",
 };
+const MONO_BAND_LABELS = {
+  red: "红",
+  orange: "橙",
+  yellow: "黄",
+  green: "绿",
+  cyan: "青",
+  blue: "蓝",
+  purple: "紫",
+  magenta: "洋红",
+};
 
 function el(doc, tag, className) {
   const node = doc.createElement(tag);
@@ -46,19 +56,6 @@ function sliderRow(doc, label, spec, value, onInput, onReset) {
   input.value = String(value);
   input.setAttribute("aria-label", label);
 
-  const out = doc.createElement("output");
-  out.textContent = String(Math.round(value));
-  out.tabIndex = 0;
-  out.setAttribute("role", "button");
-  out.setAttribute("aria-label", `${label}读数，回车输入数值`);
-
-  // V3-08：数值精确输入——点击读数进入，回车确认一次、Esc 取消、越界不替用户提交。
-  const number = doc.createElement("input");
-  number.type = "text";
-  number.className = "param-number";
-  number.inputMode = "decimal";
-  number.hidden = true;
-  number.setAttribute("aria-label", `${label}数值`);
   const item = {
     min: spec.min,
     max: spec.max,
@@ -66,57 +63,88 @@ function sliderRow(doc, label, spec, value, onInput, onReset) {
     default: spec.default ?? 0,
     unit: spec.unit ?? "offset",
   };
-  let editing = false;
-  const openNumber = () => {
-    editing = true;
-    number.value = displayText(item, Number(input.value), false);
-    input.hidden = true;
-    out.hidden = true;
-    number.hidden = false;
-    number.focus();
-    number.select();
-  };
-  const closeNumber = (commit) => {
-    editing = false;
-    number.hidden = true;
-    input.hidden = false;
-    out.hidden = false;
-    if (!commit) return;
-    const check = validateInput(item, number.value);
-    if (!check.ok) {
-      number.setAttribute("aria-invalid", "true");
-      number.title = check.message;
-      number.hidden = false;
-      input.hidden = true;
-      out.hidden = true;
-      number.focus();
-      editing = true;
-      return;
-    }
+  // 数值框常驻显示并可直接修改：回车/失焦确认一次，Esc 还原，越界不替用户提交。
+  const number = doc.createElement("input");
+  number.type = "text";
+  number.className = "param-number";
+  number.inputMode = "decimal";
+  number.value = String(Math.round(Number(value) || 0));
+  number.setAttribute("aria-label", `${label}数值`);
+
+  let invalid = false;
+  const clearInvalid = () => {
+    invalid = false;
     number.removeAttribute("aria-invalid");
     number.removeAttribute("title");
-    input.value = String(check.value);
-    out.textContent = String(Math.round(check.value));
-    onInput(check.value);
   };
-  out.addEventListener("click", openNumber);
-  out.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openNumber(); }
+  const showInvalid = (message) => {
+    invalid = true;
+    number.setAttribute("aria-invalid", "true");
+    number.title = message;
+  };
+  const revertNumber = () => {
+    number.value = String(Math.round(Number(input.value) || 0));
+    clearInvalid();
+  };
+  const commitNumber = () => {
+    const check = validateInput(item, number.value);
+    if (!check.ok) {
+      showInvalid(check.message);
+      number.focus?.();
+      return false;
+    }
+    clearInvalid();
+    input.value = String(check.value);
+    number.value = String(Math.round(check.value));
+    onInput(check.value);
+    row.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  };
+
+  number.addEventListener("mousedown", (e) => {
+    if (e?.button != null && e.button !== 0) return;
+    e?.preventDefault?.();
+    number.focus?.();
+    number.select?.();
+  });
+  number.addEventListener("focus", () => number.select?.());
+  number.addEventListener("click", () => number.select?.());
+  number.addEventListener("input", () => {
+    if (invalid) clearInvalid();
   });
   number.addEventListener("keydown", (e) => {
     if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === "Enter") { e.preventDefault(); closeNumber(true); }
-    else if (e.key === "Escape") { e.preventDefault(); closeNumber(false); }
+    if (e.key === "Enter") { e.preventDefault(); commitNumber(); }
+    else if (e.key === "Escape") { e.preventDefault(); revertNumber(); }
     else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
       e.preventDefault();
       const base = parseInput(item, number.value) ?? Number(input.value);
       number.value = displayText(item, stepValue(item, base, e.key === "ArrowUp" ? 1 : -1), true);
+      clearInvalid();
     }
   });
-  number.addEventListener("blur", () => { if (editing) closeNumber(false); });
+  number.addEventListener("blur", () => {
+    if (invalid) {
+      revertNumber();
+      return;
+    }
+    const check = validateInput(item, number.value);
+    if (!check.ok) {
+      revertNumber();
+      return;
+    }
+    clearInvalid();
+    number.value = String(Math.round(check.value));
+    if (check.value !== Number(input.value)) {
+      input.value = String(check.value);
+      onInput(check.value);
+      row.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  });
 
   input.addEventListener("input", () => {
-    out.textContent = String(Math.round(Number(input.value)));
+    if (doc.activeElement !== number) number.value = String(Math.round(Number(input.value)));
+    clearInvalid();
     onInput(Number(input.value));
   });
 
@@ -128,7 +156,8 @@ function sliderRow(doc, label, spec, value, onInput, onReset) {
   reset.addEventListener("click", () => {
     const d = spec.default ?? 0;
     input.value = String(d);
-    out.textContent = String(Math.round(d));
+    number.value = String(Math.round(d));
+    clearInvalid();
     if (onReset) onReset();
     else {
       onInput(d);
@@ -137,14 +166,13 @@ function sliderRow(doc, label, spec, value, onInput, onReset) {
     }
   });
 
-  row.append(name, input, out, number, reset);
+  row.append(name, input, number, reset);
   function setValue(v) {
     const num = Number.isFinite(v) ? v : 0;
     input.value = String(num);
-    out.textContent = String(Math.round(num));
-    if (number.hidden) number.value = displayText(item, num, false);
+    if (doc.activeElement !== number) number.value = String(Math.round(num));
   }
-  return { row, input, out, number, reset, setValue };
+  return { row, input, out: number, number, reset, setValue };
 }
 
 /**
@@ -272,7 +300,7 @@ export function createLightColorControls(doc, handlers = {}) {
   monoBox.appendChild(monoLabel);
   const monoRows = [];
   HUE_BANDS.forEach((band, index) => {
-    const row = sliderRow(doc, band, { min: -100, max: 100, step: 1 }, 0, (v) =>
+    const row = sliderRow(doc, MONO_BAND_LABELS[band] ?? band, { min: -100, max: 100, step: 1 }, 0, (v) =>
       handlers.onMonoWeight?.(index, v),
     );
     monoRows.push(row);

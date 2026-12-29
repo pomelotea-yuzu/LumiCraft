@@ -445,6 +445,24 @@ fn v303_self_compare_opens_original_and_before_and_rejects_missing_before() {
 }
 
 #[test]
+fn v408_step_compare_opens_without_reentrant_state_lock() {
+    let dir = temp_dir("self-compare-step");
+    std::fs::write(dir.join("a.png"), png(240, 20, 30)).unwrap();
+    let service = group(&dir);
+    set(&service, "exposure.ev", 0.6);
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    let step_id = service.history_view().unwrap().current.unwrap().step_id;
+    // 历史步骤解析内部会加 self.state 锁；锁内调用会永久死锁。
+    let open = service
+        .compare_open_self(&format!("step:{step_id}"))
+        .unwrap();
+    assert_eq!(open.left.name, "查看步骤");
+    assert_eq!(open.right.name, "当前");
+    assert!(service.compare_active(open.session_id));
+    service.compare_close(open.session_id);
+}
+
+#[test]
 fn v303_self_compare_original_and_current_render_different_pixels() {
     let dir = temp_dir("self-compare-pixels");
     std::fs::write(dir.join("a.png"), png(60, 50, 40)).unwrap();

@@ -29,8 +29,7 @@
 #model-dialog { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; background: rgba(0,0,0,.42); }
 #model-dialog[hidden], #model-downloads[hidden], #culling-bar[hidden] { display: none; }
 #model-dialog .dlg-card { width: min(590px, calc(100vw - 32px)); box-sizing: border-box; gap: 12px; }
-#generative-dialog .dlg-card, #generative-confirm-dialog .dlg-card { width: min(720px, calc(100vw - 32px)); max-height: 86vh; overflow: auto; box-sizing: border-box; gap: 12px; }
-#generative-dialog .dlg-card { width: min(590px, calc(100vw - 32px)); }
+#generative-confirm-dialog .dlg-card { width: min(720px, calc(100vw - 32px)); max-height: 86vh; overflow: auto; box-sizing: border-box; gap: 12px; }
 .gc-previews { display: flex; gap: 12px; flex-wrap: wrap; }
 .gc-previews figure { margin: 0; flex: 1 1 240px; min-width: 0; }
 .gc-previews figcaption { font-size: 12px; margin-bottom: 4px; opacity: 0.82; }

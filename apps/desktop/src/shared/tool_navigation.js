@@ -15,7 +15,7 @@ const legacyPortraitCategory = {
 const panelObjects = { view: "整张照片", crop: "当前版本", portrait: "当前人物" };
 
 export function createToolNavigation({
-  document: doc, readLocalTool, confirmCrop, expandPanel, setTool, setLocalTool, setPanelMode, fail, openFold,
+  document: doc, readLocalTool, confirmCrop, expandPanel, setTool, setLocalTool, setPanelMode, fail,
 }) {
   const get = (id) => doc.getElementById(id);
   const buttons = [...get("tool-tabs").querySelectorAll("button")];
@@ -34,7 +34,6 @@ export function createToolNavigation({
       }
     }
     get("panel").dataset.category = category;
-    get("panel-dock").hidden = category !== "view";
   }
 
   let queued = null;
@@ -114,17 +113,6 @@ export function createToolNavigation({
         const tool = button.dataset.shapingTool;
         const category = tool === "bodyShape" ? "portrait" : "crop";
         select(category, tool === "crop" ? undefined : tool).catch(fail);
-      });
-    }
-    for (const [shortcut, id] of [["dock-curve", "curve-fold"], ["dock-mix", "mix-fold"]]) {
-      get(shortcut).addEventListener("click", () => {
-        if (openFold) {
-          openFold(id);
-          return;
-        }
-        const fold = get(id);
-        fold.open = true;
-        fold.scrollIntoView({ block: "nearest" });
       });
     }
   }

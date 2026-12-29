@@ -40,5 +40,5 @@ export function createDialogLayers(doc, focusFallback) {
     return true;
   }
 
-  return { open, close, handleKey, get active() { return layers.length > 0; } };
+  return { open, close, handleKey, get active() { return layers.length > 0; }, get top() { return current()?.el ?? null; } };
 }

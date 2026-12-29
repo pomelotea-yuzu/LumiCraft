@@ -764,7 +764,7 @@ fn prod_preview_blocking(
     };
     // 先有同代尺寸再取片：请求带着它规划时用的构图身份与编辑代次，
     // 服务侧再核一次（旧 G／O 一律拒绝，不拿旧尺寸钳新视口）。
-    let mut task = match service.request_preview_composed_candidates(
+    let decision = match service.request_preview_composed_candidates(
         req.seq,
         published,
         target,
@@ -775,7 +775,15 @@ fn prod_preview_blocking(
         req.blur_candidate,
         req.background_candidate
             .then_some(req.background_candidate_generation),
-    )? {
+    ) {
+        Ok(decision) => decision,
+        // 手势候选在登记前已确认/取消：该票已过期，按受控作废安静返回。
+        Err(ServiceError::Stale("gesture")) => {
+            return Err(ServiceError::Stale("preview_superseded"));
+        }
+        Err(error) => return Err(error),
+    };
+    let mut task = match decision {
         PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
     };
     // V3-03/3.4：把发起时固定的送显目标与显示代次写进冻结的票；出帧按它选末端变换，
@@ -831,14 +839,23 @@ fn prod_preview_blocking(
             return Err(error);
         }
     };
-    let result = completion
-        .events
-        .into_iter()
-        .find_map(|event| match event {
-            PreviewEvent::FrameAccepted(frame) => Some(frame),
-            _ => None,
-        })
-        .ok_or(ServiceError::Fault("frame_not_accepted"))?;
+    let mut accepted = None;
+    let mut discarded = false;
+    for event in completion.events {
+        match event {
+            PreviewEvent::FrameAccepted(frame) => accepted = Some(frame),
+            PreviewEvent::Discarded { .. } => discarded = true,
+            _ => {}
+        }
+    }
+    let Some(result) = accepted else {
+        // 票在完成前被新请求/确认/取消取代属于正常流程：按受控作废安静返回，不报告故障。
+        return Err(if discarded {
+            ServiceError::Stale("preview_superseded")
+        } else {
+            ServiceError::Fault("frame_not_accepted")
+        });
+    };
     // V3-03/3.4：从帧取出送显目标与代次（像素在此后被移走），写进元数据供前端核对。
     let display_target = result.display_target;
     let display_generation = result.display_generation;

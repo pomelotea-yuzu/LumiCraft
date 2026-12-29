@@ -191,8 +191,10 @@ int lc_pointwise_metal_run(
         if ([ctx.pipeline maxTotalThreadsPerThreadgroup] < 256) {
             tg = MTLSizeMake(8, 8, 1);
         }
-        MTLSize grid = MTLSizeMake((NSUInteger)ctx.width, (NSUInteger)ctx.height, 1);
-        [encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+        // 按整线程组向上取整派发（不依赖非均匀线程组）；内核自带 gid 越界返回。
+        MTLSize groups = MTLSizeMake(((NSUInteger)ctx.width + tg.width - 1) / tg.width,
+                                     ((NSUInteger)ctx.height + tg.height - 1) / tg.height, 1);
+        [encoder dispatchThreadgroups:groups threadsPerThreadgroup:tg];
         [encoder endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];

@@ -46,6 +46,9 @@ export interface RecentWorkCard {
   } | null;
   members?: Array<{ rel: string; sha256?: string }>;
   lastPhotoId?: string;
+  /** FIX11：封面来源（文件夹取成员封面；组图/排版暂空）。 */
+  coverPath?: string;
+  coverSha256?: string;
 }
 
 export interface RecentWorkResponse {
@@ -129,6 +132,50 @@ export function createRecentWork(deps: RecentWorkDeps): RecentWorkView {
   let generation = 0;
   let observer: IntersectionObserver | null = null;
   const observed = new Set<Element>();
+  let openMenuEl: HTMLElement | null = null;
+
+  function closeCardMenu(focusReturn = false) {
+    const el = openMenuEl;
+    if (!el) return;
+    openMenuEl = null;
+    el.dataset.menu = "0";
+    const face = el.querySelector<HTMLElement>(".recent-card-menu-face");
+    if (face) face.hidden = true;
+    const more = el.querySelector<HTMLElement>(".recent-card-more");
+    more?.setAttribute("aria-expanded", "false");
+    if (focusReturn) more?.focus?.();
+  }
+
+  function toggleCardMenu(el: HTMLElement, more: HTMLElement) {
+    if (openMenuEl === el) {
+      closeCardMenu(true);
+      return;
+    }
+    closeCardMenu(false);
+    openMenuEl = el;
+    el.dataset.menu = "1";
+    const face = el.querySelector<HTMLElement>(".recent-card-menu-face");
+    if (face) {
+      face.hidden = false;
+      face.querySelector<HTMLElement>("button")?.focus?.();
+    }
+    more.setAttribute("aria-expanded", "true");
+  }
+
+  const onDocPointerDown = (event: Event) => {
+    if (!openMenuEl) return;
+    const target = event.target as Node | null;
+    if (target && openMenuEl.contains(target)) return;
+    closeCardMenu(false);
+  };
+  const onDocKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== "Escape" || !openMenuEl) return;
+    event.preventDefault();
+    event.stopPropagation();
+    closeCardMenu(true);
+  };
+  doc.addEventListener("pointerdown", onDocPointerDown, true);
+  doc.addEventListener("keydown", onDocKeyDown, true);
 
   function disconnectObserver() {
     if (observer) observer.disconnect();
@@ -151,9 +198,14 @@ export function createRecentWork(deps: RecentWorkDeps): RecentWorkView {
         if (observer) observer.unobserve(el);
         observed.delete(el);
         if (!key || !path || !loader.isCurrent(gen)) continue;
-        const img = el.querySelector("img");
         void loader.load(key, path, sha, gen).then((url) => {
-          if (!loader.isCurrent(gen) || !url || !img) return;
+          if (!loader.isCurrent(gen)) return;
+          if (!url) {
+            markThumbUnavailable(el);
+            return;
+          }
+          const img = el.querySelector("img");
+          if (!img) return;
           img.src = url;
           img.hidden = false;
           el.querySelector(".recent-thumb-placeholder")?.setAttribute("hidden", "true");
@@ -176,27 +228,55 @@ export function createRecentWork(deps: RecentWorkDeps): RecentWorkView {
     const gen = generation;
     if (!key || !path) return;
     void loader.load(key, path, sha, gen).then((url) => {
+      if (!loader.isCurrent(gen)) return;
+      if (!url) {
+        markThumbUnavailable(el);
+        return;
+      }
       const img = el.querySelector("img");
-      if (!loader.isCurrent(gen) || !url || !img) return;
+      if (!img) return;
       img.src = url;
       img.hidden = false;
       el.querySelector(".recent-thumb-placeholder")?.setAttribute("hidden", "true");
     });
   }
 
-  function makeThumb(card: RecentWorkCard): HTMLElement {
+  /** FIX11：文件夹封面读取失败或没有可用成员时，明确显示图片不存在（其余类型保留类型占位）。 */
+  function markThumbUnavailable(el: HTMLElement) {
+    if (el.dataset.recentKind !== "folder") return;
+    const img = el.querySelector<HTMLImageElement>("img");
+    if (img) img.hidden = true;
+    const placeholder = el.querySelector<HTMLElement>(".recent-thumb-placeholder");
+    if (!placeholder) return;
+    placeholder.hidden = false;
+    placeholder.dataset.missing = "1";
+    placeholder.textContent = ZH.recent.folderImageMissing;
+  }
+
+  function coverSource(card: RecentWorkCard): { path: string; sha: string } | null {
+    const sha = card.coverSha256 ?? card.sourceSha256 ?? "";
+    if (card.coverPath) return { path: card.coverPath, sha };
+    if (card.kind === "photo" || card.kind === "single") {
+      return { path: card.primaryPath, sha: card.sourceSha256 ?? "" };
+    }
+    return null;
+  }
+
+  function makeThumb(card: RecentWorkCard, onMore: (button: HTMLElement) => void): HTMLElement {
     const thumb = doc.createElement("div");
     thumb.className = "recent-card-thumb";
+    const cover = coverSource(card);
     thumb.dataset.recentKey = card.key;
-    thumb.dataset.recentPath = card.primaryPath;
-    thumb.dataset.recentSha = card.sourceSha256;
+    thumb.dataset.recentPath = cover?.path ?? "";
+    thumb.dataset.recentSha = cover?.sha ?? "";
+    thumb.dataset.recentKind = card.kind;
     const placeholder = doc.createElement("div");
     placeholder.className = "recent-thumb-placeholder";
     placeholder.textContent = typeLabel(card.kind);
     const img = doc.createElement("img");
     img.alt = `${card.name} ${ZH.recent.thumbnailAlt}`;
     img.hidden = true;
-    const cached = loader.cached(card.key, card.primaryPath, card.sourceSha256);
+    const cached = cover ? loader.cached(card.key, cover.path, cover.sha) : null;
     if (cached) {
       img.src = cached;
       img.hidden = false;
@@ -205,36 +285,54 @@ export function createRecentWork(deps: RecentWorkDeps): RecentWorkView {
     const badge = doc.createElement("span");
     badge.className = "recent-thumb-badge";
     badge.textContent = typeLabel(card.kind);
-    thumb.append(placeholder, img, badge);
-    if (card.kind === "photo" || card.kind === "single") {
-      observeThumb(thumb);
-    }
+    const more = doc.createElement("button");
+    more.type = "button";
+    more.className = "recent-card-more";
+    more.textContent = "⋯";
+    more.title = ZH.recent.more;
+    more.setAttribute("aria-label", `${ZH.recent.more} ${card.name}`);
+    more.setAttribute("aria-haspopup", "true");
+    more.setAttribute("aria-expanded", "false");
+    more.addEventListener("click", (event) => {
+      event.stopPropagation();
+      onMore(more);
+    });
+    thumb.append(placeholder, img, badge, more);
+    if (cover) observeThumb(thumb);
+    else markThumbUnavailable(thumb);
     return thumb;
   }
 
-  /** V4-06/1.4：行操作用原生可聚焦按钮，键盘与辅助技术均可直接到达。 */
-  function makeMenu(card: RecentWorkCard): HTMLElement {
-    const box = doc.createElement("div");
-    box.className = "recent-card-menu";
-    box.setAttribute("role", "group");
-    box.setAttribute("aria-label", `${card.name} ${ZH.recent.more}`);
+  /** FIX11：就地菜单卡片——与原卡片同位置同尺寸，两个操作并排在上，下方显示完整路径。 */
+  function makeMenuFace(card: RecentWorkCard, onDone: (focusReturn: boolean) => void): HTMLElement {
+    const face = doc.createElement("div");
+    face.className = "recent-card-menu-face";
+    face.hidden = true;
+    const actions = doc.createElement("div");
+    actions.className = "recent-card-menu-actions";
     if (card.kind === "photo" || card.kind === "single" || card.kind === "folder") {
       const relink = doc.createElement("button");
       relink.type = "button";
+      relink.className = "recent-card-menu-action";
       relink.textContent = ZH.recent.relocate;
       relink.setAttribute("aria-label", `${ZH.recent.relocate} ${card.name}`);
-      relink.addEventListener("click", () => {
+      relink.addEventListener("click", (event) => {
+        event.stopPropagation();
+        onDone(false);
         const handler = card.kind === "folder" ? deps.onRelocateFolder : deps.onRelocatePhoto;
         void (handler ? handler(card) : deps.onOpen({ card, ...openFields(card) }))
           .catch((e) => fail(errorContextZh(errText(e), `${card.name} ${ZH.recent.relocate}`)));
       });
-      box.append(relink);
+      actions.append(relink);
     }
     const remove = doc.createElement("button");
     remove.type = "button";
+    remove.className = "recent-card-menu-action";
     remove.textContent = ZH.recent.remove;
     remove.setAttribute("aria-label", `${ZH.recent.remove} ${card.name}`);
-    remove.addEventListener("click", () => {
+    remove.addEventListener("click", (event) => {
+      event.stopPropagation();
+      onDone(false);
       void invoke("prod_recent_hide", { key: card.key })
         .then(() => {
           loader.release(card.key);
@@ -243,8 +341,34 @@ export function createRecentWork(deps: RecentWorkDeps): RecentWorkView {
         })
         .catch((e) => fail(`${errText(e)}：${ZH.errors.removeFailed}`));
     });
-    box.append(remove);
-    return box;
+    actions.append(remove);
+    const close = doc.createElement("button");
+    close.type = "button";
+    close.className = "recent-card-menu-close";
+    close.textContent = "✕";
+    close.title = ZH.recent.closeMenu;
+    close.setAttribute("aria-label", ZH.recent.closeMenu);
+    close.addEventListener("click", (event) => {
+      event.stopPropagation();
+      onDone(true);
+    });
+    actions.append(close);
+    const path = doc.createElement("div");
+    path.className = "recent-card-menu-path";
+    path.textContent = card.displayPath || card.primaryPath;
+    face.append(path);
+    const noteText = !card.verified && !card.savedVariants.length
+      ? ZH.recent.legacyPathNote
+      : (!card.verified ? ZH.recent.unverifiedNote : "");
+    if (noteText) {
+      const note = doc.createElement("div");
+      note.className = "recent-card-note";
+      note.textContent = noteText;
+      face.append(note);
+    }
+    // 按钮沉底：路径与说明在上，操作行贴在卡片底部。
+    face.append(actions);
+    return face;
   }
 
   function openFields(card: RecentWorkCard): Omit<RecentOpenAction, "card"> {
@@ -293,48 +417,66 @@ export function createRecentWork(deps: RecentWorkDeps): RecentWorkView {
     el.className = "recent-card";
     el.setAttribute("role", "listitem");
     el.dataset.recentCard = card.key;
-    el.append(makeThumb(card));
+    el.dataset.menu = "0";
+    el.tabIndex = 0;
+    el.addEventListener("click", (event) => {
+      const target = event.target as Element | null;
+      if (el.dataset.menu === "1" || target?.closest("button")) return;
+      void openCard(card);
+    });
+    el.addEventListener("keydown", (event) => {
+      if (event.target !== el) return;
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        void openCard(card);
+      }
+    });
+    const main = doc.createElement("div");
+    main.className = "recent-card-main";
+    main.append(makeThumb(card, (more) => toggleCardMenu(el, more)));
     const body = doc.createElement("div");
     body.className = "recent-card-body";
     const name = doc.createElement("div");
     name.className = "recent-card-name";
     name.textContent = card.name || card.displayPath;
-    name.title = name.textContent;
+    name.title = card.displayPath || name.textContent;
     const meta = doc.createElement("div");
     meta.className = "recent-card-meta";
-    const parts = [typeLabel(card.kind), formatActivity(card.lastActivityAt)];
-    if (card.displayPath) parts.push(card.displayPath);
-    meta.textContent = parts.join(" · ");
+    meta.textContent = [typeLabel(card.kind), formatActivity(card.lastActivityAt)].join(" · ");
     meta.title = meta.textContent;
     body.append(name, meta);
     if (card.savedVariants.length > 0) {
       const versions = doc.createElement("div");
       versions.className = "recent-card-versions";
+      versions.hidden = true;
       for (const v of card.savedVariants.slice(0, 4)) {
         const btn = doc.createElement("button");
         btn.type = "button";
         btn.textContent = `${ZH.recent.variantLine}：${v.variantName || "默认方案"} · ${ZH.recent.revision} ${v.revision} · ${formatActivity(v.updatedAt)}`;
         btn.title = btn.textContent;
-        btn.addEventListener("click", () => void openCard(card, v));
+        btn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          void openCard(card, v);
+        });
         versions.append(btn);
       }
-      body.append(versions);
+      const toggle = doc.createElement("button");
+      toggle.type = "button";
+      toggle.className = "recent-card-versions-toggle";
+      toggle.setAttribute("aria-expanded", "false");
+      const label = (open: boolean) => `${ZH.recent.variantLine} ${card.savedVariants.length} 版 ${open ? "▴" : "▾"}`;
+      toggle.textContent = label(false);
+      toggle.addEventListener("click", (event) => {
+        event.stopPropagation();
+        versions.hidden = !versions.hidden;
+        toggle.setAttribute("aria-expanded", String(!versions.hidden));
+        toggle.textContent = label(!versions.hidden);
+      });
+      body.append(toggle, versions);
     }
-    el.append(body);
-    const actions = doc.createElement("div");
-    actions.className = "recent-card-actions";
-    const primary = doc.createElement("button");
-    primary.type = "button";
-    primary.className = "recent-primary";
-    primary.textContent = primaryActionLabel(card);
-    primary.addEventListener("click", () => void openCard(card));
-    actions.append(primary);
-    el.append(actions, makeMenu(card));
-    const note = doc.createElement("div");
-    note.className = "recent-card-note";
-    if (!card.verified && !card.savedVariants.length) note.textContent = ZH.recent.legacyPathNote;
-    else if (!card.verified) note.textContent = ZH.recent.unverifiedNote;
-    if (note.textContent) el.append(note);
+    main.append(body);
+    el.append(main);
+    el.append(makeMenuFace(card, (focusReturn) => closeCardMenu(focusReturn)));
     return el;
   }
 
@@ -366,6 +508,7 @@ export function createRecentWork(deps: RecentWorkDeps): RecentWorkView {
     }
     if (!loader.isCurrent(gen)) return null;
     const cards = Array.isArray(data.cards) ? data.cards : [];
+    closeCardMenu(false);
     if (listEl) {
       listEl.replaceChildren(...cards.map(makeCard));
     }
@@ -391,8 +534,11 @@ export function createRecentWork(deps: RecentWorkDeps): RecentWorkView {
     if (disposed) return;
     disposed = true;
     generation += 1;
+    closeCardMenu(false);
     disconnectObserver();
     loader.setGeneration(generation);
+    doc.removeEventListener("pointerdown", onDocPointerDown, true);
+    doc.removeEventListener("keydown", onDocKeyDown, true);
     retryEl?.removeEventListener("click", onRetry);
     listEl?.replaceChildren();
     if (statusEl) statusEl.textContent = "";

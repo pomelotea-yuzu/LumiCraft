@@ -157,6 +157,28 @@ impl DisplayEnvironment {
     }
 }
 
+/// 显示环境签名：只由稳定的屏幕/配置属性组成（屏幕、尺寸、缩放、潜在 headroom、色域）。
+/// 当前 headroom 会随系统 EDR 状态动态升降（弹出原生菜单、HDR 窗口等），
+/// 不能作为换屏/配置变化判据，否则每次波动都会推进显示代次并撤下重绘造成闪烁。
+fn display_signature(
+    display_id: u32,
+    width: f64,
+    height: f64,
+    scale_milli: u32,
+    potential_headroom_milli: u32,
+    color_space: &str,
+) -> String {
+    format!(
+        "{}:{}x{}:{}:{}:{}",
+        display_id,
+        width.round() as i64,
+        height.round() as i64,
+        scale_milli,
+        potential_headroom_milli,
+        color_space
+    )
+}
+
 /// 读取窗口所属屏幕的显示环境快照。非 macOS 或窗口未挂屏返回 `valid=false`。
 #[must_use]
 pub fn window_display_environment(window: *mut core::ffi::c_void) -> DisplayEnvironment {
@@ -173,15 +195,13 @@ pub fn window_display_environment(window: *mut core::ffi::c_void) -> DisplayEnvi
         let scale_milli = (raw.scale * 1000.0).round().max(0.0) as u32;
         let potential_headroom_milli = (raw.potential_headroom.max(1.0) * 1000.0).round() as u32;
         let current_headroom_milli = (raw.current_headroom.max(1.0) * 1000.0).round() as u32;
-        let signature = format!(
-            "{}:{}x{}:{}:{}:{}:{}",
+        let signature = display_signature(
             raw.display_id,
-            raw.width.round() as i64,
-            raw.height.round() as i64,
+            raw.width,
+            raw.height,
             scale_milli,
             potential_headroom_milli,
-            current_headroom_milli,
-            color_space
+            &color_space,
         );
         DisplayEnvironment {
             valid: true,
@@ -492,6 +512,28 @@ mod tests {
     fn headroom_is_at_least_one() {
         assert!(potential_headroom() >= 1.0);
         assert!(current_headroom(0) >= 1.0);
+    }
+
+    #[test]
+    fn display_signature_tracks_display_without_dynamic_headroom() {
+        let base = display_signature(1, 1512.0, 982.0, 2000, 16000, "Color LCD");
+        assert_eq!(base, "1:1512x982:2000:16000:Color LCD");
+        assert_ne!(
+            base,
+            display_signature(2, 1512.0, 982.0, 2000, 16000, "Color LCD")
+        );
+        assert_ne!(
+            base,
+            display_signature(1, 1512.0, 982.0, 2000, 16000, "Display P3")
+        );
+        assert_ne!(
+            base,
+            display_signature(1, 1728.0, 1117.0, 2000, 16000, "Color LCD")
+        );
+        assert_ne!(
+            base,
+            display_signature(1, 1512.0, 982.0, 2000, 4000, "Color LCD")
+        );
     }
 
     #[test]

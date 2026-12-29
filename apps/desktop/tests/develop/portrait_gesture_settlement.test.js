@@ -368,7 +368,7 @@ function createHarness(options = {}) {
 function paramInput(nodes, key) {
   const row = findDeep(nodes.get("pw-params"), (node) => node.dataset?.param === key);
   assert.ok(row, `应找到参数行 ${key}`);
-  return row.children[1].children[0];
+  return row.children[1];
 }
 
 test("V4-17/14 肤质滑杆：慢开始与连续反向只开始一次、只确认一次末值", async () => {

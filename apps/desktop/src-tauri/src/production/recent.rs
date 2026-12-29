@@ -232,8 +232,24 @@ impl RecentStore {
         .map_err(|_| RecentError::Write)?;
         // 同目录临时文件 + rename：原子替换，读到旧或新，不会读到半份。
         let tmp = path.with_extension("recent.tmp");
-        std::fs::write(&tmp, bytes).map_err(|_| RecentError::Write)?;
-        std::fs::rename(&tmp, path).map_err(|_| RecentError::Write)?;
+        std::fs::write(&tmp, &bytes).map_err(|e| {
+            eprintln!("[recent] write tmp {} failed: {e}", tmp.display());
+            RecentError::Write
+        })?;
+        // macOS 上替换非本进程创建的已有文件可能返回 EPERM（系统来源保护），
+        // 此时退化为原地覆盖；正常路径仍走同目录原子 rename。
+        if let Err(rename_err) = std::fs::rename(&tmp, path) {
+            let fallback = std::fs::write(path, bytes);
+            let _ = std::fs::remove_file(&tmp);
+            if let Err(write_err) = fallback {
+                eprintln!(
+                    "[recent] rename {} -> {} failed: {rename_err}; in-place write failed: {write_err}",
+                    tmp.display(),
+                    path.display()
+                );
+                return Err(RecentError::Write);
+            }
+        }
         if let Ok(mut slot) = self.corrupt_seen.lock() {
             *slot = None;
         }
@@ -259,10 +275,24 @@ impl RecentStore {
 
     pub fn record_open(&self, entry: RecentEntry) -> Result<Vec<RecentEntry>, RecentError> {
         self.update(|file| {
+            // FIX11：同一原片的旧路径记录与新核验记录并成一条，延续原卡片并更新时间；
             // 同一稳定身份的所有活动归到一条；保留最近一次有效活动时间。
-            let key = entry.key();
-            file.entries.retain(|e| e.key() != key);
-            file.hidden.retain(|h| h != &key);
+            let mut entry = entry;
+            let mut absorbed = vec![entry.key()];
+            if matches!(entry.kind.as_str(), "photo" | "single") {
+                for existing in &file.entries {
+                    let existing_key = existing.key();
+                    if absorbed.contains(&existing_key) || !same_photo_object(existing, &entry) {
+                        continue;
+                    }
+                    if entry.source_id == 0 && existing.source_id > 0 {
+                        entry.source_id = existing.source_id;
+                    }
+                    absorbed.push(existing_key);
+                }
+            }
+            file.entries.retain(|e| !absorbed.contains(&e.key()));
+            file.hidden.retain(|h| !absorbed.contains(h));
             file.entries.insert(0, entry);
             if file.entries.len() > RECENT_LIMIT {
                 file.entries.truncate(RECENT_LIMIT);
@@ -279,6 +309,32 @@ impl RecentStore {
             file.entries.clone()
         })
     }
+}
+
+/// FIX11：旧照片记录与新记录是否指向同一原片、可在续接时并成一条。
+/// 同路径且绑定不冲突、新记录身份不弱于旧记录时才合并；同路径不同内容/来源各自保留。
+fn same_photo_object(existing: &RecentEntry, incoming: &RecentEntry) -> bool {
+    if !matches!(existing.kind.as_str(), "photo" | "single") {
+        return false;
+    }
+    if existing.path != incoming.path {
+        return false;
+    }
+    let sha_conflict = !existing.source_sha256.is_empty()
+        && !incoming.source_sha256.is_empty()
+        && !existing
+            .source_sha256
+            .eq_ignore_ascii_case(&incoming.source_sha256);
+    if sha_conflict {
+        return false;
+    }
+    if existing.source_id > 0 && incoming.source_id > 0 && existing.source_id != incoming.source_id
+    {
+        return false;
+    }
+    let incoming_verified = !incoming.source_sha256.is_empty() || incoming.source_id > 0;
+    let existing_verified = !existing.source_sha256.is_empty() || existing.source_id > 0;
+    incoming_verified || !existing_verified
 }
 
 /// 一条已保存版本的续接入口。
@@ -320,6 +376,9 @@ pub struct RecentWorkCard {
     pub browse: Option<FolderBrowseState>,
     pub members: Vec<super::folder_reconnect::FolderMember>,
     pub last_photo_id: String,
+    /// FIX11：卡片封面来源（文件夹取成员封面；组图/排版暂空）。
+    pub cover_path: String,
+    pub cover_sha256: String,
 }
 
 fn saved_key(saved: &lumicraft_service::archive::RecentSaved) -> String {
@@ -396,6 +455,8 @@ pub fn project_recent_work(
                 browse: entry.browse.clone(),
                 members: entry.members.clone(),
                 last_photo_id: entry.last_photo_id.clone(),
+                cover_path: String::new(),
+                cover_sha256: String::new(),
             });
         }
     }
@@ -442,6 +503,8 @@ pub fn project_recent_work(
                 browse: None,
                 members: Vec::new(),
                 last_photo_id: String::new(),
+                cover_path: String::new(),
+                cover_sha256: String::new(),
             });
             continue;
         };
@@ -470,6 +533,13 @@ pub fn project_recent_work(
                 .cmp(&a.updated_at)
                 .then_with(|| a.variant_id.cmp(&b.variant_id))
         });
+        let (cover_path, cover_sha256) = match card.kind.as_str() {
+            "photo" | "single" => (card.primary_path.clone(), card.source_sha256.clone()),
+            "folder" => folder_cover(card),
+            _ => (String::new(), String::new()),
+        };
+        card.cover_path = cover_path;
+        card.cover_sha256 = cover_sha256;
     }
     cards.retain(|c| !hidden.contains(&c.key));
     cards.sort_by(|a, b| {
@@ -478,6 +548,42 @@ pub fn project_recent_work(
             .then_with(|| a.key.cmp(&b.key))
     });
     cards
+}
+
+/// FIX11：文件夹卡片封面取首个可用成员（优先已核验、普通图像，其次 RAW，按相对路径稳定排序）。
+fn folder_cover(card: &RecentWorkCard) -> (String, String) {
+    let best = card
+        .members
+        .iter()
+        .filter(|m| !m.rel.is_empty())
+        .min_by_key(|m| {
+            (
+                m.sha256.is_empty(),
+                !is_ordinary_cover(&m.rel),
+                m.rel.as_str(),
+            )
+        });
+    match best {
+        Some(member) => (
+            Path::new(&card.primary_path)
+                .join(&member.rel)
+                .to_string_lossy()
+                .to_string(),
+            member.sha256.clone(),
+        ),
+        None => (String::new(), String::new()),
+    }
+}
+
+fn is_ordinary_cover(rel: &str) -> bool {
+    let ext = Path::new(rel)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "avif" | "heic" | "heif" | "tif" | "tiff"
+    )
 }
 
 /// V4-06/2.2：文件夹浏览状态的独立写回（查询、排序、滚动与焦点锚点）。
@@ -1177,6 +1283,124 @@ mod tests {
         assert_eq!(cards[0].source_id, 7);
         assert_eq!(cards[0].opened_at, Some(100));
         assert_eq!(cards[0].saved_at, Some(90));
+    }
+
+    #[test]
+    fn verified_open_absorbs_legacy_path_entry_into_one_card() {
+        let (dir, store) = temp_store("merge-legacy");
+        let mut legacy = entry("/a/IMG.JPG", 100);
+        legacy.kind = "photo".into();
+        legacy.last_photo_id = "sha256:abc#jpeg".into();
+        store.record_open(legacy).unwrap();
+        assert_eq!(
+            store.snapshot().unwrap().entries[0].key(),
+            "path:/a/IMG.JPG"
+        );
+
+        let mut verified = entry("/a/IMG.JPG", 200);
+        verified.kind = "photo".into();
+        verified.source_sha256 = "abc".into();
+        verified.variant_id = "v1".into();
+        let entries = store.record_open(verified).unwrap();
+        assert_eq!(entries.len(), 1, "同一原片的旧路径记录应被新核验记录合并");
+        assert_eq!(entries[0].opened_at, 200);
+        assert_eq!(entries[0].activity_at, 200);
+        assert_eq!(entries[0].source_sha256, "abc");
+        assert_eq!(entries[0].key(), "photo:/a/IMG.JPG|abc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verified_open_keeps_existing_source_id_when_merging() {
+        let (dir, store) = temp_store("merge-source-id");
+        let mut saved = entry("/a/IMG.JPG", 100);
+        saved.kind = "photo".into();
+        saved.source_id = 7;
+        saved.source_sha256 = "abc".into();
+        store.record_open(saved).unwrap();
+        let mut reopened = entry("/a/IMG.JPG", 300);
+        reopened.kind = "photo".into();
+        reopened.source_sha256 = "abc".into();
+        let entries = store.record_open(reopened).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source_id, 7, "合并保留已有档库 source_id");
+        assert_eq!(entries[0].key(), "photo:s7");
+        assert_eq!(entries[0].opened_at, 300);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_path_different_content_or_source_is_not_merged() {
+        let (dir, store) = temp_store("merge-conflict");
+        let mut first = entry("/a/IMG.JPG", 100);
+        first.kind = "photo".into();
+        first.source_sha256 = "aaa".into();
+        store.record_open(first).unwrap();
+        let mut replaced = entry("/a/IMG.JPG", 200);
+        replaced.kind = "photo".into();
+        replaced.source_sha256 = "bbb".into();
+        store.record_open(replaced).unwrap();
+        assert_eq!(
+            store.snapshot().unwrap().entries.len(),
+            2,
+            "同路径不同内容各自保留"
+        );
+
+        let (dir2, store2) = temp_store("merge-source-conflict");
+        let mut one = entry("/b/IMG.JPG", 100);
+        one.kind = "photo".into();
+        one.source_id = 1;
+        store2.record_open(one).unwrap();
+        let mut other = entry("/b/IMG.JPG", 200);
+        other.kind = "photo".into();
+        other.source_id = 2;
+        store2.record_open(other).unwrap();
+        assert_eq!(
+            store2.snapshot().unwrap().entries.len(),
+            2,
+            "同路径不同来源各自保留"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn folder_cover_prefers_verified_ordinary_image() {
+        let mut e = entry("/photos", 10);
+        e.kind = "folder".into();
+        e.members = vec![
+            super::super::folder_reconnect::FolderMember {
+                rel: "a.nef".into(),
+                sha256: "raw".into(),
+            },
+            super::super::folder_reconnect::FolderMember {
+                rel: "b.jpg".into(),
+                sha256: "jpg".into(),
+            },
+            super::super::folder_reconnect::FolderMember {
+                rel: "c.jpg".into(),
+                sha256: String::new(),
+            },
+        ];
+        let cards = project_recent_work(vec![e.clone()], vec![], &HashSet::new());
+        assert_eq!(cards[0].cover_path, "/photos/b.jpg");
+        assert_eq!(cards[0].cover_sha256, "jpg");
+
+        e.members.clear();
+        let no_members = project_recent_work(vec![e], vec![], &HashSet::new());
+        assert!(no_members[0].cover_path.is_empty());
+        assert!(no_members[0].cover_sha256.is_empty());
+    }
+
+    #[test]
+    fn photo_cards_expose_primary_path_as_cover() {
+        let mut e = entry("/a/IMG.JPG", 100);
+        e.kind = "photo".into();
+        e.source_sha256 = "aaa".into();
+        e.source_id = 7;
+        let cards = project_recent_work(vec![e], vec![], &HashSet::new());
+        assert_eq!(cards[0].cover_path, "/a/IMG.JPG");
+        assert_eq!(cards[0].cover_sha256, "aaa");
     }
 
     #[test]

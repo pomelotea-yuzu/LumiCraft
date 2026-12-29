@@ -1,13 +1,12 @@
-// V4-08/1.1 · 共用参数行：名称、滑杆、可编辑读数、单位与单项复位。
+// V4-08/1.1 · 共用参数行：名称、滑杆、可编辑数值框与单项复位。
 // 显示换算只在前端边界完成（EV / 百分比 / 角度）；内部值与成像单位沿用。
-// 基础光色与构图参数共用本模块，窄窗布局与键盘规则见 production.css。
+// 数值框常驻显示并可直接修改；基础光色与构图参数共用本模块，窄窗布局与键盘规则见 production.css。
 
 import {
   displayText,
   formatForInput,
   parseInput,
   stepValue,
-  unitLabel,
   validateInput,
 } from "./numeric_input.js";
 
@@ -28,7 +27,7 @@ export interface ParamItem {
 
 export interface ParamRowHandlers {
   /** 交给生产页在滑杆上绑手势；返回清理函数由本行 dispose 持有。 */
-  onBind?: (input: unknown, item: ParamItem, output: unknown) => void | (() => void);
+  onBind?: (input: unknown, item: ParamItem, readout: unknown) => void | (() => void);
   onReset?: (key: string) => void;
   onCommit?: (key: string, value: number) => void;
   onInvalid?: (key: string, message: string) => void;
@@ -39,9 +38,7 @@ export interface ParamRowHandlers {
 export interface ParamRow {
   row: unknown;
   input: unknown;
-  output: unknown;
   number: unknown;
-  unit: unknown;
   reset: unknown;
   item: ParamItem;
   setValue(value: number): void;
@@ -74,7 +71,6 @@ export function createParamRow(
     default: Number.isFinite(Number(item.default)) ? Number(item.default) : 0,
     applicable: item.applicable !== false,
   };
-  const range = make(doc, "div", "param-range");
   const row = make(doc, "label", "param-row");
   row.dataset.param = normalized.key;
   row.dataset.testid = `param-${normalized.key}`;
@@ -94,81 +90,77 @@ export function createParamRow(
   input.disabled = !normalized.applicable;
   if (normalized.id) input.id = normalized.id;
 
-  const output = doc.createElement("output");
-  output.dataset.out = normalized.key;
-  output.textContent = formatForInput(normalized, normalized.default);
-  output.tabIndex = 0;
-  output.setAttribute("role", "button");
-  output.setAttribute("aria-label", `${normalized.label}读数，回车输入数值`);
-
-  const unit = make(doc, "span", "param-unit");
-  const unitText = unitLabel(normalized);
-  unit.textContent = unitText;
-  if (!unitText) unit.hidden = true;
-
   const number = doc.createElement("input");
   number.type = "text";
   number.className = "param-number";
   number.inputMode = "decimal";
-  number.hidden = true;
   number.dataset.number = normalized.key;
+  number.value = formatForInput(normalized, normalized.default ?? 0);
   number.setAttribute("aria-label", `${normalized.label}数值`);
   number.disabled = !normalized.applicable;
   if (normalized.id) number.id = `${normalized.id}-number`;
 
-  range.appendChild(input);
-  range.appendChild(output);
-  range.appendChild(unit);
-
-  let editing = false;
-  const openNumber = (): void => {
-    if (number.disabled) return;
-    editing = true;
-    number.value = displayText(normalized, Number(input.value), false);
-    range.hidden = true;
-    number.hidden = false;
-    safeFocus(number);
-    if (typeof number.select === "function") number.select();
-  };
-  const closeNumber = (commit: boolean): void => {
-    editing = false;
-    number.hidden = true;
-    range.hidden = false;
-    if (!commit) return;
+  let invalid = false;
+  function clearInvalid(): void {
+    invalid = false;
+    number.removeAttribute?.("aria-invalid");
+    number.removeAttribute?.("title");
+  }
+  function showInvalid(message: string): void {
+    invalid = true;
+    number.setAttribute("aria-invalid", "true");
+    number.title = message;
+    handlers.onInvalid?.(normalized.key, message);
+  }
+  function revertNumber(): void {
+    number.value = formatForInput(normalized, Number(input.value));
+    clearInvalid();
+  }
+  function commitNumber(): boolean {
     const check = validateInput(normalized, number.value);
-    const value = check.ok ? check.value : null;
-    if (value === null) {
-      // 无效数字保留上次有效值并就地提示；光标留回输入框由用户自己改。
-      number.setAttribute("aria-invalid", "true");
-      number.title = check.message;
-      handlers.onInvalid?.(normalized.key, check.message);
-      number.hidden = false;
-      range.hidden = true;
+    if (!check.ok) {
+      showInvalid(check.message);
       safeFocus(number);
-      editing = true;
-      return;
+      return false;
     }
-    number.removeAttribute("aria-invalid");
-    number.removeAttribute("title");
-    input.value = String(value);
-    output.textContent = formatForInput(normalized, value);
-    handlers.onCommit?.(normalized.key, value);
-  };
-  output.addEventListener("click", openNumber);
-  output.addEventListener("keydown", (event: any) => {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      openNumber();
-    }
+    clearInvalid();
+    const next = Number(check.value);
+    input.value = String(next);
+    number.value = formatForInput(normalized, next);
+    handlers.onCommit?.(normalized.key, next);
+    return true;
+  }
+
+  input.addEventListener("input", () => {
+    const value = Number(input.value);
+    if (doc.activeElement !== number) number.value = formatForInput(normalized, value);
+    clearInvalid();
+    handlers.onInput?.(normalized.key, value);
+  });
+
+  number.addEventListener("mousedown", (event: any) => {
+    if (event?.button != null && event.button !== 0) return;
+    event?.preventDefault?.();
+    safeFocus(number);
+    number.select?.();
+  });
+  number.addEventListener("focus", () => {
+    number.select?.();
+  });
+  number.addEventListener("click", () => {
+    number.select?.();
+  });
+  number.addEventListener("input", () => {
+    if (invalid) clearInvalid();
   });
   number.addEventListener("keydown", (event: any) => {
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Enter") {
       event.preventDefault();
-      closeNumber(true);
+      commitNumber();
     } else if (event.key === "Escape") {
       event.preventDefault();
-      closeNumber(false);
+      revertNumber();
     } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
       event.preventDefault();
       const base = parseInput(normalized, number.value) ?? Number(input.value);
@@ -177,11 +169,26 @@ export function createParamRow(
         stepValue(normalized, base, event.key === "ArrowUp" ? 1 : -1),
         true,
       );
+      clearInvalid();
     }
   });
   number.addEventListener("blur", () => {
-    // 失焦不自动提交，只收起并恢复读数。
-    if (editing) closeNumber(false);
+    if (invalid) {
+      revertNumber();
+      return;
+    }
+    const check = validateInput(normalized, number.value);
+    if (!check.ok) {
+      revertNumber();
+      return;
+    }
+    clearInvalid();
+    const next = Number(check.value);
+    number.value = formatForInput(normalized, next);
+    if (next !== Number(input.value)) {
+      input.value = String(next);
+      handlers.onCommit?.(normalized.key, next);
+    }
   });
 
   const reset = make(doc, "button", "param-reset");
@@ -193,30 +200,21 @@ export function createParamRow(
   reset.setAttribute("aria-label", reset.title);
   reset.addEventListener("click", () => handlers.onReset?.(normalized.key));
 
-  if (typeof handlers.onInput === "function") {
-    input.addEventListener("input", () => {
-      const value = Number(input.value);
-      output.textContent = formatForInput(normalized, value);
-      handlers.onInput?.(normalized.key, value);
-    });
-  }
-
   row.appendChild(name);
-  row.appendChild(range);
+  row.appendChild(input);
   row.appendChild(number);
   row.appendChild(reset);
 
-  const cleanup = handlers.onBind?.(input, normalized, output);
+  const cleanup = handlers.onBind?.(input, normalized, number);
   const disposers: Array<() => void> = [];
   if (typeof cleanup === "function") disposers.push(cleanup);
 
   function setValue(value: number): void {
     const numeric = Number.isFinite(value) ? value : (normalized.default ?? 0);
     input.value = String(numeric);
-    output.textContent = formatForInput(normalized, numeric);
-    const active = doc.activeElement ?? null;
-    if (number.hidden && active !== number) {
+    if (doc.activeElement !== number) {
       number.value = formatForInput(normalized, numeric);
+      clearInvalid();
     }
   }
 
@@ -241,5 +239,5 @@ export function createParamRow(
     disposers.length = 0;
   }
 
-  return { row, input, output, number, unit, reset, item: normalized, setValue, setDisabled, dispose };
+  return { row, input, number, reset, item: normalized, setValue, setDisabled, dispose };
 }

@@ -47,9 +47,9 @@
     .pair-flag { display: block; max-width: 100%; margin-top: 2px; color: var(--gold-text); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .pair-choose-jpeg { display: block; width: 100%; margin-top: 3px; padding: 2px 4px; font-size: 10px; color: var(--gold-text); background: var(--raised); border: 1px solid var(--line); border-radius: 3px; cursor: pointer; }
     #grid-view {
-      --gallery-background: #f7f7f7;
-      --gallery-card: #ffffff;
-      --gallery-placeholder: #f5f5f5;
+      --gallery-background: #f1ede6;
+      --gallery-card: #fcfbf8;
+      --gallery-placeholder: #eae5dc;
       flex: 1; min-width: 0; min-height: 0; position: relative; display: grid;
       grid-template-columns: 168px minmax(0, 1fr);
       grid-template-rows: repeat(5, auto) minmax(0, 1fr); gap: 0 14px;

@@ -78,6 +78,18 @@ test("明度曲线单位线归一后移除", () => {
   const lifted = [{ x: 0, y: 0 }, { x: 2048, y: 2400 }, { x: 4096, y: 4096 }];
   const doc2 = { light_color: withLumaCurve({}, lifted) };
   assert.ok(doc2.light_color?.luma_curve?.points);
+  assert.equal(doc2.light_color.version, 1, "新段必须带 schema 版本，否则服务端拒绝");
+});
+
+test("新建光色段的补丁都携带版本并保留已有版本", () => {
+  const graded = withGradingAxis({}, "shadows", "saturation", 20);
+  assert.equal(graded.version, 1);
+  const mono = withMonoEnabled({}, true);
+  assert.equal(mono.version, 1);
+  const split = withSplitField({}, "saturation", 30);
+  assert.equal(split.version, 1);
+  const kept = withGradingAxis({ light_color: { version: 1, grading: { shadows: { saturation: 20 } } } }, "shadows", "hue_shift", -15);
+  assert.equal(kept.version, 1);
 });
 
 test("分色字段补丁与读取", () => {

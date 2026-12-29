@@ -88,8 +88,9 @@ test("曝光与色域开关独立，重叠区单独辨认", () => {
   assert.equal(selectionKey({ exposure: true, gamut: false }), "10");
 });
 
-test("图例区分高光、暗部、色域及双开关时的重叠区", () => {
-  assert.deepEqual(legendItems({ exposure: true, gamut: false }).map((i) => i.kind), ["highlight", "shadow", "gamut"]);
+test("图例只列当前开关对应的高光、暗部、色域及双开关时的重叠区", () => {
+  assert.deepEqual(legendItems({ exposure: true, gamut: false }).map((i) => i.kind), ["highlight", "shadow"]);
+  assert.deepEqual(legendItems({ exposure: false, gamut: true }).map((i) => i.kind), ["gamut"]);
   const both = legendItems({ exposure: true, gamut: true });
   assert.deepEqual(both.map((i) => i.kind), ["highlight", "shadow", "gamut", "overlap"]);
   assert.equal(both.find((i) => i.kind === "overlap").color, DIAGNOSTIC_COLORS.overlap);

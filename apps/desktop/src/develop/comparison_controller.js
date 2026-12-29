@@ -7,7 +7,6 @@ import {
   directFailureNote, directLeftLabel, directReasonText, directRightLabel,
 } from "./direct_source.js";
 import {
-  canUseBefore,
   clampFraction,
   createSplitCompareState,
   fractionFromPointer,
@@ -117,11 +116,28 @@ export function createComparisonController({
     };
   }
 
+  /** 版本并排取帧：适窗等比完整显示整幅（不裁切，允许画布留边）。 */
+  function variantSideFrameReq(canvas) {
+    const ratio = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const width = Math.max(1, Math.round(rect.width * ratio));
+    const height = Math.max(1, Math.round(rect.height * ratio));
+    return { mode: "fit", x: 0, y: 0, width, height };
+  }
+
+  function readViewForCompare() {
+    const ctx = readContext();
+    return {
+      view: ctx.view === "full100" || ctx.view === "custom" ? ctx.view : "fit",
+      zoom: ctx.zoom,
+      pan: ctx.pan,
+    };
+  }
+
   async function refreshCompareFrames() {
     if (photoCompare) return refreshPhotoCompareFrames();
     const sessionId = variantSession;
     if (!sessionId) return;
-    const { view, zoom, pan } = readViewForCompare();
     for (const side of [0, 1]) {
       const canvas = document.getElementById(side === 0 ? "variant-left-canvas" : "variant-right-canvas");
       const rect = canvas.getBoundingClientRect();
@@ -129,7 +145,7 @@ export function createComparisonController({
       const width = Math.max(1, Math.round(rect.width * (window.devicePixelRatio || 1)));
       const height = Math.max(1, Math.round(rect.height * (window.devicePixelRatio || 1)));
       const requestedDisplay = displayReqFields();
-      const frameReq = sideFrameReq(canvas, variantOutputs?.[side], view, zoom, pan);
+      const frameReq = variantSideFrameReq(canvas);
       try {
         // C31/T08：并排帧与画布帧共用收包即确认接缝，按会话/侧别/意图归还 IPC 租约。
         const bytes = await withFrameAck(
@@ -145,7 +161,7 @@ export function createComparisonController({
           (key) => invoke("prod_frame_ack", { key }),
           `compare:${sessionId}:${side}:${intent}`,
         );
-        // IPC 成功后再复核：比较会话未被退出／替换，仍可交付本侧帧。
+        // IPC 成功后再复核：比较会话未退出/替换，仍可交付本侧帧。
         if (variantSession !== sessionId) continue;
         drawCompareSide(side, canvas, bytes, {
           sessionId,
@@ -200,14 +216,14 @@ export function createComparisonController({
     const variants = out?.variants ?? [];
     const chosen = resolveCompareSides(compareLeft, compareRight);
     if (variants.length < 2 && !chosen) {
-      status("还没有第二套方案：先「另存方案」再比较");
+      status("还没有第二个版本：先「另存版本」再比较");
       return;
     }
     // 首次打开或选侧失效时，用纯逻辑给出默认两侧并填充下拉。
     const fallback = defaultCompareSides(variants, readContext().variant.variantId);
     const sides = chosen ?? resolveCompareSides(fallback.left, fallback.right);
     if (!sides) {
-      status("还没有第二套方案：先「另存方案」再比较");
+      status("还没有第二个版本：先「另存版本」再比较");
       return;
     }
     compareLeft = sides.left;
@@ -226,8 +242,9 @@ export function createComparisonController({
         { width: open.right?.oWidth ?? 0, height: open.right?.oHeight ?? 0 },
       ];
       compareIntent = [0, 0];
-      document.getElementById("variant-left-name").textContent = open.left.name || "方案";
-      document.getElementById("variant-right-name").textContent = open.right.name || "方案";
+      document.getElementById("variant-left-name").textContent = open.left.name || "版本";
+      document.getElementById("variant-right-name").textContent = open.right.name || "版本";
+      document.getElementById("compare-view-mode").hidden = true;
       variantPair.dataset.open = "1";
       clearPhotoCompareSideUi();
       openTopLayer(variantPair, document.getElementById("compare-close"),
@@ -258,7 +275,7 @@ export function createComparisonController({
       await invoke("prod_variant_compare_continue", { sessionId: variantSession, side });
       await closeVariantCompare();
       await adoptVariantReceipt();
-      status(`已切到第 ${side + 1} 侧方案续修`);
+      status(`已切到第 ${side + 1} 侧版本续修`);
     } catch (error) {
       fail(error?.message || String(error));
     }
@@ -438,6 +455,7 @@ export function createComparisonController({
     }
     variantPair.dataset.open = "1";
     syncPhotoCompareSides();
+    document.getElementById("compare-view-mode").hidden = false;
     // C22 R03：比较查看层先退掉网格的最上层占用，再独占键盘；Esc 只退比较这一层。
     // V4-04/2.2：选片双图打开时聚焦第一张可用照片（当前侧）；修图页沿用聚焦关闭按钮。
     const initial = direct
@@ -491,6 +509,7 @@ export function createComparisonController({
     document.getElementById("variant-right-name").textContent = "相机直出 · 不可用";
     variantPair.dataset.open = "1";
     syncPhotoCompareSides();
+    document.getElementById("compare-view-mode").hidden = false;
     const chooseRight = document.getElementById("variant-choose-right");
     if (chooseRight) {
       chooseRight.disabled = true;
@@ -618,48 +637,51 @@ export function createComparisonController({
   const splitCanvas = document.getElementById("split-canvas");
   const splitDivider = document.getElementById("split-divider");
   const splitStatusEl = document.getElementById("split-status");
+  const splitHintEl = document.getElementById("split-hint");
   const splitBaseCanvas = document.getElementById("split-base-canvas");
   const splitCurrentCanvas = document.getElementById("split-current-canvas");
   let splitFrames = [null, null]; // 两侧解码后的 ImageData，仅显示用
   let splitOutputs = null;
+  let splitHintTimer = 0;
 
-  /** 打开/切换分割对照：先关掉并排比较避免抢帧会话，再开 self 会话。 */
-  async function openSplitCompare(base) {
-    if (base === "before") {
-      const view = await readHistory();
-      if (!canUseBefore(view)) {
-        status("没有上一步可对照；先做一次调整再试「修改前」");
-        return;
-      }
-    }
+  function showSplitHint() {
+    if (!splitHintEl) return;
+    splitHintEl.hidden = false;
+    window.clearTimeout(splitHintTimer);
+    splitHintTimer = window.setTimeout(() => {
+      splitHintTimer = 0;
+      splitHintEl.hidden = true;
+    }, 5000);
+  }
+
+  function hideSplitHint() {
+    window.clearTimeout(splitHintTimer);
+    splitHintTimer = 0;
+    if (splitHintEl) splitHintEl.hidden = true;
+  }
+
+  /** 打开/切换分割对照（原图 vs 当前）：先关掉并排比较避免抢帧会话，再开 self 会话。 */
+  async function openSplitCompare() {
     if (variantSession) await closeVariantCompare().catch(() => false);
     if (split.sessionId) await invoke("prod_variant_compare_close", { sessionId: split.sessionId }).catch(() => false);
     onOverlayChange?.(true);
     try {
-      const open = await invoke("prod_self_compare_open", { base });
+      const open = await invoke("prod_self_compare_open", { base: "original" });
       splitOutputs = [
         { width: open.left?.oWidth ?? 0, height: open.left?.oHeight ?? 0 },
         { width: open.right?.oWidth ?? 0, height: open.right?.oHeight ?? 0 },
       ];
-      split = { ...createSplitCompareState(base), active: true, sessionId: open.sessionId };
+      const wasActive = split.active;
+      split = { ...createSplitCompareState("original"), active: true, sessionId: open.sessionId };
       splitEl.hidden = false;
       splitEl.dataset.open = "1";
       document.getElementById("split-compare-open").setAttribute("aria-pressed", "true");
-      syncSplitBaseButtons();
       splitStatusEl.textContent = `${open.left.name} ←→ ${open.right.name}`;
+      if (!wasActive) showSplitHint();
       await refreshSplitFrames();
     } catch (error) {
       onOverlayChange?.(false);
       fail(error?.message || String(error));
-    }
-  }
-
-  function syncSplitBaseButtons() {
-    for (const [id, base] of [["split-base-original", "original"], ["split-base-before", "before"]]) {
-      const btn = document.getElementById(id);
-      const on = split.base === base;
-      btn.dataset.active = on ? "1" : "0";
-      btn.setAttribute("aria-pressed", on ? "true" : "false");
     }
   }
 
@@ -763,6 +785,7 @@ export function createComparisonController({
     splitFrames = [null, null];
     splitEl.hidden = true;
     splitEl.dataset.open = "0";
+    hideSplitHint();
     document.getElementById("split-compare-open").setAttribute("aria-pressed", "false");
     onOverlayChange?.(false);
   }
@@ -783,8 +806,8 @@ export function createComparisonController({
       splitEl.hidden = false;
       splitEl.dataset.open = "1";
       document.getElementById("split-compare-open").setAttribute("aria-pressed", "true");
-      syncSplitBaseButtons();
       splitStatusEl.textContent = `${open.left.name} ←→ ${open.right.name}`;
+      showSplitHint();
       await refreshSplitFrames();
     } catch (error) {
       onOverlayChange?.(false);
@@ -795,10 +818,11 @@ export function createComparisonController({
   // 分界线拖动：只改 fraction 与合成，不取新帧、不记步骤。
   function setSplitFractionFromX(clientX) {
     const rect = splitCanvas.getBoundingClientRect();
-    split = { ...split, ...fractionFromPointer(split, clientX, rect.left, rect.width) };
+    split = { ...split, fraction: fractionFromPointer(split, clientX, rect.left, rect.width) };
     compositeSplit();
   }
   splitDivider.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
     splitDivider.setPointerCapture?.(e.pointerId);
     setSplitFractionFromX(e.clientX);
   });
@@ -815,19 +839,12 @@ export function createComparisonController({
     if (split.active) {
       closeSplitCompare().catch((e) => fail(e?.message || String(e)));
     } else {
-      openSplitCompare(split.base).catch((e) => fail(e?.message || String(e)));
+      openSplitCompare().catch((e) => fail(e?.message || String(e)));
     }
   });
   document.getElementById("split-close").addEventListener("click", () => {
     closeSplitCompare().catch((e) => fail(e?.message || String(e)));
   });
-  for (const [id, base] of [["split-base-original", "original"], ["split-base-before", "before"]]) {
-    document.getElementById(id).addEventListener("click", () => {
-      split = { ...split, base };
-      syncSplitBaseButtons();
-      if (split.active) openSplitCompare(base).catch((e) => fail(e?.message || String(e)));
-    });
-  }
   // 按住 \ 临时查看当前侧，松开恢复；失焦也退出临时查看（不退出整个对照）。
   function splitTemp(on) {
     if (!split.active) return;
@@ -918,7 +935,7 @@ export function createComparisonController({
   });
   document.getElementById("compare-view-mode").addEventListener("click", () => {
     if (photoCompare) switchPhotoCompareView().catch((e) => fail(e?.message || String(e)));
-    else status("同图方案比较：适窗与 100% 随主视图");
+    else status("版本并排按原始比例完整显示整幅");
   });
   document.getElementById("compare-close").addEventListener("click", () => {
     if (photoCompare) closePhotoCompare().catch((e) => fail(e?.message || String(e)));
@@ -944,6 +961,7 @@ export function createComparisonController({
     splitFrames = [null, null];
     splitEl.hidden = true;
     splitEl.dataset.open = "0";
+    hideSplitHint();
     variantPair.dataset.open = "0";
     hideDirectBanner();
     clearPhotoCompareSideUi();

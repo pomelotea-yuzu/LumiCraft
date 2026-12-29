@@ -203,14 +203,22 @@ export function overlayPixels(
   return pixels;
 }
 
+/** 只列出当前开关实际会着色的类别，避免单独开启一个开关时图例出现无关项。 */
 export function legendItems(selection?: DiagnosticSelectionView | null): Array<{ kind: DiagnosticCategory; label: string; color: string }> {
-  const both = Boolean(selection?.exposure && selection?.gamut);
-  return [
-    { kind: "highlight" as const, label: "高光/超白", color: DIAGNOSTIC_COLORS.highlight },
-    { kind: "shadow" as const, label: "暗部", color: DIAGNOSTIC_COLORS.shadow },
-    { kind: "gamut" as const, label: "色域越界", color: DIAGNOSTIC_COLORS.gamut },
-    ...(both ? [{ kind: "overlap" as const, label: "重叠", color: DIAGNOSTIC_COLORS.overlap }] : []),
-  ];
+  const items: Array<{ kind: DiagnosticCategory; label: string; color: string }> = [];
+  if (selection?.exposure) {
+    items.push(
+      { kind: "highlight" as const, label: "高光/超白", color: DIAGNOSTIC_COLORS.highlight },
+      { kind: "shadow" as const, label: "暗部", color: DIAGNOSTIC_COLORS.shadow },
+    );
+  }
+  if (selection?.gamut) {
+    items.push({ kind: "gamut" as const, label: "色域越界", color: DIAGNOSTIC_COLORS.gamut });
+  }
+  if (selection?.exposure && selection?.gamut) {
+    items.push({ kind: "overlap" as const, label: "重叠", color: DIAGNOSTIC_COLORS.overlap });
+  }
+  return items;
 }
 
 function percent(count: number, valid: number): string {

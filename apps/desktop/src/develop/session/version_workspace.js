@@ -8,7 +8,6 @@ export function createVersionWorkspace({
   // ---- C26：方案条、另存、切换与并排比较 ----
   const variantBar = document.getElementById("variant-bar");
   const variantSelect = document.getElementById("variant-select");
-  const versionActions = document.getElementById("version-actions");
 
   async function refreshVariantBar() {
     const actions = document.getElementById("variant-actions");
@@ -20,7 +19,6 @@ export function createVersionWorkspace({
     }
     variantBar.hidden = false;
     actions.hidden = false;
-    if (versionActions) versionActions.hidden = false;
     const activation = readContext().activationId;
     const out = await invoke("prod_variant_list").catch(() => null);
     if (activation !== readContext().activationId) return;
@@ -100,19 +98,21 @@ export function createVersionWorkspace({
       ...steps.map((step) => {
         const row = document.createElement("div");
         row.className = `history-row${step.current ? " is-current" : ""}`;
-        const label = document.createElement("span");
-        label.className = "history-label";
         // V4-08/4.1：起点按真实来源显示「打开时的原图／版本起点」；步骤显示工具、对象与先后。
-        if (step.originLabel) {
-          label.textContent = step.originLabel;
-          label.title = step.originLabel;
-        } else {
-          label.textContent = step.actionLabel
+        // 窄栏里一行还要放三个操作按钮，完整描述会被压成一两个字符；行首统一显示修订序号，
+        // 完整描述保留在悬浮提示与可访问名称里。
+        const fullLabel = step.originLabel
+          ? step.originLabel
+          : (step.actionLabel
             ? `${step.actionLabel}${step.current ? " · 当前" : ` · r${step.revision}`}`
-            : `r${step.revision} · ${step.stepId}`;
-          label.title = step.actionLabel ? `${step.actionLabel}（r${step.revision} · ${step.stepId}）` : label.textContent;
-        }
-        row.append(label);
+            : `r${step.revision} · ${step.stepId}`);
+        const index = document.createElement("span");
+        index.className = "history-index";
+        index.textContent = String(step.revision ?? 0);
+        index.title = fullLabel;
+        row.title = fullLabel;
+        row.setAttribute("aria-label", `${fullLabel}（第 ${step.revision ?? 0} 步）`);
+        row.append(index);
         // 临时查看：复用分割对照只读展示该步与当前，不移动历史位置、不改取景。
         const view = document.createElement("button");
         view.textContent = "查看";
@@ -254,31 +254,38 @@ export function createVersionWorkspace({
     closeTopLayer(variantNameDialog);
   }
 
+  let savingVariant = false;
   async function saveVariantAs() {
+    if (savingVariant) return;
     const name = variantNameInput.value.trim();
     const stepId = pendingStepId;
     closeVariantSaveAsDialog();
     pendingStepId = null;
     if (!name || !readContext().variant) return;
-    const req = {
-      workspaceId: readContext().workspace.workspaceId || readContext().workspaceExportId,
-      photoId: readContext().photoId,
-      activationId: readContext().activationId,
-      variantId: readContext().variant.variantId,
-      name,
-      abandon: false,
-    };
+    savingVariant = true;
     try {
+      // 另存会推进服务激活代次；先等末值确认/手势结算，避免与保存收尾并行。
+      if (beforeSwitch) await beforeSwitch();
+      const req = {
+        workspaceId: readContext().workspace.workspaceId || readContext().workspaceExportId,
+        photoId: readContext().photoId,
+        activationId: readContext().activationId,
+        variantId: readContext().variant.variantId,
+        name,
+        abandon: false,
+      };
       if (stepId) {
         await invoke("prod_variant_from_step", { req, stepId });
       } else {
         await invoke("prod_variant_save_as", { req, ...(sourceHdr === null ? {} : { sourceHdr }) });
       }
       await adoptVariantReceipt();
-      status(`已另存方案「${name}」`);
+      status(`已另存版本「${name}」`);
       if (stepId) await refreshHistory();
     } catch (error) {
       fail(error?.message || String(error));
+    } finally {
+      savingVariant = false;
     }
   }
 

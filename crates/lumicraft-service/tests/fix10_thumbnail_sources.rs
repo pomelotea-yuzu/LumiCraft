@@ -92,8 +92,9 @@ fn workspace_and_recent_thumbnails_reuse_verified_input_and_release_leases() {
     assert_eq!(service.budget_snapshot().ipc_copy, 0);
 
     // 最近工作：预期摘要一致才出图，错误/缺失给出既有稳定码；租约同样归还。
+    // FIX11：最近工作封面改为 512px JPEG（工作区与组图预览仍为 PNG）。
     let (recent, lease) = service.recent_thumbnail(&file, Some(&sha)).unwrap();
-    assert_eq!(&recent[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(&recent[..2], b"\xff\xd8");
     drop(lease);
     assert_eq!(service.budget_snapshot().source, 0);
     assert_eq!(service.budget_snapshot().ipc_copy, 0);

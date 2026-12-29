@@ -181,8 +181,10 @@ static int lc_lens_run(
         MTLSize tg = MTLSizeMake(8, 8, 1);
         NSUInteger max_tg = [pipeline maxTotalThreadsPerThreadgroup];
         if (max_tg < 64) { tg = MTLSizeMake(4, 4, 1); }
-        MTLSize grid = MTLSizeMake((NSUInteger)width, (NSUInteger)rows_out, 1);
-        [encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+        // 按整线程组向上取整派发（不依赖非均匀线程组）；内核自带全局坐标越界返回。
+        MTLSize groups = MTLSizeMake(((NSUInteger)width + tg.width - 1) / tg.width,
+                                     ((NSUInteger)rows_out + tg.height - 1) / tg.height, 1);
+        [encoder dispatchThreadgroups:groups threadsPerThreadgroup:tg];
         [encoder endEncoding];
         if (stop != NULL && stop(stop_ctx)) {
             if (status_out != NULL) { *status_out = LC_LENS_CANCELLED; }

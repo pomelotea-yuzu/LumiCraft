@@ -91,13 +91,13 @@ export function displayEnvironmentSignature(snapshot?: DisplayEnvironmentSnapsho
   if (typeof snapshot.signature === "string" && snapshot.signature.length) {
     return snapshot.signature;
   }
+  // 当前 headroom 会随系统 EDR 状态波动，不进入显示签名；只认稳定的屏幕/配置属性。
   return [
     finite(snapshot.displayId),
     Math.round(finite(snapshot.width)),
     Math.round(finite(snapshot.height)),
     Math.round(finite(snapshot.scaleMilli)),
     Math.round(finite(snapshot.potentialHeadroom) * 1000),
-    Math.round(finite(snapshot.currentHeadroom) * 1000),
     String(snapshot.colorSpace ?? ""),
   ].join("|");
 }

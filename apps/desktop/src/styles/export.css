@@ -4,23 +4,33 @@
       background: rgba(0, 0, 0, 0.45); z-index: 6;
     }
     #export-dialog[hidden] { display: none; }
-    /* V3-03/1.3：⌘K 工具查找对话框 */
-    #find-dialog {
-      position: fixed; inset: 0; display: flex; align-items: flex-start; justify-content: center;
-      padding-top: 14vh; background: rgba(0, 0, 0, 0.35); z-index: 12;
-    }
-    #find-dialog[hidden] { display: none; }
-    .find-card { width: 420px; max-width: calc(100% - 32px); gap: 10px; }
+    /* 面板顶部工具查找：搜索框 + 就地结果下拉 */
     #find-input {
-      width: 100%; height: 34px; padding: 0 10px; font-size: 14px;
-      border: 1px solid var(--line); border-radius: 6px; background: var(--raised); color: var(--text);
+      width: 100%; height: 100%; padding: 0 6px 0 10px; font-size: 13px;
+      border: 0; border-radius: 6px; background: transparent; color: var(--text); outline: none;
     }
-    #find-results { max-height: 300px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+    #find-input::placeholder { color: var(--muted); }
+    #find-results {
+      position: absolute; z-index: 20; max-height: min(56vh, 440px); overflow-y: auto;
+      padding: 8px; display: flex; flex-direction: column; gap: 2px;
+      border: 1px solid var(--line); border-radius: 8px; background: var(--surface);
+      box-shadow: var(--shadow-lg);
+    }
+    #find-results[hidden] { display: none; }
     #find-results button {
-      display: block; width: 100%; text-align: left; padding: 7px 10px; border: 0;
-      border-radius: 5px; background: transparent; color: var(--text); font-size: 13px;
+      display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
+      padding: 7px 10px; border: 0; border-radius: 5px;
+      background: transparent; color: var(--text); font-size: 13px;
     }
+    .find-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .find-badge {
+      flex: none; padding: 1px 6px; border-radius: 4px; font-size: 10px; line-height: 1.5;
+      background: var(--accent-soft); color: var(--gold-text);
+    }
+    .find-badge.is-scope, .find-badge.is-key { background: var(--hover); color: var(--muted); }
+    .find-badge.is-disabled { background: var(--hover); color: var(--muted); text-decoration: line-through; }
     #find-results button[data-active="1"] { background: var(--accent); color: var(--accent-text); }
+    #find-results button[data-active="1"] .find-badge { background: rgba(255, 255, 255, 0.2); color: inherit; }
     .find-empty { padding: 8px 10px; color: var(--muted); font-size: 12px; }
     .dlg-card {
       width: 320px; max-height: 82vh; background: var(--surface); border: 1px solid var(--line); border-radius: 8px;
@@ -82,7 +92,9 @@
       background: rgba(0, 0, 0, 0.45); z-index: 8;
     }
     #variant-name-dialog[hidden] { display: none; }
-    #variant-name-dialog input { width: 100%; box-sizing: border-box; height: 26px; }
+    #variant-name-dialog .dlg-card { width: min(400px, calc(100vw - 32px)); }
+    #variant-name-dialog label { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+    #variant-name-dialog input { flex: 1; min-width: 0; width: auto; box-sizing: border-box; height: 28px; }
 
     #history-panel {
       width: min(250px, 34vw); min-width: 175px; flex: none; overflow: auto; position: relative;
@@ -98,11 +110,16 @@
     #history-panel .history-block > strong { font-size: 12px; }
     #history-save-points, #history-steps { display: flex; flex-direction: column; gap: 4px; }
     #history-panel .history-row {
-      display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      padding: 4px 6px; border: 1px solid var(--border, #444); border-radius: 5px; font-size: 12px;
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 4px 6px; border: 1px solid var(--line); border-radius: 5px; font-size: 12px;
     }
-    #history-panel .history-row .history-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #history-panel .history-row .history-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #history-panel .history-row .history-index {
+      flex: none; min-width: 20px; text-align: center; font-variant-numeric: tabular-nums; color: var(--muted);
+    }
+    #history-panel .history-row button { flex: none; height: 24px; padding: 0 8px; font-size: 12px; }
     #history-panel .history-row.is-current { border-color: var(--accent); }
+    #history-panel .history-row.is-current .history-index { color: var(--accent); font-weight: 600; }
     #history-panel .history-new-point { display: flex; gap: 6px; }
     #history-panel .history-new-point input { flex: 1; min-width: 0; height: 26px; box-sizing: border-box; }
 

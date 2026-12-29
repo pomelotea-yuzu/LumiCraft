@@ -27,7 +27,6 @@ function fakeDoc() {
   ];
   make("tool-tabs", { querySelectorAll: () => buttons });
   make("panel", { dataset: {} });
-  make("panel-dock");
   make("panel-title");
   return {
     getElementById: (id) => elements.get(id) ?? null,
@@ -49,12 +48,10 @@ test("光色与构图标题带作用对象，专业面板维持原标签", () =>
   });
   navigation.show("view");
   assert.equal(doc.getElementById("panel-title").textContent, "光色 · 整张照片");
-  assert.equal(doc.getElementById("panel-dock").hidden, false);
   assert.equal(doc.getElementById("tool-view").dataset.active, "1");
 
   navigation.show("crop");
   assert.equal(doc.getElementById("panel-title").textContent, "构图 · 当前版本");
-  assert.equal(doc.getElementById("panel-dock").hidden, true);
 
   navigation.show("gradient");
   assert.equal(doc.getElementById("panel-title").textContent, "局部");
@@ -79,7 +76,6 @@ test("V4-08/5.2 等待守门期间的新选择替换旧目标，草稿决定只�
   ];
   make("tool-tabs", { querySelectorAll: () => buttons });
   make("panel");
-  make("panel-dock");
   make("panel-title");
   make("panel-home");
   make("panel-develop");
@@ -125,7 +121,7 @@ test("V4-08/5.2 守门拒绝或继续编辑时保留原工具并丢弃过期目�
   };
   const buttons = [make("tool-view", { dataset: { label: "光色", toolTab: "view" } })];
   make("tool-tabs", { querySelectorAll: () => buttons });
-  for (const id of ["panel", "panel-dock", "panel-title", "panel-home", "panel-develop", "develop-unavailable", "raw-develop-box", "panel-body"]) make(id);
+  for (const id of ["panel", "panel-title", "panel-home", "panel-develop", "develop-unavailable", "raw-develop-box", "panel-body"]) make(id);
   const doc = { getElementById: (id) => elements.get(id) ?? null, querySelectorAll: () => [] };
   const applied = [];
   const navigation = createToolNavigation({

@@ -680,6 +680,9 @@ struct ServiceState {
     binding: Option<SourceBinding>,
     /// 当前确认修订所属方案与不可复用修订标识（C26）。
     variant: Option<VariantIdentity>,
+    /// 同一会话内刚确认出的修订在保存落盘前交给客户端的会话令牌。保存完成后档库会
+    /// 为新修订签发新令牌，但客户端可能仍持有确认时刷到的旧值；两者对同一修订都有效。
+    variant_token_aliases: Vec<(u64, String)>,
     /// 默认方案首次成功写盘后由存档指针解析出的方案身份。只在本次激活内可用，
     /// 用来证明「首次写失败时的空方案键」与当前已建档方案是同一归属。
     default_alias: Option<(u64, VariantIdentity)>,
@@ -714,6 +717,7 @@ impl Default for ServiceState {
             ledger: None,
             binding: None,
             variant: None,
+            variant_token_aliases: Vec::new(),
             default_alias: None,
             archive_note: None,
             activation_id: 0,
@@ -723,6 +727,28 @@ impl Default for ServiceState {
             lut_recovery: false,
             analysis: AnalysisState::default(),
         }
+    }
+}
+
+impl ServiceState {
+    /// 为刚确认出的修订记录保存落盘前客户端可见的会话令牌（有界，每修订只增不改）。
+    fn remember_variant_token_alias(&mut self, revision: u64, token: &str) {
+        const LIMIT: usize = 8;
+        if revision == 0 || token.is_empty() {
+            return;
+        }
+        if self
+            .variant_token_aliases
+            .iter()
+            .any(|(known_revision, known)| *known_revision == revision && known == token)
+        {
+            return;
+        }
+        if self.variant_token_aliases.len() >= LIMIT {
+            self.variant_token_aliases.remove(0);
+        }
+        self.variant_token_aliases
+            .push((revision, token.to_string()));
     }
 }
 
@@ -2521,7 +2547,7 @@ impl EditorService {
     ) -> Result<(ImagingSnapshot, Option<SaveTicket>), ServiceError> {
         let (snapshot, ticket) = {
             let mut state = lock(&self.state)?;
-            let (snapshot, ticket) = self.publish_candidate_ticket(&state, None)?;
+            let (snapshot, ticket) = self.publish_candidate_ticket(&mut state, None)?;
             state.committed = Some(snapshot.clone());
             (snapshot, ticket)
         };

@@ -46,14 +46,14 @@ fn selection() -> DiagnosticSelection {
 #[test]
 fn work_diagnostics_cover_black_white_superwhite_gamut_overlap_and_alpha() {
     let image = row_image(&[
-        [0.0, 0.0, 0.0, 1.0], // 0 黑：边界内
-        [1.0, 1.0, 1.0, 1.0], // 1 白：边界内
+        [0.0, 0.0, 0.0, 1.0], // 0 纯黑：接近裁切
+        [1.0, 1.0, 1.0, 1.0], // 1 纯白：接近裁切
         [
             1.0 + DIAGNOSTIC_TOLERANCE * 0.5,
             1.0 + DIAGNOSTIC_TOLERANCE * 0.5,
             1.0,
             1.0,
-        ], // 2 容差内
+        ], // 2 近白溢出
         [
             1.0 + DIAGNOSTIC_TOLERANCE * 2.0,
             1.0 + DIAGNOSTIC_TOLERANCE * 2.0,
@@ -71,17 +71,17 @@ fn work_diagnostics_cover_black_white_superwhite_gamut_overlap_and_alpha() {
     assert_eq!(keep.stats.width, 10);
     assert_eq!(keep.stats.scope, "work");
     assert_eq!(keep.stats.valid, 8.0, "全透明不计，半透明按有效 alpha 计权");
-    assert_eq!(keep.pixel(0, 0), 0);
-    assert_eq!(keep.pixel(1, 0), 0);
-    assert_eq!(keep.pixel(2, 0), 0, "容差边界内不算越界");
+    assert_eq!(keep.pixel(0, 0), MASK_SHADOW, "接近纯黑标暗部");
+    assert_eq!(keep.pixel(1, 0), MASK_HIGHLIGHT, "接近纯白标高光");
+    assert_eq!(keep.pixel(2, 0), MASK_HIGHLIGHT, "近白溢出标高光");
     assert_eq!(keep.pixel(3, 0), MASK_HIGHLIGHT);
     assert_eq!(keep.pixel(4, 0), MASK_HIGHLIGHT, "中性超白只标高光");
     assert_eq!(keep.pixel(5, 0), MASK_GAMUT);
     assert_eq!(keep.pixel(6, 0), MASK_HIGHLIGHT | MASK_GAMUT);
     assert_eq!(keep.pixel(7, 0), 0);
     assert_eq!(keep.pixel(8, 0), MASK_GAMUT);
-    assert_eq!(keep.stats.highlight, 3.0);
-    assert_eq!(keep.stats.shadow, 0.0);
+    assert_eq!(keep.stats.highlight, 5.0);
+    assert_eq!(keep.stats.shadow, 1.0);
     assert_eq!(keep.stats.gamut, 2.5);
     assert_eq!(keep.stats.overlap, 1.0);
 
@@ -90,6 +90,32 @@ fn work_diagnostics_cover_black_white_superwhite_gamut_overlap_and_alpha() {
     assert_eq!(white.pixel(8, 0), 0, "铺底后可见贡献落在范围内");
     assert_eq!(white.stats.valid, 8.0);
     assert_eq!(white.stats.gamut, 2.0);
+}
+
+#[test]
+fn work_diagnostics_flag_near_clipping_inside_range() {
+    let near_white = lumicraft_core::srgb_decode(0.995);
+    let mid = lumicraft_core::srgb_decode(0.5);
+    let near_black = lumicraft_core::srgb_decode(0.005);
+    let image = row_image(&[
+        [near_white, near_white, near_white, 1.0],
+        [mid, mid, mid, 1.0],
+        [near_black, near_black, near_black, 1.0],
+        [0.995 * 1.3, 0.995, 0.995, 1.0],
+    ]);
+    let mask = diagnose_work_image(&image, selection(), Background::KeepAlpha);
+    assert_eq!(mask.pixel(0, 0), MASK_HIGHLIGHT, "未超 1 的近白也标高光");
+    assert_eq!(mask.pixel(1, 0), 0, "中间调不警示");
+    assert_eq!(mask.pixel(2, 0), MASK_SHADOW, "未低于 0 的近黑也标暗部");
+    assert_eq!(
+        mask.pixel(3, 0),
+        MASK_HIGHLIGHT | MASK_GAMUT,
+        "近白单通道越界标重叠"
+    );
+    assert_eq!(mask.stats.highlight, 2.0);
+    assert_eq!(mask.stats.shadow, 1.0);
+    assert_eq!(mask.stats.gamut, 1.0);
+    assert_eq!(mask.stats.overlap, 1.0);
 }
 
 #[test]

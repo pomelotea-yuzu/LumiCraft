@@ -1,4 +1,4 @@
-// V3-03/1.3：面板数值框的确认/取消/越界/微调交互（可单测，不启 GUI）。
+// V3-03/1.3：面板数值框的常驻直接编辑、确认/取消/越界/微调交互（可单测，不启 GUI）。
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createPanel, panelModel } from "../../src/shared/panel.js";
@@ -45,7 +45,7 @@ function keyEvent(key, extra = {}) {
   return { key, isComposing: false, keyCode: 0, preventDefault() {}, ...extra };
 }
 
-test("点击读数进数值框：回车确认一次，越界就地标明且不提交", () => {
+test("数值框常驻显示并可直接回车确认；越界就地标明且不提交", () => {
   const doc = fakeDocument();
   const committed = [];
   const invalid = [];
@@ -53,45 +53,38 @@ test("点击读数进数值框：回车确认一次，越界就地标明且不�
     onCommit: (key, value) => committed.push([key, value]),
     onInvalid: (key, msg) => invalid.push([key, msg]),
   });
-  const out = panel.outputs.get("exposure.ev");
   const num = panel.numbers.get("exposure.ev");
-
-  out.listeners.click(); // 进入编辑
   assert.equal(num.hidden, false);
   assert.equal(num.value, "0.00"); // EV 两位小数
 
   num.value = "0.5";
   num.listeners.keydown(keyEvent("Enter"));
   assert.deepEqual(committed, [["exposure.ev", 0.5]]);
-  assert.equal(num.hidden, true);
+  assert.equal(num.value, "0.50");
   assert.equal(invalid.length, 0);
 
-  // 越界：不提交，标明范围，光标留回输入框
-  out.listeners.click();
+  // 越界：不提交，标明范围，保留输入待改
   num.value = "99";
   num.listeners.keydown(keyEvent("Enter"));
   assert.deepEqual(committed, [["exposure.ev", 0.5]], "越界不能提交");
   assert.equal(num.getAttribute("aria-invalid"), "true");
   assert.match(num.title ?? invalid[0][1], /-5\.00…5\.00/);
-  assert.equal(num.hidden, false, "越界时光标留回输入框");
 });
 
-test("Esc 不提交、方向键按 step 微调、仅查看/聚焦保留原值", () => {
+test("Esc 还原不提交、方向键按 step 微调、输入法组字不触发", () => {
   const doc = fakeDocument();
   const committed = [];
   const panel = createPanel(doc, panelModel(spec()), {
     onCommit: (key, value) => committed.push([key, value]),
   });
-  const out = panel.outputs.get("exposure.ev");
   const num = panel.numbers.get("exposure.ev");
+  assert.equal(num.value, "0.00");
 
-  out.listeners.click();
   num.value = "1";
   num.listeners.keydown(keyEvent("Escape"));
   assert.deepEqual(committed, [], "Esc 不提交");
-  assert.equal(num.hidden, true);
+  assert.equal(num.value, "0.00");
 
-  out.listeners.click();
   num.value = "0.5";
   num.listeners.keydown(keyEvent("ArrowUp"));
   assert.equal(num.value, "0.55", "上键加一步 step（保留精度文本）");

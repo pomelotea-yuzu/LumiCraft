@@ -8,9 +8,14 @@ import {
 } from "../../src/shell/i18n_zh.js";
 
 test("V4-06/3.4 首屏、最近工作、设置与重连文案集中于中文词表", () => {
-  assert.match(ZH.brand.titleHasRecent, /最近工作/);
+  assert.equal(ZH.brand.titleHasRecent, "今天修哪一张？");
+  assert.equal(ZH.brand.titleEmpty, "今天修哪一张？");
   assert.match(ZH.recent.empty, /打开照片/);
+  assert.equal(ZH.actions.openPhoto, "打开照片");
+  assert.equal(ZH.actions.openFolder, "打开文件夹");
+  assert.equal(ZH.actions.newLayout, "新建排版");
   assert.equal(ZH.actions.settings, "设置…");
+  assert.equal(ZH.recent.folderImageMissing, "文件夹图片不存在");
   assert.equal(ZH.settings.system, "跟随系统");
   assert.equal(ZH.settings.autoAdvance, "打标后自动前进");
   assert.equal(typeLabelZh("folder"), "文件夹");

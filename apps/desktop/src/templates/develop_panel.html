@@ -13,7 +13,10 @@
         <button id="tool-layers" data-label="图层" data-tool-action="layers"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="m9 2 6.5 4L9 10 2.5 6 9 2ZM2.5 9.2 9 13l6.5-3.8M2.5 12.4 9 16l6.5-3.6"/></svg>图层</button>
       </div>
       <div id="panel-body">
-      <button id="tool-find" type="button" aria-label="查找工具或参数 · ⌘K" title="查找工具或参数 · ⌘K">查找工具或参数 <kbd>⌘K</kbd></button>
+      <div id="tool-find">
+        <input id="find-input" type="search" placeholder="查找工具或参数" aria-label="查找工具或参数 · ⌘K" title="查找工具或参数 · ⌘K" autocomplete="off" />
+        <kbd aria-hidden="true">⌘K</kbd>
+      </div>
       <h2 id="panel-title">光色 · 整张照片</h2>
       <div id="panel-home">
         <div id="panel-mode-tabs" hidden>
@@ -212,7 +215,7 @@
             <div class="histogram-head">
               <label><input id="histogram-toggle" type="checkbox" checked aria-label="显示直方图" />直方图</label>
               <label><input id="endpoint-toggle" type="checkbox" aria-label="显示黑白端点提示" />黑白端点</label>
-              <button id="histogram-reset-height" type="button" title="恢复直方图默认高度" aria-label="恢复直方图默认高度">默认高度</button>
+              <button id="histogram-reset-height" type="button" title="恢复直方图默认高度" aria-label="恢复直方图默认高度">↺</button>
             </div>
             <div id="histogram-plot">
               <canvas id="histogram-canvas" width="560" height="144" aria-label="亮度与 RGB 直方图，按平方根刻度显示"></canvas>
@@ -1183,10 +1186,6 @@
             </div>
           </div>
       </div>
-      <!-- V3-03/1.3：常驻 dock（原型 panel-dock），曲线/混色快捷入口，展开对应折叠面板 -->
-      <div id="panel-dock" class="panel-dock" aria-label="常用工具">
-        <button id="dock-curve" type="button" title="曲线" aria-label="曲线">曲线</button>
-        <button id="dock-mix" type="button" title="颜色混合" aria-label="颜色混合">混色</button>
-      </div>
       </div><!-- /#panel-body -->
+      <div id="find-results" role="listbox" aria-label="工具结果" hidden></div>
     </aside>

@@ -264,6 +264,12 @@ impl EditorService {
         let revision_token = self.confirm_token_for(state, binding, variant_id, revision);
         if let Some(expected) = ctx.revision_token.as_deref().filter(|t| !t.is_empty())
             && expected != revision_token
+            && !state
+                .variant_token_aliases
+                .iter()
+                .any(|(alias_revision, alias_token)| {
+                    *alias_revision == revision && alias_token == expected
+                })
         {
             return Err(ServiceError::Stale("revision_token"));
         }
@@ -359,7 +365,7 @@ impl EditorService {
     /// 把当前确认文档包成快照并排队保存，同时签发保存票。
     pub(crate) fn publish_candidate_ticket(
         &self,
-        state: &ServiceState,
+        state: &mut ServiceState,
         intent: Option<u64>,
     ) -> Result<(crate::ImagingSnapshot, Option<SaveTicket>), ServiceError> {
         let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
@@ -428,6 +434,15 @@ impl EditorService {
             Some(history),
             Some(ticket),
         );
+        // 新修订在保存落盘前对前端仍是当前会话令牌；落盘后档库另签令牌，
+        // 同一修订应同时接受两者的切换，避免刚确认完就刷新到的旧令牌被判过期。
+        let revision = ledger.revision();
+        let alias_token = state
+            .variant
+            .as_ref()
+            .map(|identity| identity.revision_token.clone())
+            .unwrap_or_default();
+        state.remember_variant_token_alias(revision, &alias_token);
         Ok((snapshot, ticket))
     }
 
@@ -511,7 +526,8 @@ impl EditorService {
                 self.analysis_invalidate_locked(&mut state);
                 let (save_ticket, render_generation, revision_token) = if changed {
                     advanced = true;
-                    let (snapshot, ticket) = self.publish_candidate_ticket(&state, ctx.intent)?;
+                    let (snapshot, ticket) =
+                        self.publish_candidate_ticket(&mut state, ctx.intent)?;
                     state.committed = Some(snapshot);
                     let generation = state
                         .ledger

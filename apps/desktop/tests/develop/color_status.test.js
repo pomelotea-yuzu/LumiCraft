@@ -19,6 +19,11 @@ const snapshot = (over = {}) => ({
 test("同倍率同 headroom 的屏幕/配置变化仍有不同显示签名", () => {
   const base = snapshot();
   assert.equal(displayEnvironmentSignature(base), displayEnvironmentSignature({ ...base }));
+  assert.equal(
+    displayEnvironmentSignature(base),
+    displayEnvironmentSignature({ ...base, currentHeadroom: 1.15 }),
+    "当前 headroom 动态波动不改显示签名",
+  );
   assert.notEqual(
     displayEnvironmentSignature(base),
     displayEnvironmentSignature({ ...base, displayId: 2 }),
@@ -30,6 +35,10 @@ test("同倍率同 headroom 的屏幕/配置变化仍有不同显示签名", () 
   assert.notEqual(
     displayEnvironmentSignature(base),
     displayEnvironmentSignature({ ...base, width: 1728, height: 1117 }),
+  );
+  assert.notEqual(
+    displayEnvironmentSignature(base),
+    displayEnvironmentSignature({ ...base, potentialHeadroom: 16 }),
   );
   assert.equal(displayEnvironmentSignature(null), "unknown");
   assert.equal(displayEnvironmentSignature({ valid: false }), "unknown");

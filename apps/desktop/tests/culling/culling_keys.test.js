@@ -6,8 +6,10 @@ import {
   gridColumnsFromTops,
   gridFocusStep,
   isTypingTarget,
+  setMarkKeys,
   singleReviewStep,
 } from "../../src/culling/culling_keys.js";
+import { DEFAULT_MARK_KEYS } from "../../src/culling/mark_keys.js";
 
 test("键位：1 初选、2 精选、X 淘汰、D 清除；移除旧的 0 清除", () => {
   assert.deepEqual(MARK_KEY_FLAGS, { "1": 1, "2": 2, x: 3, d: 0 });
@@ -83,4 +85,16 @@ test("从实际布局估算列数；单张复核左右浏览首尾停在当前�
   assert.equal(singleReviewStep(ids, "c", 1), "c", "末项下一张停在当前");
   assert.equal(singleReviewStep(ids, "b", -1), "a");
   assert.equal(singleReviewStep(ids, "c", 1), "c");
+});
+
+test("FIX11 自定义打标键覆盖默认键位并可复位", () => {
+  setMarkKeys({ "1": "q", "2": "w", "3": "e", "0": "r" });
+  assert.deepEqual(classifyCullingKey({ key: "q" }), { kind: "mark", flag: 1 });
+  assert.deepEqual(classifyCullingKey({ key: "W" }), { kind: "mark", flag: 2 });
+  assert.deepEqual(classifyCullingKey({ key: "r" }), { kind: "mark", flag: 0 });
+  assert.equal(classifyCullingKey({ key: "1" }), null, "旧默认键不再生效");
+  assert.deepEqual(classifyCullingKey({ key: "ArrowLeft" }), { kind: "focus", direction: "left" });
+  setMarkKeys(DEFAULT_MARK_KEYS);
+  assert.deepEqual(classifyCullingKey({ key: "1" }), { kind: "mark", flag: 1 });
+  assert.equal(classifyCullingKey({ key: "q" }), null);
 });

@@ -3,6 +3,7 @@
 // 文本/搜索/可编辑区域、输入法组合、已消费事件与修饰键组合交给所属控件。
 
 import type { FlagCode } from "./contracts.js";
+import { DEFAULT_MARK_KEYS, markKeyBindings } from "./mark_keys.js";
 
 export type FocusDirection = "left" | "right" | "up" | "down";
 
@@ -30,13 +31,21 @@ export type CullingKeyIntent =
   | { kind: "focus"; direction: FocusDirection }
   | null;
 
-/** 键位：1 初选、2 精选、X 淘汰、D 清除（移除旧的 0 清除）。 */
+/** 键位：1 初选、2 精选、X 淘汰、D 清除（移除旧的 0 清除）；作为默认与未自定义时的回退。 */
 export const MARK_KEY_FLAGS: Record<string, FlagCode> = {
   "1": 1,
   "2": 2,
   x: 3,
   d: 0,
 };
+
+// FIX11：当前生效的打标键映射（设置中可自定义；默认与 MARK_KEY_FLAGS 一致）。
+let activeMarkBindings: Record<string, FlagCode> = markKeyBindings(DEFAULT_MARK_KEYS);
+
+/** FIX11：应用自定义打标键（单个字母或数字；无效或重复回退默认）。 */
+export function setMarkKeys(keys: Record<string, string>): void {
+  activeMarkBindings = markKeyBindings({ ...DEFAULT_MARK_KEYS, ...keys });
+}
 
 const EDITABLE_SELECTOR = "input, textarea, select, [contenteditable], [role='textbox'], [role='searchbox'], [role='combobox']";
 
@@ -62,7 +71,7 @@ export function classifyCullingKey(event: CullingKeyEvent): CullingKeyIntent {
   }
   // 打标键忽略长按重复与组合修饰键。
   if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat) {
-    const flag = MARK_KEY_FLAGS[lower];
+    const flag = activeMarkBindings[lower];
     if (flag !== undefined) return { kind: "mark", flag };
   }
   if (event.metaKey || event.ctrlKey || event.altKey) return null;

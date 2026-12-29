@@ -29,3 +29,7 @@ serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 exif = { package = "kamadak-exif", version = "0.6" }
 tokio = { version = "1", features = ["sync", "time"] }
+
+# FIX11：读取系统首选语言用于窗口菜单本地化（仅 macOS）。
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSLocale"] }

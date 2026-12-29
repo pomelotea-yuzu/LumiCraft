@@ -95,7 +95,7 @@ test("规格建出 14 个具名滑块，值/复位/禁用都生效", () => {
     onReset: (key) => resets.push(key),
   });
   assert.equal(panel.inputs.size, 14);
-  assert.equal(panel.outputs.size, 14);
+  assert.equal(panel.numbers.size, 14);
   assert.equal(bound.length, 14);
 
   const exposure = panel.inputs.get("exposure.ev");
@@ -105,8 +105,8 @@ test("规格建出 14 个具名滑块，值/复位/禁用都生效", () => {
   assert.equal(exposure.attributes["aria-label"], "曝光");
 
   panel.setValues({ "exposure.ev": 0.5, "tone.contrast": -0.25 });
-  assert.equal(panel.outputs.get("exposure.ev").textContent, "0.50");
-  assert.equal(panel.outputs.get("tone.contrast").textContent, "-25");
+  assert.equal(panel.numbers.get("exposure.ev").value, "0.50");
+  assert.equal(panel.numbers.get("tone.contrast").value, "-25");
   assert.equal(exposure.value, "0.5");
 
 

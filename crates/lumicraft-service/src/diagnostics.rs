@@ -2,14 +2,19 @@
 //!
 //! 诊断只读取有效照片像素：全透明忽略，半透明按有效 alpha 计权；铺底时按现行线性白底
 //! 规则评估可见贡献。警示依据来自合入水印之前的照片内容；目标统计与只读取样取目标
-//! 映射、铺底与水印之后、显示变换/编码之前的像素。所有阈值使用同一数值容差区分边界
-//! 误差与实际越界。
+//! 映射、铺底与水印之后、显示变换/编码之前的像素。工作图曝光按 sRGB 编码码值标出
+//! 接近纯白/纯黑的裁切风险，色域与目标诊断按各自参考上界判溢出；所有阈值使用同一
+//! 数值容差区分边界误差与实际越界。
 
 use lumicraft_core::WorkingImage;
 use lumicraft_io::{Background, HdrOutput, OutputColor};
 use serde::{Deserialize, Serialize};
 
 pub const DIAGNOSTIC_TOLERANCE: f32 = 0.000_5;
+/// 工作图曝光警示按 sRGB 编码码值判定接近裁切；RAW 显影后工作图落在 0…1，
+/// 只按真正溢出会几乎不标高光/暗部。导出目标仍按目标上界与工作黑判定溢出。
+pub const WORK_HIGHLIGHT_CODE: f32 = 0.99;
+pub const WORK_SHADOW_CODE: f32 = 0.01;
 pub const MASK_HIGHLIGHT: u8 = 1;
 pub const MASK_SHADOW: u8 = 2;
 pub const MASK_GAMUT: u8 = 4;
@@ -180,10 +185,10 @@ fn effective_pixel(rgb: [f32; 3], alpha: f32, background: Background) -> Option<
 fn classify_work(rgb: [f32; 3], selection: DiagnosticSelection) -> u8 {
     let mut bits = 0u8;
     if selection.exposure {
-        let y = lumicraft_core::hdr_luma(&rgb);
-        if y > 1.0 + DIAGNOSTIC_TOLERANCE {
+        let code = lumicraft_core::srgb_encode(lumicraft_core::hdr_luma(&rgb));
+        if code >= WORK_HIGHLIGHT_CODE - DIAGNOSTIC_TOLERANCE {
             bits |= MASK_HIGHLIGHT;
-        } else if y < -DIAGNOSTIC_TOLERANCE {
+        } else if code <= WORK_SHADOW_CODE + DIAGNOSTIC_TOLERANCE {
             bits |= MASK_SHADOW;
         }
     }

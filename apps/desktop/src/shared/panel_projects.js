@@ -1,6 +1,6 @@
 // V4-08/1.2 · 右栏项目展开与固定状态（纯逻辑，可单测）。
 // 光色页的项目：曲线、颜色混合、分级与黑白、HDR 高光；基础光色参数常驻。
-// 默认只展开当前项目；固定的项目可靠前，并在切换项目时保持展开。
+// 各项目可同时展开；固定的项目靠前并保持展开。
 
 export const PANEL_PROJECTS = ["curve", "mix", "lightColor", "hdr"];
 
@@ -22,34 +22,35 @@ function known(id) {
   return PANEL_PROJECTS.includes(id);
 }
 
+function copyState(state) {
+  const open = Array.isArray(state?.open) ? state.open.filter(known) : [];
+  const pinned = Array.isArray(state?.pinned) ? state.pinned.filter(known) : [];
+  return { open: [...new Set(open)], pinned: [...new Set(pinned)] };
+}
+
 /** 初始状态：没有展开的项目，也没有固定项。 */
 export function emptyProjectState() {
-  return { active: null, pinned: [] };
+  return { open: [], pinned: [] };
 }
 
 /** 从持久化对象读回；坏字段与未知项目按缺省处理。 */
 export function loadProjectState(raw) {
   const p = raw && typeof raw === "object" ? raw : {};
-  const active = typeof p.active === "string" && known(p.active) ? p.active : null;
-  const seen = new Set();
-  const pinned = [];
-  if (Array.isArray(p.pinned)) {
-    for (const id of p.pinned) {
-      if (known(id) && !seen.has(id)) {
-        seen.add(id);
-        pinned.push(id);
-      }
-    }
+  const out = copyState({ open: Array.isArray(p.open) ? p.open : [], pinned: p.pinned });
+  // 兼容旧版单展开 active 字段：读作已展开的一项。
+  if (typeof p.active === "string" && known(p.active) && !out.open.includes(p.active)) {
+    out.open.push(p.active);
   }
-  return { active, pinned };
+  return out;
 }
 
-/** 某项目是否展开：固定项始终展开；当前项目展开；其余收起。 */
+/** 某项目是否展开：已展开的项目与固定项都展开，其余收起。 */
 export function projectOpenMap(state) {
-  const pinned = new Set(state?.pinned ?? []);
+  const open = new Set(Array.isArray(state?.open) ? state.open : []);
+  const pinned = new Set(Array.isArray(state?.pinned) ? state.pinned : []);
   const out = {};
   for (const id of PANEL_PROJECTS) {
-    out[id] = pinned.has(id) || state?.active === id;
+    out[id] = open.has(id) || pinned.has(id);
   }
   return out;
 }
@@ -60,17 +61,18 @@ export function projectOrder(state) {
   return [...pinned, ...PANEL_PROJECTS.filter((id) => !pinned.includes(id))];
 }
 
-/** 展开项目：成为当前项目；固定项目不受影响，其余非固定项目随之收起。 */
+/** 展开项目：加入已展开集合；其余已展开项目保持展开。 */
 export function activateProject(state, id) {
-  if (!known(id)) return { ...(state ?? emptyProjectState()), active: null };
-  return { ...(state ?? emptyProjectState()), active: id };
+  const base = copyState(state);
+  if (!known(id) || base.open.includes(id)) return base;
+  return { ...base, open: [...base.open, id] };
 }
 
-/** 收起项目：若它是当前项目则清空当前项目；固定状态保留（取消固定由独立入口处理）。 */
+/** 收起项目：从已展开集合移除；固定状态保留（固定项仍保持展开）。 */
 export function closeProject(state, id) {
-  const base = state ?? emptyProjectState();
-  if (base.active !== id) return { ...base, pinned: [...(base.pinned ?? [])] };
-  return { ...base, active: null, pinned: [...(base.pinned ?? [])] };
+  const base = copyState(state);
+  if (!base.open.includes(id)) return base;
+  return { ...base, open: base.open.filter((x) => x !== id) };
 }
 
 /** 按用户展开/收起动作更新状态（折叠组 toggle 事件入口）。 */
@@ -78,11 +80,11 @@ export function setProjectOpen(state, id, open) {
   return open ? activateProject(state, id) : closeProject(state, id);
 }
 
-/** 固定/取消固定项目；取消固定不回写当前项目。 */
+/** 固定/取消固定项目；取消固定不改变已展开集合。 */
 export function togglePinnedProject(state, id) {
-  const base = state ?? emptyProjectState();
-  if (!known(id)) return { ...base, pinned: [...(base.pinned ?? [])] };
-  const pinned = base.pinned ?? [];
+  const base = copyState(state);
+  if (!known(id)) return base;
+  const pinned = base.pinned;
   return {
     ...base,
     pinned: pinned.includes(id) ? pinned.filter((x) => x !== id) : [...pinned, id],

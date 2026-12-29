@@ -1,6 +1,6 @@
 import { createThemeController } from "./theme_prefs.js";
 
-export function bindDesktopShell(doc, { onSelectCulling, onSelectEditor, onSelectLayout, onThemeChange, onDirectJpeg, themeController }) {
+export function bindDesktopShell(doc, { onSelectCulling, onSelectEditor, onSelectLayout, onThemeChange, onDirectJpeg, onGoHome, themeController }) {
   const get = (id) => doc.getElementById(id);
   // V4-06/3.1：外观偏好统一由 theme_prefs 管理；文件菜单与设置面板共用同一份状态。
   const theme = themeController ?? createThemeController({ document: doc, onThemeChange });
@@ -11,29 +11,11 @@ export function bindDesktopShell(doc, { onSelectCulling, onSelectEditor, onSelec
     const opts = typeof options === "boolean" ? { capture: options, signal } : { ...(options ?? {}), signal };
     target.addEventListener(type, handler, opts);
   };
-  on(get("theme"), "click", () => theme.toggle());
-
-  const file = get("file-menu-wrap");
-  const toggle = get("file-menu-btn");
-  const menu = get("file-menu");
-  function setMenuOpen(open, focus = false) {
-    file?.classList.toggle("open", open);
-    toggle?.setAttribute("aria-expanded", String(open));
-    if (focus) (open ? menu?.querySelector("button:not([hidden])") : toggle)?.focus?.();
-  }
-  on(toggle, "click", () => setMenuOpen(!file?.classList.contains("open"), true));
-  on(menu, "click", (event) => {
-    if (event.target.closest("button")) setMenuOpen(false, true);
-  }, true);
-  on(file, "focusout", (event) => {
-    if (!file?.contains(event.relatedTarget)) setMenuOpen(false);
-  });
-  on(file, "keydown", (event) => {
-    if (event.key === "Escape" && file?.classList.contains("open")) {
-      event.stopPropagation();
-      setMenuOpen(false, true);
-    }
-  });
+  on(get("theme-toggle"), "click", () => theme.toggle());
+  // FIX11：顶栏快捷外观切换（后台任务入口之前），与设置共用同一偏好。
+  // FIX11：顶栏品牌按钮与系统「文件」菜单「返回首页」共用同一离页守门入口。
+  on(get("home-btn"), "click", onGoHome);
+  on(get("home-menu-item"), "click", onGoHome);
 
   const variants = get("variant-actions");
   const summary = variants?.querySelector("summary");
@@ -42,10 +24,13 @@ export function bindDesktopShell(doc, { onSelectCulling, onSelectEditor, onSelec
     if (variants) variants.open = false;
   };
   on(variants, "click", (event) => {
+    // 冒泡阶段再收起菜单：目标按钮的 click 已先处理。
     if (event.target.closest("button")) closeVariants();
-  }, true);
+  });
   on(variants, "focusout", (event) => {
-    if (!variants?.contains(event.relatedTarget) && variants) variants.open = false;
+    // relatedTarget 为空（焦点落到 body/窗口）在 WKWebView 点击菜单项时就会触发，
+    // 直接收起 <details> 会把按钮从渲染树里撤掉、click 不派发；外部点击交给 pointerdown。
+    if (event.relatedTarget && !variants?.contains(event.relatedTarget) && variants) variants.open = false;
   });
   on(variants, "keydown", (event) => {
     if (event.key === "Escape" && variants?.open) {
@@ -54,7 +39,6 @@ export function bindDesktopShell(doc, { onSelectCulling, onSelectEditor, onSelec
     }
   });
   on(doc, "pointerdown", (event) => {
-    if (!file?.contains(event.target)) setMenuOpen(false);
     if (variants && !variants.contains(event.target)) variants.open = false;
   });
   on(get("ws-cull"), "click", onSelectCulling);
@@ -64,7 +48,6 @@ export function bindDesktopShell(doc, { onSelectCulling, onSelectEditor, onSelec
 
   function dispose() {
     controller.abort();
-    setMenuOpen(false);
     closeVariants();
   }
 

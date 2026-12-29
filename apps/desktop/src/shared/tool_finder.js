@@ -10,7 +10,7 @@ import {
   toolForShortcut,
 } from "./tool_prefs.js";
 
-export function createToolFinder({ document, openTopLayer, closeTopLayer, locateTool, status, fail, readPanelModel, readDocument, canLocate }) {
+export function createToolFinder({ document, locateTool, status, fail, readPanelModel, readDocument, canLocate }) {
   // V3-08：工具偏好的本机持久化（失败时退回内存状态，不影响编辑）。
   function safeReadPrefs() {
     try {
@@ -25,7 +25,7 @@ export function createToolFinder({ document, openTopLayer, closeTopLayer, locate
 
   let toolPrefs = loadPrefs(safeReadPrefs());
 
-  // ---- V3-03/1.3：⌘K 工具查找 ----
+  // ---- ⌘K 工具查找：面板顶部搜索框 + 就地结果下拉 ----
   let findResults = [];
   let findIndex = 0;
 
@@ -33,22 +33,37 @@ export function createToolFinder({ document, openTopLayer, closeTopLayer, locate
     return [...buildCatalog(readPanelModel()), ...toolEntries()];
   }
 
-  function openFind() {
-    const dialog = document.getElementById("find-dialog");
+  function positionFindResults() {
+    const results = document.getElementById("find-results");
     const input = document.getElementById("find-input");
-    if (!canLocate() || !dialog || !input || !dialog.hidden) return;
-    dialog.hidden = false;
+    const panel = document.getElementById("panel");
+    if (!results?.style || !input?.getBoundingClientRect || !panel?.getBoundingClientRect) return;
+    const a = input.getBoundingClientRect();
+    const b = panel.getBoundingClientRect();
+    results.style.top = `${Math.round(a.bottom - b.top + 4)}px`;
+    results.style.left = `${Math.round(a.left - b.left)}px`;
+    results.style.width = `${Math.round(a.width)}px`;
+  }
+
+  function openFind() {
+    const input = document.getElementById("find-input");
+    const results = document.getElementById("find-results");
+    if (!canLocate() || !input || !results) return;
+    // ⌘K 在专注查看或收起调整面板时也能用：先露出面板再聚焦搜索框。
+    if (document.body?.dataset?.panelCollapsed === "1") delete document.body.dataset.panelCollapsed;
+    if (document.body?.dataset?.focus === "1") delete document.body.dataset.focus;
+    results.hidden = false;
     ensureFindCatalog();
     input.value = "";
     renderFindResults("");
-    openTopLayer(dialog, input, closeFind);
+    input.focus?.();
   }
 
   function closeFind() {
-    const dialog = document.getElementById("find-dialog");
-    if (!dialog) return;
-    dialog.hidden = true;
-    closeTopLayer(dialog);
+    const results = document.getElementById("find-results");
+    const input = document.getElementById("find-input");
+    if (results) results.hidden = true;
+    if (input) input.value = "";
   }
 
   /** V3-08：配置工具定位快捷键。系统保留键与已占用组合拒绝，保留既有命令。 */
@@ -90,7 +105,24 @@ export function createToolFinder({ document, openTopLayer, closeTopLayer, locate
     grading: "light.grading",
   };
 
-  /** 查询为空时按「固定 / 近期 / 已调整 / 全部工具」分段；有查询时仍只做过滤。 */
+  const SCOPE_LABELS = { global: "全局", local: "局部", mask: "蒙版" };
+
+  /** 按面板分区标题分组；没有分区标题的工具统一归入「工具」。 */
+  function panelSections(entries) {
+    const order = [];
+    const map = new Map();
+    for (const entry of entries) {
+      const title = entry.groupTitle || "工具";
+      if (!map.has(title)) {
+        map.set(title, []);
+        order.push(title);
+      }
+      map.get(title).push(entry);
+    }
+    return order.map((title) => ({ title, mixed: false, entries: map.get(title) }));
+  }
+
+  /** 固定/近期置顶，其余按面板分区分组；「已调整/已停用」改为行内右侧徽章，不再单独成段。 */
   function buildFindView(query) {
     const catalog = ensureFindCatalog();
     // V3-08：已调整从当前确认文档推导（只展示，不改文档）。默认值取面板规格。
@@ -115,16 +147,15 @@ export function createToolFinder({ document, openTopLayer, closeTopLayer, locate
       return out;
     };
     if (String(query ?? "").trim()) {
-      return { entries: searchCatalog(catalog, query), adjusted, sections: null };
+      const sections = panelSections(searchCatalog(catalog, query));
+      return { entries: sections.flatMap((section) => section.entries), adjusted, sections };
     }
     const sections = [];
     const pinned = take(toolPrefs.favorites);
-    if (pinned.length) sections.push({ title: "固定", entries: pinned });
+    if (pinned.length) sections.push({ title: "固定", mixed: true, entries: pinned });
     const recent = take(toolPrefs.recent);
-    if (recent.length) sections.push({ title: "近期", entries: recent });
-    const adjustedEntries = take([...adjusted.keys()]);
-    if (adjustedEntries.length) sections.push({ title: "已调整", entries: adjustedEntries });
-    sections.push({ title: "全部工具", entries: catalog });
+    if (recent.length) sections.push({ title: "近期", mixed: true, entries: recent });
+    sections.push(...panelSections(catalog));
     return { entries: sections.flatMap((section) => section.entries), adjusted, sections };
   }
 
@@ -137,7 +168,7 @@ export function createToolFinder({ document, openTopLayer, closeTopLayer, locate
     list.replaceChildren();
     const adjusted = view.adjusted;
     let index = 0;
-    const renderEntry = (entry) => {
+    const renderEntry = (entry, section) => {
       const i = index;
       index += 1;
       const item = document.createElement("div");
@@ -149,12 +180,27 @@ export function createToolFinder({ document, openTopLayer, closeTopLayer, locate
       row.setAttribute("aria-selected", i === 0 ? "true" : "false");
       row.dataset.findIndex = String(i);
       row.dataset.active = i === 0 ? "1" : "0";
-      const scope = entry.scope === "local" ? "局部" : entry.scope === "mask" ? "蒙版" : "全局";
+      const scope = entry.scope ?? "global";
+      const scopeLabel = SCOPE_LABELS[scope] ?? "全局";
       const toolId = entry.key;
       const isFav = toolPrefs.favorites.includes(toolId);
-      const shortcut = toolPrefs.shortcuts[toolId] ? ` [${toolPrefs.shortcuts[toolId]}]` : "";
-      const adjustedMark = !adjusted.has(entry.key) ? "" : adjusted.get(entry.key) ? " · 已停用" : " · 已调整";
-      row.textContent = `${isFav ? "★ " : ""}${entry.label} · ${scope}${entry.groupTitle ? ` · ${entry.groupTitle}` : ""}${adjustedMark}${shortcut}`;
+      const label = document.createElement("span");
+      label.className = "find-label";
+      label.textContent = `${isFav ? "★ " : ""}${entry.label}`;
+      row.appendChild(label);
+      const addBadge = (text, cls) => {
+        const badge = document.createElement("span");
+        badge.className = `find-badge${cls ? ` ${cls}` : ""}`;
+        badge.textContent = text;
+        row.appendChild(badge);
+      };
+      // 固定/近期混合段里用淡色范围徽章区分同名参数；已调整/已停用改为右侧小徽章。
+      if (section?.mixed && scope !== "global") addBadge(scopeLabel, "is-scope");
+      if (adjusted.has(entry.key)) {
+        const disabled = Boolean(adjusted.get(entry.key));
+        addBadge(disabled ? "已停用" : "已调整", disabled ? "is-disabled" : "");
+      }
+      if (toolPrefs.shortcuts[toolId]) addBadge(toolPrefs.shortcuts[toolId], "is-key");
       row.addEventListener("click", () => {
         choose(findResults[i]);
       });
@@ -187,17 +233,13 @@ export function createToolFinder({ document, openTopLayer, closeTopLayer, locate
       item.appendChild(star);
       list.appendChild(item);
     };
-    if (view.sections) {
-      for (const section of view.sections) {
-        if (!section.entries.length) continue;
-        const head = document.createElement("div");
-        head.className = "find-section";
-        head.textContent = section.title;
-        list.appendChild(head);
-        for (const entry of section.entries) renderEntry(entry);
-      }
-    } else {
-      for (const entry of view.entries) renderEntry(entry);
+    for (const section of view.sections) {
+      if (!section.entries.length) continue;
+      const head = document.createElement("div");
+      head.className = "find-section";
+      head.textContent = section.title;
+      list.appendChild(head);
+      for (const entry of section.entries) renderEntry(entry, section);
     }
     if (!findResults.length) {
       const empty = document.createElement("p");
@@ -205,6 +247,7 @@ export function createToolFinder({ document, openTopLayer, closeTopLayer, locate
       empty.textContent = "没有匹配的工具";
       list.appendChild(empty);
     }
+    positionFindResults();
   }
 
   function moveFindSelection(delta) {
@@ -230,9 +273,21 @@ export function createToolFinder({ document, openTopLayer, closeTopLayer, locate
   }
 
   const input = document.getElementById("find-input");
-  document.getElementById("tool-find").addEventListener("click", openFind);
-  input.addEventListener("input", () => renderFindResults(input.value));
-  input.addEventListener("keydown", (event) => {
+  const resultsEl = document.getElementById("find-results");
+  document.getElementById("tool-find")?.addEventListener("click", (event) => {
+    if (event?.target === input) return;
+    openFind();
+  });
+  input?.addEventListener("focus", () => {
+    if (!canLocate() || !resultsEl) return;
+    resultsEl.hidden = false;
+    renderFindResults(input.value);
+  });
+  input?.addEventListener("input", () => {
+    if (resultsEl) resultsEl.hidden = false;
+    renderFindResults(input.value);
+  });
+  input?.addEventListener("keydown", (event) => {
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
@@ -240,7 +295,18 @@ export function createToolFinder({ document, openTopLayer, closeTopLayer, locate
     } else if (event.key === "Enter") {
       event.preventDefault();
       choose(findResults[findIndex]);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation?.();
+      closeFind();
+      input.blur?.();
     }
+  });
+  document.addEventListener?.("click", (event) => {
+    if (!resultsEl || resultsEl.hidden) return;
+    const target = event?.target;
+    if (target?.closest?.("#tool-find, #find-results")) return;
+    closeFind();
   });
 
   document.defaultView.addEventListener("keydown", (e) => {
@@ -252,7 +318,7 @@ export function createToolFinder({ document, openTopLayer, closeTopLayer, locate
     }
     const tag = document.activeElement?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-    if (document.getElementById("find-dialog")?.hidden === false) return;
+    if (document.getElementById("find-results")?.hidden === false) return;
     if (!e.metaKey && !e.altKey) return;
     const combo = `${e.metaKey ? "⌘" : ""}${e.altKey ? "⌥" : ""}${e.shiftKey ? "⇧" : ""}${e.key.toUpperCase()}`;
     const toolId = toolForShortcut(toolPrefs, combo);
