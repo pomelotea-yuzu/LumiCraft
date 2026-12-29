@@ -213,43 +213,55 @@ fn refit_crop_under(
     extras: Option<&lumicraft_core::FrameExtras>,
 ) -> Result<Option<CropRect>, &'static str> {
     use lumicraft_core::FrameGeometry;
-    let Some(crop) = crop else {
-        // 零细转且中性段允许无框；否则补一个覆盖整幅 G 的框再校验。
-        if framing.angle_tenths == 0 && extras.is_none_or(|e| e.is_neutral()) {
-            return Ok(None);
+    if crop.is_none()
+        && framing.angle_tenths == 0
+        && extras.is_none_or(lumicraft_core::FrameExtras::is_neutral)
+    {
+        return Ok(None);
+    }
+    let extras_owned = extras.cloned();
+    let viewer = FrameGeometry::grid_of_extras(source, framing, extras_owned.clone())
+        .map_err(|_| "compose.invalid_geometry")?;
+    if let Some(crop) = crop {
+        if FrameGeometry::new_extras(source, framing, Some(crop), extras_owned).is_ok() {
+            return Ok(Some(crop));
         }
-        let whole = FrameGeometry::grid_of_extras(source, framing, extras.cloned())
-            .map_err(|_| "compose.invalid_geometry")?;
-        return Ok(Some(CropRect::full(
-            whole.grid().width,
-            whole.grid().height,
-        )));
+        return lumicraft_core::fit_crop(&viewer, crop, None)
+            .map(Some)
+            .ok_or("compose.no_solution");
+    }
+    // 无裁框时补一个覆盖有效画面的框：扩展变换可能收窄或偏移有效四边形，
+    // 裁切空白策略下必须把整幅 G 收进有效四边形内，不能直接写满网格。
+    let full = CropRect::full(viewer.grid().width, viewer.grid().height);
+    if viewer.contains_crop(full) {
+        return Ok(Some(full));
+    }
+    lumicraft_core::fit_crop(&viewer, full, None)
+        .map(Some)
+        .ok_or("compose.no_solution")
+}
+
+/// 单个几何参数复位使扩展段回到中性时，如果当前裁框正是上一状态自动补出的整幅框，
+/// 一并撤回该自动裁框，恢复无框全幅；用户自己拖出的裁框保持不动。
+fn clear_auto_crop_on_neutral(
+    source: lumicraft_core::Extent,
+    framing: lumicraft_core::Framing,
+    old_crop: Option<CropRect>,
+    old_extras: Option<&lumicraft_core::FrameExtras>,
+    next_extras: &lumicraft_core::FrameExtras,
+    next_crop: Option<CropRect>,
+) -> Result<Option<CropRect>, &'static str> {
+    if framing.angle_tenths != 0 || !next_extras.is_neutral() {
+        return Ok(next_crop);
+    }
+    let (Some(old_crop), Some(next_crop)) = (old_crop, next_crop) else {
+        return Ok(next_crop);
     };
-    let geometry = FrameGeometry::new_extras(source, framing, Some(crop), extras.cloned());
-    if geometry.is_ok() {
-        return Ok(Some(crop));
+    let auto = refit_crop_under(source, framing, None, old_extras)?;
+    if auto == Some(old_crop) && next_crop == old_crop {
+        return Ok(None);
     }
-    // 逐步缩小裁框直到落回有效区（保中心）。
-    let (mut width, mut height) = (crop.width, crop.height);
-    for _ in 0..32 {
-        width = width.saturating_sub(1);
-        height = height.saturating_sub(1);
-        if width == 0 || height == 0 {
-            return Err("compose.no_solution");
-        }
-        let x = crop.x + (crop.width - width) / 2;
-        let y = crop.y + (crop.height - height) / 2;
-        let candidate = CropRect {
-            x,
-            y,
-            width,
-            height,
-        };
-        if FrameGeometry::new_extras(source, framing, Some(candidate), extras.cloned()).is_ok() {
-            return Ok(Some(candidate));
-        }
-    }
-    Err("compose.no_solution")
+    Ok(Some(next_crop))
 }
 
 /// 纯几何：把一次构图操作解成新的（构图角，裁框，扩展段）。
@@ -336,6 +348,14 @@ pub(super) fn compose_next(
                 next.flip_v = !next.flip_v;
             }
             let next_crop = refit_crop_under(source, framing, crop, Some(&next))?;
+            let next_crop = clear_auto_crop_on_neutral(
+                source,
+                framing,
+                crop,
+                extras.as_ref(),
+                &next,
+                next_crop,
+            )?;
             done(framing, next_crop, Some(next))
         }
         "perspective" => {
@@ -344,6 +364,14 @@ pub(super) fn compose_next(
             next.perspective_q_milli = req.q_milli.ok_or("compose.invalid_perspective")?;
             next.validate().map_err(|_| "compose.invalid_perspective")?;
             let next_crop = refit_crop_under(source, framing, crop, Some(&next))?;
+            let next_crop = clear_auto_crop_on_neutral(
+                source,
+                framing,
+                crop,
+                extras.as_ref(),
+                &next,
+                next_crop,
+            )?;
             done(framing, next_crop, Some(next))
         }
         "aspectScale" => {
@@ -351,6 +379,14 @@ pub(super) fn compose_next(
             next.aspect_milli = req.aspect_milli.ok_or("compose.invalid_aspect")?;
             next.validate().map_err(|_| "compose.invalid_aspect")?;
             let next_crop = refit_crop_under(source, framing, crop, Some(&next))?;
+            let next_crop = clear_auto_crop_on_neutral(
+                source,
+                framing,
+                crop,
+                extras.as_ref(),
+                &next,
+                next_crop,
+            )?;
             done(framing, next_crop, Some(next))
         }
         "zoom" | "offset" => {
@@ -366,6 +402,14 @@ pub(super) fn compose_next(
             }
             next.validate().map_err(|_| "compose.invalid_transform")?;
             let next_crop = refit_crop_under(source, framing, crop, Some(&next))?;
+            let next_crop = clear_auto_crop_on_neutral(
+                source,
+                framing,
+                crop,
+                extras.as_ref(),
+                &next,
+                next_crop,
+            )?;
             done(framing, next_crop, Some(next))
         }
         "blank" => {
@@ -375,6 +419,14 @@ pub(super) fn compose_next(
                 _ => lumicraft_core::BlankPolicy::CropBlank,
             };
             let next_crop = refit_crop_under(source, framing, crop, Some(&next))?;
+            let next_crop = clear_auto_crop_on_neutral(
+                source,
+                framing,
+                crop,
+                extras.as_ref(),
+                &next,
+                next_crop,
+            )?;
             done(framing, next_crop, Some(next))
         }
         "reset" => done(Framing::NEUTRAL, None, None),

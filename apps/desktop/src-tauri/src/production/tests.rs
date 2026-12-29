@@ -1,4 +1,4 @@
-use super::edit::{PatchReq, WirePoint, to_patch};
+use super::edit::{FrameExtrasWireReq, PatchReq, WirePoint, to_patch};
 use super::export::{ExportReq, export_session_guard, resolve_export_target};
 use super::preview::{ComposeReq, WireCrop, WireFraming, compose_next};
 use super::workspace::open_json;
@@ -552,6 +552,90 @@ fn reset_returns_to_the_neutral_full_frame() {
         compose_next(source, compose_req("magnify")),
         Err("compose.unknown_op")
     );
+}
+
+#[test]
+fn geometry_transform_on_uncropped_frame_fits_and_resets_cleanly() {
+    let source = lumicraft_core::Extent::new(1260, 1890);
+    let mut req = compose_req("perspective");
+    req.p_milli = Some(100);
+    req.q_milli = Some(0);
+    let (framing, crop, extras) = compose_next(source, req).unwrap();
+    let extras = extras.expect("透视扩展段");
+    let crop = crop.expect("无裁框的透视应收进有效四边形");
+    assert!(
+        lumicraft_core::FrameGeometry::new_extras(
+            source,
+            framing,
+            Some(crop),
+            Some(extras.clone())
+        )
+        .is_ok(),
+        "自动收进的裁框必须通过文档几何校验"
+    );
+    assert!(
+        crop.width < source.width,
+        "透视后整幅网格需要收窄才能无空白"
+    );
+
+    // 单项复位回到中性时，一并撤回自动补出的裁框，恢复整幅无框。
+    let mut reset = compose_req("perspective");
+    reset.framing = WireFraming {
+        quarter_turns: framing.quarter_turns,
+        angle_tenths: framing.angle_tenths,
+    };
+    reset.crop = Some(rect(crop.x, crop.y, crop.width, crop.height));
+    reset.frame_extras = Some(FrameExtrasWireReq {
+        version: Some(extras.version),
+        flip_h: extras.flip_h,
+        flip_v: extras.flip_v,
+        perspective_p_milli: extras.perspective_p_milli,
+        perspective_q_milli: extras.perspective_q_milli,
+        aspect_milli: extras.aspect_milli,
+        zoom_milli: extras.zoom_milli,
+        offset_x_milli: extras.offset_x_milli,
+        offset_y_milli: extras.offset_y_milli,
+        blank: Some("crop".to_string()),
+    });
+    reset.p_milli = Some(0);
+    reset.q_milli = Some(0);
+    let (_, reset_crop, reset_extras) = compose_next(source, reset).unwrap();
+    assert_eq!(reset_crop, None, "复位后裁框应回到整幅无框");
+    assert!(reset_extras.is_none_or(|extras| extras.is_neutral()));
+
+    // 缩小时同样收进有效画面，不能直接写满整幅网格。
+    let mut zoom = compose_req("zoom");
+    zoom.zoom_milli = Some(700);
+    let (framing, crop, extras) = compose_next(source, zoom).unwrap();
+    let extras = extras.expect("缩放扩展段");
+    let crop = crop.expect("缩小后的有效画面内应收出裁框");
+    assert!(crop.width < source.width && crop.height < source.height);
+    assert!(
+        lumicraft_core::FrameGeometry::new_extras(source, framing, Some(crop), Some(extras))
+            .is_ok()
+    );
+}
+
+#[test]
+fn compose_request_accepts_camel_case_milli_fields() {
+    let req: ComposeReq = serde_json::from_value(json!({
+        "op": "perspective",
+        "framing": { "quarterTurns": 0, "angleTenths": 0 },
+        "crop": null,
+        "pMilli": 120,
+        "qMilli": -40,
+        "zoomMilli": 1300,
+        "aspectMilli": 1100,
+        "offsetXMilli": 20,
+        "offsetYMilli": -30
+    }))
+    .unwrap();
+    assert_eq!(req.p_milli, Some(120));
+    assert_eq!(req.q_milli, Some(-40));
+    assert_eq!(req.zoom_milli, Some(1300));
+    assert_eq!(req.aspect_milli, Some(1100));
+    assert_eq!(req.offset_x_milli, Some(20));
+    assert_eq!(req.offset_y_milli, Some(-30));
 }
 
 // ---- C06 T09：曲线的线上补丁 ----

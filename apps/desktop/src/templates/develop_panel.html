@@ -697,7 +697,7 @@
           </div>
         </fieldset>
         <fieldset id="local-controls" class="tool-group" hidden>
-          <legend>选区</legend>
+          <legend>选择工具</legend>
           <div id="local-context" class="tool-context" role="status" aria-live="polite">
             <div class="context-line">
               <strong id="local-context-tool">局部 · 线性渐变</strong>
@@ -707,23 +707,38 @@
             <p id="local-context-action" class="context-step"></p>
             <p id="local-context-exit" class="context-exit"></p>
           </div>
-          <div class="tool-row" id="local-tools">
-            <button data-local-tool="linear">线性</button>
-            <button data-local-tool="radial">径向</button>
-            <button data-local-tool="brush">画笔</button>
-            <button data-local-tool="person">人物</button>
-            <button data-local-tool="subject">选择主体</button>
-            <button data-local-tool="background">选择背景</button>
-            <button data-local-tool="object">点选物体</button>
-            <button data-local-tool="depth">深度区间</button>
-            <button data-local-tool="sky">选择天空</button>
-            <button data-local-tool="skin">肤质</button>
-            <button data-local-tool="portrait">逐人精修</button>
-            <button data-local-tool="makeup">美妆</button>
-            <button data-local-tool="warp">自动几何</button>
-            <button data-local-tool="liquify">手动液化</button>
-            <button type="button" data-shaping-tool="refineLiquify">自由液化</button>
-            <button type="button" data-shaping-tool="bodyShape">脸形与身形</button>
+          <div id="local-tools" class="local-tools">
+            <div class="local-tool-group" role="group" aria-label="手动画范围">
+              <span class="local-tool-group-title">手动画范围</span>
+              <div class="local-tool-grid local-tool-grid--3">
+                <button data-local-tool="linear">线性</button>
+                <button data-local-tool="radial">径向</button>
+                <button data-local-tool="brush">画笔</button>
+              </div>
+            </div>
+            <div class="local-tool-group" role="group" aria-label="自动识别范围">
+              <span class="local-tool-group-title">自动识别范围</span>
+              <div class="local-tool-grid local-tool-grid--4">
+                <button data-local-tool="person">人物</button>
+                <button data-local-tool="subject">选择主体</button>
+                <button data-local-tool="background">选择背景</button>
+                <button data-local-tool="sky">选择天空</button>
+                <button data-local-tool="object">点选物体</button>
+                <button data-local-tool="depth">深度区间</button>
+                <button data-local-tool="portrait">逐人精修</button>
+              </div>
+            </div>
+            <div class="local-tool-group local-tool-group--extra" role="group" aria-label="更多局部工具">
+              <span class="local-tool-group-title">更多工具</span>
+              <div class="local-tool-grid local-tool-grid--3">
+                <button data-local-tool="skin">肤质</button>
+                <button data-local-tool="makeup">美妆</button>
+                <button data-local-tool="warp">自动几何</button>
+                <button data-local-tool="liquify">手动液化</button>
+                <button type="button" data-shaping-tool="refineLiquify">自由液化</button>
+                <button type="button" data-shaping-tool="bodyShape">脸形与身形</button>
+              </div>
+            </div>
           </div>
           <p class="tool-hint" id="local-hint">在画面上拖出一条渐变；已有选区时可拖动端点。</p>
           <fieldset id="depth-band-box" class="tool-group" hidden>
@@ -752,77 +767,6 @@
             </div>
             <p class="tool-hint">估计后在画面取近端、远端各一点；第三次从近端重取。</p>
           </fieldset>
-          <fieldset id="manual-mask-box" class="tool-group">
-            <legend>命名蒙版</legend>
-            <div class="tool-row">
-              <button id="mask-new" type="button">新建蒙版</button>
-              <button id="mask-duplicate" type="button" disabled>复制</button>
-              <button id="mask-delete" type="button" disabled>删除</button>
-              <button id="mask-toggle" type="button" disabled>启停</button>
-              <button id="mask-invert" type="button" disabled>反选</button>
-            </div>
-            <div id="mask-list" role="listbox" aria-label="命名蒙版"></div>
-            <div id="mask-params" aria-label="蒙版局部光色"></div>
-            <div class="tool-row" id="mask-shared-row">
-              <label><input type="checkbox" id="mask-shared" /> 共同调节已勾选蒙版</label>
-            </div>
-            <div class="tool-row">
-              <button id="mask-draw" type="button" aria-pressed="false">在选中蒙版上绘制</button>
-              <button id="mask-refine" type="button" aria-pressed="false">补擦模式</button>
-              <button id="mask-boundary" type="button" disabled>设人物边界</button>
-              <button id="mask-protection" type="button" disabled>绘制保护</button>
-              <button id="mask-clear-protection" type="button" disabled>清除保护</button>
-              <span class="tool-hint" id="mask-draw-hint">开启后，画布的线性/径向/画笔绘制写入选中蒙版</span>
-            </div>
-            <div class="tool-row">
-              <span>覆盖</span>
-              <button data-overlay="color" data-active="1" type="button">彩色</button>
-              <button data-overlay="grayscale" type="button">黑白</button>
-              <button data-overlay="hidden" type="button">隐藏</button>
-            </div>
-            <div class="tool-row" id="mask-overlay-scope-row">
-              <label>显示范围
-                <select id="mask-overlay-scope" aria-label="覆盖显示范围">
-                  <option value="mask">整个命名蒙版</option>
-                  <option value="component">选中组成区</option>
-                </select>
-              </label>
-              <span id="mask-overlay-note" class="tool-hint" hidden></span>
-            </div>
-            <div class="tool-row" id="mask-compare-row">
-              <button id="mask-compare-open" type="button" disabled>覆盖对照</button>
-            </div>
-            <div class="tool-row" id="range-candidate-row">
-              <button id="range-sample-color" type="button">颜色范围</button>
-              <button id="range-sample-luma" type="button">亮度范围</button>
-              <button id="range-confirm" type="button" disabled>应用候选</button>
-              <button id="range-cancel" type="button" disabled>取消</button>
-            </div>
-            <div id="range-params" class="tool-params"></div>
-            <div class="tool-row" id="range-threshold-row">
-              <span id="range-sample-swatch" class="range-swatch" hidden></span>
-              <span id="range-sample-basis" class="tool-hint" hidden></span>
-              <button id="range-recompute" type="button" disabled>生成候选</button>
-            </div>
-            <p class="tool-hint" id="range-hint" hidden></p>
-            <div class="tool-row" id="mask-brush-row">
-              <label>笔刷半径
-                <input id="mask-brush-radius" type="range" min="1" max="512" step="1" value="12" aria-label="蒙版笔刷半径" />
-                <output id="mask-brush-size">12</output>
-              </label>
-              <select id="mask-brush-presets" aria-label="画笔预设"><option value="">预设…</option></select>
-              <button id="mask-brush-save" type="button">保存预设</button>
-              <button id="mask-brush-delete" type="button">删除预设</button>
-            </div>
-            <p class="tool-hint">按 [ ] 调整笔刷大小；空格临时平移。</p>
-          </fieldset>
-          <div id="region-list" role="listbox" aria-label="局部选区"></div>
-          <div class="tool-row" id="region-actions">
-            <button id="region-toggle" disabled>停用</button>
-            <button id="region-delete" disabled>删除</button>
-            <button id="region-reset" disabled>复位数值</button>
-          </div>
-          <div id="local-params"></div>
           <div id="person-controls" hidden>
             <div class="tool-row">
               <button id="person-detect" type="button">检测人物</button>
@@ -1090,6 +1034,92 @@
               <label class="check"><input id="brush-erase" type="checkbox" /> 擦除</label>
             </div>
           </div>
+          <section id="local-region-box" class="tool-section local-region-box" hidden aria-labelledby="local-region-title">
+            <h3 id="local-region-title" class="tool-section-title">直接选区</h3>
+            <div id="region-list" role="listbox" aria-label="局部选区"></div>
+            <div class="tool-row" id="region-actions">
+              <button id="region-toggle" disabled>停用</button>
+              <button id="region-delete" disabled>删除</button>
+              <button id="region-reset" disabled>复位数值</button>
+            </div>
+            <div id="local-params"></div>
+          </section>
+          <fieldset id="manual-mask-box" class="tool-group" data-empty="1">
+            <legend>命名蒙版</legend>
+            <div class="tool-row local-mask-primary-row">
+              <button id="mask-new" type="button" class="local-primary-action">＋ 新建蒙版</button>
+              <button id="mask-draw" type="button" aria-pressed="false" disabled>在选中蒙版上绘制</button>
+            </div>
+            <p id="mask-empty" class="local-empty">还没有命名蒙版。新建后，用线性、径向或画笔在画面上绘制范围；也可以直接用上方工具在画面上拖出临时选区。</p>
+            <div id="mask-list" role="listbox" aria-label="命名蒙版"></div>
+            <p class="tool-hint" id="mask-draw-hint">开启后，在画面上用线性、径向或画笔落笔会写入选中蒙版；自动识别也会加入命名蒙版。</p>
+            <div class="tool-row" id="mask-secondary-row">
+              <button id="mask-duplicate" type="button" disabled>复制</button>
+              <button id="mask-delete" type="button" disabled>删除</button>
+              <button id="mask-toggle" type="button" disabled>启停</button>
+              <button id="mask-invert" type="button" disabled>反选</button>
+              <button id="mask-refine" type="button" aria-pressed="false" disabled>补擦模式</button>
+            </div>
+            <div id="mask-params" aria-label="蒙版局部光色"></div>
+            <div class="tool-row" id="mask-shared-row">
+              <label><input type="checkbox" id="mask-shared" /> 共同调节已勾选蒙版</label>
+            </div>
+            <details class="fold local-advanced" id="mask-protect-fold">
+              <summary>边界与保护</summary>
+              <div class="tool-row">
+                <button id="mask-boundary" type="button" disabled>设人物边界</button>
+                <button id="mask-protection" type="button" disabled>绘制保护</button>
+                <button id="mask-clear-protection" type="button" disabled>清除保护</button>
+              </div>
+            </details>
+            <details class="fold local-advanced" id="mask-overlay-fold">
+              <summary>覆盖与画笔</summary>
+              <div class="tool-row">
+                <span>覆盖</span>
+                <button data-overlay="color" data-active="1" type="button">彩色</button>
+                <button data-overlay="grayscale" type="button">黑白</button>
+                <button data-overlay="hidden" type="button">隐藏</button>
+              </div>
+              <div class="tool-row" id="mask-overlay-scope-row">
+                <label>显示范围
+                  <select id="mask-overlay-scope" aria-label="覆盖显示范围">
+                    <option value="mask">整个命名蒙版</option>
+                    <option value="component">选中组成区</option>
+                  </select>
+                </label>
+                <span id="mask-overlay-note" class="tool-hint" hidden></span>
+              </div>
+              <div class="tool-row" id="mask-compare-row">
+                <button id="mask-compare-open" type="button" disabled>覆盖对照</button>
+              </div>
+              <div class="tool-row" id="mask-brush-row">
+                <label>笔刷半径
+                  <input id="mask-brush-radius" type="range" min="1" max="512" step="1" value="12" aria-label="蒙版笔刷半径" />
+                  <output id="mask-brush-size">12</output>
+                </label>
+                <select id="mask-brush-presets" aria-label="画笔预设"><option value="">预设…</option></select>
+                <button id="mask-brush-save" type="button">保存预设</button>
+                <button id="mask-brush-delete" type="button">删除预设</button>
+              </div>
+              <p class="tool-hint">按 [ ] 调整笔刷大小；空格临时平移。</p>
+            </details>
+            <details class="fold local-advanced" id="mask-range-fold">
+              <summary>按颜色或亮度加范围</summary>
+              <div class="tool-row" id="range-candidate-row">
+                <button id="range-sample-color" type="button">颜色范围</button>
+                <button id="range-sample-luma" type="button">亮度范围</button>
+                <button id="range-confirm" type="button" disabled>应用候选</button>
+                <button id="range-cancel" type="button" disabled>取消</button>
+              </div>
+              <div id="range-params" class="tool-params"></div>
+              <div class="tool-row" id="range-threshold-row">
+                <span id="range-sample-swatch" class="range-swatch" hidden></span>
+                <span id="range-sample-basis" class="tool-hint" hidden></span>
+                <button id="range-recompute" type="button" disabled>生成候选</button>
+              </div>
+              <p class="tool-hint" id="range-hint" hidden></p>
+            </details>
+          </fieldset>
         </fieldset>
           <!-- V4-17：正式「人像」八类入口：肤质、肤色、祛瑕、五官、头发、妆容、脸形、身形。
                人物、范围状态与下一步常驻上下文栏；蒙版精细设置按需展开。 -->

@@ -188,6 +188,38 @@ test("describeLocal 在滚动参数外仍给出对象、动作与退出方式", 
   assert.equal(picking.badge, "取点中");
 });
 
+test("describeLocal 区分命名蒙版与临时选区，没范围时给出第一步", () => {
+  const base = {
+    localTool: "linear",
+    mask: null,
+    component: null,
+    region: null,
+    overlayLabel: "彩色叠加",
+    maskDrawTarget: null,
+    refineMode: false,
+    paintMaskProtection: false,
+    rangeColorPick: false,
+    rangeKind: null,
+    candidate: false,
+    status: "idle",
+  };
+  const empty = describeLocal(base);
+  assert.equal(empty.targetLine, "还没有调整范围");
+  assert.match(empty.actionLine, /在画面上拖出线性渐变范围/);
+  assert.equal(empty.exitLine, "", "未进入任何画布模式时不显示退出提示");
+
+  const region = describeLocal({ ...base, region: { id: 3, kind: "线性", enabled: true } });
+  assert.match(region.targetLine, /选区 #3 线性/);
+  assert.match(region.actionLine, /拖动端点或重画范围/);
+
+  const mask = describeLocal({
+    ...base,
+    mask: { id: 2, name: "天空" },
+    maskDrawTarget: null,
+  });
+  assert.match(mask.actionLine, /点「在选中蒙版上绘制」后/);
+});
+
 test("describeRepair：仿制仅在缺源时显示取源提示，其余工具显示来源与下一步", () => {
   const missing = describeRepair({
     repairTool: "clone",

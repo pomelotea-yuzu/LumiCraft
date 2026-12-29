@@ -100,6 +100,8 @@ export interface LocalDescribeInput {
   localTool: string;
   mask: { id: number; name: string } | null;
   component: { id: number; kind: string; inverted?: boolean } | null;
+  /** 旧局部选区（无命名蒙版时直接在画面拖出的临时范围）。 */
+  region?: { id: number; kind: string; enabled?: boolean } | null;
   overlayLabel: string;
   maskDrawTarget: number | null;
   refineMode: boolean;
@@ -159,6 +161,9 @@ export function statusLabel(status: ModeStatus): string {
 export function describeLocal(input: LocalDescribeInput): LocalContextText {
   const toolName = localToolName(input.localTool);
   const drawing = input.maskDrawTarget != null;
+  // 未开启蒙版绘制时，画面上刚拖出的临时选区才是当前操作对象；开启绘制则蒙版优先。
+  const activeMask = input.mask && (drawing || !input.region) ? input.mask : null;
+  const activeRegion = activeMask ? null : (input.region ?? null);
   const mode = input.rangeColorPick
     ? "rangeColorPick"
     : input.paintMaskProtection
@@ -167,16 +172,18 @@ export function describeLocal(input: LocalDescribeInput): LocalContextText {
         ? "maskRefine"
         : "geometry";
   let targetLine: string;
-  if (input.mask) {
+  if (activeMask) {
     const component = input.component
       ? ` · 组成区 #${input.component.id} ${input.component.kind}${input.component.inverted ? "（反选）" : ""}`
       : "";
-    targetLine = `蒙版 #${input.mask.id} ${input.mask.name}${component}`;
+    targetLine = `蒙版 #${activeMask.id} ${activeMask.name}${component}`;
+  } else if (activeRegion) {
+    targetLine = `选区 #${activeRegion.id} ${activeRegion.kind}${activeRegion.enabled === false ? " · 停用" : ""}`;
   } else {
-    targetLine = "未选中蒙版（在下方列表选择或新建）";
+    targetLine = "还没有调整范围";
   }
   let actionLine: string;
-  let exitLine: string;
+  let exitLine = "";
   if (mode === "rangeColorPick") {
     actionLine = "取点中：点击画面上的目标颜色；留白或无效像素不会替换当前样本。";
     exitLine = "Esc 或再次点击「颜色范围」取消取点。";
@@ -193,11 +200,16 @@ export function describeLocal(input: LocalDescribeInput): LocalContextText {
   } else if (drawing) {
     actionLine = `正在蒙版 #${input.maskDrawTarget} 上绘制 ${toolName}；松手确认一笔。`;
     exitLine = "再次点击「退出蒙版绘制」或切换工具退出；空格临时平移。";
+  } else if (activeMask && DRAWING_LOCAL_TOOLS.has(input.localTool)) {
+    actionLine = `${toolName}：点「在选中蒙版上绘制」后，在画面上绘制范围。`;
+  } else if (DRAWING_LOCAL_TOOLS.has(input.localTool)) {
+    actionLine = activeRegion
+      ? `${toolName}：拖动端点或重画范围；在下方调整局部参数。`
+      : `在画面上拖出${toolName}范围开始；也可新建命名蒙版组合多个范围。`;
+  } else if (input.rangeKind) {
+    actionLine = `${input.rangeKind === "luminance" ? "亮度范围" : "颜色范围"}：${input.candidate ? "候选待采用或取消" : "调整阈值后生成候选"}`;
   } else {
-    actionLine = input.rangeKind
-      ? `${input.rangeKind === "luminance" ? "亮度范围" : "颜色范围"}：${input.candidate ? "候选待采用或取消" : "调整阈值后生成候选"}`
-      : `${toolName}：在画面上操作；${input.overlayLabel}`;
-    exitLine = "Esc 或切换工具退出当前画布操作；空格临时平移。";
+    actionLine = `${toolName}：在下方工具面板操作，确认后加入命名蒙版。`;
   }
   const badge = input.statusText || statusLabel(input.status);
   return {

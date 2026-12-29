@@ -763,3 +763,60 @@
 #panel-layers #layers-legacy-box > summary::-webkit-details-marker { display: none; }
 #panel-layers #layers-legacy-box > summary::before { content: "›"; color: var(--muted); font-size: 14px; line-height: 1; width: 10px; }
 #panel-layers #layers-legacy-box[open] > summary::before { display: inline-block; transform: rotate(90deg); }
+
+/* ---- FIX11：局部页流程收束——分组工具、一步新建即画、折叠次要设置 ---- */
+#panel-tool #local-tools { display: flex; flex-direction: column; gap: 10px; margin: 0 0 8px; }
+#panel-tool .local-tool-group { display: flex; flex-direction: column; gap: 4px; }
+#panel-tool .local-tool-group-title { font-size: 11px; font-weight: 600; color: var(--muted); letter-spacing: .02em; }
+#panel-tool .local-tool-grid { display: grid; gap: 6px; }
+#panel-tool .local-tool-grid--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+#panel-tool .local-tool-grid--4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+#panel-tool .local-tool-grid button {
+  width: 100%; height: 28px; padding: 0 2px; border: 1px solid var(--line-soft); border-radius: 7px;
+  background: var(--raised); color: var(--text-2); font-size: 12px; white-space: nowrap;
+}
+#panel-tool .local-tool-grid button:hover:not(:disabled) {
+  background: var(--control-hover); border-color: var(--line); color: var(--text);
+}
+#panel-tool .local-tool-grid button:is([aria-pressed="true"], [data-active="1"]) {
+  border-color: var(--accent); background: var(--accent-soft); color: var(--gold-text); font-weight: 600;
+}
+#panel[data-category="gradient"] .local-tool-group--extra { display: none; }
+#panel-tool #local-tools + #local-hint { margin: 0 0 8px; }
+#panel-tool :is(#person-controls, #auto-controls, #object-controls, #skin-controls, #portrait-controls, #makeup-controls, #warp-controls):not([hidden]) {
+  margin: 2px 0 10px; padding: 8px 0 2px; border-top: 1px solid var(--line-soft);
+}
+#panel-tool #auto-preview { width: 96px; height: 96px; border-radius: 6px; background: var(--inset); margin: 4px 0; }
+
+/* 旧临时选区：仅当画面直接拖出范围时出现在工具下方 */
+#panel-tool .local-region-box { margin-top: 6px; }
+#panel-tool .local-region-box .tool-section-title { margin-bottom: 4px; }
+#panel-tool .local-region-box #region-list { margin-top: 2px; }
+
+/* 命名蒙版：空态只留新建入口；有蒙版时突出绘制，次要设置折叠 */
+#panel-tool .local-mask-primary-row { margin-bottom: 6px; }
+#panel-tool .local-mask-primary-row #mask-new { flex: 1 1 0; }
+#panel-tool .local-mask-primary-row #mask-draw { flex: 1.25 1 0; }
+#manual-mask-box[data-empty="1"] #mask-new {
+  border-color: var(--accent); background: var(--accent-soft); color: var(--gold-text); font-weight: 600;
+}
+#manual-mask-box[data-empty="0"] #mask-draw:not([aria-pressed="true"]):not(:disabled) {
+  border-color: var(--accent); color: var(--gold-text);
+}
+.local-empty {
+  margin: 0 0 8px; padding: 10px 12px; border-radius: 8px; background: var(--inset);
+  font-size: 12px; line-height: 1.55; color: var(--text-2);
+}
+#manual-mask-box[data-empty="0"] #mask-empty,
+#manual-mask-box[data-empty="1"] #mask-list,
+#manual-mask-box[data-empty="1"] #mask-draw-hint,
+#manual-mask-box[data-empty="1"] #mask-secondary-row,
+#manual-mask-box[data-empty="1"] #mask-shared-row,
+#manual-mask-box[data-empty="1"] .local-advanced,
+#manual-mask-box[data-empty="1"] #mask-params,
+#manual-mask-box[data-empty="1"] #mask-draw { display: none !important; }
+#panel-tool #mask-draw-hint { margin: -2px 0 6px; }
+#panel-tool #mask-secondary-row { margin-bottom: 6px; }
+#panel-tool #mask-params { margin: 4px 0 8px; }
+#panel-tool .local-advanced { margin-top: 8px; }
+#panel-tool .local-advanced > summary { padding: 10px 0 6px; }

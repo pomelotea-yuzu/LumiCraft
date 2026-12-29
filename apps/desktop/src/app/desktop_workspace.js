@@ -51,6 +51,7 @@ import {
   radialFromDrag,
   MAX_STROKE_POINTS,
   radialHandles,
+  regionKindLabel,
   regionLabel,
   regionParam,
   strokePointCount,
@@ -345,6 +346,7 @@ const archiveNoteEl = document.getElementById("archive-note");
 const errorEl = document.getElementById("error");
 const diagEl = document.getElementById("diag");
 const regionListEl = document.getElementById("region-list");
+const localRegionBox = document.getElementById("local-region-box");
 const personControlsEl = document.getElementById("person-controls");
 const personDetectEl = document.getElementById("person-detect");
 const personApplyEl = document.getElementById("person-apply");
@@ -902,10 +904,15 @@ function syncLocalContextBar() {
   const candidate = rangeFlow.candidate;
   const overlayLabel = maskPanel.state.overlay === "grayscale"
     ? "黑白蒙版" : maskPanel.state.overlay === "hidden" ? "隐藏覆盖" : "彩色叠加";
+  const legacy = modes.maskDrawTarget == null ? selectedRegion() : null;
+  const region = legacy
+    ? { id: legacy.id, kind: regionKindLabel(legacy.geometry?.kind), enabled: legacy.enabled !== false }
+    : null;
   const text = describeLocal({
     localTool: state.localTool,
     mask: mask ? { id: mask.id, name: mask.name } : null,
     component,
+    region,
     overlayLabel,
     maskDrawTarget: modes.maskDrawTarget,
     refineMode: modes.refineMode,
@@ -1472,7 +1479,7 @@ const styleController = createStyleController({
   invoke,
   readContext: readEditorContext,
   publishViewport: () => publishViewport(),
-  requestPreview: () => requestPreview(),
+  requestPreview: () => (suppressMaskPreview ? Promise.resolve() : requestPreview()),
   applyStackGesture: (stack) =>
     applyPatches([
       {
@@ -1795,6 +1802,7 @@ const maskPanelEl = {
   presetDelete: document.getElementById("mask-brush-delete"),
 };
 
+let suppressMaskPreview = false;
 const maskPanel = createManualMaskPanel({
   document: () => {
     const doc = current();
@@ -2024,7 +2032,13 @@ async function refreshPortraitOverlay() {
 
 function renderMaskPanel() {
   if (!maskPanelEl.list) return;
-  const vm = maskPanel.viewModel();
+  let vm = maskPanel.viewModel();
+  if (vm.masks.length && !vm.masks.some((mask) => mask.selected)) {
+    maskPanel.selectMask(vm.masks[0].id);
+    if (canvasModes.snapshot().maskDrawTarget != null) canvasModes.selectMask(vm.masks[0].id);
+    vm = maskPanel.viewModel();
+  }
+  if (maskPanelEl.box) maskPanelEl.box.dataset.empty = vm.masks.length ? "0" : "1";
   maskPanelEl.list.replaceChildren();
   for (const mask of vm.masks) {
     const row = document.createElement("div");
@@ -2145,8 +2159,20 @@ function renderMaskPanel() {
   syncOverlayNote();
 }
 
-maskPanelEl.newMask?.addEventListener("click", () => {
-  void maskPanel.newMask().then(renderMaskPanel);
+maskPanelEl.newMask?.addEventListener("click", async () => {
+  // 新建后立即提交草稿并进入绘制：跳过中间的草稿预览，避免提交时旧帧被判 stale.composition。
+  suppressMaskPreview = true;
+  let id = null;
+  try {
+    id = await maskPanel.newMask();
+  } finally {
+    suppressMaskPreview = false;
+  }
+  if (id == null) return;
+  renderMaskPanel();
+  if (await startSelectedMaskDraw()) {
+    void requestPreview().catch((error) => fail(error?.message || String(error)));
+  }
 });
 maskPanelEl.duplicate?.addEventListener("click", () => {
   const id = maskPanel.state.selectedMaskId;
@@ -2183,9 +2209,13 @@ function syncMaskDrawButton() {
   if (!maskPanelEl.draw) return;
   const modes = canvasModes.snapshot();
   const on = modes.maskDrawTarget != null;
+  const selected = maskPanel.state.selectedMaskId != null;
+  maskPanelEl.draw.disabled = !on && !selected;
   maskPanelEl.draw.setAttribute("aria-pressed", on ? "true" : "false");
   maskPanelEl.draw.textContent = on ? "退出蒙版绘制" : "在选中蒙版上绘制";
-  maskPanelEl.draw.title = on ? "退出当前蒙版的画布绘制" : "开启后画布绘制写入选中蒙版";
+  maskPanelEl.draw.title = on
+    ? "退出当前蒙版的画布绘制"
+    : selected ? "开启后在画面上用线性、径向或画笔绘制范围" : "先新建或选中一个蒙版";
   if (maskPanelEl.refine) {
     maskPanelEl.refine.setAttribute("aria-pressed", modes.refineMode ? "true" : "false");
     maskPanelEl.refine.disabled = !on;
@@ -2261,42 +2291,52 @@ document.getElementById("mask-clear-protection")?.addEventListener("click", asyn
     renderMaskPanel();
   }
 });
+async function startSelectedMaskDraw() {
+  const id = maskPanel.state.selectedMaskId;
+  if (id == null) {
+    status("请先新建或选中一个蒙版");
+    return false;
+  }
+  // 面板建蒙版是隐式草稿；先提交成确认基线，否则画布显式手势被 gesture.owned 拒绝。
+  try {
+    const out = await invoke("prod_commit_draft");
+    if (out?.document) {
+      state.doc = out.document;
+      state.draft = null;
+      state.revision = out.revision ?? state.revision;
+    }
+  } catch (error) {
+    fail(error?.message || String(error));
+    return false;
+  }
+  state.selectedRegionId = null;
+  // 进入蒙版绘制时确保切到可画的局部工具，画布手势才接管。
+  if (state.tool !== "gradient") {
+    state.tool = "gradient";
+    state.localTool = "linear";
+    canvasModes.setLocalTool("linear");
+    await invalidateContext();
+  } else if (!["linear", "radial", "brush"].includes(state.localTool)) {
+    await selectLocalTool("linear");
+  }
+  canvasModes.enterMaskDraw(id);
+  syncMaskDrawButton();
+  syncLocalPanel(current());
+  drawOverlay();
+  status(`正在蒙版 #${id} 上绘制：在画面上拖出范围`);
+  return true;
+}
 maskPanelEl.draw?.addEventListener("click", async () => {
   if (canvasModes.snapshot().maskDrawTarget != null) {
     canvasModes.exitMaskDraw();
     state.selectedRegionId = null;
-  } else {
-    const id = maskPanel.state.selectedMaskId;
-    if (id == null) {
-      status("请先新建或选中一个蒙版");
-      return;
-    }
-    // 面板建蒙版是隐式草稿；先提交成确认基线，否则画布显式手势被 gesture.owned 拒绝。
-    try {
-      const out = await invoke("prod_commit_draft");
-      if (out?.document) {
-        state.doc = out.document;
-        state.draft = null;
-        state.revision = out.revision ?? state.revision;
-      }
-    } catch (error) {
-      fail(error?.message || String(error));
-      return;
-    }
-    state.selectedRegionId = null;
-    // 进入蒙版绘制时确保切到局部工具，画布手势才接管。
-    if (state.tool !== "gradient") {
-      state.tool = "gradient";
-      await invalidateContext();
-    }
-    canvasModes.enterMaskDraw(id);
+    syncMaskDrawButton();
+    renderMaskPanel();
+    drawOverlay();
+    status("已退出蒙版绘制，回到局部选区");
+    return;
   }
-  syncMaskDrawButton();
-  renderMaskPanel();
-  drawOverlay();
-  status(canvasModes.snapshot().maskDrawTarget != null
-    ? "蒙版绘制：画布绘制写入选中蒙版"
-    : "已退出蒙版绘制，回到局部选区");
+  await startSelectedMaskDraw();
 });
 for (const btn of document.querySelectorAll("[data-overlay]")) {
   btn.addEventListener("click", () => {
@@ -5544,6 +5584,7 @@ function syncLocalPanel(doc) {
   if (!regions.some((region) => region.id === state.selectedRegionId)) {
     state.selectedRegionId = regions.length ? regions[0].id : null;
   }
+  if (localRegionBox) localRegionBox.hidden = regions.length === 0;
   regionListEl.replaceChildren(
     ...regions.map((region) => {
       const button = document.createElement("button");
@@ -5613,14 +5654,22 @@ function syncLocalPanel(doc) {
   regionResetBtn.disabled = locked || !has;
   regionToggleBtn.textContent = region?.enabled === false ? "启用" : "停用";
   const hints = {
-    linear: "在画面上拖出一条渐变；已有线性选区时可拖动两端。",
+    linear: "在画面上拖出一条渐变；拖动两端可改范围。",
     radial: "从中心拖出椭圆；拖动轴端点改形状，羽化在下方。",
-    brush: "在画面上涂抹；勾选擦除可修边，一次松手是一笔。",
-    person: "单人照离线检测；查看覆盖后点「应用」，只改当前方案的人物区。",
-    subject: "本机离线选主体。已有区时只查看或修边；重新识别后需明确「替换」。",
-    sky: "本机离线选可见天空。可用「反选」把调整转到补集，再在画布加减修边。",
-    skin: "先识别皮肤并显式应用；画布点击落祛瑕点，拖动移动，Alt+点击删除。",
+    brush: "在画面上涂抹；一次松手是一笔，勾选擦除可修边。",
+    person: "离线检测人物；点「检测人物」查看候选，再点「应用选择」。",
+    subject: "本机离线选主体；点「识别主体」，预览确认后加入命名蒙版。",
+    background: "本机离线选背景；点「识别背景」，预览确认后加入命名蒙版。",
+    sky: "本机离线选可见天空；点「识别天空」，预览确认后加入命名蒙版。",
+    object: "点「分离前景实例」，再在画面上点选目标；重复点同一处可改选。",
+    depth: "点「估计深度」，再在画面依次取近端与远端，预览确认后写入蒙版。",
+    skin: "先识别皮肤并显式应用；画布点击放置祛瑕点，拖动移动，Alt+点击删除。",
     portrait: "选中一人后分别调整肤质、肤色与光影；快速精修需明确采用。",
+    makeup: "先确认人物范围并识别妆容部位，再调整唇色、腮红后应用。",
+    warp: "先确认人物范围再识别几何候选，确认后应用自动形变。",
+    liquify: "在画面上拖动推移局部轮廓；一次松手确认一笔。",
+    refineLiquify: "用推移、膨胀、收缩或冻结核在画面上拖动；松手确认一笔。",
+    bodyShape: "选择人物并标定部位后微调；左右以人物自身为准。",
   };
   localHintEl.textContent = hints[state.localTool] ?? "";
   syncPersonPanel();

@@ -108,9 +108,23 @@ export function draftChanged(draft) {
   return Boolean(draft?.active) && !sameComposition(draft.baseline, draft.candidate);
 }
 
+// 线上请求字段为 camelCase；内部操作映射仍保持 snake_case 以便与 core 单位同名。
+const WIRE_OP_FIELDS = {
+  p_milli: "pMilli",
+  q_milli: "qMilli",
+  zoom_milli: "zoomMilli",
+  aspect_milli: "aspectMilli",
+  offset_x_milli: "offsetXMilli",
+  offset_y_milli: "offsetYMilli",
+};
+
 /** 把一次构图操作转成 prod_compose 请求体（当前候选 + 操作）。 */
 export function composeRequest(draft, op, extra = {}) {
   const c = draft.candidate;
+  const wireExtra = {};
+  for (const [key, value] of Object.entries(extra)) {
+    wireExtra[WIRE_OP_FIELDS[key] ?? key] = value;
+  }
   return {
     op,
     framing: c.framing,
@@ -126,7 +140,7 @@ export function composeRequest(draft, op, extra = {}) {
       offsetYMilli: c.frameExtras.offsetYMilli,
       blank: c.frameExtras.blank,
     },
-    ...extra,
+    ...wireExtra,
   };
 }
 

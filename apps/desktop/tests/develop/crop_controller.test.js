@@ -83,14 +83,18 @@ test("中性段与缺段等价，不制造假修订", () => {
   assert.equal(sameComposition(a.candidate, b.candidate), true);
 });
 
-test("透视与缩放的数值随请求带上", () => {
+test("透视与缩放的数值按线上 camelCase 字段随请求带上", () => {
   const draft = createCropDraft(baseDoc);
   const perspective = composeRequest(draft, "perspective", { p_milli: 150, q_milli: -90 });
-  assert.equal(perspective.p_milli, 150);
-  assert.equal(perspective.q_milli, -90);
+  assert.equal(perspective.pMilli, 150);
+  assert.equal(perspective.qMilli, -90);
+  assert.equal("p_milli" in perspective, false, "线上字段不发送 snake_case");
   const zoom = composeRequest(draft, "zoom", { zoom_milli: 1300, offset_x_milli: 200 });
-  assert.equal(zoom.zoom_milli, 1300);
-  assert.equal(zoom.offset_x_milli, 200);
+  assert.equal(zoom.zoomMilli, 1300);
+  assert.equal(zoom.offsetXMilli, 200);
+  const aspect = composeRequest(draft, "aspectScale", { aspect_milli: 1200, offset_y_milli: -60 });
+  assert.equal(aspect.aspectMilli, 1200);
+  assert.equal(aspect.offsetYMilli, -60);
 });
 
 

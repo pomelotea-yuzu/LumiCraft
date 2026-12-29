@@ -786,10 +786,10 @@ pub fn fit_crop(
     if desired.width == 0 || desired.height == 0 {
         return None;
     }
-    if geometry.framing().angle_tenths == 0 {
+    if geometry.framing().angle_tenths == 0 && geometry.extras().is_none() {
         return fit_axis_aligned(geometry, desired, aspect);
     }
-    // 有细转：先按比例锁收缩到同一比例，再绕中心等比缩到四边形内。
+    // 有细转或扩展段：先按比例锁收缩到同一比例，再绕中心等比缩到四边形内。
     let mut width = f64::from(desired.width);
     let mut height = f64::from(desired.height);
     if let Some(aspect) = aspect {
@@ -1414,6 +1414,28 @@ mod tests {
             AspectRatio::FOUR_THREE
         );
         assert_eq!(AspectRatio::SIXTEEN_NINE.swapped(), AspectRatio::new(9, 16));
+    }
+
+    #[test]
+    fn fit_crop_respects_effective_quad_with_extras() {
+        let extras = FrameExtras {
+            perspective_p_milli: 150,
+            zoom_milli: 700,
+            ..FrameExtras::default()
+        };
+        let geometry = FrameGeometry::grid_of_extras(SOURCE, framing(0, 0), Some(extras)).unwrap();
+        let fitted = fit_crop(
+            &geometry,
+            CropRect::full(geometry.grid().width, geometry.grid().height),
+            None,
+        )
+        .unwrap();
+        assert!(
+            geometry.contains_crop(fitted),
+            "带扩展段的拟合裁框必须完全落在有效四边形内"
+        );
+        assert!(fitted.width < geometry.grid().width);
+        assert!(fitted.height < geometry.grid().height);
     }
 
     #[test]
