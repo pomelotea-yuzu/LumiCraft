@@ -1480,12 +1480,12 @@ impl EditorService {
             .find(&req.photo_id)
             .cloned()
             .ok_or(ServiceError::Fault("compare.photo_missing"))?;
-        let _permit = self.admit_task(
+        let permit = self.admit_task(
             TaskClass::Interactive,
             format!("browse-compare:{}", req.photo_id),
             Vec::new(),
             TaskPriority::Normal,
-            Duration::from_secs(3),
+            Duration::from_secs(8),
         )?;
         if let Some(run_id) = req.expected_run_id {
             let runtime = lock(&self.culling)?;
@@ -1677,7 +1677,10 @@ impl EditorService {
             }
             Err(error) => return Err(error),
         };
-        let png = lumicraft_io::encode_png(&out.pixels)?;
+        // 渲染已完成，PNG 编码是只读瞬时预览，先归还交互工作位让另一格尽快开始。
+        drop(permit);
+        // 对照帧只用于屏幕复核，无损 PNG 用较低的 zlib 级别换取更短等待（像素不变）。
+        let png = lumicraft_io::encode_png_with(&out.pixels, lumicraft_io::OutputColor::Srgb, 1)?;
         let saved = final_source == "saved_version";
         Ok((
             BrowseCompareFrame {

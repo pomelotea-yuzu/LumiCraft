@@ -1069,51 +1069,57 @@ impl EditorService {
     }
 
     /// FIX10：缩略图读取与核验共用一次有界读取。先按源字节额度租下声明长度再读，
-    /// 同一份字节完成摘要核对后直接复用，消除重复 I/O 与核验后替换窗口。
+    /// 同一句柄一次读完、一次算摘要；不再把已核验字节交给 `from_digest` 重算第二遍。
     fn read_thumbnail_source(
         &self,
         path: &Path,
         expected: Option<&SourceBinding>,
     ) -> Result<(VerifiedBytes, SourceBinding, BudgetLease), ServiceError> {
-        let canonical = path.canonicalize().map_err(|_| {
+        let not_found = || {
             ServiceError::Io(lumicraft_io::IoError::new(
                 lumicraft_io::Stage::Open,
                 lumicraft_io::IoErrorCode::NotFound,
             ))
+        };
+        let canonical = path.canonicalize().map_err(|_| not_found())?;
+        let file = std::fs::File::open(&canonical).map_err(|error| {
+            let code = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                lumicraft_io::IoErrorCode::Permission
+            } else {
+                lumicraft_io::IoErrorCode::NotFound
+            };
+            ServiceError::Io(lumicraft_io::IoError::new(lumicraft_io::Stage::Open, code))
         })?;
+        let meta = file.metadata().map_err(|_| not_found())?;
+        if !meta.is_file() {
+            return Err(not_found());
+        }
+        let declared = meta.len();
         let config_limit = self.budget.config().max_source_bytes;
-        let declared = std::fs::metadata(&canonical)
-            .map_err(|_| {
-                ServiceError::Io(lumicraft_io::IoError::new(
-                    lumicraft_io::Stage::Open,
-                    lumicraft_io::IoErrorCode::NotFound,
-                ))
-            })?
-            .len();
         if declared > config_limit {
             return Err(ServiceError::Budget("verify.source.limit"));
+        }
+        if declared == 0 {
+            return Err(ServiceError::Io(lumicraft_io::IoError::new(
+                lumicraft_io::Stage::Open,
+                lumicraft_io::IoErrorCode::Corrupt,
+            )));
         }
         let source_lease = self
             .budget
             .try_acquire(BudgetKind::Source, declared.max(1))?;
-        let yes = || true;
-        let (verification, bytes) =
-            verify::verify_source_with_bytes(&canonical, None, expected, declared, &yes);
-        let binding = match verification {
-            verify::Verification::Verified(b) | verify::Verification::Unverified(b) => b,
-            verify::Verification::Missing => {
-                return Err(ServiceError::Io(lumicraft_io::IoError::new(
-                    lumicraft_io::Stage::Open,
-                    lumicraft_io::IoErrorCode::NotFound,
-                )));
-            }
-            verify::Verification::Mismatch => {
-                return Err(ServiceError::Fault("source.identity_mismatch"));
-            }
-            verify::Verification::Retryable(error) => return Err(error),
+        let input =
+            lumicraft_io::ReadOnlyInput::read_from(file, declared).map_err(ServiceError::Io)?;
+        let sha256 = input.identity().as_hex();
+        if let Some(expected) = expected
+            && !sha256.eq_ignore_ascii_case(&expected.sha256)
+        {
+            return Err(ServiceError::Fault("source.identity_mismatch"));
+        }
+        let binding = SourceBinding {
+            canonical_path: canonical,
+            sha256,
         };
-        let input = lumicraft_io::ReadOnlyInput::from_digest(bytes, &binding.sha256)
-            .map_err(ServiceError::Io)?;
         Ok((
             lumicraft_io::VerifiedBytes::establish(input),
             binding,

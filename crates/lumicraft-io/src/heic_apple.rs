@@ -34,6 +34,7 @@ use objc2_image_io::{
     kCGImagePropertyDepth, kCGImagePropertyOrientation, kCGImagePropertyPixelHeight,
     kCGImagePropertyPixelWidth, kCGImageSourceCreateThumbnailFromImageAlways,
     kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceThumbnailMaxPixelSize,
+    kCGImageSourceTypeIdentifierHint,
 };
 
 use crate::decode::Limits;
@@ -386,7 +387,14 @@ impl AppleBitmapReader {
         max_edge: u32,
         embedded_only: bool,
     ) -> Result<(u32, u32, Vec<u16>), IoError> {
-        let source = open_source(bytes)?;
+        // RAW 必须带内容 UTI 提示：索尼 ARW 的 TIFF 变体只给内存数据时会被 ImageIO
+        // 误判成普通 TIFF，查不到任何图像项或建不出缩略图。
+        let type_hint = if embedded_only {
+            crate::probe::probe(bytes).container.ciraw_uti()
+        } else {
+            None
+        };
+        let source = open_source_with_hint(bytes, type_hint)?;
         let count = unsafe { source.count() };
         if count == 0 {
             return Err(corrupt("ImageIO 未识别出任何图像项"));
@@ -456,11 +464,47 @@ fn bounded_thumbnail_options(
     Ok(dict)
 }
 
-#[expect(unsafe_code, reason = "CGImageSource::with_data 是 Apple 框架接缝")]
-// SAFETY: data 是刚建立的有效 CFData，生命周期覆盖调用。
 fn open_source(bytes: &[u8]) -> Result<CFRetained<CGImageSource>, IoError> {
+    open_source_with_hint(bytes, None)
+}
+
+#[expect(unsafe_code, reason = "ImageIO 选项字典与 CF 指针接缝")]
+// SAFETY: data 是刚建立的有效 CFData；选项字典在调用期间有效并由 ImageIO 保留。
+fn open_source_with_hint(
+    bytes: &[u8],
+    type_hint: Option<&str>,
+) -> Result<CFRetained<CGImageSource>, IoError> {
     let data = CFData::from_bytes(bytes);
-    unsafe { CGImageSource::with_data(&data, None) }.ok_or_else(|| corrupt("源建立失败"))
+    let options = match type_hint {
+        Some(hint) => {
+            let dict = unsafe {
+                CFMutableDictionary::new(
+                    None,
+                    1,
+                    core::ptr::from_ref(&objc2_core_foundation::kCFTypeDictionaryKeyCallBacks),
+                    core::ptr::from_ref(&objc2_core_foundation::kCFTypeDictionaryValueCallBacks),
+                )
+            }
+            .ok_or_else(|| corrupt("源选项建立失败"))?;
+            let type_str = CFString::from_str(hint);
+            unsafe {
+                CFMutableDictionary::set_value(
+                    Some(&dict),
+                    core::ptr::from_ref(kCGImageSourceTypeIdentifierHint).cast::<c_void>(),
+                    core::ptr::from_ref(&*type_str).cast::<c_void>(),
+                );
+            }
+            Some(dict)
+        }
+        None => None,
+    };
+    let source = unsafe {
+        match &options {
+            Some(dict) => CGImageSource::with_data(&data, Some(dict)),
+            None => CGImageSource::with_data(&data, None),
+        }
+    };
+    source.ok_or_else(|| corrupt("源建立失败"))
 }
 
 /// 从属性字典读主项尺寸（同一主项索引）。

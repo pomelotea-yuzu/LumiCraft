@@ -192,7 +192,11 @@ fn is_srgb_profile(profile: &[u8]) -> bool {
         .encode_utf16()
         .flat_map(u16::to_be_bytes)
         .collect();
-    profile.windows(utf16.len()).any(|w| w == utf16.as_slice())
+    if profile.windows(utf16.len()).any(|w| w == utf16.as_slice()) {
+        return true;
+    }
+    // macOS 紧凑 sRGB profile 只写 "sRGB"，但矩阵/para 曲线与标准 sRGB 数值一致。
+    crate::icc::RgbProfile::parse(profile).is_ok_and(|parsed| parsed.is_srgb())
 }
 
 /// 扫描 PNG 块，收集色彩声明证据并给出分流结论。

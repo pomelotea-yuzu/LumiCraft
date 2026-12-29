@@ -88,6 +88,7 @@ export interface PhotoCardModel {
   photoId: string;
   name: string;
   failed: boolean;
+  failReason?: string | null;
   thumbUrl: string | null;
   thumbPlaceholder: string;
   /** 临时读失败时占位可点击重试。 */
@@ -113,6 +114,7 @@ export interface PhotoCardModel {
 
 export interface PhotoCardHandlers {
   onMark?: (photoId: string) => void;
+  onRetryOpen?: (photoId: string) => void;
   onChooseJpeg?: (photoId: string) => void;
   onPairConfirm?: (rawId: string, jpegId: string) => void;
   onPairToggle?: (anchorId: string, open: boolean) => void;
@@ -127,6 +129,19 @@ export interface PhotoCardHandle {
   refitName(): void;
   update(next: PhotoCardModel): void;
   setThumb(url: string | null, placeholder?: string, retry?: boolean): void;
+}
+
+/** 把工作区/解码错误码收成卡片上可读的简短原因。 */
+export function failureReasonText(code?: string | null): string {
+  const raw = String(code ?? "");
+  if (!raw) return "无法读取原片";
+  if (/raw_decode_failed/i.test(raw)) return "RAW 解码失败";
+  if (/io\.decode\.|corrupt/i.test(raw)) return "原片解码失败";
+  if (/not_found|notfound|missing/i.test(raw)) return "找不到原片";
+  if (/permission|denied/i.test(raw)) return "无权读取原片";
+  if (/^io\./.test(raw)) return "原片读取失败";
+  if (/^service\.fault\.workspace/.test(raw)) return "工作区核对失败";
+  return raw;
 }
 
 function defaultMeasure(text: string): number {
@@ -169,7 +184,16 @@ export function createPhotoCard(
   check.className = "photo-select";
   check.dataset.selectPhoto = model.photoId;
 
-  media.append(open, currentBadge, star, check);
+  const markBtn = doc.createElement("button");
+  markBtn.type = "button";
+  markBtn.className = "photo-mark";
+  markBtn.dataset.markPhoto = model.photoId;
+  markBtn.addEventListener("click", (event) => {
+    event.stopPropagation?.();
+    handlers.onMark?.(model.photoId);
+  });
+
+  media.append(open, currentBadge, star, check, markBtn);
 
   const info = doc.createElement("div");
   info.className = "photo-card-info";
@@ -193,20 +217,24 @@ export function createPhotoCard(
   const suggest = doc.createElement("span");
   suggest.className = "pair-suggest";
 
-  info.append(nameEl, markState, pairFlag, suggest);
+  const failNote = doc.createElement("span");
+  failNote.className = "photo-fail-note";
+  const failText = doc.createElement("span");
+  failText.className = "photo-fail-text";
+  const failRetry = doc.createElement("button");
+  failRetry.type = "button";
+  failRetry.className = "photo-fail-retry";
+  failRetry.textContent = "重试";
+  failRetry.addEventListener("click", (event) => {
+    event.stopPropagation?.();
+    handlers.onRetryOpen?.(model.photoId);
+  });
+  failNote.append(failText, failRetry);
+
+  info.append(nameEl, markState, pairFlag, suggest, failNote);
 
   const actions = doc.createElement("div");
   actions.className = "photo-card-actions";
-
-  const markBtn = doc.createElement("button");
-  markBtn.type = "button";
-  markBtn.className = "photo-mark";
-  markBtn.dataset.markPhoto = model.photoId;
-  markBtn.addEventListener("click", (event) => {
-    event.stopPropagation?.();
-    handlers.onMark?.(model.photoId);
-  });
-  actions.append(markBtn);
 
   const jpegBtn = doc.createElement("button");
   jpegBtn.type = "button";
@@ -261,8 +289,10 @@ export function createPhotoCard(
     } else {
       const placeholder = doc.createElement("span");
       placeholder.className = "thumb-placeholder";
-      placeholder.textContent = model.thumbPlaceholder;
-      if (model.thumbRetry) {
+      placeholder.textContent = model.failed ? "打不开" : model.thumbPlaceholder;
+      if (model.failed) {
+        placeholder.title = model.failReason ? `技术信息：${model.failReason}` : "";
+      } else if (model.thumbRetry) {
         placeholder.dataset.thumbRetry = model.photoId;
         placeholder.setAttribute("role", "button");
         placeholder.setAttribute("aria-label", `${model.name}：缩略图读取失败，点击重试`);
@@ -293,7 +323,9 @@ export function createPhotoCard(
     const nameChanged = next.name !== model.name;
     const thumbChanged = next.thumbUrl !== model.thumbUrl
       || next.thumbPlaceholder !== model.thumbPlaceholder
-      || Boolean(next.thumbRetry) !== Boolean(model.thumbRetry);
+      || Boolean(next.thumbRetry) !== Boolean(model.thumbRetry)
+      || Boolean(next.failed) !== Boolean(model.failed)
+      || (next.failReason ?? null) !== (model.failReason ?? null);
     model = next;
 
     card.dataset.photoCard = model.photoId;
@@ -306,9 +338,10 @@ export function createPhotoCard(
     else delete card.dataset.compareSide;
 
     open.dataset.openPhoto = model.photoId;
+    const failReason = failureReasonText(model.failReason);
     open.setAttribute(
       "aria-label",
-      `打开 ${model.name}${model.isCurrent ? "（当前）" : ""}${model.failed ? "（打不开）" : ""}`,
+      `打开 ${model.name}${model.isCurrent ? "（当前）" : ""}${model.failed ? `（打不开：${failReason}）` : ""}`,
     );
     if (model.isCurrent) open.setAttribute("aria-current", "true");
     else open.removeAttribute("aria-current");
@@ -333,14 +366,24 @@ export function createPhotoCard(
     check.setAttribute("aria-label", `批量勾选 ${model.name}`);
     check.dataset.checked = model.checked ? "1" : "0";
 
-    markState.textContent = `选片：${model.markLabel}`;
+    // 统一状态文案：去掉每张卡重复的「选片：」前缀；网格由右下角胶囊承载，照片带保留信息行状态。
+    markState.textContent = model.markLabel;
     markState.dataset.flag = String(model.flag);
     markState.setAttribute("aria-label", `选片标记：${model.markLabel}`);
 
     markBtn.dataset.markPhoto = model.photoId;
     markBtn.dataset.flag = String(model.flag);
-    markBtn.textContent = model.flag ? model.markLabel : "标记";
+    markBtn.textContent = model.markLabel;
+    markBtn.title = `点击切换选片标记（当前 ${model.markLabel}）`;
     markBtn.setAttribute("aria-label", `切换选片标记（${model.name}）：当前 ${model.markLabel}`);
+
+    failNote.hidden = !model.failed;
+    if (model.failed) {
+      failText.textContent = failReason;
+      failNote.title = model.failReason ? `技术信息：${model.failReason}` : "";
+      failRetry.dataset.retryOpen = model.photoId;
+      failRetry.setAttribute("aria-label", `重试打开 ${model.name}`);
+    }
 
     const showPairFlag = Boolean(model.pair && model.pair.collapsed);
     pairFlag.hidden = !showPairFlag;
@@ -398,5 +441,6 @@ export function createPhotoCard(
   }
 
   update(initial);
+  renderThumb();
   return { el: card, refitName, update, setThumb };
 }

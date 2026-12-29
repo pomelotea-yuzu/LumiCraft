@@ -80,13 +80,15 @@ export function markCurrent(state, photoId, failed = false) {
   };
 }
 
-/** UI03 D1：单独标一个打不开项，不动当前图、不动勾选。 */
-export function markFailed(state, photoId, failed = true) {
+/** UI03 D1：单独标一个打不开项并记录原因，不动当前图、不动勾选。 */
+export function markFailed(state, photoId, failed = true, reason = null) {
   if (!entryAt(state, photoId)) return state;
   return {
     ...state,
     entries: state.entries.map((entry) =>
-      entry.photoId === photoId ? { ...entry, failed } : entry,
+      entry.photoId === photoId
+        ? { ...entry, failed, reason: failed ? (reason ?? entry.reason ?? null) : null }
+        : entry,
     ),
   };
 }

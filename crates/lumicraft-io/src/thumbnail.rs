@@ -11,7 +11,9 @@ use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
 use crate::error::{IoError, IoErrorCode, Stage};
-use crate::probe::{Container, probe};
+#[cfg(not(target_os = "macos"))]
+use crate::probe::Container;
+use crate::probe::probe;
 use crate::verify::VerifiedBytes;
 
 /// 浏览小图的最长边，与 C09 D5 的判据一致。
@@ -34,16 +36,25 @@ pub fn thumbnail_png_from_verified(
     path: &Path,
 ) -> Result<Vec<u8>, IoError> {
     let container = probe(verified.bytes()).container;
-    if container.is_raw()
-        || matches!(
-            container,
-            Container::WebP | Container::Avif | Container::Heic
-        )
+    #[cfg(target_os = "macos")]
     {
-        return thumbnail_bitmap_apple(verified, container.is_raw(), THUMBNAIL_MAX_EDGE);
+        let _ = path;
+        // macOS 统一走 ImageIO 原生降采样：大图不必整幅解码；RAW 只取内嵌预览。
+        thumbnail_bitmap_apple(verified, container.is_raw(), THUMBNAIL_MAX_EDGE)
     }
-    let _ = path;
-    thumbnail_from_buf(verified.bytes())
+    #[cfg(not(target_os = "macos"))]
+    {
+        if container.is_raw()
+            || matches!(
+                container,
+                Container::WebP | Container::Avif | Container::Heic
+            )
+        {
+            return thumbnail_bitmap_apple(verified, container.is_raw(), THUMBNAIL_MAX_EDGE);
+        }
+        let _ = path;
+        thumbnail_from_buf(verified.bytes())
+    }
 }
 
 /// FIX11：最近工作卡片封面小图——最长边 512，JPEG 编码（比 PNG 更小、编码更快）。

@@ -217,6 +217,65 @@ fn v304_real_cr3_raf_heic_route_by_content() {
     );
 }
 
+/// macOS 导出的紧凑 v4 sRGB JPEG（描述只有 "sRGB"，TRC 为 para 函数 3）：
+/// 矩阵/曲线与标准 sRGB 数值一致，不能因描述不匹配或与 EXIF sRGB 冲突而拒绝。
+#[test]
+#[ignore = "需要本机 macOS 导出 JPEG 样片（不入库）"]
+fn compact_v4_srgb_jpeg_is_actionable() {
+    let bytes = verified_at("datasets/person-samples/03_剑道服DSC03775ex_卡线.jpg");
+    let source = inspect(&bytes, &Limits::default()).expect("紧凑 sRGB JPEG 应可建立源结论");
+    assert!(
+        matches!(source.color, ColorLabel::DeclaredSrgb),
+        "数值等价 sRGB profile 应归类为 DeclaredSrgb: {:?}",
+        source.color
+    );
+    assert_eq!(source.stored_size, (5304, 7952));
+}
+
+/// 竖拍 RAF：EXIF 方向 8 来自内嵌 JPEG 预览，不能把方向当 1。
+#[test]
+#[ignore = "需要本机竖拍 RAF 样片（不入库）"]
+fn raf_portrait_orientation_comes_from_embedded_exif() {
+    let raf = verified_at("datasets/person-samples/02_vv百禧公园白裙_卡腰正.RAF");
+    let p = probe(raf.bytes());
+    assert_eq!(p.container, Container::Raw(lumicraft_io::RawFlavor::Fuji));
+    assert_eq!(
+        p.meta.as_ref().and_then(|m| m.orientation),
+        Some(8),
+        "竖拍 RAF 方向应读自内嵌预览 EXIF"
+    );
+    let src = inspect(&raf, &Limits::default()).expect("竖拍 RAF 应能建立 RAW 源");
+    assert_eq!(src.stored_size, (6240, 4160));
+    assert_eq!(src.effective_size, (4160, 6240));
+    assert_eq!(src.source_kind(), lumicraft_core::SourceKind::Raw);
+}
+
+/// 浏览缩略图：RAW 内存源必须带内容 UTI 提示；ARW/RAF/CR3 都要能生成有界缩略图。
+#[test]
+#[ignore = "需要本机许可的 RAW 样片（不入库）"]
+fn raw_browse_thumbnails_use_content_uti_hint() {
+    let files = [
+        "datasets/person-samples/01_花柒天桥阴天_卡正.RAF",
+        "datasets/person-samples/02_抚子海边制服_侧脸近景.ARW",
+        "datasets/person-samples/1CR55467.CR3",
+    ];
+    for rel in files {
+        let path = repo_root().join(rel);
+        let bytes = verified_at(rel);
+        let png = lumicraft_io::thumbnail_png_from_verified(&bytes, &path)
+            .unwrap_or_else(|e| panic!("{rel} 缩略图: {e}"));
+        let decoded = image::load_from_memory(&png).expect("缩略图是可解码 PNG");
+        assert!(decoded.width() > 0 && decoded.height() > 0, "{rel}");
+        assert!(
+            decoded.width() <= lumicraft_io::THUMBNAIL_MAX_EDGE
+                && decoded.height() <= lumicraft_io::THUMBNAIL_MAX_EDGE,
+            "{rel} 缩略图有界，实际 {}x{}",
+            decoded.width(),
+            decoded.height()
+        );
+    }
+}
+
 /// V3-04/1.2：本机真 DNG 样片按 `DNGVersion` 分流为可编辑 RAW（不依赖厂商名单）。
 #[test]
 #[ignore = "需要本机许可的 DNG 样片（不入库）"]

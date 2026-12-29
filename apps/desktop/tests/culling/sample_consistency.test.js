@@ -118,7 +118,7 @@ test("开发样例与真实目录共用键位、焦点步进与选中反馈", as
   assert.equal(board.cards[0].el.dataset.flag, "1");
   assert.equal(board.cards[0].el.dataset.selected, "1");
   assert.equal(board.cards[0].el.dataset.current, "1");
-  assert.equal(find(board.cards[0].el, (n) => n.className === "photo-mark-state").textContent, "选片：初选");
+  assert.equal(find(board.cards[0].el, (n) => n.className === "photo-mark-state").textContent, "初选");
   assert.equal(find(board.cards[0].el, (n) => n.className === "photo-select").checked, true);
   const plan = coord.planBatch(2);
   assert.equal(plan.targetCount, 1, "样例勾选按正式批量计划计数");
@@ -134,6 +134,9 @@ test("正式入口与发行资源不携带样例，1–3 节迁移调用链在�
   assert.match(html, /id="auto-advance"/, "自动前进本机开关");
   assert.match(html, /id="grid-view-large"/);
   assert.match(html, /id="grid-enter-edit"/);
+  assert.match(html, /id="grid-more"/, "低频动作收进更多菜单");
+  assert.match(html, /id="browse-context"/, "纯浏览时左侧显示选片上下文");
+  assert.doesNotMatch(html, /id="grid-compare-bar"/, "比较不足提示不再常驻占行");
   assert.match(html, /id="variant-left-mark"/);
   assert.doesNotMatch(css, /data-density/, "移除旧密度样式");
   assert.match(css, /--thumb-size/);

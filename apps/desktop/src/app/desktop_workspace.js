@@ -605,7 +605,6 @@ const workspaceView = createWorkspaceView({
   // V3-05/3.3：明确指定 JPEG 单独进修图（走同一离页守门的激活路径）。
   onChooseJpeg: (id) => activateGroupPhoto(id),
   onStar: (id, starred) => { void toggleWorkspaceStar(id, starred); },
-  onCompareSelected: () => { void curation.enterMultiCompare(); },
   readComparePlan: () => curation.comparePlan(),
   openTopLayer,
   closeTopLayer,
@@ -3459,6 +3458,10 @@ const READABLE_ERRORS = {
   "raw_develop.not_raw": "这张照片不是 RAW 原片，无法调整显影参数",
   "raw_develop.distortion_conflicts_with_edits": "当前版本已有局部或构图编辑，不能再切换镜头畸变校正",
   "service.fault.lightColor": "光色设置无法应用，请检查参数后重试",
+  "io.decode.raw_decode_failed": "RAW 原片解码失败",
+  "io.decode.corrupt": "原片内容损坏",
+  "io.decode.unsupported": "不支持这种原片格式",
+  "io.open": "无法读取所选原片",
 };
 
 function readableError(message) {
@@ -3475,9 +3478,18 @@ function readableError(message) {
   return { text: raw, code: null };
 }
 
-function fail(message) {
+let errorClearTimer = null;
+function clearErrorTimer() {
+  if (errorClearTimer) {
+    clearTimeout(errorClearTimer);
+    errorClearTimer = null;
+  }
+}
+
+function fail(message, options = {}) {
   const { text, code } = readableError(message);
-  errorEl.textContent = text;
+  clearErrorTimer();
+  errorEl.textContent = options.display ?? text;
   if (code) {
     errorEl.dataset.code = code;
     errorEl.title = `技术信息：${code}`;
@@ -3485,9 +3497,17 @@ function fail(message) {
     delete errorEl.dataset.code;
     errorEl.title = "";
   }
+  if (options.transient > 0) {
+    const shown = errorEl.textContent;
+    errorClearTimer = setTimeout(() => {
+      errorClearTimer = null;
+      if (errorEl.textContent === shown) clearError();
+    }, options.transient);
+  }
 }
 
 function clearError() {
+  clearErrorTimer();
   errorEl.textContent = "";
   delete errorEl.dataset.code;
   errorEl.title = "";
@@ -11257,8 +11277,14 @@ document.getElementById("curation-toggle").addEventListener("click", (event) => 
   const open = gridEl.dataset.filters !== "1";
   gridEl.dataset.filters = open ? "1" : "0";
   event.currentTarget.setAttribute("aria-expanded", String(open));
+  workspaceView.render();
   if (open) document.getElementById("curation-search").focus();
 });
+{
+  const filtersOpen = window.innerWidth > 840;
+  gridEl.dataset.filters = filtersOpen ? "1" : "0";
+  document.getElementById("curation-toggle").setAttribute("aria-expanded", String(filtersOpen));
+}
 
 // V3-03/3.1：「文件与色彩」详情浮层 + 无声明 JPEG 的输入配置入口。
 const colorInfoOpen = document.getElementById("color-info-open");
@@ -12014,19 +12040,23 @@ async function activateGroupPhotoNow(photoId) {
       return "stay";
     }
     const switched = await performGroupActivation(targetId);
+    if (switched !== false) clearError();
     return switched === false ? "stay" : "done";
   } catch (error) {
     const code = error?.message || String(error);
+    const { text } = readableError(code);
     // 只有打不开的目标才标坏；离页、代次或取消失败不算坏文件。
     if (code.startsWith("io.") || code.startsWith("service.fault.workspace")) {
-      // UI03 D1：失败只标对应卡片，不改当前图、不动勾选；离页取消也不算坏图。
-      state.workspaceState = markFailed(state.workspaceState, photoId, true);
+      // UI03 D1：失败只标对应卡片并记录原因，不改当前图、不动勾选；离页取消也不算坏图。
+      state.workspaceState = markFailed(state.workspaceState, photoId, true, code);
     }
+    curation.refresh();
     workspaceView.render();
-    const message = `${code}：打不开所选照片，仍在使用原来的照片`;
-    fail(message);
-    status(message);
-    await keepCurrentSession();
+    const name = state.workspaceState.entries?.find((entry) => entry.photoId === photoId)?.name ?? "所选照片";
+    // 失败原因落在卡片上；全局只短暂提示一次，不长期占用状态栏。
+    fail(code, { transient: 6000, display: `${name} 打不开：${text}` });
+    // 纯浏览还没有编辑会话时无需走离页撤销，否则空会话错误会覆盖失败提示。
+    if (state.sourceId || state.sessionToken) await keepCurrentSession();
     return "stay";
   }
 }

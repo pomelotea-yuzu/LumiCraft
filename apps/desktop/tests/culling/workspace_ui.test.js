@@ -73,11 +73,13 @@ test("UI03-01 同组激活保留相交勾选，换组清空", () => {
 
 test("UI03-01 失败只标对应卡片，不改当前图与勾选", () => {
   const state = toggleSelection(createWorkspaceState(fixture()), "p2");
-  const failed = markFailed(state, "p2", true);
+  const failed = markFailed(state, "p2", true, "io.decode.raw_decode_failed");
   assert.equal(failed.currentId, state.currentId);
   assert.deepEqual(selectedPhotoIds(failed), ["p2"]);
   assert.equal(failed.entries.find((e) => e.photoId === "p2").failed, true);
+  assert.equal(failed.entries.find((e) => e.photoId === "p2").reason, "io.decode.raw_decode_failed");
   assert.equal(failed.entries.find((e) => e.photoId === "p1").failed, false);
+  assert.equal(markFailed(failed, "p2", false).entries.find((e) => e.photoId === "p2").reason, null);
   assert.equal(selectedCountLabel(failed), "已勾选 1 张");
 });
 

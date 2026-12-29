@@ -17,7 +17,7 @@ import { classifyCullingKey } from "./culling_keys.js";
 import { createThumbnailLoader } from "./thumbnail_loader.js";
 import { gridInitialFocus } from "../shared/focus_scope.js";
 import { isMergedMember } from "./pairing_view.js";
-import { compareButtonLabel, compareShortageText } from "./compare_candidates.js";
+import { compareButtonLabel } from "./compare_candidates.js";
 import {
   buildPhotoIndex,
   buildRowWindow,
@@ -29,7 +29,9 @@ import {
   THUMB_DEFAULT,
   clampThumbSize,
   loadThumbSize,
+  pinchThumbSize,
   saveThumbSize,
+  wheelZoomThumbSize,
 } from "./thumb_size_prefs.js";
 
 export function createWorkspaceView({
@@ -60,7 +62,6 @@ export function createWorkspaceView({
   onRetryStrip,
   onExpandFolder,
   onStar,
-  onCompareSelected,
   readComparePlan,
   openTopLayer,
   closeTopLayer,
@@ -87,8 +88,10 @@ export function createWorkspaceView({
     gridFilter: doc.getElementById("grid-filter"),
     gridThumbSize: doc.getElementById("grid-thumb-size"),
     gridCompare: doc.getElementById("grid-compare"),
-    gridCompareBar: doc.getElementById("grid-compare-bar"),
-    gridCompareStatus: doc.getElementById("grid-compare-status"),
+    gridMore: doc.getElementById("grid-more"),
+    gridMoreSummary: doc.querySelector?.("#grid-more > summary") ?? null,
+    browseContext: doc.getElementById("browse-context"),
+    saveSlot: doc.getElementById("save-slot"),
     selectedClear: doc.getElementById("selected-clear"),
   };
   // V4-07/3.1-3.4：卡片按照片 ID 复用，只挂载当前视口的行/横向项；
@@ -117,7 +120,7 @@ export function createWorkspaceView({
     isRaw: (photoId) => /\.(nef|cr[23]|arw|raf|dng|orf|rw2|nrw)$/i.test(
       photoIndex.byId.get(photoId)?.name ?? "",
     ),
-    maxConcurrent: 2,
+    maxConcurrent: 4,
     maxCache: 64,
   });
   let thumbTimer = null;
@@ -135,10 +138,24 @@ export function createWorkspaceView({
   function applyThumbState(photoId, state) {
     const handle = cards.get(photoId);
     if (!handle) return;
+    const failed = Boolean(readWorkspace()?.entries?.find((entry) => entry.photoId === photoId)?.failed);
+    if (failed && state.status !== "ready") {
+      handle.setThumb(null, "打不开", false);
+      return;
+    }
     if (state.status === "ready") handle.setThumb(state.url);
     else if (state.status === "temporary") handle.setThumb(null, state.label, true);
     else if (state.status === "missing") handle.setThumb(null, state.label, false);
     else handle.setThumb(null, undefined, false);
+  }
+  function failureReasonOf(photoId, entry) {
+    if (entry?.reason) return entry.reason;
+    return readWorkspace()?.entries?.find((item) => item.photoId === photoId)?.reason ?? null;
+  }
+  function gridThumbFields(photoId, name, failed) {
+    const thumb = thumbFields(photoId, failed ? "打不开" : name);
+    if (failed && !thumb.thumbUrl) return { thumbUrl: null, thumbPlaceholder: "打不开", thumbRetry: false };
+    return thumb;
   }
   // C22：网格仅显示筛选；只影响可视卡片，不改组范围、星标或勾选。
   let gridFilter = "all";
@@ -176,6 +193,7 @@ export function createWorkspaceView({
 
   const cardHandlers = {
     onMark: (id) => onMark?.(id),
+    onRetryOpen: (id) => onActivate?.(id),
     onChooseJpeg: (id) => onChooseJpeg?.(id),
     onPairConfirm: (rawId, jpegId) => onPairConfirm?.(rawId, jpegId),
     onPairToggle: (anchorId, open) => onPairToggle?.(anchorId, open),
@@ -302,11 +320,14 @@ export function createWorkspaceView({
     const isCurrent = entry.photoId === group.currentId
       || Boolean(pairGroup && pairGroup.jpegId === group.currentId);
     const currentIsJpeg = Boolean(pairGroup && group.currentId === pairGroup.jpegId);
+    const failed = Boolean(entry.failed)
+      || Boolean(readWorkspace()?.entries?.find((item) => item.photoId === entry.photoId)?.failed);
     return {
       photoId: entry.photoId,
       name: entry.name,
-      failed: Boolean(entry.failed),
-      ...thumbFields(entry.photoId, entry.failed ? "打不开" : entry.name),
+      failed,
+      failReason: failed ? failureReasonOf(entry.photoId, entry) : null,
+      ...gridThumbFields(entry.photoId, entry.name, failed),
       isCurrent,
       editingLabel: isCurrent ? (currentIsJpeg ? "当前 · JPEG" : "当前") : "",
       starred: index.starred.has(entry.photoId),
@@ -339,11 +360,13 @@ export function createWorkspaceView({
       ? { photoId: otherSide.photoId, label: /\.(nef|cr[23]|arw|raf|dng|orf|rw2|nrw)$/i.test(otherSide.name) ? "修 RAW" : "修 JPEG" }
       : null;
     const jpegSide = pairBoth ? entry.sides.find((side) => side.photoId === entry.jpegId) : null;
+    const failed = Boolean(entry.failed);
     return {
       photoId: entry.photoId,
       name: entry.name,
-      failed: Boolean(entry.failed),
-      ...thumbFields(entry.photoId, entry.failed ? "打不开" : entry.name),
+      failed,
+      failReason: failed ? failureReasonOf(entry.photoId, entry) : null,
+      ...gridThumbFields(entry.photoId, entry.name, failed),
       isCurrent,
       editingLabel: isCurrent ? "当前" : "",
       starred: false,
@@ -550,6 +573,13 @@ export function createWorkspaceView({
     // V3-05/2.1：纯浏览清单（尚未激活任何照片）也显示选片网格。
     const active = isGroup(group) && (Boolean(readSourceId()) || Boolean(readBrowseMode?.()));
     const gridOpen = readGridOpen();
+    const browsing = active && Boolean(readBrowseMode?.()) && !readSourceId();
+    if (el.browseContext) {
+      el.browseContext.hidden = !browsing;
+      if (browsing) el.browseContext.textContent = `选片：${group.entries.length} 张照片`;
+    }
+    if (el.saveSlot) el.saveSlot.hidden = browsing;
+    if (el.gridBack) el.gridBack.hidden = !readSourceId();
     el.bar.hidden = !active;
     el.grid.hidden = !active || !gridOpen;
     doc.body.dataset.grid = active && gridOpen ? "1" : "0";
@@ -607,12 +637,9 @@ export function createWorkspaceView({
       el.gridThumbSize.value = String(thumbSize);
       el.gridThumbSize.setAttribute("aria-valuetext", `缩略图大小 ${thumbSize} 像素`);
     }
-    // V4-07/2.1：比较所选按实际匹配成员统计，按钮旁显示可比较数与隐藏勾选。
+    // V4-07/2.1：比较所选按实际匹配成员统计，按钮上显示可比较数；不足时只在点击后提示。
     const plan = readComparePlan?.() ?? { comparableCount: 0, hiddenSelectedCount: 0, missingCount: 2 };
     el.gridCompare.textContent = compareButtonLabel(plan);
-    const shortage = compareShortageText(plan);
-    el.gridCompareBar.hidden = !shortage;
-    el.gridCompareStatus.textContent = shortage;
     if (!gridOpen) {
       const strip = stripProjection;
       el.prev.disabled = !strip || !stripNeighbor(strip, -1, group.currentId);
@@ -670,6 +697,23 @@ export function createWorkspaceView({
     for (const handle of cards.values()) handle.refitName();
   }
 
+  /** 统一改缩略图大小：同步网格 CSS、滑杆读数、本机偏好与虚拟行高重测。 */
+  function applyThumbSize(value, { persist = true } = {}) {
+    const next = clampThumbSize(Number(value) || THUMB_DEFAULT);
+    if (el.gridThumbSize) {
+      el.gridThumbSize.value = String(next);
+      el.gridThumbSize.setAttribute("aria-valuetext", `缩略图大小 ${next} 像素`);
+    }
+    if (next === thumbSize) return next;
+    thumbSize = next;
+    if (persist) saveThumbSize(prefStorage(), next);
+    el.gridSlot.style?.setProperty?.("--thumb-size", `${thumbSize}px`);
+    gridRowHeights = new Map();
+    scheduleWindowRefresh(16);
+    scheduleRefit();
+    return next;
+  }
+
   function scheduleRefit() {
     if (refitTimer) clearTimeout(refitTimer);
     refitTimer = setTimeout(() => {
@@ -700,9 +744,24 @@ export function createWorkspaceView({
         onStar(id, star.getAttribute("aria-pressed") !== "true");
         return;
       }
-      const id = event.target.closest("[data-photo-card]")?.dataset.photoCard;
+      const card = event.target.closest("[data-photo-card]");
+      const id = card?.dataset.photoCard;
       if (!id) return;
       const open = event.target.closest("[data-open-photo]");
+      if (container === el.gridSlot) {
+        // 选片网格：单击先聚焦卡片（配合快捷键），双击或回车进入照片；照片带保持单击切换。
+        if (event.detail >= 2) {
+          onActivate(id);
+          return;
+        }
+        if (event.detail === 0 && open) {
+          onActivate(open.dataset.openPhoto);
+          return;
+        }
+        const control = open ?? card.querySelector?.("[data-open-photo]");
+        control?.focus?.({ preventScroll: true });
+        return;
+      }
       if (open) {
         onActivate(open.dataset.openPhoto);
         return;
@@ -801,6 +860,24 @@ export function createWorkspaceView({
   });
   el.gridOpen.addEventListener("click", () => onGridChange(true));
   el.gridBack.addEventListener("click", () => onGridChange(false));
+  el.gridMore?.addEventListener("click", (event) => {
+    const button = event.target?.closest?.("button");
+    if (!button) return;
+    // 对话框类动作（同步/导出/组图）保持菜单打开以承接关闭后的焦点；内联视图切换则收起。
+    if (button.id === "grid-compare" || button.id === "culling-open") {
+      el.gridMore.removeAttribute?.("open");
+    }
+  });
+  doc.addEventListener?.("click", (event) => {
+    if (!el.gridMore?.hasAttribute?.("open")) return;
+    if (el.gridMore.contains?.(event.target)) return;
+    el.gridMore.removeAttribute?.("open");
+  });
+  doc.addEventListener?.("keydown", (event) => {
+    if (event.key !== "Escape" || !el.gridMore?.hasAttribute?.("open")) return;
+    el.gridMore.removeAttribute?.("open");
+    el.gridMoreSummary?.focus?.({ preventScroll: true });
+  });
   // V4-04/2.2：查看大图（只读单张复核）与进入修图都针对当前网格焦点项。
   function focusedPhotoId() {
     const active = doc.activeElement;
@@ -816,7 +893,7 @@ export function createWorkspaceView({
     const entries = visibleEntries();
     const target = entries.find((entry) => !entry.failed) ?? entries[0] ?? null;
     if (target && focusCard(target.photoId)) return;
-    el.gridBack?.focus?.({ preventScroll: true });
+    (el.gridEnterEdit && !el.gridEnterEdit.hidden ? el.gridEnterEdit : el.gridViewLarge ?? el.gridBack)?.focus?.({ preventScroll: true });
   }
   el.gridViewLarge?.addEventListener("click", () => {
     const id = focusedPhotoId();
@@ -836,15 +913,65 @@ export function createWorkspaceView({
   });
   // V4-04/2.1：缩略图大小替换「几张/屏」；只改 CSS 网格与重测名称，不重建卡片、保留焦点与滚动。
   el.gridThumbSize?.addEventListener("input", () => {
-    const next = clampThumbSize(Number(el.gridThumbSize.value) || THUMB_DEFAULT);
-    thumbSize = next;
-    saveThumbSize(prefStorage(), next);
-    el.gridSlot.style?.setProperty?.("--thumb-size", `${thumbSize}px`);
-    el.gridThumbSize.setAttribute("aria-valuetext", `缩略图大小 ${thumbSize} 像素`);
-    gridRowHeights = new Map();
-    scheduleWindowRefresh(16);
-    scheduleRefit();
+    applyThumbSize(el.gridThumbSize.value);
   });
+  // FIX11：选片页双指捏合缩放缩略图（放大=每页更少更大，缩小=更多更小）；
+  // 兼容 WebKit GestureEvent（触控板捏合）与 Ctrl+滚轮（含合成捏合事件）。
+  let gestureBase = null;
+  let gestureCooldownUntil = 0;
+  let wheelBase = null;
+  let wheelAccum = 0;
+  let wheelTimer = null;
+  const gridZoomTarget = el.grid ?? el.gridSlot;
+  const canZoomGrid = () => Boolean(el.grid) && !el.grid.hidden
+    && !el.grid.hasAttribute?.("data-review");
+  function resetWheelZoom() {
+    if (wheelTimer) {
+      clearTimeout(wheelTimer);
+      wheelTimer = null;
+    }
+    wheelBase = null;
+    wheelAccum = 0;
+  }
+  gridZoomTarget?.addEventListener?.("gesturestart", (event) => {
+    if (!canZoomGrid()) return;
+    event.preventDefault?.();
+    resetWheelZoom();
+    gestureBase = thumbSize;
+  }, { passive: false });
+  gridZoomTarget?.addEventListener?.("gesturechange", (event) => {
+    if (!canZoomGrid()) return;
+    event.preventDefault?.();
+    if (gestureBase === null) gestureBase = thumbSize;
+    const next = pinchThumbSize(gestureBase, Number(event.scale));
+    if (next !== thumbSize) applyThumbSize(next);
+  }, { passive: false });
+  const finishGesture = (event) => {
+    if (gestureBase === null) return;
+    event?.preventDefault?.();
+    gestureBase = null;
+    gestureCooldownUntil = Date.now() + 150;
+  };
+  gridZoomTarget?.addEventListener?.("gestureend", finishGesture, { passive: false });
+  gridZoomTarget?.addEventListener?.("gesturecancel", finishGesture, { passive: false });
+  gridZoomTarget?.addEventListener?.("wheel", (event) => {
+    if (!event.ctrlKey || !canZoomGrid()) return;
+    event.preventDefault?.();
+    if (gestureBase !== null || Date.now() < gestureCooldownUntil) return;
+    if (wheelBase === null) {
+      wheelBase = thumbSize;
+      wheelAccum = 0;
+    }
+    wheelAccum = Math.max(-40, Math.min(40, wheelAccum - (Number(event.deltaY) || 0)));
+    if (wheelTimer) clearTimeout(wheelTimer);
+    wheelTimer = setTimeout(() => {
+      wheelTimer = null;
+      wheelBase = null;
+      wheelAccum = 0;
+    }, 220);
+    const next = wheelZoomThumbSize(wheelBase, wheelAccum);
+    if (next !== thumbSize) applyThumbSize(next);
+  }, { passive: false });
   // 缩放或重排后重新测量文件名额，不重建卡片。
   let resizeObserver = null;
   if (typeof win?.addEventListener === "function") {
@@ -858,8 +985,6 @@ export function createWorkspaceView({
       // 无 ResizeObserver 的环境由窗口 resize 兜底。
     }
   }
-  // V4-07/2.1：网格保留一处「比较所选」，按当前查询与实际成员投影进入共用比较视图。
-  el.gridCompare.addEventListener("click", () => onCompareSelected?.());
 
   /** 比较退出后回到网格、聚焦发起控件；不切图。 */
   function returnFromCompareView() {
@@ -873,16 +998,7 @@ export function createWorkspaceView({
     thumbStats: () => thumbLoader.stats(),
     /** V4-06/3.2：设置面板修改缩略图大小时即时同步网格与本机偏好。 */
     setThumbSize: (value) => {
-      thumbSize = clampThumbSize(Number(value) || THUMB_DEFAULT);
-      saveThumbSize(prefStorage(), thumbSize);
-      el.gridSlot.style?.setProperty?.("--thumb-size", `${thumbSize}px`);
-      if (el.gridThumbSize) {
-        el.gridThumbSize.value = String(thumbSize);
-        el.gridThumbSize.setAttribute("aria-valuetext", `缩略图大小 ${thumbSize} 像素`);
-      }
-      gridRowHeights = new Map();
-      scheduleWindowRefresh(16);
-      scheduleRefit();
+      applyThumbSize(value);
     },
     thumbSize: () => thumbSize,
     focusCard,
@@ -903,6 +1019,7 @@ export function createWorkspaceView({
       if (thumbTimer) clearTimeout(thumbTimer);
       if (scrollTimer) clearTimeout(scrollTimer);
       if (windowTimer) clearTimeout(windowTimer);
+      if (wheelTimer) clearTimeout(wheelTimer);
       resizeObserver?.disconnect?.();
     },
   };

@@ -5,8 +5,8 @@
 
 use crate::heif::{HeicVerdict, verify_heic};
 use crate::tiff::{
-    DngSignature, TiffImageInfo, TiffMeta, dng_signature, parse_tiff, parse_tiff_image,
-    tiff_raw_evidence,
+    DngSignature, TiffImageInfo, TiffMeta, dng_signature, jpeg_exif_meta, parse_tiff,
+    parse_tiff_image, tiff_raw_evidence,
 };
 
 /// 已识别的容器类别。
@@ -229,6 +229,44 @@ fn verify_raf(bytes: &[u8]) -> bool {
     bytes.len() >= 16 && bytes.starts_with(b"FUJIFILM") && bytes.get(8..16) == Some(b"CCD-RAW ")
 }
 
+/// RAF 头部 0x54/0x58 存内嵌 JPEG 预览的偏移与长度（均大端）；EXIF 方向/computed 信息
+/// 位于该预览的 APP1 段。头部不完整、偏移越界或预览不是 JPEG 时返回 None，不猜方向。
+const RAF_PREVIEW_OFFSET_AT: usize = 0x54;
+const RAF_PREVIEW_LENGTH_AT: usize = 0x58;
+const RAF_PREVIEW_HEADER_END: usize = 0x5C;
+/// 只扫描预览头部的前 1 MiB 找 APP1，避免对超大/异常预览做无界遍历。
+const RAF_EXIF_SCAN_LIMIT: usize = 1 << 20;
+
+fn raf_embedded_meta(bytes: &[u8]) -> Option<TiffMeta> {
+    if bytes.len() < RAF_PREVIEW_HEADER_END {
+        return None;
+    }
+    let offset = u32::from_be_bytes(
+        bytes
+            .get(RAF_PREVIEW_OFFSET_AT..RAF_PREVIEW_HEADER_END - 4)?
+            .try_into()
+            .ok()?,
+    );
+    let length = u32::from_be_bytes(
+        bytes
+            .get(RAF_PREVIEW_LENGTH_AT..RAF_PREVIEW_HEADER_END)?
+            .try_into()
+            .ok()?,
+    );
+    let offset = usize::try_from(offset).ok()?;
+    let length = usize::try_from(length).ok()?;
+    if length < 4 {
+        return None;
+    }
+    let end = offset.checked_add(length)?;
+    let preview = bytes.get(offset..end)?;
+    if preview.get(0..2) != Some(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let scan_end = preview.len().min(RAF_EXIF_SCAN_LIMIT);
+    jpeg_exif_meta(&preview[..scan_end])
+}
+
 /// 只读前若干字节即可定类的"魔数"表。
 #[allow(
     clippy::too_many_lines,
@@ -263,10 +301,12 @@ pub fn probe(bytes: &[u8]) -> Probe {
         };
     }
     // RAF（富士 RAW）：固定文件头，先于通用容器分流识别。
+    // 富士 TIFF/EXIF 不独立成块（方向 8 等竖拍信息在内嵌 JPEG 预览的 APP1 里），
+    // 不读预览元数据会把方向当 1，导致 CIRAWFilter 已按方向旋转后的尺寸校验失败。
     if verify_raf(bytes) {
         return Probe {
             container: Container::Raw(RawFlavor::Fuji),
-            meta: None,
+            meta: raf_embedded_meta(bytes),
             heic: None,
             tiff_image: None,
         };
@@ -743,6 +783,60 @@ mod tests {
         assert_eq!(p.container, Container::Raw(RawFlavor::Fuji));
         assert_eq!(p.container.ciraw_uti(), Some("com.fuji.raw-image"));
         assert!(!extension_matches("jpg", p.container));
+    }
+
+    /// RAF 内嵌 JPEG 预览带 EXIF 方向时，探测结果必须带上该方向（竖拍 `02_vv` 走此路径）。
+    #[test]
+    fn raf_reads_orientation_from_embedded_jpeg_exif() {
+        let raf = raf_fixture_with_preview(8);
+        let p = probe(&raf);
+        assert_eq!(p.container, Container::Raw(RawFlavor::Fuji));
+        assert_eq!(
+            p.meta.as_ref().and_then(|m| m.orientation),
+            Some(8),
+            "RAF 方向来自内嵌预览 EXIF，而不是写死 None"
+        );
+        // 头极短/预览偏移越界或不是 JPEG：仍认 RAW，但没有元数据，不猜方向。
+        let short = probe(b"FUJIFILMCCD-RAW 0201");
+        assert_eq!(short.container, Container::Raw(RawFlavor::Fuji));
+        assert!(short.meta.is_none());
+        let mut bad = raf_fixture_with_preview(8);
+        bad[0x54..0x58].copy_from_slice(&0x00FF_FF00u32.to_be_bytes());
+        let p_bad = probe(&bad);
+        assert_eq!(p_bad.container, Container::Raw(RawFlavor::Fuji));
+        assert!(p_bad.meta.is_none());
+        let mut not_jpeg = raf_fixture_with_preview(8);
+        let offset = u32::from_be_bytes(not_jpeg[0x54..0x58].try_into().unwrap()) as usize;
+        not_jpeg[offset] = 0x00;
+        assert!(probe(&not_jpeg).meta.is_none());
+    }
+
+    fn raf_fixture_with_preview(orientation: u16) -> Vec<u8> {
+        // 最小 TIFF：IFD0 一条 Orientation (SHORT 1)。
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II\x2a\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&orientation.to_le_bytes());
+        tiff.extend_from_slice(&[0, 0]);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        // JPEG SOI + APP1（Exif\0\0 + TIFF）+ EOI。
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend_from_slice(&((2 + 6 + tiff.len()) as u16).to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\x00\x00");
+        jpeg.extend_from_slice(&tiff);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let mut raf = vec![0u8; 0xA0];
+        raf[..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+        raf[16..20].copy_from_slice(b"0201");
+        let offset = raf.len();
+        raf[0x54..0x58].copy_from_slice(&(offset as u32).to_be_bytes());
+        raf[0x58..0x5C].copy_from_slice(&(jpeg.len() as u32).to_be_bytes());
+        raf.extend_from_slice(&jpeg);
+        raf
     }
 
     /// 近似但错误的 RAF 头不得分流为 RAW。

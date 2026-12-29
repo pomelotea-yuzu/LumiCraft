@@ -17,6 +17,19 @@ export function clampThumbSize(value: number): number {
   return Math.max(THUMB_MIN, Math.min(THUMB_MAX, Math.round(value / THUMB_STEP) * THUMB_STEP));
 }
 
+/** 双指捏合：scale 为相对手势起点的倍率（>1 放大、<1 缩小）。 */
+export function pinchThumbSize(base: number, scale: number): number {
+  if (!Number.isFinite(scale) || scale <= 0) return clampThumbSize(base);
+  return clampThumbSize(base * scale);
+}
+
+/** Ctrl+滚轮 / 合成捏合的累积滚动量：正 delta 放大，负 delta 缩小。 */
+export function wheelZoomThumbSize(base: number, zoomDelta: number): number {
+  if (!Number.isFinite(zoomDelta) || zoomDelta === 0) return clampThumbSize(base);
+  const bounded = Math.max(-40, Math.min(40, zoomDelta));
+  return clampThumbSize(base * Math.exp(bounded * 0.01));
+}
+
 export function loadThumbSize(storage: PrefStorage | null | undefined): number {
   try {
     const raw = Number(storage?.getItem(THUMB_SIZE_KEY));

@@ -96,10 +96,17 @@ export function createCurationPanel({
     el.search?.focus();
   });
 
-  /** 渲染活动条件 chips（逐项可移除）。 */
+  /** 渲染活动条件 chips（逐项可移除），并同步筛选开关上的活跃标记。 */
   function renderConditions(conditions, onRemove) {
     if (!el.conditions) return;
     if (el.clear) el.clear.disabled = conditions.length === 0;
+    const toggle = doc.getElementById("curation-toggle");
+    if (toggle) {
+      toggle.dataset.active = conditions.length ? "1" : "0";
+      toggle.title = conditions.length
+        ? `显示或隐藏来源与筛选栏（当前 ${conditions.length} 项筛选）`
+        : "显示或隐藏来源与筛选栏";
+    }
     el.conditions.replaceChildren();
     for (const cond of conditions) {
       const chip = doc.createElement("button");
@@ -108,7 +115,21 @@ export function createCurationPanel({
       chip.dataset.conditionValue = String(cond.value);
       chip.textContent = `${condLabel(cond)} ×`;
       chip.setAttribute("aria-label", `移除条件 ${condLabel(cond)}`);
-      chip.addEventListener("click", () => onRemove?.(cond));
+      chip.addEventListener("click", () => {
+        // 条件 chips 与输入框/侧栏筛选按钮共用同一查询，移除时同步清除对应控件。
+        if (cond.kind === "search" && el.search) el.search.value = "";
+        for (const button of el.facets) {
+          const dimension = button.dataset.facet;
+          const matches = (cond.kind === "flag" && dimension === "flags"
+            && String(button.dataset.value) === String(cond.value))
+            || (cond.kind === "edited" && dimension === "edited"
+              && button.dataset.value === String(cond.value))
+            || (cond.kind === "format" && dimension === "formats"
+              && button.dataset.value === String(cond.value));
+          if (matches) button.setAttribute("aria-pressed", "false");
+        }
+        onRemove?.(cond);
+      });
       el.conditions.append(chip);
     }
   }
@@ -176,9 +197,15 @@ export function createCurationPanel({
     }
     setNotice(text);
     const writable = selectedCount > 0 && !busy && readState === "ready";
-    for (const b of el.markBatch) b.disabled = !writable;
+    for (const b of el.markBatch) {
+      b.disabled = !writable;
+      b.hidden = selectedCount === 0;
+    }
     const undoable = Boolean(canUndo) && !busy && readState === "ready";
-    if (el.undo) el.undo.disabled = !undoable;
+    if (el.undo) {
+      el.undo.disabled = !undoable;
+      el.undo.hidden = !canUndo;
+    }
     if (el.multiUndo) el.multiUndo.disabled = !undoable;
   }
 
@@ -310,7 +337,9 @@ export function createCurationPanel({
         const src = doc.createElement("span");
         src.className = "compare-slot-source";
         const parts = [state.reference === index ? "参考格" : (state.active === index ? "当前格" : "")];
-        parts.push(compareSourceLabel(meta) || sourceOf?.(id) || "原始画面");
+        parts.push(frame?.error
+          ? "读取失败，可重试"
+          : (compareSourceLabel(meta) || sourceOf?.(id) || "原始画面"));
         if (meta?.versionName) parts.push(`修订 ${meta.revisionToken ? "已核对" : "—"}`);
         if (meta?.limitedReason) parts.push(meta.limitedReason);
         parts.push(compareFramingLabel(framing?.mode, framing?.scale, dpr));
@@ -432,9 +461,15 @@ export function createCurationPanel({
     }
   }
 
+  /** 排序按钮文案（网格工具栏）。 */
+  function setSortLabel(sort) {
+    if (el.sort) el.sort.textContent = `排序：${sort === "time" ? "拍摄时间" : "名称"}`;
+  }
+
   return {
     el,
     renderConditions,
+    setSortLabel,
     renderMarkBar,
     setNotice,
     setAutoAdvance,

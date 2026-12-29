@@ -131,7 +131,7 @@ export function createBrowseSession({
     if (browsePath && opts.browse) restoreBrowsePosition(opts.browse);
     else workspaceView.focusFirstResult();
     void curation.refreshSets();
-    status(`选片：${info.fileCount ?? info.workspace?.entries?.length ?? 0} 张照片`);
+    status("");
     readComparison()?.syncViewDirectButton();
     if (browsePath) {
       readRecentSession()?.recordRecent(browsePath, "folder", sourceName);

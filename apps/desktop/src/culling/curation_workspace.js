@@ -481,12 +481,14 @@ export function createCurationWorkspace({
         const slot = document.getElementById("grid-slot");
         const card = slot.querySelector(`.photo-card:not([hidden]) [data-open-photo="${CSS.escape(focusId)}"]`);
         const next = card ?? slot.querySelector(".photo-card:not([hidden]) [data-open-photo]")
-          ?? document.getElementById("grid-back");
+          ?? document.getElementById("grid-enter-edit")
+          ?? document.getElementById("grid-filter");
         next.focus({ preventScroll: Boolean(card) });
       }
       void view().refreshThumbs();
     }
     if (previous !== state.curationResult.resultRevision && cullingView.shown) void cullingFetchVisible();
+    curationPanel.setSortLabel(state.curationQuery.sort);
     curationPanel.renderConditions(
       activeConditions(state.curationQuery),
       (cond) => {
@@ -539,7 +541,6 @@ export function createCurationWorkspace({
         state.curationQuery = toggleFacet(state.curationQuery, change.toggle.dimension, change.toggle.value);
       } else if (change.toggleSort) {
         state.curationQuery = { ...state.curationQuery, sort: state.curationQuery.sort === "name" ? "time" : "name" };
-        curationPanel.el.sort.textContent = `排序：${state.curationQuery.sort === "name" ? "名称" : "拍摄时间"}`;
       } else if (change.reverse !== undefined) {
         state.curationQuery = { ...state.curationQuery, reverse: change.reverse };
       } else if (change.search !== undefined) {
@@ -739,9 +740,8 @@ export function createCurationWorkspace({
   async function enterMultiCompare() {
     const plan = comparePlan();
     if (plan.candidates.length < 2) {
-      const msg = compareShortageText(plan);
-      status(msg);
-      curationPanel.setNotice(msg);
+      // 比较不足只在顶部提示条就地说明一次，不重复占用底部状态栏。
+      curationPanel.setNotice(compareShortageText(plan));
       return;
     }
     const ret = captureCompareReturn();

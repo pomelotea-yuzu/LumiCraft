@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   createPhotoCard,
+  failureReasonText,
   graphemes,
   splitFileName,
   truncateFileName,
@@ -167,6 +168,21 @@ test("截断后悬停、聚焦与辅助技术仍可得全名", () => {
   assert.equal(ext.textContent, ".NEF");
 });
 
+test("卡片创建时已就绪的缩略图立即渲染，未就绪时也显示占位", () => {
+  const doc = fakeDocument();
+  const ready = createPhotoCard(doc, baseModel({ thumbUrl: "blob:thumb-1" }));
+  const readyBox = find(ready.el, (n) => n.className === "thumb-box");
+  const img = find(readyBox, (n) => n.tagName === "IMG");
+  assert.ok(img, "初始模型已有缩略图地址时直接挂出 img");
+  assert.equal(img.src, "blob:thumb-1");
+
+  const pending = createPhotoCard(doc, baseModel({ thumbUrl: null, thumbPlaceholder: "读取中" }));
+  const pendingBox = find(pending.el, (n) => n.className === "thumb-box");
+  const placeholder = find(pendingBox, (n) => n.className === "thumb-placeholder");
+  assert.ok(placeholder, "未就绪时保留占位而不是空盒");
+  assert.equal(placeholder.textContent, "读取中");
+});
+
 test("卡片拆分为照片区、信息栏与操作区，状态独立且可访问名称完整", () => {
   const doc = fakeDocument();
   const handle = createPhotoCard(doc, baseModel({
@@ -215,10 +231,11 @@ test("卡片拆分为照片区、信息栏与操作区，状态独立且可访�
   assert.equal(ext.textContent, ".jpg", "扩展名单独保留完整");
   assert.equal(`${main.textContent}${ext.textContent}`, "111….jpg", "按实宽截断主名并保留扩展名");
   const markState = find(info, (n) => n.className === "photo-mark-state");
-  assert.equal(markState.textContent, "选片：初选");
-  const mark = find(actions, (n) => n.className === "photo-mark");
+  assert.equal(markState.textContent, "初选", "去掉每张卡重复的「选片：」前缀");
+  const mark = find(media, (n) => n.className === "photo-mark");
   assert.equal(mark.textContent, "初选");
   assert.match(mark.attributes["aria-label"], /当前 初选/);
+  assert.equal(find(actions, (n) => n.className === "photo-mark"), null, "打标按钮统一放到照片区角落");
   const currentBadge = find(media, (n) => n.className === "card-current-badge");
   assert.equal(currentBadge.textContent, "当前");
   assert.equal(currentBadge.hidden, false);
@@ -276,6 +293,36 @@ test("状态更新只改现有节点：收藏、勾选、标记、当前与焦�
   handle.setThumb("blob:x");
   const image = find(card, (n) => n.tagName === "IMG");
   assert.equal(image.src, "blob:x");
+});
+
+test("失败卡片把原因和重试放在卡片内，并移除全局错误的依赖", () => {
+  const doc = fakeDocument();
+  let retried = null;
+  const handle = createPhotoCard(doc, baseModel({
+    photoId: "bad",
+    name: "broken.RAF",
+    failed: true,
+    failReason: "io.decode.raw_decode_failed",
+  }), { onRetryOpen: (id) => { retried = id; } });
+  const card = handle.el;
+  assert.equal(card.dataset.failed, "1");
+  const placeholder = find(card, (n) => n.className === "thumb-placeholder");
+  assert.equal(placeholder.textContent, "打不开");
+  const open = find(card, (n) => n.className === "photo-open");
+  assert.match(open.attributes["aria-label"], /打不开：RAW 解码失败/);
+  const note = find(card, (n) => n.className === "photo-fail-note");
+  assert.equal(note.hidden, false);
+  assert.equal(find(note, (n) => n.className === "photo-fail-text").textContent, "RAW 解码失败");
+  const retry = find(note, (n) => n.className === "photo-fail-retry");
+  assert.equal(retry.textContent, "重试");
+  retry.dispatch("click", { stopPropagation() {} });
+  assert.equal(retried, "bad");
+  // 恢复正常后失败提示与标记一起消失。
+  handle.update(baseModel({ photoId: "bad", name: "broken.RAF", failed: false }));
+  assert.equal(card.dataset.failed, "0");
+  assert.equal(note.hidden, true);
+  assert.equal(failureReasonText("io.decode.raw_decode_failed"), "RAW 解码失败");
+  assert.equal(failureReasonText(null), "无法读取原片");
 });
 
 test("照片带合并项换侧入口可点击并指向另一侧", () => {

@@ -327,6 +327,36 @@ impl RgbProfile {
         &self.wtpt
     }
 
+    /// 数值上是否等价于标准 sRGB（D50 矩阵 + sRGB 传递曲线 + D50 白点）。
+    ///
+    /// 用于识别 macOS 导出的紧凑 sRGB profile：它的描述只有 "sRGB"，并非
+    /// "sRGB IEC61966-2.1"，但矩阵与 para 曲线与标准 sRGB 一致。
+    #[must_use]
+    pub fn is_srgb(&self) -> bool {
+        const MATRIX_TOL: f32 = 2e-3;
+        const CURVE_TOL: f32 = 2e-3;
+        const WHITE_TOL: f32 = 5e-3;
+        const D50_WHITE: [f32; 3] = [0.964_2, 1.0, 0.824_9];
+        const SAMPLES: [f32; 9] = [0.0, 0.01, 0.04, 0.041, 0.1, 0.25, 0.5, 0.75, 1.0];
+        for (row, want_row) in self.matrix.iter().zip(SRGB_D50_MATRIX.iter()) {
+            for (got, want) in row.iter().zip(want_row.iter()) {
+                if (got - want).abs() > MATRIX_TOL {
+                    return false;
+                }
+            }
+        }
+        for (got, want) in self.wtpt.iter().zip(D50_WHITE.iter()) {
+            if (got - want).abs() > WHITE_TOL {
+                return false;
+            }
+        }
+        self.eotf.iter().all(|curve| {
+            SAMPLES
+                .iter()
+                .all(|x| (curve.evaluate(*x) - srgb_eotf(*x)).abs() <= CURVE_TOL)
+        })
+    }
+
     /// 码值（已归一到 0..1 的**非线性**值）→ 线性 sRGB。
     ///
     /// 不做钳位到 [0,1] 以外的裁剪：输出可能 `>1`（扩展值），由工作图承载。
@@ -806,6 +836,14 @@ mod tests {
                 "mluc 描述应为 UTF-16BE：{expected}"
             );
         }
+    }
+
+    #[test]
+    fn numeric_srgb_equivalence_distinguishes_srgb_from_p3() {
+        let srgb = RgbProfile::parse(&srgb_profile()).expect("sRGB profile 可解析");
+        assert!(srgb.is_srgb(), "内建 sRGB profile 应被数值等价判定接受");
+        let p3 = RgbProfile::parse(&display_p3_profile()).expect("P3 profile 可解析");
+        assert!(!p3.is_srgb(), "Display P3 不能误判为 sRGB");
     }
 
     #[test]
