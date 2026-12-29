@@ -220,3 +220,69 @@ test("数值精确输入：合法值提交、非法值就地提示且不发命�
   assert.equal(h.calls.length, before, "越界值不得提交");
   assert.match(h.ctx.lastError ?? "", /超出范围/);
 });
+
+function gestureHarness() {
+  const dom = mockDom();
+  const calls = [];
+  const doc = { raw_develop: { overrides: {}, lens: {} } };
+  const ctx = { developInfo: developInfo(), document: doc, activationId: 7 };
+  const c = createRawDevelopController({
+    document: dom,
+    invoke: async (name, args) => {
+      calls.push({ name, args });
+      if (name === "prod_raw_develop_gesture_begin") return { session: 3, gesture: 9 };
+      if (name === "prod_raw_develop_gesture_draft") return { draft: "raw_develop" };
+      if (name === "prod_raw_develop_gesture_commit") {
+        return { draft: "raw_develop", changed: true, revision: 5, document: doc };
+      }
+      if (name === "prod_raw_develop_gesture_cancel") return { document: doc };
+      return { document: doc, revision: 5 };
+    },
+    readContext: () => ctx,
+    status: () => {},
+    fail: (m) => { ctx.lastError = m; },
+    applyRevision: (out) => { ctx.document = out.document; },
+    refreshStatus: async () => {},
+    requestPreview: async () => {},
+  });
+  return { dom, calls, ctx, c };
+}
+
+test("滑杆拖动：input 走草稿手势，松手 change 用同一令牌确认", async () => {
+  const h = gestureHarness();
+  h.c.syncFromContext();
+  h.c.bind();
+  const slider = h.dom.rows.luminanceDenoise.input;
+  slider.value = "42";
+  slider.fire("input");
+  await new Promise((r) => setTimeout(r, 0));
+  slider.fire("change");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(
+    h.calls.map((x) => x.name),
+    [
+      "prod_raw_develop_gesture_begin",
+      "prod_raw_develop_gesture_draft",
+      "prod_raw_develop_gesture_commit",
+    ],
+  );
+  assert.deepEqual(h.calls[1].args.req.token, { session: 3, gesture: 9 });
+  assert.equal(h.calls[1].args.req.req.luminanceDenoise, 42);
+  assert.deepEqual(h.calls[2].args.req, { token: { session: 3, gesture: 9 } });
+  assert.equal(h.ctx.lastError, undefined);
+});
+
+test("滑杆拖动被取消：pointercancel 用解析后的令牌撤销", async () => {
+  const h = gestureHarness();
+  h.c.syncFromContext();
+  h.c.bind();
+  const slider = h.dom.rows.vignette.input;
+  slider.value = "30";
+  slider.fire("input");
+  await new Promise((r) => setTimeout(r, 0));
+  slider.fire("pointercancel");
+  await new Promise((r) => setTimeout(r, 10));
+  const cancel = h.calls.find((x) => x.name === "prod_raw_develop_gesture_cancel");
+  assert.ok(cancel, "应调用取消命令");
+  assert.deepEqual(cancel.args.req, { token: { session: 3, gesture: 9 } });
+});

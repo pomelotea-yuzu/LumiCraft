@@ -30,4 +30,14 @@ fn main() {
     }
 
     tauri_build::build();
+
+    // macOS 系统文件面板按主 bundle 的本地化目录选语言：开发模式直接运行裸二进制，
+    // 不读取 .app 的 Info.plist，需在可执行文件旁提供 lproj 目录才能跟随系统语言。
+    if let Ok(out_dir) = std::env::var("OUT_DIR")
+        && let Some(profile_dir) = std::path::Path::new(&out_dir).ancestors().nth(3)
+    {
+        for lproj in ["zh-Hans.lproj", "en.lproj"] {
+            let _ = std::fs::create_dir_all(profile_dir.join(lproj));
+        }
+    }
 }

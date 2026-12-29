@@ -4,6 +4,7 @@
 import {
   isGroup,
   selectedCountLabel,
+  selectedPhotoIds,
   starredPhotoIds,
   stepPhotoId,
   toggleSelection,
@@ -70,10 +71,12 @@ export function createWorkspaceView({
     strip: doc.getElementById("strip-slot"),
     stripNote: doc.getElementById("strip-note"),
     stripRetry: doc.getElementById("strip-retry"),
+    stripMore: doc.getElementById("strip-more"),
     expandFolder: doc.getElementById("strip-expand-folder"),
     grid: doc.getElementById("grid-view"),
     gridSlot: doc.getElementById("grid-slot"),
     selectedCount: doc.getElementById("selected-count"),
+    syncOpen: doc.getElementById("sync-open"),
     gridCount: doc.getElementById("grid-count"),
     prev: doc.getElementById("photo-prev"),
     next: doc.getElementById("photo-next"),
@@ -557,8 +560,12 @@ export function createWorkspaceView({
       return;
     }
     const count = selectedCountLabel(group);
+    const chosen = selectedPhotoIds(group).length;
     el.selectedCount.textContent = count;
+    el.selectedCount.hidden = chosen === 0;
     el.gridCount.textContent = count;
+    if (el.selectedClear) el.selectedClear.hidden = chosen === 0;
+    if (el.syncOpen) el.syncOpen.disabled = chosen === 0;
     const focusSnap = captureCardFocus();
     const scrollTop = el.gridSlot.scrollTop;
     const scrollLeft = el.strip.scrollLeft;
@@ -589,7 +596,10 @@ export function createWorkspaceView({
     }
     if (el.stripRetry) el.stripRetry.hidden = gridOpen || stripProjection?.status !== "failed";
     if (el.expandFolder) {
-      el.expandFolder.hidden = !( !gridOpen && group.entries.length === 1 && !group.projectId && onExpandFolder);
+      const canExpand = !gridOpen && group.entries.length === 1 && !group.projectId && Boolean(onExpandFolder);
+      el.expandFolder.hidden = !canExpand;
+      if (el.stripMore) el.stripMore.hidden = !canExpand;
+      if (!canExpand) el.stripMore?.removeAttribute?.("open");
     }
     el.gridFilter.setAttribute("aria-pressed", gridFilter === "starred" ? "true" : "false");
     el.gridFilter.textContent = gridFilter === "starred" ? "显示全部" : "只看星标";
@@ -758,7 +768,15 @@ export function createWorkspaceView({
     if (next) onActivate(next);
   });
   el.stripRetry?.addEventListener("click", () => onRetryStrip?.());
-  el.expandFolder?.addEventListener("click", () => onExpandFolder?.());
+  el.expandFolder?.addEventListener("click", () => {
+    el.stripMore?.removeAttribute?.("open");
+    onExpandFolder?.();
+  });
+  doc.addEventListener?.("click", (event) => {
+    if (!el.stripMore?.hasAttribute?.("open")) return;
+    if (el.stripMore.contains?.(event.target)) return;
+    el.stripMore.removeAttribute?.("open");
+  });
   // V4-04/3.2：照片带焦点域的左右键与缩略图/前后按钮读同一序列与同一激活入口。
   el.bar?.addEventListener("keydown", (event) => {
     if (readGridOpen()) return;

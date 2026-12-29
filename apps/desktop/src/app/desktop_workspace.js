@@ -451,6 +451,7 @@ const stageWrap = document.getElementById("stage-wrap");
 const saveChip = document.getElementById("save-chip");
 const saveDetailEl = document.getElementById("save-detail");
 const saveRetryBtn = document.getElementById("save-retry");
+const savePopover = document.getElementById("save-popover");
 const undoBtn = document.getElementById("undo");
 const redoBtn = document.getElementById("redo");
 const aspectEl = document.getElementById("aspect");
@@ -641,6 +642,8 @@ function setBlank(on) {
     document.title = "LumiCraft";
     workspaceBarEl.hidden = true;
     gridEl.hidden = true;
+    setArchiveNote("");
+    setSavePopover(false);
   }
 }
 
@@ -3447,16 +3450,87 @@ const overlayRenderer = createOverlayRenderer({
   },
 });
 
+const READABLE_ERRORS = {
+  "service.budget.wait_timeout": "处理等待超时，请稍后重试",
+  "service.budget.over_limit": "当前负载过高，请稍后重试",
+  "service.session.none": "编辑会话已断开，请重新打开照片",
+  "service.session.not_committed": "当前修改尚未确认，请重试",
+  "raw_develop.invalid": "显影参数超出允许范围",
+  "raw_develop.not_raw": "这张照片不是 RAW 原片，无法调整显影参数",
+  "raw_develop.distortion_conflicts_with_edits": "当前版本已有局部或构图编辑，不能再切换镜头畸变校正",
+  "service.fault.lightColor": "光色设置无法应用，请检查参数后重试",
+};
+
+function readableError(message) {
+  const raw = String(message ?? "");
+  const known = READABLE_ERRORS[raw];
+  if (known) return { text: known, code: raw };
+  if (/^service\.budget\./.test(raw)) return { text: "当前处理繁忙或超时，请稍后重试", code: raw };
+  if (/^service\.busy\./.test(raw)) return { text: "上一项处理尚未结束，请稍后重试", code: raw };
+  if (/^service\.cancelled\./.test(raw)) return { text: "操作已取消", code: raw };
+  if (/^service\.(stale|session)\./.test(raw)) return { text: "编辑会话已变化，请重新打开当前照片", code: raw };
+  if (/^service\.archive\./.test(raw)) return { text: "档库写入失败，可重试保存或另存副本", code: raw };
+  if (/^io\./.test(raw)) return { text: "读取或处理图像失败，请检查原片后重试", code: raw };
+  if (/^service\.(fault|gesture|document|plan|exec|lut|cube)\./.test(raw)) return { text: "操作未完成，请重试", code: raw };
+  return { text: raw, code: null };
+}
+
 function fail(message) {
-  errorEl.textContent = String(message);
+  const { text, code } = readableError(message);
+  errorEl.textContent = text;
+  if (code) {
+    errorEl.dataset.code = code;
+    errorEl.title = `技术信息：${code}`;
+  } else {
+    delete errorEl.dataset.code;
+    errorEl.title = "";
+  }
 }
 
 function clearError() {
   errorEl.textContent = "";
+  delete errorEl.dataset.code;
+  errorEl.title = "";
 }
 
+let statusClearTimer = null;
 function status(text) {
-  statusEl.textContent = text;
+  const next = String(text ?? "");
+  statusEl.textContent = next;
+  if (statusClearTimer) {
+    clearTimeout(statusClearTimer);
+    statusClearTimer = null;
+  }
+  // 短的成功回执自动退场；操作指引与长提示保留到下一次操作。
+  if (next && next.startsWith("已") && next.length <= 20 && !/[：:]/.test(next)) {
+    statusClearTimer = setTimeout(() => {
+      if (statusEl.textContent === next) statusEl.textContent = "";
+      statusClearTimer = null;
+    }, 4000);
+  }
+}
+
+let archiveNoteTimer = null;
+function setArchiveNote(text) {
+  if (archiveNoteTimer) {
+    clearTimeout(archiveNoteTimer);
+    archiveNoteTimer = null;
+  }
+  const content = String(text ?? "");
+  archiveNoteEl.textContent = content;
+  archiveNoteEl.title = content;
+  const transient = /^已接回第 \d+ 版编辑$/.test(content) || content === "首次编辑这张照片";
+  archiveNoteEl.dataset.tone = content && !transient && /存档不可用|原片已变化/.test(content) ? "warn" : "";
+  if (transient) {
+    archiveNoteTimer = setTimeout(() => {
+      if (archiveNoteEl.textContent === content) {
+        archiveNoteEl.textContent = "";
+        archiveNoteEl.title = "";
+        archiveNoteEl.dataset.tone = "";
+      }
+      archiveNoteTimer = null;
+    }, 5000);
+  }
 }
 
 // V3-23 · 排版面板。命令只收发版式意图与稳定 ID，迟到回执由状态机丢弃。
@@ -7668,15 +7742,13 @@ function setSave(save, detail) {
   saveChip.dataset.state = save.state;
   const label = {
     detached: "未接入存档",
-    saved: `已保存 r${save.revision ?? "-"}`,
-    unsaved: `未保存 r${save.revision ?? "-"}`,
-    saving: `保存中 r${save.revision ?? "-"}`,
-    // 失败也要带版本号：用户需要知道"哪一版没写进去"，
-    // 否则与「未保存 rN」对不上，重试按钮的目标也不明确。
-    failed: `保存失败 r${save.revision ?? "-"}${save.code ? ` · ${save.code}` : ""}`,
+    saved: "已保存",
+    unsaved: "未保存",
+    saving: "保存中…",
+    failed: "保存失败",
   }[save.state];
   saveChip.textContent = label ?? save.state;
-  saveChip.title = save.state === "failed" && detail?.failureReason ? detail.failureReason : "";
+  saveChip.title = save.state === "failed" && detail?.failureReason ? detail.failureReason : "查看保存详情";
   if (savePending(save.state)) watchSave();
 }
 
@@ -7685,13 +7757,14 @@ function applySaveProjection(save, retry, detail) {
   if (save) setSave(save, detail);
   if (saveDetailEl) {
     const parts = [];
+    if (save?.revision != null && save.revision > 0) parts.push(`当前修订 r${save.revision}`);
     if (detail?.failureReason && save?.state === "failed") parts.push(detail.failureReason);
     else if (detail?.lastSavedAt != null) {
       const when = new Date(detail.lastSavedAt * 1000);
       parts.push(`最近保存 ${Number.isNaN(when.getTime()) ? "时间未知" : when.toLocaleString()}`);
     }
     if (detail?.archivePath) parts.push(`档库 ${detail.archivePath}`);
-    saveDetailEl.textContent = parts.join(" · ");
+    saveDetailEl.textContent = parts.join("\n");
     saveDetailEl.title = parts.join("\n");
     saveDetailEl.hidden = !parts.length;
   }
@@ -7699,10 +7772,49 @@ function applySaveProjection(save, retry, detail) {
   saveRetryBtn.hidden = !state.saveRetry;
   saveRetryBtn.disabled = !state.saveRetry;
   // 另存副本在任何已打开会话都可用：磁盘满等失败时把内存编辑带到其他可写卷。
-  document.getElementById("save-copy").hidden = !state.sourcePath;
+  const copyBtn = document.getElementById("save-copy");
+  if (copyBtn) copyBtn.hidden = !state.sourcePath;
+  refreshSavePopover();
   // V3-02：落盘成功后机会式安排当天自动副本；服务按日去重、忙时跳过，不打断编辑。
   if (save?.state === "saved") void maybeAutoBackup();
 }
+
+function refreshSavePopover() {
+  if (!savePopover) return;
+  const copyBtn = document.getElementById("save-copy");
+  const available = Boolean(
+    (saveDetailEl && !saveDetailEl.hidden)
+    || (copyBtn && !copyBtn.hidden)
+    || (saveRetryBtn && !saveRetryBtn.hidden),
+  );
+  savePopover.dataset.available = available ? "1" : "0";
+  if (!available) setSavePopover(false);
+}
+
+function setSavePopover(open) {
+  if (!savePopover || !saveChip) return;
+  const next = Boolean(open && savePopover.dataset.available === "1");
+  savePopover.hidden = !next;
+  saveChip.setAttribute("aria-expanded", String(next));
+}
+
+saveChip?.addEventListener("click", (event) => {
+  event.stopPropagation?.();
+  setSavePopover(Boolean(savePopover?.hidden));
+});
+document.addEventListener("click", (event) => {
+  if (!savePopover || savePopover.hidden) return;
+  const target = event.target;
+  if (savePopover.contains(target) || saveChip?.contains(target)) return;
+  setSavePopover(false);
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && savePopover && !savePopover.hidden) {
+    setSavePopover(false);
+    saveChip?.focus?.();
+  }
+});
+document.getElementById("save-copy")?.addEventListener("click", () => setSavePopover(false));
 
 let autoBackupInFlight = false;
 async function maybeAutoBackup() {
@@ -11557,7 +11669,7 @@ async function adoptOpenInfo(info, path) {
     syncHistory({ undo: 0, redo: 0 });
     // 查档结论单独占一格：它原先写在 #status 上，下一帧状态行一来就被冲掉，
     // 用户根本来不及看到"接回第几版"。
-    archiveNoteEl.textContent = noteText;
+    setArchiveNote(noteText);
     const restoredStatus = await saveStatus.refresh();
     if (restoredStatus) syncHistory(restoredStatus.history ?? { undo: 0, redo: 0 });
     clearError();

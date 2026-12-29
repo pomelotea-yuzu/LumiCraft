@@ -1,10 +1,8 @@
   </main>
   <footer id="statusbar">
     <span id="save-slot">
-      <span id="save-chip" data-state="detached">未接入存档</span>
-      <span id="save-detail" hidden></span>
+      <button id="save-chip" type="button" data-state="detached" aria-haspopup="dialog" aria-expanded="false" aria-controls="save-popover">未接入存档</button>
       <button id="save-retry" hidden>重试保存</button>
-      <button id="save-copy" hidden title="把当前修法另存为 .lcedit 副本">另存副本…</button>
     </span>
     <span id="archive-note"></span>
     <span id="status">尚未打开照片</span>
@@ -29,4 +27,11 @@
       <button id="exit-stay">留下</button>
     </div>
     <div id="diag" data-dev hidden></div>
+    <div id="save-popover" role="dialog" aria-label="保存详情" hidden>
+      <p class="save-popover-title">保存详情</p>
+      <span id="save-detail" hidden></span>
+      <div class="save-popover-actions">
+        <button id="save-copy" type="button" hidden title="把当前修法另存为 .lcedit 副本">另存副本…</button>
+      </div>
+    </div>
   </footer>

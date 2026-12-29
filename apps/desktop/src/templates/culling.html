@@ -1,16 +1,25 @@
       <!-- C09 组图工作区：照片条与网格共用同一组卡片状态 -->
       <div id="workspace-bar" hidden>
-        <button id="photo-prev" aria-label="上一张" title="上一张" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m10 3-5 5 5 5"/></svg></button>
         <span id="strip-note" class="strip-note" hidden></span>
-        <div id="strip-slot" role="list" aria-label="精选照片带"></div>
-        <button id="photo-next" aria-label="下一张" title="下一张" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3 5 5-5 5"/></svg></button>
-        <button id="strip-retry" type="button" hidden>重试读取</button>
-        <button id="strip-expand-folder" type="button" hidden title="以所在文件夹扩展选片范围">浏览所在文件夹</button>
-        <span id="selected-count">已选 0 张</span>
-        <button id="sync-open" title="把当前照片的所选调整同步到勾选照片">同步…</button>
-        <button id="sync-stop" hidden>停止剩余</button>
-        <button id="selected-clear">清空</button>
-        <button id="grid-open" aria-label="展开选图">展开选图</button>
+        <div class="strip-track">
+          <button id="photo-prev" aria-label="上一张" title="上一张" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m10 3-5 5 5 5"/></svg></button>
+          <div id="strip-slot" role="list" aria-label="精选照片带"></div>
+          <button id="photo-next" aria-label="下一张" title="下一张" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3 5 5-5 5"/></svg></button>
+        </div>
+        <div class="strip-actions">
+          <button id="strip-retry" type="button" hidden>重试读取</button>
+          <span id="selected-count" hidden>已勾选 0 张</span>
+          <button id="selected-clear" type="button" hidden>清空</button>
+          <button id="sync-open" type="button" title="把当前照片的所选调整同步到勾选照片" disabled>同步…</button>
+          <button id="sync-stop" hidden>停止剩余</button>
+          <details id="strip-more" class="strip-more" hidden>
+            <summary title="更多照片操作" aria-label="更多照片操作">更多</summary>
+            <div>
+              <button id="strip-expand-folder" type="button" title="以所在文件夹扩展选片范围">浏览所在文件夹</button>
+            </div>
+          </details>
+          <button id="grid-open" type="button" aria-label="展开选图"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/></svg>展开选图</button>
+        </div>
       </div>
     </section>
       <div id="grid-view" hidden>

@@ -174,10 +174,11 @@ export function createRawDevelopController({
 
   function finishRawGesture() {
     if (!draftGesture) return;
-    const gesture = draftGesture;
+    const pending = draftGesture;
     draftGesture = null;
     const run = async () => {
       try {
+        const gesture = await pending;
         const out = await invoke("prod_raw_develop_gesture_commit", {
           req: { token: gesture.token },
         });
@@ -197,10 +198,11 @@ export function createRawDevelopController({
 
   function cancelRawGesture() {
     if (!draftGesture) return;
-    const gesture = draftGesture;
+    const pending = draftGesture;
     draftGesture = null;
     draftPending = draftPending.then(async () => {
       try {
+        const gesture = await pending;
         await invoke("prod_raw_develop_gesture_cancel", { req: { token: gesture.token } });
       } catch {
         // 令牌可能已因切图/提交失效
