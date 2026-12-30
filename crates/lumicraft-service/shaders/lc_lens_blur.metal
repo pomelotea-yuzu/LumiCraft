@@ -26,6 +26,7 @@ struct LensParams {
     float rmax;       // max_blur_radius(width, height)
     float rnear;      // blur_radius(1.0, focus, u, rmax)
     uint do_near;     // rnear >= 0.5
+    uint rows_out;    // 本带输出行数（整线程组派发时的越界守卫）
 };
 
 inline float lc_smoothstep(float a, float b, float x) {
@@ -51,8 +52,11 @@ kernel void lc_lens_blur_kernel(
 {
     uint x = gid.x;
     uint local_y = gid.y;
+    if (x >= p.width || local_y >= p.rows_out) {
+        return;
+    }
     uint gy = p.row0 + local_y;
-    if (x >= p.width || gy >= p.height) {
+    if (gy >= p.height) {
         return;
     }
     uint pi_out = local_y * p.width + x;

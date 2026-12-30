@@ -100,6 +100,11 @@ impl EditorService {
                     identity.variant_id.clone_from(&entry.variant_id);
                     identity.revision_token.clone_from(&entry.revision_token);
                 }
+                // 档库行落后于当前确认修订时，回填到的是上一已落盘修订的令牌；它已作为
+                // 本修订保存前的会话令牌返回给调用方，须记入别名直到落盘另签令牌。
+                if entry.revision < revision {
+                    state.remember_variant_token_alias(revision, &entry.revision_token);
+                }
                 // 保留原方案回填契约；就地重试的别名则必须由同次普通写入回执证明。
                 if proven {
                     state.default_alias = Some((

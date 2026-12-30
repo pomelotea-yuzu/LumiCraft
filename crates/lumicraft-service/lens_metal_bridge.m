@@ -51,7 +51,7 @@ int lc_lens_metal_max_threads(uint32_t *out) {
     return LC_LENS_OK;
 }
 
-/// 参数块布局必须与 shader 的 LensParams 一致（9 个 4 字节字段）。
+/// 参数块布局必须与 shader 的 LensParams 一致（10 个 4 字节字段）。
 typedef struct {
     uint32_t width;
     uint32_t height;
@@ -62,6 +62,7 @@ typedef struct {
     float rmax;
     float rnear;
     uint32_t do_near;
+    uint32_t rows_out;
 } lc_lens_params;
 
 typedef uint32_t (*lc_lens_stop)(const void *);
@@ -164,6 +165,7 @@ static int lc_lens_run(
         params.rmax = rmax;
         params.rnear = rnear;
         params.do_near = do_near;
+        params.rows_out = rows_out;
         memcpy([params_buf contents], &params, sizeof(params));
         id<MTLCommandBuffer> cmd = [queue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [cmd computeCommandEncoder];
@@ -181,7 +183,7 @@ static int lc_lens_run(
         MTLSize tg = MTLSizeMake(8, 8, 1);
         NSUInteger max_tg = [pipeline maxTotalThreadsPerThreadgroup];
         if (max_tg < 64) { tg = MTLSizeMake(4, 4, 1); }
-        // 按整线程组向上取整派发（不依赖非均匀线程组）；内核自带全局坐标越界返回。
+        // 按整线程组向上取整派发（不依赖非均匀线程组）；内核按全局坐标与本带行数越界返回。
         MTLSize groups = MTLSizeMake(((NSUInteger)width + tg.width - 1) / tg.width,
                                      ((NSUInteger)rows_out + tg.height - 1) / tg.height, 1);
         [encoder dispatchThreadgroups:groups threadsPerThreadgroup:tg];

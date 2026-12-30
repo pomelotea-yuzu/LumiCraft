@@ -804,6 +804,63 @@ fn confirm_after_save_turnover_accepts_pre_save_session_token() {
 }
 
 #[test]
+fn variant_info_backfill_before_save_token_turnover_keeps_pre_save_token() {
+    let root = Fix10Root::new("confirm-backfill-token-turnover");
+    let service = root.service();
+    let photo = root.write_png("photo.png", 21, 32, 24);
+    root.open_group(&service, &[photo]);
+    let gate = service.save_gate();
+    gate.hold_next(2);
+
+    // 修订 1 确认后暂停在写库前；方案身份尚未回填，修订 2 只能拿到空会话令牌。
+    let first = service
+        .confirm_layer_tree(
+            Some(renamed_tree("一")),
+            &context_for(&service, Some(0), Some(1)),
+        )
+        .unwrap();
+    assert_eq!(first.revision, 1);
+    assert!(gate.wait_paused(Duration::from_secs(5)));
+    let second = service
+        .confirm_layer_tree(
+            Some(renamed_tree("二")),
+            &context_for(&service, Some(1), Some(2)),
+        )
+        .unwrap();
+    assert_eq!(second.revision, 2);
+
+    // 放行修订 1 落盘，修订 2 停在写库前；此时刷新方案身份得到上一修订的令牌。
+    gate.release(1);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            service
+                .variant_list()
+                .is_ok_and(|entries| entries.iter().any(|entry| entry.revision == 1))
+        }),
+        "修订 1 应先落盘"
+    );
+    let pre_save = service.variant_info().expect("回填后应有方案身份");
+    assert_eq!(pre_save.revision, 2);
+    assert!(
+        gate.wait_paused(Duration::from_secs(5)),
+        "修订 2 必须停在写库前"
+    );
+
+    // 修订 2 落盘另签令牌后，保存前刷新到的令牌仍可用于下一笔确认。
+    gate.release(1);
+    root.flush_saved(&service, 2);
+    let saved = service.variant_info().expect("落盘后应有方案身份");
+    assert_ne!(saved.revision_token, pre_save.revision_token);
+    let mut ctx = context_for(&service, Some(2), Some(3));
+    ctx.revision_token = Some(pre_save.revision_token.clone());
+    let third = service
+        .confirm_layer_tree(Some(renamed_tree("三")), &ctx)
+        .unwrap();
+    assert_eq!(third.revision, 3);
+    service.close_archive().unwrap();
+}
+
+#[test]
 fn helper_diagnostic_type_is_nameable() {
     // 仅确认公开诊断类型仍可构造（接口稳定性）。
     let item = LayerNodeDiagnostic {
