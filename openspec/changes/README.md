@@ -4,9 +4,10 @@
 
 ## 活动提案
 
-- [FIX11 · 启动页、系统菜单与最近工作修复](2026-12-28-fix-start-page-and-recent-cards/proposal.md) · 进行中：系统菜单跟随系统语言（中/英两套词条）；启动页品牌改用应用图标与 `LumiCraft`、标语「今天修哪一张？」，空白态按钮去省略号并移除设置按钮，齿轮居中；顶栏品牌与文件菜单接通返回首页并遵守离页守门；最近工作卡片简化、同一位置同尺寸就地菜单卡片（重新定位 / 移除 / 路径）、文件夹封面与 512 JPEG 缩略图；恢复 `pollDisplayEnvironment` 与主窗口显示环境监听。
 
 ## 已归档
+
+- [FIX11 · 启动页、系统菜单与最近工作修复](archive/2026-12-28-fix-start-page-and-recent-cards/proposal.md) · 已交付：macOS 系统菜单与系统「文件」菜单随首选语言（中/英）、菜单命令转发与设置/退出通道保留；启动页应用图标品牌、标语「今天修哪一张？」、三入口去省略号与返回首页（品牌按钮 + 文件菜单，离页守门）；红黄绿按钮嵌入顶栏；顶栏外观切换与低饱和莫兰迪暖调/中性炭灰黄铜主题；独立设置页（分类、搜索、自定义打标键、工作区偏好、生成式处理内置、关于）；最近工作卡片简明与就地菜单、文件夹封面、512 JPEG 缩略图与续接去重；选片缩略图 ImageIO 全格式降采样、单击聚焦与双击/回车打开、双指捏合、工具栏与筛选栏重整、比较所选去重与紧凑 sRGB ICC 判定；修图画布与原生照片层/EDR 对齐（去安全区叠加、宿主底色兜底、显示签名去动态 headroom、视口发布串行化、连续确认令牌别名与拒绝收尾）、光色段版本、显影/构图/历史/局部页修复、七个工具页与底部两栏按油 UI 重整、查找融合面板搜索框、竖拍 RAF 方向。验证：开发模式实屏逐项走查（记录见任务 9 与 `artifacts/fix11-verification/gui/`）与全量 `./scripts/check.sh` 通过（183 份/1235 项 node 测试、全部 Rust 门禁，日志 `artifacts/fix11-verification/check.log`）；门禁期间修复确认令牌回填竞态与 Metal 散景行带越界。限制：英文系统菜单与退出守门、返回首页三入口实屏复核、安装版候选包 GUI 走查未执行，见[任务](archive/2026-12-28-fix-start-page-and-recent-cards/tasks.md)。
 
 - [FIX10 · 工程可靠性与源码拆分](archive/2026-12-28-fix-engineering-reliability-and-split-modules/proposal.md) · 已交付：图层缓冲/分带复用与预算、缩略图真实并发、排版取景与只读检查、CLI 参数/版本契约、桌面薄入口与显式启动销毁、壳/会话/观察/风格候选/同步/诊断等模块归位、HTML/CSS 模板装配、Tauri 与核心估算/出片分带拆分；全量 `./scripts/check.sh` 通过（1223 项 node 测试 / 182 份文件、全部 Rust 门禁）。限制：安装版 GUI 实屏/候选包走查、Intel/Gitee 远端门禁与真实双人 RAW 联测未在本轮执行，见[任务](archive/2026-12-28-fix-engineering-reliability-and-split-modules/tasks.md)。
 

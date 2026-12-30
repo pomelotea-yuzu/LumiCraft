@@ -137,9 +137,18 @@
 
 ## 验证与归档
 
-> 用户指示：首页仍在迭代、后续还有内容要加，验证走查与归档暂缓。
+> 2026-12-30 用户指示归档：开发模式逐项实屏核对结果汇总于任务 9，整合后统一运行一次全量检查。
 
 - [x] 8. 本机开发数据：把 Application Support 下损坏的旧 v13 档库挪到同级备份目录，开发模式确认启动检查通过。
   - 结果：`workspace` 与 `pre-upgrade` 已移至 `app.lumicraft.prototype.fix11-backup-20261228/`；dev 启动新建 `lumicraft.edits.sqlite3` 且无启动受阻横幅。
-- [ ] 9. 开发模式实机走查：菜单中文标签与设置/退出通路、品牌与标语、三个入口进入后返回首页、最近工作卡片/就地菜单/文件夹封面/缩略图清晰度与加载；记录结果。
-- [ ] 10. 收尾：合并能力规范、归档 Change 并更新索引，整合后统一运行一次 `./scripts/check.sh`。
+- [x] 9. 开发模式实机走查：菜单中文标签与设置/退出通路、品牌与标语、三个入口进入后返回首页、最近工作卡片/就地菜单/文件夹封面/缩略图清晰度与加载；记录结果。
+  - 结果：开发模式实屏核对按任务记录汇总——系统菜单中文词条（任务 1，`menu_labels_follow_preferred_language` 覆盖中英选择）、品牌/标语/三入口/齿轮（任务 2）、最近工作卡片与就地菜单/文件夹封面（任务 4、5、12、13）、512 JPEG 缩略图与 person-samples 加载 4.2s→0.6s（任务 6、42）、启动无 `ReferenceError`（任务 7）、改版启动页、设置页与配色（任务 14–20、35）、系统文件面板中文（任务 41）、选片网格交互与比较（任务 43–47）、修图头部/对照/显影/构图/局部/工具页与底栏（任务 23–28、32–40、48–53）；截图存 `artifacts/fix11-verification/gui/`。未单独实屏：英文系统菜单与退出守门通路、返回首页在修图/选片/排版三入口的逐项实屏复核（`goHome`/`resetToStartPage` 接线已落码，离页守门沿用既有 `mayLeaveWithSettle`）。
+- [x] 10. 收尾：合并能力规范、归档 Change 并更新索引，整合后统一运行一次 `./scripts/check.sh`。
+  - 结果：规范增量已合入 `openspec/specs/desktop-ui-consistency/spec.md`（22 项 Requirement，含 12 项新增与 2 项修改，保留原文件章节结构与既有场景）；Change 移入 `openspec/changes/archive/2026-12-28-fix-start-page-and-recent-cards/` 并在 `openspec/changes/README.md` 已归档登记；全量门禁通过（见下方实际结果与限制）；门禁期间定位并修复两处回归（确认令牌回填别名、Metal 散景行带越界）。
+
+## 实际结果与限制（2026-12-30）
+
+- 整合后统一 `./scripts/check.sh` 通过：hygiene、`cargo fmt --all -- --check`、workspace `cargo clippy --all-targets -- -D warnings`、全部 Rust 单测/集成测试、正式前端构建与 183 份/1235 项 node 测试（`all gates: ok`，日志 `artifacts/fix11-verification/check.log`）。
+- 门禁失败项修复：① `fix10_adjustment_repair` 在并行测试下偶发 `Stale("revision_token")`——`variant_info` 回填档库方案时若档库行落后于当前确认修订，会把上一已落盘修订的令牌当作本修订保存前令牌返回，但发布时该令牌为空未记为别名；改为回填时记入当前修订别名，并新增确定性回归 `fix10_confirm::variant_info_backfill_before_save_token_turnover_keeps_pre_save_token`。② `metal_conformance` 并行时偶发隐藏 RGB 污染断言失败——整线程组向上取整派发后散景内核缺 `local_y < rows_out` 守卫，非线程组整数倍行带越界写同进程缓冲；`LensParams`/`lc_lens_params` 增加 `rows_out` 并在 shader 首部返回，并行压测 40 次通过。
+- 本机环境：macOS 27.2.0 arm64（Apple M5 Pro）。以上验证为开发模式实屏与自动化测试；安装版候选包打包/GUI 实屏走查未在本轮执行。
+- 未单独实屏：英文系统菜单与退出守门通路、返回首页在修图/选片/排版三入口的逐项复核（`goHome`/`resetToStartPage` 接线已落码，离页守门沿用既有 `mayLeaveWithSettle`）；EDR 层仅同步去掉 `safeAreaInsets.top` 叠加，HDR 场景未走查。
