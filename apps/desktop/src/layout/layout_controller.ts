@@ -90,6 +90,7 @@ interface LayoutPanelApi {
   slicePlan(longEdge: number, baseName: string): Promise<Record<string, unknown> | null>;
   inspectFrame(nodeId: number | null, longEdge: number): Promise<unknown>;
   exportWhole(targetDir: string, longEdge: number, format: string, baseName: string): Promise<Record<string, unknown> | null>;
+  exportPrecheck(targetDir: string, longEdge: number, format: string, baseName: string): Promise<Record<string, unknown> | null>;
   exportContinue(batchId: string): Promise<Record<string, unknown> | null>;
   tickets(): Promise<Array<Record<string, unknown>>>;
   advanceTicket(batchId: string, action: string, rowId?: string | null, extra?: Record<string, unknown>): Promise<unknown>;
@@ -231,6 +232,20 @@ export function createLayoutController(deps: LayoutControllerDeps) {
   let viewportAsset = "";
   let framingNodeId: number | null = null;
   let viewSaveTimer: number | null = null;
+  // 任务13 · 整幅预检状态：按作品与修订隔离；换作品或修订变化后失效。
+  let precheck: {
+    assetId: string;
+    revision: number;
+    dir: string;
+    format: string;
+    edge: number;
+    plan: Record<string, unknown>;
+  } | null = null;
+  // 任务10 · 场景实像：序号防串帧；URL 随新帧替换并释放旧帧。
+  let sceneSeq = 0;
+  let sceneTimer: number | null = null;
+  let sceneUrl: string | null = null;
+  let sceneKey = "";
   let inspectUrl: string | null = null;
   let builtinCards: BuiltinCard[] | null = null;
 
@@ -438,6 +453,7 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     renderHeader();
     renderObjectList();
     renderTickets();
+    renderPrecheck();
     const currentEl = el("layout-current");
     if (currentEl) {
       currentEl.textContent = s.assetId
@@ -496,6 +512,15 @@ export function createLayoutController(deps: LayoutControllerDeps) {
       stage.setViewport(viewport);
       const label = el("layout-zoom-label");
       if (label) label.textContent = stage.zoomLabel();
+      // 任务10：确认修订变化（或新开作品）后刷新整幅实像；
+      // 同修订重渲染（如选择变化）直接复用当前实像帧。
+      const key = `${s.assetId}:${s.revision}`;
+      if (sceneKey !== key) {
+        stage.setSceneImage(null);
+        scheduleScenePreview();
+      } else if (sceneUrl) {
+        stage.setSceneImage(sceneUrl);
+      }
     }
     renderObjectProps();
     const list = el("layout-pending-list");
@@ -572,6 +597,45 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     });
   }
 
+  /**
+   * 任务10 · 主画布实像：按当前确认修订与可见范围请求整幅场景 PNG
+   * （prod_layout_inspect_frame 与整幅出片共用同一求值），序号与
+   * 作品/修订键防串帧；缺件失败保留上一帧并提示「画面更新中」。
+   */
+  function scheduleScenePreview(): void {
+    if (sceneTimer !== null) win.clearTimeout(sceneTimer);
+    sceneTimer = win.setTimeout(() => {
+      sceneTimer = null;
+      const s = panel.state;
+      if (!s.assetId || !s.document) return;
+      const seq = ++sceneSeq;
+      const key = `${s.assetId}:${s.revision}`;
+      const stageNow = stage;
+      const extent = stageNow?.visibleCanvasExtent() ?? { width: 0, height: 0 };
+      const longEdge = Math.min(1600, Math.max(64, Math.max(extent.width, extent.height, 320)));
+      void invoke("prod_layout_inspect_frame", {
+        req: { assetId: s.assetId, nodeId: null, longEdge },
+      }).then((bytes: unknown) => {
+        if (seq !== sceneSeq || key !== `${panel.state.assetId}:${panel.state.revision}`) {
+          return; // 过期请求：丢弃（不占用末值）。
+        }
+        if (!bytes) {
+          layoutStatus("画面更新中：来源或字形暂不可用，已保留上一帧");
+          return;
+        }
+        const blob = new Blob([bytes as BlobPart], { type: "image/png" });
+        const url = URL.createObjectURL(blob);
+        if (sceneUrl) URL.revokeObjectURL(sceneUrl);
+        sceneUrl = url;
+        sceneKey = key;
+        stage?.setSceneImage(url);
+      }).catch(() => {
+        if (seq !== sceneSeq) return;
+        layoutStatus("画面更新中：来源或字形暂不可用，已保留上一帧");
+      });
+    }, 250) as unknown as number;
+  }
+
   /** 解析已存视图状态（无效或空返回 null，由调用方适窗）。 */
   function parseViewState(raw: string): ViewportState | null {
     if (!raw) return null;
@@ -644,6 +708,69 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     layoutStatus("取景保持原样（无变化）");
     void id;
     renderCurrent();
+  }
+
+  /**
+   * 任务13 · 渲染整幅预检区：目标尺寸、格式与透明/铺底、目录、文件名、
+   * 有效依赖状态（缺件对象与未支持节点）。接纳前复核作品修订与依赖。
+   */
+  function renderPrecheck(): void {
+    const body = el("layout-precheck-body");
+    const accept = el("layout-precheck-accept");
+    if (!body) return;
+    body.replaceChildren();
+    const s = panel.state;
+    if (!s.assetId) {
+      if (accept) accept.hidden = true;
+      const empty = document.createElement("div");
+      empty.className = "layout-prop-row";
+      empty.textContent = "先打开作品再预检";
+      body.appendChild(empty);
+      return;
+    }
+    if (precheck && (precheck.assetId !== s.assetId || precheck.revision !== s.revision)) {
+      precheck = null; // 换作品或修订变化：旧预检失效。
+    }
+    const row = (text: string): void => {
+      const div = document.createElement("div");
+      div.className = "layout-prop-row";
+      div.textContent = text;
+      body.appendChild(div);
+    };
+    if (!precheck) {
+      if (accept) accept.hidden = true;
+      row("点「导出整幅…」选择目录后预检当前确认修订");
+      return;
+    }
+    const png = precheck.format === "png";
+    row(`目标尺寸：${precheck.plan.width as number} × ${precheck.plan.height as number}`);
+    row(`格式：${png ? "PNG（保留透明）" : "JPEG（按线性白铺底）"}`);
+    row(`目录：${precheck.dir}`);
+    row(`文件名：${precheck.plan.fileName as string}`);
+    // 有效依赖状态：已放框逐个核验 + 预检回执中的未支持提示。
+    void panel.frameResolution().then((rows) => {
+      if (precheck === null || body.isConnected === false) return;
+      const missing = rows.filter((r) => r.resolvable !== true);
+      const deps = document.createElement("div");
+      deps.className = "layout-prop-row";
+      if (missing.length === 0) {
+        deps.dataset.tone = "ok";
+        deps.textContent = `有效依赖齐全（${rows.length} 个来源框）`;
+      } else {
+        deps.dataset.tone = "warn";
+        deps.textContent = `有效依赖缺失 ${missing.length} 项：`;
+        for (const m of missing) {
+          const item = document.createElement("div");
+          item.className = "layout-prop-row layout-frame-missing";
+          item.dataset.tone = "warn";
+          item.textContent = `框 ${m.nodeId}：${reasonText(String(m.reason ?? ""))}`;
+          deps.appendChild(item);
+        }
+      }
+      body.appendChild(deps);
+      if (accept) accept.hidden = missing.length > 0;
+    });
+    if (accept) accept.hidden = false;
   }
 
   /** 失联原因稳定码 → 界面文案。 */
@@ -1214,6 +1341,13 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     clearHandoff(handoff);
     syncBringSet();
     clearInspectImage();
+    stage?.dispose();
+    stage = null;
+    if (sceneTimer !== null) {
+      win.clearTimeout(sceneTimer);
+      sceneTimer = null;
+    }
+    sceneSeq += 1;
     panelEl.hidden = true;
     delete document.body.dataset.layout;
     el("ws-layout")?.setAttribute("aria-pressed", "false");
@@ -1232,6 +1366,16 @@ export function createLayoutController(deps: LayoutControllerDeps) {
       win.clearTimeout(viewSaveTimer);
       viewSaveTimer = null;
     }
+    if (sceneTimer !== null) {
+      win.clearTimeout(sceneTimer);
+      sceneTimer = null;
+    }
+    sceneSeq += 1;
+    if (sceneUrl) {
+      URL.revokeObjectURL(sceneUrl);
+      sceneUrl = null;
+    }
+    sceneKey = "";
     registry.dispose();
   }
 
@@ -1528,9 +1672,16 @@ export function createLayoutController(deps: LayoutControllerDeps) {
         showSlicePlan(plan);
       });
     });
+    // 任务13 · 「导出整幅」先预检（显示边界/透明铺底/目录/命名/依赖），
+    // 用户核对后在预检区「接纳出片」。
     registry.add(el("layout-export-whole"), "click", () => {
       void (async (): Promise<void> => {
         const note = el("layout-export-note") ?? el("layout-slice-note");
+        const s = panel.state;
+        if (!s.assetId) {
+          if (note) note.textContent = "先新建或打开作品";
+          return;
+        }
         const dir = await pickExportDir();
         if (!dir) {
           if (note) note.textContent = "已取消：未选择输出目录";
@@ -1538,12 +1689,37 @@ export function createLayoutController(deps: LayoutControllerDeps) {
         }
         const edge = readIntInput(input("layout-slice-edge"), 1, 16_384, 1600);
         const format = select("layout-export-format")?.value || "png";
-        const baseName = panel.state.displayName || "作品";
+        const baseName = s.displayName || "作品";
+        const plan = await panel.exportPrecheck(dir as string, edge, format, baseName) as Record<string, unknown> | null;
+        if (!plan) {
+          if (note) note.textContent = "预检失败：不支持导出的节点或规格非法";
+          precheck = null;
+          renderPrecheck();
+          return;
+        }
+        precheck = { assetId: s.assetId, revision: s.revision, dir: dir as string, format, edge, plan };
+        if (note) note.textContent = "预检完成：请核对边界、透明处理与目标后接纳出片";
+        renderPrecheck();
+      })();
+    });
+    registry.add(el("layout-precheck-accept"), "click", () => {
+      void (async (): Promise<void> => {
+        const note = el("layout-export-note") ?? el("layout-slice-note");
+        const current = precheck;
+        if (!current) return;
+        // 接纳前复核：作品修订与预检时一致（修订变化则重新预检）。
+        const s = panel.state;
+        if (s.assetId !== current.assetId || s.revision !== current.revision) {
+          layoutStatus("作品已变化：请重新预检后再接纳");
+          precheck = null;
+          renderPrecheck();
+          return;
+        }
         if (note) note.textContent = "正在冻结作品、素材与字形并出片…";
-        const ticket = await panel.exportWhole(dir as string, edge, format, baseName) as Record<string, unknown> | null;
+        const ticket = await panel.exportWhole(current.dir, current.edge, current.format, s.displayName || "作品") as Record<string, unknown> | null;
         const row = (ticket?.rows as Array<Record<string, unknown>> | undefined)?.[0];
         if (!ticket || !row) {
-          if (note) note.textContent = "整幅出片失败：先打开作品并确认素材与字形可用";
+          if (note) note.textContent = "接纳失败：依赖或目标在冻结时不可用，请重新预检";
         } else if (row.state === "published") {
           if (note) {
             note.textContent = `整幅成片已写出：${ticket.targetDir}/${row.fileName}（${row.width}×${row.height}，${row.bytes ?? 0} 字节）`;

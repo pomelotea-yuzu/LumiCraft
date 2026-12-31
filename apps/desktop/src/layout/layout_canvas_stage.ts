@@ -77,6 +77,10 @@ export interface StageHandle {
   fit(): void;
   /** 倍率显示（如「150%」）。 */
   zoomLabel(): string;
+  /** 场景实像（PNG 对象 URL；控制器负责 revoke）。 */
+  setSceneImage(url: string | null): void;
+  /** 当前视口下画布可见设计尺寸（实像请求的目标参考）。 */
+  visibleCanvasExtent(): { width: number; height: number };
 }
 
 interface FrameBox {
@@ -107,7 +111,15 @@ export function renderCanvasStage(
   container.replaceChildren();
   if (!document) {
     container.textContent = "尚未新建或打开作品";
-    return { dispose: () => {}, setViewport: () => {}, viewport: () => createViewport(), fit: () => {}, zoomLabel: () => "100%" };
+    return {
+      dispose: () => {},
+      setViewport: () => {},
+      viewport: () => createViewport(),
+      fit: () => {},
+      zoomLabel: () => "100%",
+      setSceneImage: () => {},
+      visibleCanvasExtent: () => ({ width: 0, height: 0 }),
+    };
   }
   const doc = globalThis.document;
   const cw = document.canvasWidth ?? document.canvas_width ?? 1920;
@@ -124,6 +136,19 @@ export function renderCanvasStage(
   surface.style.height = `${ch}px`;
   surface.style.transformOrigin = "top left";
   container.appendChild(surface);
+
+  // V4-19 任务10 · 主画布实像：共享场景求值的整幅 PNG 铺在画布底层，
+  // 框覆盖层只画选择柄与占位描边；URL 由控制器创建并随新帧替换。
+  const sceneImage = doc.createElement("img");
+  sceneImage.className = "layout-scene-image";
+  sceneImage.alt = "排版实像";
+  sceneImage.style.position = "absolute";
+  sceneImage.style.left = "0";
+  sceneImage.style.top = "0";
+  sceneImage.style.width = `${cw}px`;
+  sceneImage.style.height = `${ch}px`;
+  sceneImage.hidden = true;
+  surface.appendChild(sceneImage);
 
   // 手势编辑只作用于临时副本与 DOM 预览；确认后由上层重新渲染。
   const gestureState: GestureRef & { document: StageDocument | null } = {
@@ -596,6 +621,27 @@ export function renderCanvasStage(
     },
     zoomLabel(): string {
       return `${zoomPercent(viewport)}%`;
+    },
+    setSceneImage(url: string | null): void {
+      if (url === null) {
+        sceneImage.hidden = true;
+        sceneImage.removeAttribute("src");
+        return;
+      }
+      sceneImage.src = url;
+      sceneImage.hidden = false;
+    },
+    visibleCanvasExtent(): { width: number; height: number } {
+      // 视口内可见的画布设计尺寸（左右/上下取交集）。
+      const rectNow = container.getBoundingClientRect();
+      const left = Math.max(0, -viewport.panX) / viewport.zoom;
+      const top = Math.max(0, -viewport.panY) / viewport.zoom;
+      const right = Math.min(cw, (rectNow.width - viewport.panX) / viewport.zoom);
+      const bottom = Math.min(ch, (rectNow.height - viewport.panY) / viewport.zoom);
+      return {
+        width: Math.max(0, Math.round(right - left)),
+        height: Math.max(0, Math.round(bottom - top)),
+      };
     },
   };
 }

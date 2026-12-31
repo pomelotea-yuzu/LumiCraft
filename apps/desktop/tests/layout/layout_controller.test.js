@@ -757,3 +757,107 @@ test("装饰与编辑：加形状改外观、文字改内容样式、显隐一�
   const shapeCall = invoke.calls.find((c) => c.cmd === "prod_layout_edit_shape");
   assert.deepEqual(shapeCall.args.req.edit, { visible: false }, "显隐走一步确认");
 });
+
+test("主画布实像：按确认修订请求整幅场景，过期请求丢弃并释放旧帧", async () => {
+  // Node 无 Blob/URL：注入最小桩（记录创建与释放）。
+  const createdUrls = [];
+  const revokedUrls = [];
+  const originalBlob = globalThis.Blob;
+  const originalURL = globalThis.URL;
+  globalThis.Blob = class { constructor(parts) { this.parts = parts; } };
+  globalThis.URL = class extends (originalURL ?? Object) {
+    static createObjectURL(blob) { const u = `blob:test-${createdUrls.length}`; createdUrls.push({ u, blob }); return u; }
+    static revokeObjectURL(u) { revokedUrls.push(u); }
+  };
+  try {
+    let inspectCalls = 0;
+    const pngBytes = new Uint8Array([137, 80, 78, 71]);
+    const { controller, doc, invoke } = makeController({
+      prod_layout_create_blank: { ...frameReceipt("la-scene", "实像作品"), revision: 3 },
+      prod_layout_list: [],
+      prod_layout_tickets: [],
+      prod_layout_inspect_frame: () => {
+        inspectCalls += 1;
+        return inspectCalls === 1 ? pngBytes : null;
+      },
+    });
+    controller.createBlankFromHome(1200, 900, "实像作品");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.ok(inspectCalls >= 1, "按确认修订请求整幅场景");
+    const inspect = invoke.calls.find((c) => c.cmd === "prod_layout_inspect_frame");
+    assert.equal(inspect.args.req.assetId, "la-scene");
+    assert.equal(inspect.args.req.nodeId, null, "整幅（非单框）");
+    assert.ok(inspect.args.req.longEdge >= 64 && inspect.args.req.longEdge <= 1600);
+    // 首帧字节上屏（实像元素在舞台 surface 内，随每次渲染重建）。
+    const canvasEl = doc.getElementById("layout-canvas");
+    const findSceneImage = () => {
+      const surface = canvasEl.children.find((c) => c.className === "layout-canvas-surface");
+      return surface?.children.find((c) => c.className === "layout-scene-image");
+    };
+    const img = findSceneImage();
+    assert.ok(img, "画布底层有实像元素");
+    assert.equal(img.hidden, false, "首帧上屏");
+    assert.equal(img.src, createdUrls[0].u, "实像来自请求回执");
+    // 第二次请求失败：保留上一帧（不隐藏），并提示画面更新中。
+    controller.renderCurrent();
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(findSceneImage().hidden, false, "失败保留上一帧");
+    void doc;
+  } finally {
+    globalThis.Blob = originalBlob;
+    globalThis.URL = originalURL;
+  }
+
+});
+
+
+test("整幅预检两步流程：预检显示规格与依赖，接纳前复核修订，缺件阻止接纳", async () => {
+  const docReady = () => ({
+    root: { children: [{ node_id: 2, name: "主图", kind: { Frame: { binding: { contentId: "aa", variantId: "v", revision: 1, cropWidth: 64, cropHeight: 48, inputInterpretation: "64:48", imagingDeps: "d" } } } }] },
+    canvasWidth: 660, canvasHeight: 320, pending: [],
+  });
+  let frameOk = true;
+  const { controller, doc, invoke } = makeController({
+    prod_layout_create_blank: { ...frameReceipt("la-pc", "预检作品"), revision: 2, document: docReady() },
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_frame_resolution: () => (frameOk
+      ? [{ nodeId: 2, resolvable: true, reason: "" }]
+      : [{ nodeId: 2, resolvable: false, reason: "layout.source_missing" }]),
+    prod_layout_export_precheck: { width: 1600, height: 776, format: "png", fileName: "预检作品.png", sourceRefs: [], glyphRefs: [] },
+    "plugin:dialog|open": "/out/dir",
+    prod_layout_export_start: { ok: true, batchId: "b1", rows: [{ state: "published", fileName: "预检作品.png", width: 1600, height: 776, bytes: 9 }], targetDir: "/out/dir" },
+  });
+  controller.createBlankFromHome(660, 320, "预检作品");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-slice-edge").value = "1600";
+  doc.getElementById("layout-export-whole").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const plan = invoke.calls.find((c) => c.cmd === "prod_layout_export_precheck");
+  assert.equal(plan.args.req.targetDir, "/out/dir");
+  assert.equal(plan.args.req.longEdge, 1600);
+  const body = doc.getElementById("layout-precheck-body");
+  const texts = body.children.map((r) => r.textContent);
+  assert.ok(texts.some((t) => t.includes("1600 × 776")), "预检显示目标尺寸");
+  assert.ok(texts.some((t) => t.includes("PNG（保留透明）")), "预检显示透明处理");
+  assert.ok(texts.some((t) => t.includes("预检作品.png")), "预检显示文件名");
+  // 依赖齐全 → 接纳按钮可用并出片。
+  const accept = doc.getElementById("layout-precheck-accept");
+  assert.equal(accept.hidden, false, "依赖齐全可接纳");
+  accept.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(invoke.calls.some((c) => c.cmd === "prod_layout_export_start"), "接纳触发出片");
+  // 缺件时接纳按钮隐藏。
+  frameOk = false;
+  controller.renderCurrent();
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(doc.getElementById("layout-precheck-accept").hidden, true, "缺件阻止接纳");
+});

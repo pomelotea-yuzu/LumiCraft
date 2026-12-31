@@ -145,8 +145,12 @@ pub fn plan_layout_export(
 }
 
 fn validate_export_support(document: &LayoutDocument) -> Result<(), ServiceError> {
+    // V4-19 任务14 · 只有可见的未支持节点阻止整幅接纳；隐藏节点退出求值与校验。
     fn walk(nodes: &[LayoutNode]) -> Result<(), ServiceError> {
         for node in nodes {
+            if !node.visible {
+                continue;
+            }
             match &node.kind {
                 LayoutNodeKind::Caption(_) => {
                     return Err(ServiceError::Fault("layout_export.unsupported_caption"));
@@ -155,9 +159,13 @@ fn validate_export_support(document: &LayoutDocument) -> Result<(), ServiceError
                     return Err(ServiceError::Fault("layout_export.unsupported_foreground"));
                 }
                 LayoutNodeKind::Group | LayoutNodeKind::Root => walk(&node.children)?,
-                LayoutNodeKind::Frame { .. }
-                | LayoutNodeKind::Text(_)
-                | LayoutNodeKind::Shape(_) => {}
+                LayoutNodeKind::Frame { mask, .. } => {
+                    // 有效布局蒙版当前不可同源装配：fail closed，不静默丢弃。
+                    if mask.is_some() {
+                        return Err(ServiceError::Fault("layout_export.mask_unsupported"));
+                    }
+                }
+                LayoutNodeKind::Text(_) | LayoutNodeKind::Shape(_) => {}
             }
         }
         Ok(())
@@ -322,7 +330,40 @@ impl EditorService {
         }
         let document: LayoutDocument = serde_json::from_str(&scene.document_json)
             .map_err(|_| ServiceError::Fault("layout_export.document_corrupt"))?;
-        check_node_dependencies(self, archive, scene, &document.root.children)
+        check_node_dependencies(self, archive, scene, &document.root.children)?;
+        // V4-19 任务14 · 延展背景的来源即使被引用框隐藏也要核验依赖。
+        if let lumicraft_core::CanvasBackground::Extend { frame_id, .. } = &document.background {
+            let Some(node) = find_document_node(&document.root, *frame_id) else {
+                return Err(ServiceError::Fault("layout_export.extend_missing"));
+            };
+            if !node.visible
+                && let LayoutNodeKind::Frame {
+                    binding: Some(binding),
+                    mask,
+                    ..
+                } = &node.kind
+            {
+                if mask.is_some() {
+                    return Err(ServiceError::Fault("layout_export.mask_unsupported"));
+                }
+                let source = resolve_layout_source(archive, binding)?;
+                let prepared =
+                    self.prepare_source_expected(&source.canonical_path, Some(&source))?;
+                let extent = prepared.info.effective_size;
+                if !binding.input_interpretation.is_empty()
+                    && binding.input_interpretation != format!("{}:{}", extent.0, extent.1)
+                {
+                    return Err(ServiceError::Fault("layout_export.source_changed"));
+                }
+                let kind = prepared.info.source_kind;
+                let confirmed =
+                    load_frozen_binding_document(archive, &source, binding, kind, extent)?;
+                confirmed
+                    .validate(extent, kind)
+                    .map_err(|_| ServiceError::Fault("layout_export.binding_invalid"))?;
+            }
+        }
+        Ok(())
     }
 
     /// FIX10：只读检查当前作品的实际成像，不写档、不出票、不落盘。
@@ -383,7 +424,16 @@ impl EditorService {
             format: LayoutExportFormat::Png,
             quality: lumicraft_io::output::JPEG_QUALITY,
         };
-        export_layout_bytes(&document, &inputs, &spec)
+        // 任务11 · 分配前预算：整幅 f32 RGBA 缓冲计入 PreviewFrame 分项，
+        // 租约覆盖求值与编码窗口；预算不足时 fail closed（不降质伪装成功）。
+        let buffer_bytes = u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(4)
+            .saturating_mul(4);
+        let lease = self.budget_lease_for_layout_scene(buffer_bytes)?;
+        let bytes = export_layout_bytes(&document, &inputs, &spec);
+        drop(lease);
+        bytes
     }
 
     /// V3-27：预检并冻结整幅出片；返回已持久化工作票（未写文件）。
@@ -945,7 +995,39 @@ fn assemble_document_inputs(
         scale_y,
         &mut inputs,
     )?;
+    // V4-19 任务14 · 延展背景仍需装配指定框的照片，即使该框本身隐藏。
+    if let lumicraft_core::CanvasBackground::Extend { frame_id, .. } = &document.background {
+        let Some(node) = find_document_node(&document.root, *frame_id) else {
+            return Err(ServiceError::Fault("layout_export.extend_missing"));
+        };
+        if !node.visible
+            && let LayoutNodeKind::Frame {
+                binding: Some(binding),
+                mask,
+                ..
+            } = &node.kind
+        {
+            if mask.is_some() {
+                return Err(ServiceError::Fault("layout_export.mask_unsupported"));
+            }
+            let asset = frame_asset(service, archive, node.node_id, binding)?;
+            inputs.assets.push(asset);
+        }
+    }
     Ok(inputs)
+}
+
+/// 按 ID 在整棵树内找节点（只读）。
+fn find_document_node(root: &LayoutNode, id: u64) -> Option<&LayoutNode> {
+    if root.node_id == id {
+        return Some(root);
+    }
+    for child in &root.children {
+        if let Some(found) = find_document_node(child, id) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn collect_node_inputs(
@@ -973,10 +1055,14 @@ fn collect_node_inputs(
                     inputs,
                 )?;
             }
-            LayoutNodeKind::Frame { binding, .. } => {
+            LayoutNodeKind::Frame { binding, mask, .. } => {
                 let Some(binding) = binding else {
                     continue;
                 };
+                // 可见框的旧布局蒙版不可同源装配：fail closed。
+                if mask.is_some() {
+                    return Err(ServiceError::Fault("layout_export.mask_unsupported"));
+                }
                 let asset = frame_asset(service, archive, node.node_id, binding)?;
                 inputs.assets.push(asset);
             }

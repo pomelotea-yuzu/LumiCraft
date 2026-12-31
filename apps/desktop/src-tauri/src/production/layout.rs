@@ -727,15 +727,25 @@ pub struct LayoutInspectFrameReq {
     pub long_edge: u32,
 }
 
+/// V4-11/任务11 · 只读检查当前作品实际画面（整幅场景求值）。
+///
+/// V4-19：改为后台执行——解码、装配与整幅求值移出交互入口，主画布预览
+/// 与检查画面共用本命令；过期请求由前端按序号丢弃。
 #[tauri::command]
-pub fn prod_layout_inspect_frame(
+pub async fn prod_layout_inspect_frame(
     state: State<'_, ProdState>,
     req: LayoutInspectFrameReq,
 ) -> Result<tauri::ipc::Response, String> {
-    let bytes = state
-        .service
-        .layout_inspect_frame(&req.asset_id, req.node_id, req.long_edge)
-        .map_err(|e| state.fail(e))?;
+    let service = state.service.clone();
+    let asset_id = req.asset_id;
+    let node_id = req.node_id;
+    let long_edge = req.long_edge;
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        service.layout_inspect_frame(&asset_id, node_id, long_edge)
+    })
+    .await
+    .map_err(|e| format!("layout.inspect.join:{e}"))?;
+    let bytes = result.map_err(|e| state.fail(e))?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 

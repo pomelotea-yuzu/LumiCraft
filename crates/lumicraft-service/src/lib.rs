@@ -7708,6 +7708,14 @@ impl EditorService {
         self.budget.snapshot()
     }
 
+    /// V4-19 任务11 · 整幅场景缓冲的分配前租约（PreviewFrame 分项）。
+    ///
+    /// # Errors
+    /// 预算不足或超上限时返回稳定错误（不可重试的排除项按预算分类返回）。
+    pub fn budget_lease_for_layout_scene(&self, bytes: u64) -> Result<BudgetLease, ServiceError> {
+        self.budget.try_acquire(BudgetKind::PreviewFrame, bytes)
+    }
+
     /// C31/T09 · C32 接续入口：把分项账本、两级缓存与阶段检查点汇成一份只读快照。
     ///
     /// 不改上限、不新增状态、不调度跨任务配额；C32 在同一账本上据此决定准入。

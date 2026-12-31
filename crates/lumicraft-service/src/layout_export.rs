@@ -109,10 +109,11 @@ pub fn export_layout_bytes(
     if spec.width == 0 || spec.height == 0 {
         return Err(ServiceError::Fault("layout_export.size"));
     }
-    // 规格宽高比须与确认画布一致（导出前由用户改画布再确认）。
-    let canvas_ratio = doc.canvas_width as f64 / doc.canvas_height as f64;
-    let spec_ratio = spec.width as f64 / spec.height as f64;
-    if (canvas_ratio - spec_ratio).abs() > 1e-6 {
+    // 规格宽高比须与确认画布一致，容差按「目标短边一像素内的取整误差」计：
+    // 660×320 的画布按 1600 长边取整得 1600×776（期望 775.76），应在容差内接受。
+    let expected_height =
+        f64::from(spec.width) * f64::from(doc.canvas_height) / f64::from(doc.canvas_width);
+    if (f64::from(spec.height) - expected_height).abs() > 0.75 {
         return Err(ServiceError::Fault("layout_export.aspect"));
     }
     if spec.quality == 0 || spec.quality > 100 {
@@ -153,6 +154,28 @@ pub fn compose_scene_linear(
     let mut linear = vec![0.0_f32; pixels * 4];
     compose_layout(&mut linear, spec.width, spec.height, doc, inputs)
         .map_err(ServiceError::Fault)?;
+    Ok(linear)
+}
+
+/// V4-19 任务11 · 整幅缓冲的分配前预算：先按 f32 RGBA 字节数租
+/// `PreviewFrame` 分项，失败（预算不足）返回稳定错误；租约随返回值一起
+/// 存活，函数返回后释放。预览与整幅编码共用本入口，缓冲占用不逃逸求值窗口。
+///
+/// # Errors
+/// 预算不足或求值失败时返回稳定错误。
+pub fn compose_scene_linear_budgeted(
+    service: &crate::EditorService,
+    doc: &LayoutDocument,
+    inputs: &LayoutInputs,
+    spec: &LayoutExportSpec,
+) -> Result<Vec<f32>, ServiceError> {
+    let buffer_bytes = u64::from(spec.width)
+        .saturating_mul(u64::from(spec.height))
+        .saturating_mul(4)
+        .saturating_mul(4);
+    let lease = service.budget_lease_for_layout_scene(buffer_bytes)?;
+    let linear = compose_scene_linear(doc, inputs, spec)?;
+    drop(lease);
     Ok(linear)
 }
 
@@ -346,6 +369,54 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn rounded_target_sizes_accepted() {
+        // 660×320 作品按 1600 长边取整得 1600×776：不再被严格比例检查拒绝。
+        let doc = LayoutDocument::blank(660, 320);
+        let inputs = LayoutInputs {
+            assets: Vec::new(),
+            masks: Vec::new(),
+        };
+        let bytes = export_layout_bytes(
+            &doc,
+            &inputs,
+            &LayoutExportSpec {
+                width: 1600,
+                height: 776,
+                format: LayoutExportFormat::Png,
+                quality: 90,
+            },
+        )
+        .unwrap();
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "取整目标可正常编码");
+        // 短边接近一像素：有效尺寸在容差内接受并产出有效 PNG。
+        let tiny = export_layout_bytes(
+            &doc,
+            &inputs,
+            &LayoutExportSpec {
+                width: 2,
+                height: 1,
+                format: LayoutExportFormat::Png,
+                quality: 90,
+            },
+        )
+        .unwrap();
+        assert_eq!(&tiny[..8], b"\x89PNG\r\n\x1a\n");
+        // 明显不符的比例仍拒绝。
+        let error = export_layout_bytes(
+            &doc,
+            &inputs,
+            &LayoutExportSpec {
+                width: 1600,
+                height: 400,
+                format: LayoutExportFormat::Png,
+                quality: 90,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.stable_code(), "service.fault.layout_export.aspect");
     }
 
     #[test]
