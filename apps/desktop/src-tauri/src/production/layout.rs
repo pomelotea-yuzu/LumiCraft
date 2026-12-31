@@ -370,6 +370,32 @@ pub struct LayoutAddPendingBatchReq {
     pub name: String,
 }
 
+/// 前端 camelCase → 核心 snake_case 的待放条目键名适配（文档存储仍是 snake_case）。
+fn pending_photo_from_js(v: &serde_json::Value) -> Result<lumicraft_core::PendingPhoto, String> {
+    let obj = v.as_object().ok_or("layout.pending_invalid")?;
+    let key = |camel: &str, snake: &str| -> serde_json::Value {
+        obj.get(camel)
+            .or_else(|| obj.get(snake))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)
+    };
+    let take_str = |camel: &str, snake: &str| -> String {
+        key(camel, snake).as_str().unwrap_or_default().to_string()
+    };
+    let take_u64 = |camel: &str, snake: &str| -> u64 { key(camel, snake).as_u64().unwrap_or(0) };
+    Ok(lumicraft_core::PendingPhoto {
+        content_id: take_str("contentId", "content_id"),
+        variant_id: take_str("variantId", "variant_id"),
+        revision: take_u64("revision", "revision"),
+        display_name: take_str("displayName", "display_name"),
+        item_id: take_str("itemId", "item_id"),
+        source_photo_id: take_str("sourcePhotoId", "source_photo_id"),
+        source_revision: take_u64("sourceRevision", "source_revision"),
+        verified: key("verified", "verified").as_bool().unwrap_or(true),
+        unavailable_reason: take_str("unavailableReason", "unavailable_reason"),
+    })
+}
+
 #[tauri::command]
 pub fn prod_layout_add_pending_batch(
     state: State<'_, ProdState>,
@@ -379,10 +405,7 @@ pub fn prod_layout_add_pending_batch(
     let photos = req
         .photos
         .iter()
-        .map(|v| {
-            serde_json::from_value::<lumicraft_core::PendingPhoto>(v.clone())
-                .map_err(|_| "layout.pending_invalid".to_string())
-        })
+        .map(pending_photo_from_js)
         .collect::<Result<Vec<_>, _>>()?;
     let revision = state
         .service
@@ -1386,5 +1409,47 @@ fn hex_to_linear_rgb(hex: &str) -> lumicraft_core::LinearRgb {
         r: srgb_to_linear(value(0..2)),
         g: srgb_to_linear(value(2..4)),
         b: srgb_to_linear(value(4..6)),
+    }
+}
+
+#[cfg(test)]
+mod camel_case_pending_tests {
+    use super::pending_photo_from_js;
+
+    #[test]
+    fn camel_case_js_keys_map_to_core_fields() {
+        let v = serde_json::json!({
+            "contentId": "abc123",
+            "variantId": "",
+            "revision": 0,
+            "displayName": "山景",
+            "sourcePhotoId": "p1",
+            "sourceRevision": 0,
+            "verified": true,
+            "unavailableReason": ""
+        });
+        let photo = pending_photo_from_js(&v).unwrap();
+        assert_eq!(photo.content_id, "abc123");
+        assert_eq!(photo.display_name, "山景");
+        assert_eq!(photo.source_photo_id, "p1");
+        assert!(photo.verified);
+        // snake_case 输入同样兼容（Rust 侧直传）。
+        let v2 = serde_json::json!({
+            "content_id": "def456",
+            "variant_id": "v1",
+            "revision": 2,
+            "display_name": "乙",
+            "item_id": "p1:v1:2",
+            "source_photo_id": "p1",
+            "source_revision": 2,
+            "verified": false,
+            "unavailable_reason": "layout.source_missing"
+        });
+        let photo2 = pending_photo_from_js(&v2).unwrap();
+        assert_eq!(photo2.content_id, "def456");
+        assert_eq!(photo2.variant_id, "v1");
+        assert_eq!(photo2.source_revision, 2);
+        assert!(!photo2.verified);
+        assert_eq!(photo2.unavailable_reason, "layout.source_missing");
     }
 }

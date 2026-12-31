@@ -1189,7 +1189,7 @@ mod tests {
             children: Vec::new(),
         });
         // 文字内容与字号一步编辑；零值中心合法。
-        let edited = edit_text_node(
+        edit_text_node(
             &mut doc,
             2,
             &TextEdit {
@@ -1202,7 +1202,6 @@ mod tests {
             },
         )
         .unwrap();
-        let _ = edited;
         match &doc.root.children[0].kind {
             LayoutNodeKind::Text(text) => {
                 assert_eq!(text.lines.len(), 2);

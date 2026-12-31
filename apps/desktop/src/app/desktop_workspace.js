@@ -11518,9 +11518,10 @@ document.getElementById("blank-open").addEventListener("click", pickAndOpen);
 document.getElementById("open-group").addEventListener("click", () => pickGroup(false));
 document.getElementById("open-folder").addEventListener("click", () => pickGroup(true));
 document.getElementById("blank-open-folder").addEventListener("click", () => pickGroup(true));
-// V3-23/1.2：启动页新建排版——从空白画布直接进排版工作区，不依赖先打开照片。
+// V4-19 任务2：启动页新建排版——进排版工作区显示示例首屏（三类成片示例 + 空白尺寸入口），
+// 不再隐式创建空白作品；空白作品由首屏「空白画布」入口按输入尺寸创建。
 document.getElementById("blank-new-layout").addEventListener("click", () => {
-  layout.createBlankFromHome(1920, 1080, `排版 ${new Date().toLocaleDateString()}`);
+  layout.open();
 });
 
 exportController.bindButtons();

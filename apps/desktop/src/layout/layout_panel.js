@@ -16,6 +16,12 @@ import {
 export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, readCuration = () => null }) {
   const state = createLayoutState();
   let listCache = { work: [], template: [] };
+  // V4-19 走查诊断：保留最近一次失败原因，供壳层状态栏透传（不被泛化文案覆盖）。
+  let lastFailMessage = "";
+  const failWithRecord = (error) => {
+    lastFailMessage = typeof error === "string" ? error : String(error?.message ?? error);
+    fail(error);
+  };
 
   async function refreshList(kind) {
     try {
@@ -23,7 +29,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       listCache[kind] = Array.isArray(result) ? result : [];
       return listCache[kind];
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return [];
     }
   }
@@ -39,7 +45,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       status(`已新建排版作品「${name}」`);
       return state.document;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return null;
     }
   }
@@ -55,7 +61,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       status(`已从模板新建「${name}」`);
       return state.document;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return null;
     }
   }
@@ -71,7 +77,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       status(`已从「${receipt?.displayName || name}」开始`);
       return state.document;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return null;
     }
   }
@@ -84,7 +90,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       status("已打开排版作品");
       return state.document;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return null;
     }
   }
@@ -110,11 +116,11 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       if (adoptCommit(state, intent, receipt)) return true;
       // 修订冲突或空回执：作废本次意图，保留草稿供重试（不覆盖新画面）。
       if (state.pending?.intent === intent) state.pending = null;
-      fail("排版已由别处更新，请重新打开后再提交");
+      failWithRecord("排版已由别处更新，请重新打开后再提交");
       return false;
     } catch (error) {
       if (state.pending?.intent === intent) state.pending = null;
-      fail(error);
+      failWithRecord(error);
       return false;
     }
   }
@@ -142,14 +148,14 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       });
       if (state.assetId !== assetId || adoptCommit(state, intent, receipt) === false) {
         if (state.pending?.intent === intent) state.pending = null;
-        fail("排版已由别处更新，请重新打开后再提交");
+        failWithRecord("排版已由别处更新，请重新打开后再提交");
         return false;
       }
       state.document = cloneDoc(nextDoc);
       return true;
     } catch (error) {
       if (state.pending?.intent === intent) state.pending = null;
-      fail(error);
+      failWithRecord(error);
       return false;
     }
   }
@@ -171,7 +177,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       }
       return false;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return false;
     }
   }
@@ -197,7 +203,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     if (!state.document || !state.assetId) return false;
     const target = nodeId ?? firstFrameId();
     if (target === null) {
-      fail("尚无画框可编辑");
+      failWithRecord("尚无画框可编辑");
       return false;
     }
     const assetId = state.assetId;
@@ -214,7 +220,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       });
       if (state.assetId !== assetId || state.revision !== expected || !receipt
         || receipt.revision !== expected + 1) {
-        fail("排版已由别处更新，请重新打开后再试");
+        failWithRecord("排版已由别处更新，请重新打开后再试");
         if (state.assetId === assetId) {
           await open(assetId).catch(() => {});
         }
@@ -225,7 +231,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     } catch (error) {
       // V4-19 任务8 · 写入判定失败：恢复最后一次确认文档及画面（重读），
       // 保留原操作可重试；换作品后的迟到回执按资产校验丢弃。
-      fail(error);
+      failWithRecord(error);
       if (state.assetId === assetId) {
         await open(assetId).catch(() => {});
       }
@@ -238,7 +244,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     if (!state.document || !state.assetId) return false;
     const target = nodeId ?? firstFrameId();
     if (target === null) {
-      fail("尚无画框可换片");
+      failWithRecord("尚无画框可换片");
       return false;
     }
     const assetId = state.assetId;
@@ -255,13 +261,13 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       });
       if (state.assetId !== assetId || state.revision !== expected || !receipt
         || receipt.revision !== expected + 1) {
-        fail("排版已由别处更新，请重新打开后再试");
+        failWithRecord("排版已由别处更新，请重新打开后再试");
         return false;
       }
       await open(assetId);
       return true;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return false;
     }
   }
@@ -271,7 +277,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     if (!state.document || !state.assetId) return false;
     const target = nodeId ?? firstFrameId();
     if (target === null) {
-      fail("尚无画框可放入");
+      failWithRecord("尚无画框可放入");
       return false;
     }
     try {
@@ -291,7 +297,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       }
       return false;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return false;
     }
   }
@@ -301,7 +307,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     if (!state.document || !state.assetId) return false;
     const target = nodeId ?? firstFrameId();
     if (target === null) {
-      fail("尚无画框可放入");
+      failWithRecord("尚无画框可放入");
       return false;
     }
     try {
@@ -320,7 +326,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       }
       return false;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return false;
     }
   }
@@ -329,12 +335,12 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
   // readCuration() 返回 { entries, selectedIds }；未勾选时带入全部可见条目。
   async function bringFromCuration(name) {
     if (!state.document || !state.assetId) {
-      fail("先新建或打开一件排版作品");
+      failWithRecord("先新建或打开一件排版作品");
       return false;
     }
     const view = await readCuration();
     if (!view || !Array.isArray(view.entries) || view.entries.length === 0) {
-      fail("选片范围为空，没有可放入的照片");
+      failWithRecord("选片范围为空，没有可放入的照片");
       return false;
     }
     const selected = view.selectedIds ? new Set(view.selectedIds) : null;
@@ -361,7 +367,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       };
     }).filter((p) => p.contentId);
     if (photos.length === 0) {
-      fail("选片条目缺少内容身份，无法放入");
+      failWithRecord("选片条目缺少内容身份，无法放入");
       return false;
     }
     try {
@@ -380,7 +386,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       }
       return false;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return false;
     }
   }
@@ -400,7 +406,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
         },
       });
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return null;
     }
   }
@@ -422,7 +428,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       await refreshList("template");
       return receipt;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return null;
     }
   }
@@ -448,7 +454,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       }
       return receipt;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return null;
     }
   }
@@ -472,7 +478,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       }
       return false;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return false;
     }
   }
@@ -483,7 +489,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       const receipt = await invoke("prod_layout_accept_ticket", { req: { ticket, available } });
       return receipt?.ok === true;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return false;
     }
   }
@@ -494,7 +500,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       const list = await invoke("prod_layout_tickets");
       return Array.isArray(list) ? list : [];
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return [];
     }
   }
@@ -513,7 +519,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       });
       return ticket || null;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return null;
     }
   }
@@ -536,7 +542,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       }
       return false;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return false;
     }
   }
@@ -561,7 +567,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       }
       return false;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return false;
     }
   }
@@ -578,7 +584,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
         },
       });
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return null;
     }
   }
@@ -593,7 +599,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
         baseName: baseName || "拼图",
       });
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return null;
     }
   }
@@ -601,7 +607,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
   // V3-27：整幅出片预检（只读）：返回目标尺寸、实际文件名与冻结引用摘要。
   async function exportPrecheck(targetDir, longEdge, format, baseName) {
     if (!state.assetId) {
-      fail("先新建或打开作品");
+      failWithRecord("先新建或打开作品");
       return null;
     }
     try {
@@ -615,7 +621,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
         },
       });
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return null;
     }
   }
@@ -623,7 +629,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
   // V3-27：整幅出片：冻结当前作品、素材与字形后逐行发布，返回最新票。
   async function exportWhole(targetDir, longEdge, format, baseName) {
     if (!state.assetId) {
-      fail("先新建或打开作品");
+      failWithRecord("先新建或打开作品");
       return null;
     }
     try {
@@ -637,7 +643,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
         },
       });
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return null;
     }
   }
@@ -647,7 +653,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     try {
       return await invoke("prod_layout_export_continue", { batchId });
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return null;
     }
   }
@@ -657,7 +663,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     try {
       return await invoke("prod_layout_foreground_candidates", { assetId: state.assetId, frameId });
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return [];
     }
   }
@@ -684,7 +690,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       }
       return null;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return null;
     }
   }
@@ -708,7 +714,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       }
       return false;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return false;
     }
   }
@@ -747,7 +753,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       status(direction === "undo" ? "已撤销一步" : "已重做一步");
       return true;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return false;
     }
   }
@@ -761,7 +767,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
         viewState,
       });
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
     }
   }
 
@@ -778,7 +784,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       });
       return layout;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return null;
     }
   }
@@ -839,7 +845,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       const rows = await invoke("prod_layout_pending_resolution", { assetId: state.assetId });
       return Array.isArray(rows) ? rows : [];
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return [];
     }
   }
@@ -851,7 +857,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       const rows = await invoke("prod_layout_frame_resolution", { assetId: state.assetId });
       return Array.isArray(rows) ? rows : [];
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return [];
     }
   }
@@ -871,7 +877,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       });
       return receipt?.ok === true && state.assetId === assetId;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return false;
     }
   }
@@ -895,7 +901,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       await open(assetId);
       return true;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return false;
     }
   }
@@ -924,7 +930,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       // 框已占用原样抛给调用方（走预览换片），其余按失败提示。
       const code = typeof error === "string" ? error : (error?.message ?? "");
       if (code.includes("layout.frame_occupied")) throw error;
-      fail(error);
+      failWithRecord(error);
       return null;
     }
   }
@@ -948,7 +954,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       await open(assetId);
       return true;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return false;
     }
   }
@@ -983,7 +989,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       await open(assetId);
       return receipt.nodeId ?? null;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       return null;
     }
   }
@@ -1001,7 +1007,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       await open(assetId);
       return true;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       if (state.assetId === assetId) await open(assetId).catch(() => {});
       return false;
     }
@@ -1020,7 +1026,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       await open(assetId);
       return true;
     } catch (error) {
-      fail(error);
+      failWithRecord(error);
       if (state.assetId === assetId) await open(assetId).catch(() => {});
       return false;
     }
@@ -1028,6 +1034,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
 
   return {
     state,
+    lastFail: () => lastFailMessage,
     listCache: () => listCache,
     refreshList,
     createBlank,

@@ -139,12 +139,13 @@ fn verify_relink_candidate(
 }
 
 /// 已放框绑定核验：来源定位 + 字节核验，返回确认的来源路径。
+/// 与待放解析共用多候选口径（活动工作区 → 档库版本身份 → 摘要唯一回退）。
 fn verify_frame_binding(
     service: &EditorService,
-    archive: &Archive,
+    _archive: &Archive,
     binding: &PhotoBinding,
 ) -> Result<SourceBinding, ServiceError> {
-    let source = resolve_source_for_binding(archive, binding)?;
+    let source = service.resolve_source_multi(&binding.content_id, &binding.variant_id)?;
     let prepared = match service.prepare_source_expected(&source.canonical_path, Some(&source)) {
         Ok(prepared) => prepared,
         Err(ServiceError::Io(ref e)) if e.code() == lumicraft_io::IoErrorCode::NotFound => {
@@ -979,28 +980,10 @@ impl EditorService {
         archive: &std::sync::Arc<Archive>,
         photo: &PendingPhoto,
     ) -> Result<PhotoBinding, ServiceError> {
-        let source = if photo.variant_id.is_empty() {
-            archive
-                .binding_by_sha(&photo.content_id)
-                .map_err(|_| ServiceError::Fault("layout.archive"))?
-        } else {
-            archive
-                .binding_for_variant(&photo.variant_id, &photo.content_id)
-                .map_err(|_| ServiceError::Fault("layout.archive"))?
-                .or_else(|| archive.binding_by_sha(&photo.content_id).ok().flatten())
-        }
-        .ok_or(ServiceError::Fault("layout.source_unverified"))?;
-        let prepared = match self.prepare_source_expected(&source.canonical_path, Some(&source)) {
-            Ok(prepared) => prepared,
-            Err(ServiceError::Io(ref e)) if e.code() == lumicraft_io::IoErrorCode::NotFound => {
-                return Err(ServiceError::Fault("layout.source_missing"));
-            }
-            // 同名错件：字节身份与带入时不符，明确区分于失联。
-            Err(ServiceError::Fault("source.identity_mismatch")) => {
-                return Err(ServiceError::Fault("layout.source_replaced"));
-            }
-            Err(e) => return Err(e),
-        };
+        // V4-19 走查修正：解析走多候选口径（活动工作区 → 档库版本身份 → 摘要唯一
+        // 回退），逐候选字节核验、首个通过者胜出；失败诊断与已放框核验共用。
+        let source = self.resolve_source_multi(&photo.content_id, &photo.variant_id)?;
+        let prepared = self.prepare_source_expected(&source.canonical_path, Some(&source))?;
         let extent = prepared.info.effective_size;
         let kind = prepared.info.source_kind;
         // 修法修订：V4-09 起的条目按带入时冻结的确切修订；旧档未记录（0）按存档
@@ -1734,6 +1717,89 @@ impl EditorService {
             .map_err(layout_archive_error)
     }
 
+    /// V4-19 走查修正 · 多候选来源定位：按候选顺序逐个**字节核验**、首个通过者胜出。
+    ///
+    /// 候选顺序：活动工作区已验绑定（含当前绑定）→ 档库版本身份 → 档库摘要唯一回退。
+    /// 刚打开未保存的照片绑定只在活动工作区（档库无行）；重连后档库路径已迁移而
+    /// 工作区仍指旧路径，故工作区不抢占档库，谁核验通过用谁。
+    /// 全部失败时优先报「同名错件」（任一候选身份不符），否则报首个失联。
+    ///
+    /// # Errors
+    /// 状态锁失败或全部候选核验失败时返回稳定错误。
+    fn resolve_source_multi(
+        &self,
+        content_id: &str,
+        variant_id: &str,
+    ) -> Result<SourceBinding, ServiceError> {
+        let archive = self.layout_archive()?;
+        let mut candidates: Vec<SourceBinding> = Vec::new();
+        {
+            let state = crate::lock(&self.state)?;
+            if let Some(ws) = state.workspace.as_ref() {
+                let current = state.binding.clone();
+                for binding in ws
+                    .entries
+                    .iter()
+                    .filter_map(|e| e.verified_binding.as_ref())
+                    .chain(current.iter())
+                {
+                    if binding.sha256.eq_ignore_ascii_case(content_id) {
+                        candidates.push(binding.clone());
+                    }
+                }
+            }
+        }
+        if variant_id.is_empty() {
+            if let Ok(Some(found)) = archive.binding_by_sha(content_id) {
+                candidates.push(found);
+            }
+        } else if let Ok(Some(found)) = archive.binding_for_variant(variant_id, content_id) {
+            candidates.push(found);
+        }
+        // 摘要唯一回退（无版本身份的旧条目）。
+        if let Ok(Some(found)) = archive.binding_by_sha(content_id)
+            && !candidates
+                .iter()
+                .any(|c| c.canonical_path == found.canonical_path)
+        {
+            candidates.push(found);
+        }
+        candidates.dedup_by(|a, b| a.canonical_path == b.canonical_path);
+        let mut replaced_seen = false;
+        let mut first_error: Option<ServiceError> = None;
+        for source in &candidates {
+            match self.prepare_source_expected(&source.canonical_path, Some(source)) {
+                Ok(_) => {
+                    // V4-19 走查修正：解析成功即把来源持久登记进档库（photo_source），
+                    // 重开/换会话后仍可按版本身份或摘要回查；登记失败不阻断本次使用。
+                    if let Ok(archive) = self.layout_archive() {
+                        let _ = archive.ensure_source_binding(source);
+                    }
+                    return Ok(source.clone());
+                }
+                Err(ServiceError::Fault("source.identity_mismatch")) => {
+                    replaced_seen = true;
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        if replaced_seen {
+            return Err(ServiceError::Fault("layout.source_replaced"));
+        }
+        let diagnosed = first_error.map_or_else(
+            || ServiceError::Fault("layout.source_unverified"),
+            |e| match e {
+                ServiceError::Io(ref io) if io.code() == lumicraft_io::IoErrorCode::NotFound => {
+                    ServiceError::Fault("layout.source_missing")
+                }
+                other => other,
+            },
+        );
+        Err(diagnosed)
+    }
+
     /// 按待放项稳定身份解析确切绑定，放入画框（一步确认；单放与网格共用解析）。
     ///
     /// V4-19 任务4：来源定位改从档库按版本身份/摘要解析（重开与关闭原工作区后
@@ -1879,11 +1945,23 @@ impl EditorService {
             .workspace
             .as_ref()
             .ok_or(ServiceError::Fault("workspace.none"))?;
+        // V4-19 走查修正：单图工作区不把绑定写进条目（绑定在 state.binding），
+        // 当前照片的候选按当前绑定回退；组图条目仍用自己的绑定。
+        let current_binding = state.binding.clone();
+        let current_id = ws.current.clone().unwrap_or_default();
         Ok(ws
             .entries
             .iter()
             .map(|e| {
-                let binding = e.verified_binding.as_ref().or(e.expected_binding.as_ref());
+                let binding = e
+                    .verified_binding
+                    .as_ref()
+                    .or(e.expected_binding.as_ref())
+                    .or(if e.photo_id == current_id {
+                        current_binding.as_ref()
+                    } else {
+                        None
+                    });
                 let (content_id, usable, reason) = match binding {
                     Some(b) if !b.sha256.is_empty() => {
                         (b.sha256.clone(), true, serde_json::Value::Null)

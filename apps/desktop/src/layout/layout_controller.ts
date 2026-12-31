@@ -56,6 +56,8 @@ interface LayoutPanelApi {
     dirty: boolean;
   };
   listCache(): { work: unknown[]; template: unknown[] };
+  /** 最近一次面板失败的真实原因（诊断透传）。 */
+  lastFail(): string;
   refreshList(kind: "work" | "template"): Promise<unknown[]>;
   createBlank(width: number, height: number, name: string): Promise<unknown>;
   createBuiltin(templateId: string, name: string): Promise<unknown>;
@@ -913,9 +915,10 @@ export function createLayoutController(deps: LayoutControllerDeps) {
       const cw = doc.canvasWidth ?? doc.canvas_width ?? 0;
       const ch = doc.canvasHeight ?? doc.canvas_height ?? 0;
       propRow("当前尺寸", `${cw} × ${ch}`);
-      const bg = doc.background as Record<string, unknown> | undefined;
-      propRow("背景", bg === undefined ? "透明"
-        : "Solid" in bg ? "纯色" : "LinearGradient" in bg ? "线性渐变" : "Extend" in bg ? "延展照片" : "透明");
+      const bg = doc.background as string | Record<string, unknown> | undefined;
+      // serde 单元变体（Transparent）反序列化为字符串，其余为 { 变体: 参数 } 对象。
+      propRow("背景", bg === undefined || bg === "Transparent" ? "透明"
+        : typeof bg !== "object" ? "透明" : "Solid" in bg ? "纯色" : "LinearGradient" in bg ? "线性渐变" : "Extend" in bg ? "延展照片" : "透明");
       propRow("提示", "在画布或对象列表选择对象查看属性");
       return;
     }
@@ -1465,7 +1468,8 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     registry.add(el("layout-bring"), "click", () => {
       void panel.bringFromCuration().then((ok: boolean) => {
         if (ok) renderCurrent();
-        else layoutStatus("带入失败：确认已打开选片范围且照片已验源");
+        // V4-19 走查诊断：优先透传面板记录的真实原因，不再被泛化文案覆盖。
+        else layoutStatus(panel.lastFail() || "带入失败：确认已打开选片范围且照片已验源");
       });
     });
     const bringSet = el("layout-bring-set");
