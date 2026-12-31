@@ -215,12 +215,20 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       if (state.assetId !== assetId || state.revision !== expected || !receipt
         || receipt.revision !== expected + 1) {
         fail("排版已由别处更新，请重新打开后再试");
+        if (state.assetId === assetId) {
+          await open(assetId).catch(() => {});
+        }
         return false;
       }
       await open(assetId);
       return true;
     } catch (error) {
+      // V4-19 任务8 · 写入判定失败：恢复最后一次确认文档及画面（重读），
+      // 保留原操作可重试；换作品后的迟到回执按资产校验丢弃。
       fail(error);
+      if (state.assetId === assetId) {
+        await open(assetId).catch(() => {});
+      }
       return false;
     }
   }
@@ -945,6 +953,79 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     }
   }
 
+  // V4-19 任务9：加入基础装饰形状（默认画布中央，可再拖动改位）。
+  async function addShape(kind) {
+    if (!state.document || !state.assetId) return null;
+    const assetId = state.assetId;
+    const expected = state.revision;
+    const doc = state.document;
+    const cw = doc.canvasWidth ?? doc.canvas_width ?? 1920;
+    const ch = doc.canvasHeight ?? doc.canvas_height ?? 1080;
+    const width = kind === "line" ? 400 : Math.round(cw / 6);
+    const height = kind === "line" ? 4 : Math.round(ch / 8);
+    const req = {
+      assetId,
+      expectedRevision: expected,
+      kind,
+      x: Math.round((cw - width) / 2),
+      y: Math.round((ch - height) / 2),
+      width,
+      height,
+      // 矩形/椭圆默认带填充；线条默认白描边。
+      fillColor: kind === "line" ? null : "#ffffff",
+      strokeColor: kind === "line" ? "#ffffff" : null,
+      strokePermille: kind === "line" ? 40 : 0,
+      name: state.displayName,
+    };
+    try {
+      const receipt = await invoke("prod_layout_add_shape", { req });
+      if (receipt?.ok !== true || state.assetId !== assetId) return null;
+      await open(assetId);
+      return receipt.nodeId ?? null;
+    } catch (error) {
+      fail(error);
+      return null;
+    }
+  }
+
+  // V4-19 任务9：编辑文字节点（内容/样式/位置），一次确认。
+  async function editText(nodeId, edit) {
+    if (!state.document || !state.assetId) return false;
+    const assetId = state.assetId;
+    const expected = state.revision;
+    try {
+      const receipt = await invoke("prod_layout_edit_text", {
+        req: { assetId, expectedRevision: expected, nodeId, edit, name: state.displayName },
+      });
+      if (receipt?.ok !== true || state.assetId !== assetId) return false;
+      await open(assetId);
+      return true;
+    } catch (error) {
+      fail(error);
+      if (state.assetId === assetId) await open(assetId).catch(() => {});
+      return false;
+    }
+  }
+
+  // V4-19 任务9：编辑形状节点（外观/位置/显隐），一次确认。
+  async function editShape(nodeId, edit) {
+    if (!state.document || !state.assetId) return false;
+    const assetId = state.assetId;
+    const expected = state.revision;
+    try {
+      const receipt = await invoke("prod_layout_edit_shape", {
+        req: { assetId, expectedRevision: expected, nodeId, edit, name: state.displayName },
+      });
+      if (receipt?.ok !== true || state.assetId !== assetId) return false;
+      await open(assetId);
+      return true;
+    } catch (error) {
+      fail(error);
+      if (state.assetId === assetId) await open(assetId).catch(() => {});
+      return false;
+    }
+  }
+
   return {
     state,
     listCache: () => listCache,
@@ -989,5 +1070,8 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     replacePending,
     placeAuto,
     replaceFrameFromPending,
+    addShape,
+    editText,
+    editShape,
   };
 }

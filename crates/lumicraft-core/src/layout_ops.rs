@@ -7,8 +7,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ForegroundContent, FrameBorder, FrameFit, FrameFraming, LayoutDocument, LayoutDocumentError,
-    LayoutMaskRef, LayoutNode, LayoutNodeKind, LayoutShadow, PhotoBinding,
+    ForegroundContent, FrameBorder, FrameFit, FrameFraming, FrameTransform, LayoutDocument,
+    LayoutDocumentError, LayoutMaskRef, LayoutNode, LayoutNodeKind, LayoutShadow, PhotoBinding,
 };
 
 /// 框内取景的部分更新：只改显式给出的字段。
@@ -143,6 +143,218 @@ pub fn edit_frame(
         node.locked = v;
     }
     document.validate()
+}
+
+/// V4-19 任务9 · 文字节点的部分编辑：内容、样式与位置各自可选。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TextEdit {
+    pub lines: Option<Vec<String>>,
+    pub font_family: Option<String>,
+    pub font_weight: Option<u16>,
+    pub font_size: Option<u32>,
+    pub letter_spacing_permille: Option<i32>,
+    pub line_height_permille: Option<u16>,
+    pub color: Option<crate::LinearRgb>,
+    pub align: Option<crate::TextAlign>,
+    pub wrap: Option<bool>,
+    pub transform: Option<FrameTransformEdit>,
+    pub visible: Option<bool>,
+    pub locked: Option<bool>,
+}
+
+/// 按节点 ID 编辑文字节点（内容/样式/位置），随后整文档校验。
+///
+/// # Errors
+/// 节点不存在、非文字，或编辑后文档非法时返回稳定诊断码。
+pub fn edit_text_node(
+    document: &mut LayoutDocument,
+    node_id: u64,
+    edit: &TextEdit,
+) -> Result<(), LayoutDocumentError> {
+    let node =
+        find_any_node_mut(&mut document.root, node_id).ok_or(LayoutDocumentError::FrameNotFound)?;
+    match &mut node.kind {
+        LayoutNodeKind::Text(text) => {
+            if let Some(v) = &edit.lines {
+                text.lines.clone_from(v);
+            }
+            if let Some(v) = &edit.font_family {
+                text.font_family.clone_from(v);
+            }
+            if let Some(v) = edit.font_weight {
+                text.font_weight = v;
+            }
+            if let Some(v) = edit.font_size {
+                text.font_size = v;
+            }
+            if let Some(v) = edit.letter_spacing_permille {
+                text.letter_spacing_permille = v;
+            }
+            if let Some(v) = edit.line_height_permille {
+                text.line_height_permille = v;
+            }
+            if let Some(v) = edit.color {
+                text.color = v;
+            }
+            if let Some(v) = edit.align {
+                text.align = v;
+            }
+            if let Some(v) = edit.wrap {
+                text.wrap = v;
+            }
+        }
+        _ => return Err(LayoutDocumentError::FrameNotFound),
+    }
+    apply_common_edit(node, edit.transform.as_ref(), edit.visible, edit.locked);
+    document.validate()
+}
+
+/// V4-19 任务9 · 形状节点的部分编辑：种类、填充、描边与位置。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ShapeEdit {
+    pub kind: Option<crate::ShapeKind>,
+    pub fill: Option<crate::LinearRgb>,
+    pub clear_fill: Option<bool>,
+    pub stroke: Option<crate::LinearRgb>,
+    pub clear_stroke: Option<bool>,
+    pub stroke_permille: Option<u16>,
+    pub transform: Option<FrameTransformEdit>,
+    pub visible: Option<bool>,
+    pub locked: Option<bool>,
+}
+
+/// 按节点 ID 编辑形状节点，随后整文档校验。
+///
+/// # Errors
+/// 节点不存在、非形状，或编辑后文档非法时返回稳定诊断码。
+pub fn edit_shape_node(
+    document: &mut LayoutDocument,
+    node_id: u64,
+    edit: &ShapeEdit,
+) -> Result<(), LayoutDocumentError> {
+    let node =
+        find_any_node_mut(&mut document.root, node_id).ok_or(LayoutDocumentError::FrameNotFound)?;
+    match &mut node.kind {
+        LayoutNodeKind::Shape(shape) => {
+            if let Some(v) = edit.kind {
+                shape.kind = v;
+            }
+            if let Some(v) = edit.fill {
+                shape.fill = Some(v);
+            }
+            if edit.clear_fill == Some(true) {
+                shape.fill = None;
+            }
+            if let Some(v) = edit.stroke {
+                shape.stroke = Some(v);
+            }
+            if edit.clear_stroke == Some(true) {
+                shape.stroke = None;
+            }
+            if let Some(v) = edit.stroke_permille {
+                shape.stroke_permille = v;
+            }
+        }
+        _ => return Err(LayoutDocumentError::FrameNotFound),
+    }
+    apply_common_edit(node, edit.transform.as_ref(), edit.visible, edit.locked);
+    document.validate()
+}
+
+/// V4-19 任务9 · 加入基础装饰形状（矩形/椭圆/线条）：一次添加一个节点。
+///
+/// # Errors
+/// 形状内容非法（无填充也无描边）或加入后文档非法时返回稳定诊断码。
+pub fn add_shape(
+    document: &mut LayoutDocument,
+    kind: crate::ShapeKind,
+    transform: FrameTransform,
+    fill: Option<crate::LinearRgb>,
+    stroke: Option<crate::LinearRgb>,
+    stroke_permille: u16,
+    display_name: &str,
+) -> Result<u64, LayoutDocumentError> {
+    let mut max_id = crate::ROOT_NODE_ID;
+    walk_max_id(&document.root, &mut max_id);
+    let node_id = max_id + 1;
+    document.root.children.push(LayoutNode {
+        node_id,
+        name: if display_name.is_empty() {
+            let label = match kind {
+                crate::ShapeKind::Rect => "矩形",
+                crate::ShapeKind::Ellipse => "椭圆",
+                crate::ShapeKind::Line => "线条",
+            };
+            format!("{label} {node_id}")
+        } else {
+            display_name.to_string()
+        },
+        kind: LayoutNodeKind::Shape(crate::ShapeContent {
+            kind,
+            fill,
+            stroke,
+            stroke_permille,
+        }),
+        transform,
+        visible: true,
+        locked: false,
+        children: Vec::new(),
+    });
+    document.validate()?;
+    Ok(node_id)
+}
+
+/// 树内任意节点定位（文字/形状/画框共用）。
+fn find_any_node_mut(node: &mut LayoutNode, target: u64) -> Option<&mut LayoutNode> {
+    if node.node_id == target {
+        return Some(node);
+    }
+    for child in &mut node.children {
+        if let Some(found) = find_any_node_mut(child, target) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// 文字/形状编辑共用的变换与显隐锁定补丁。
+fn apply_common_edit(
+    node: &mut LayoutNode,
+    transform: Option<&FrameTransformEdit>,
+    visible: Option<bool>,
+    locked: Option<bool>,
+) {
+    if let Some(t) = transform {
+        if let Some(v) = t.x {
+            node.transform.x = v;
+        }
+        if let Some(v) = t.y {
+            node.transform.y = v;
+        }
+        if let Some(v) = t.width {
+            node.transform.width = v;
+        }
+        if let Some(v) = t.height {
+            node.transform.height = v;
+        }
+        if let Some(v) = t.angle_millideg {
+            node.transform.angle_millideg = v;
+        }
+        if let Some(v) = t.flip_h {
+            node.transform.flip_h = v;
+        }
+        if let Some(v) = t.flip_v {
+            node.transform.flip_v = v;
+        }
+    }
+    if let Some(v) = visible {
+        node.visible = v;
+    }
+    if let Some(v) = locked {
+        node.locked = v;
+    }
 }
 
 /// 换片：把指定画框的绑定整体替换（`None` 表示清空成占位）。一次确认，整文档校验。
@@ -957,5 +1169,138 @@ mod tests {
             adopt_foreground(&mut doc, 99, binding("src"), mask, None, ""),
             Err(LayoutDocumentError::FrameNotFound)
         );
+    }
+
+    #[test]
+    fn text_and_shape_edit_with_visibility_and_layer() {
+        let mut doc = doc_with_pending(0);
+        // 文字节点。
+        doc.root.children.push(LayoutNode {
+            node_id: 2,
+            name: "标题".to_string(),
+            kind: LayoutNodeKind::Text(crate::TextContent {
+                lines: vec!["旧文案".to_string()],
+                font_size: 24,
+                ..crate::TextContent::default()
+            }),
+            transform: crate::FrameTransform::default(),
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+        // 文字内容与字号一步编辑；零值中心合法。
+        let edited = edit_text_node(
+            &mut doc,
+            2,
+            &TextEdit {
+                lines: Some(vec![
+                    "山与湖 · 夏".to_string(),
+                    "LumiCraft 2026".to_string(),
+                ]),
+                font_size: Some(72),
+                ..TextEdit::default()
+            },
+        )
+        .unwrap();
+        let _ = edited;
+        match &doc.root.children[0].kind {
+            LayoutNodeKind::Text(text) => {
+                assert_eq!(text.lines.len(), 2);
+                assert_eq!(text.lines[0], "山与湖 · 夏");
+                assert_eq!(text.font_size, 72);
+            }
+            _ => panic!("应为文字节点"),
+        }
+        // 形状：加入椭圆（有填充），隐藏后可见性保持。
+        let shape_id = add_shape(
+            &mut doc,
+            crate::ShapeKind::Ellipse,
+            crate::FrameTransform {
+                x: 40,
+                y: 40,
+                width: 200,
+                height: 120,
+                ..crate::FrameTransform::default()
+            },
+            Some(crate::LinearRgb {
+                r: 1.0,
+                g: 0.8,
+                b: 0.4,
+            }),
+            None,
+            0,
+            "",
+        )
+        .unwrap();
+        edit_shape_node(
+            &mut doc,
+            shape_id,
+            &ShapeEdit {
+                visible: Some(false),
+                ..ShapeEdit::default()
+            },
+        )
+        .unwrap();
+        let shape = doc
+            .root
+            .children
+            .iter()
+            .find(|n| n.node_id == shape_id)
+            .unwrap();
+        assert!(!shape.visible, "隐藏生效");
+        // 重新显示。
+        edit_shape_node(
+            &mut doc,
+            shape_id,
+            &ShapeEdit {
+                visible: Some(true),
+                ..ShapeEdit::default()
+            },
+        )
+        .unwrap();
+        // 形状无填充也无描边 → 拒绝（失败编辑不提交：在副本上验证后丢弃）。
+        let mut probe = doc.clone();
+        let error = edit_shape_node(
+            &mut probe,
+            shape_id,
+            &ShapeEdit {
+                clear_fill: Some(true),
+                ..ShapeEdit::default()
+            },
+        );
+        assert_eq!(error.unwrap_err(), LayoutDocumentError::Shape);
+        drop(probe);
+        assert!(doc.validate().is_ok());
+    }
+
+    #[test]
+    fn add_shape_rejects_invalid_and_text_edit_rejects_wrong_kind() {
+        let mut doc = doc_with_pending(0);
+        // 线条必须带描边。
+        let line = add_shape(
+            &mut doc,
+            crate::ShapeKind::Line,
+            crate::FrameTransform::default(),
+            None,
+            Some(crate::LinearRgb::default()),
+            20,
+            "",
+        )
+        .unwrap();
+        assert!(doc.validate().is_ok());
+        // 文字编辑打到形状节点 → 节点不存在（类型不符）。
+        let error = edit_text_node(&mut doc, line, &TextEdit::default());
+        assert_eq!(error.unwrap_err(), LayoutDocumentError::FrameNotFound);
+        // 无填充无描边的形状加入被拒。
+        let error = add_shape(
+            &mut doc,
+            crate::ShapeKind::Rect,
+            crate::FrameTransform::default(),
+            None,
+            None,
+            0,
+            "",
+        );
+        assert_eq!(error.unwrap_err(), LayoutDocumentError::Shape);
     }
 }

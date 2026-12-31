@@ -342,6 +342,8 @@ impl Archive {
     /// 一步确认：条件写当前修订，追加历史步骤并把上一步压入撤销栈。
     ///
     /// `expected_revision` 与库内不符时整笔退回，返回 `Write`。
+    /// V4-19 任务8：等值提交（内容身份与标题都未变）幂等返回当前修订，
+    /// 不追加步骤、不推进撤销栈；仅视图状态按参数刷新。
     pub fn commit_layout_step(
         &self,
         asset_id: &str,
@@ -371,11 +373,44 @@ impl Archive {
         if revision_i64 as u64 != expected_revision {
             return Err(ArchiveError::Write("layout_commit_stale"));
         }
+        let key = document.identity();
+        // 等值提交：内容身份与标题都未变时不产生新修订与历史。
+        let current_key: Option<String> = tx
+            .query_row(
+                "SELECT content_key FROM layout_asset WHERE asset_id = ?1",
+                params![asset_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("layout_commit_key"))?;
+        let current_name: Option<String> = tx
+            .query_row(
+                "SELECT display_name FROM layout_asset WHERE asset_id = ?1",
+                params![asset_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("layout_commit_name"))?;
+        if current_key.as_deref() == Some(key.as_str())
+            && current_name.as_deref() == Some(display_name)
+        {
+            if !view_state.is_empty() {
+                tx.execute(
+                    "UPDATE layout_asset SET view_state = ?1
+                      WHERE asset_id = ?2 AND view_state != ?1",
+                    params![view_state, asset_id],
+                )
+                .map_err(|_| ArchiveError::Write("layout_commit_view"))?;
+            }
+            tx.commit()
+                .map_err(|_| ArchiveError::Write("layout_commit_commit"))?;
+            let _ = current_step;
+            return Ok(expected_revision);
+        }
         let new_revision = expected_revision + 1;
         let token = format!("l{}", now());
         let text = serde_json::to_string(document)
             .map_err(|_| ArchiveError::Write("layout_commit_serialize"))?;
-        let key = document.identity();
         let timestamp = now();
 
         // 位置：取当前撤销栈，把当前步压入；清空重做栈。

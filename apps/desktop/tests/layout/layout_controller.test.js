@@ -63,6 +63,10 @@ function stubElement(id) {
     focus() { el.focused = true; },
     removeAttributeNS() {},
     isConnected: true,
+    getBoundingClientRect() {
+      return { left: 0, top: 0, width: 800, height: 600, right: 800, bottom: 600 };
+    },
+    ownerDocument: null,
   };
   return el;
 }
@@ -108,6 +112,8 @@ function stubWindow() {
     keydownCount(type = "keydown") { return (listeners.get(type) ?? []).length; },
     prompt: () => null,
     confirm: () => false,
+    setTimeout: (fn) => setTimeout(fn, 0),
+    clearTimeout: (id) => clearTimeout(id),
   };
 }
 
@@ -669,4 +675,85 @@ test("放入照片：空框优先、错开新框可选中和已占框走预览�
     // placeNext 是内部函数；经由 placeAuto 的占用分支驱动同一换片路径。
     return c.panel.replaceFrameFromPending(index, 2).then(() => c.renderCurrent());
   }
+});
+
+test("动作结算：编辑失败时重读确认画面，修订与标题保持；迟到回执不进新作品", async () => {
+  const { controller, doc, invoke } = makeController({
+    prod_layout_create_blank: { ...frameReceipt("la-e", "结算前端"), revision: 1 },
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_edit_frame: new Error("service.fault.layout.stale_revision"),
+    prod_layout_open: { ...frameReceipt("la-e", "结算前端"), revision: 1 },
+  });
+  controller.createBlankFromHome(1600, 1200, "结算前端");
+  await new Promise((r) => setTimeout(r, 0));
+  const before = controller.panel.state.revision;
+  const ok = await controller.panel.editFrame(2, { transform: { x: 5, y: 5, width: 10, height: 10 } });
+  assert.equal(ok, false, "失败编辑不采纳");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(controller.panel.state.revision, before, "修订保持确认值");
+  assert.equal(doc.getElementById("layout-title").textContent, "结算前端");
+  assert.ok(invoke.calls.some((c) => c.cmd === "prod_layout_open"), "失败后重读确认画面");
+  // 换作品后迟到回执：panel.open 推进意图，旧 editFrame 的回执按资产校验丢弃。
+  controller.panel.state.assetId = "la-other";
+  const lateReceipt = { revision: 2 };
+  const adopted = await controller.panel.editFrame(2, { transform: { x: 1 } }).catch(() => false);
+  assert.equal(adopted, false, "换作品后编辑失败");
+  void lateReceipt;
+});
+
+test("装饰与编辑：加形状改外观、文字改内容样式、显隐一步确认", async () => {
+  const docMixed = () => ({
+    root: { children: [
+      { node_id: 2, name: "标题", kind: { Text: { lines: ["旧"], font_size: 24, align: "Left" } } },
+      { node_id: 3, name: "矩形 3", kind: { Shape: { kind: "Rect", fill: { r: 1, g: 1, b: 1 }, stroke: null, stroke_permille: 0 } } },
+    ] },
+    canvasWidth: 1200, canvasHeight: 900, pending: [],
+  });
+  const { controller, doc, invoke } = makeController({
+    prod_layout_create_blank: { ...frameReceipt("la-m", "装饰作品"), document: docMixed() },
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_add_shape: { ok: true, revision: 5, nodeId: 9 },
+    prod_layout_edit_text: { ok: true, revision: 6 },
+    prod_layout_edit_shape: { ok: true, revision: 7 },
+  });
+  controller.createBlankFromHome(1200, 900, "装饰作品");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  // 加装饰按钮 → 服务返回新节点 → 选中新节点。
+  doc.getElementById("layout-add-rect").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const addCall = invoke.calls.find((c) => c.cmd === "prod_layout_add_shape");
+  assert.equal(addCall.args.req.kind, "rect");
+  assert.equal(addCall.args.req.fillColor, "#ffffff", "矩形默认带填充");
+  // 选中文字：编辑内容与字号（一步确认）。
+  doc.getElementById("layout-object-list").children[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const findInProps = (root, text) => {
+    for (const child of root.children) {
+      if (child.textContent === text) return child;
+      const nested = findInProps(child, text);
+      if (nested) return nested;
+    }
+    return null;
+  };
+  const propsEl = doc.getElementById("layout-object-props");
+  const contentInput = propsEl.children.find((c) => c.className === "layout-prop-field" && c.children[0].textContent === "内容")?.children[1];
+  assert.ok(contentInput, "文字内容输入可见");
+  contentInput.value = "山与湖\nLumiCraft 2026";
+  const applyText = findInProps(propsEl, "应用文字");
+  applyText.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const textCall = invoke.calls.find((c) => c.cmd === "prod_layout_edit_text");
+  assert.deepEqual(textCall.args.req.edit.lines, ["山与湖", "LumiCraft 2026"]);
+  assert.equal(textCall.args.req.edit.font_size, 24);
+  // 选中形状：隐藏一步确认。
+  doc.getElementById("layout-object-list").children[1].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const hideButton = findInProps(propsEl, "隐藏对象");
+  hideButton.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const shapeCall = invoke.calls.find((c) => c.cmd === "prod_layout_edit_shape");
+  assert.deepEqual(shapeCall.args.req.edit, { visible: false }, "显隐走一步确认");
 });

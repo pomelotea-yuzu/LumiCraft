@@ -766,3 +766,63 @@ fn replace_from_pending_keeps_frame_transform() {
         "甲仍在待放栏"
     );
 }
+
+/// V4-19 任务8 · 动作结算：等值提交无修订、无历史；单击不移动不写历史；
+/// 修订过期保留原画面（迟到回执被拒）。
+#[test]
+fn settlement_equal_value_commit_adds_no_history() {
+    let root = temp_dir("settle");
+    let dir = root.join("src");
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.png");
+    std::fs::write(&a, png(91)).unwrap();
+    let service = new_service(&root);
+    let binding = seed_photo(&service, &a, 0.0);
+    let created = service.layout_create_blank(320, 240, "结算作品").unwrap();
+    let (rev2, frame1) = service
+        .layout_add_empty_frame(&created.asset_id, created.revision, "结算作品")
+        .unwrap();
+    service
+        .layout_add_pending_batch(
+            &created.asset_id,
+            rev2,
+            &[pending_from_binding(&binding, "甲")],
+            "结算作品",
+        )
+        .unwrap();
+    let rev3 = service
+        .layout_place_pending_by_content(&created.asset_id, rev2 + 1, 0, frame1, "结算作品")
+        .unwrap();
+    let document = service.layout_open(&created.asset_id).unwrap().document;
+
+    // 等值提交（同一份文档）：修订不推进、历史不增加。
+    let same = service
+        .layout_commit_step(&created.asset_id, rev3, "结算作品", &document, "")
+        .unwrap();
+    assert_eq!(same, rev3, "等值提交返回当前修订");
+    let after = service.layout_open(&created.asset_id).unwrap();
+    assert_eq!(after.revision, rev3, "等值提交不推进修订");
+    // 修订过期：拒绝写入（迟到回执 fail closed）。
+    let stale = service.layout_commit_step(&created.asset_id, rev3 - 1, "结算作品", &document, "");
+    assert!(stale.is_err(), "过期修订整笔退回");
+    // 真实变更仍推进一步并可撤销。
+    let mut changed = document.clone();
+    if let Some(node) = changed.root.children.first_mut() {
+        node.transform.x += 10;
+    }
+    let rev4 = service
+        .layout_commit_step(&created.asset_id, rev3, "结算作品", &changed, "")
+        .unwrap();
+    assert_eq!(rev4, rev3 + 1);
+    let undone = service
+        .layout_navigate_history(
+            &created.asset_id,
+            rev4,
+            lumicraft_service::LayoutNavigate::Undo,
+        )
+        .unwrap();
+    assert!(undone.is_some(), "撤销一步");
+    let after_undo = service.layout_open(&created.asset_id).unwrap();
+    assert_eq!(after_undo.revision, rev3);
+    assert_eq!(after_undo.document, document, "撤销回到等值前的确认文档");
+}

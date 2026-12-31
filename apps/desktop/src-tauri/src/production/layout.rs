@@ -1221,3 +1221,160 @@ pub fn prod_layout_replace_frame_from_pending(
         .map_err(|e| state.fail(e))?;
     Ok(serde_json::json!({ "ok": true, "revision": revision }))
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutTextEditReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub node_id: u64,
+    pub edit: serde_json::Value,
+    pub name: String,
+}
+
+/// V4-19 任务9 · 编辑文字节点（内容/样式/位置），一次确认。
+#[tauri::command]
+pub fn prod_layout_edit_text(
+    state: State<'_, ProdState>,
+    req: LayoutTextEditReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    if let Some(code) = state.archive_attach_error() {
+        return Err(format!("archive.blocked:{code}"));
+    }
+    let edit: lumicraft_core::TextEdit =
+        serde_json::from_value(req.edit).map_err(|_| "layout.document_invalid".to_string())?;
+    let revision = state
+        .service
+        .layout_edit_text(
+            &req.asset_id,
+            req.expected_revision,
+            req.node_id,
+            &edit,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutShapeEditReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub node_id: u64,
+    pub edit: serde_json::Value,
+    pub name: String,
+}
+
+/// V4-19 任务9 · 编辑形状节点（种类/填充/描边/位置/显隐），一次确认。
+#[tauri::command]
+pub fn prod_layout_edit_shape(
+    state: State<'_, ProdState>,
+    req: LayoutShapeEditReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    if let Some(code) = state.archive_attach_error() {
+        return Err(format!("archive.blocked:{code}"));
+    }
+    let edit: lumicraft_core::ShapeEdit =
+        serde_json::from_value(req.edit).map_err(|_| "layout.document_invalid".to_string())?;
+    let revision = state
+        .service
+        .layout_edit_shape(
+            &req.asset_id,
+            req.expected_revision,
+            req.node_id,
+            &edit,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutAddShapeReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub kind: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub fill_color: Option<String>,
+    pub stroke_color: Option<String>,
+    pub stroke_permille: u16,
+    pub name: String,
+}
+
+/// V4-19 任务9 · 加入基础装饰形状（矩形/椭圆/线条），一次确认。
+#[tauri::command]
+pub fn prod_layout_add_shape(
+    state: State<'_, ProdState>,
+    req: LayoutAddShapeReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    if let Some(code) = state.archive_attach_error() {
+        return Err(format!("archive.blocked:{code}"));
+    }
+    let kind = match req.kind.as_str() {
+        "rect" | "Rect" => lumicraft_core::ShapeKind::Rect,
+        "ellipse" | "Ellipse" => lumicraft_core::ShapeKind::Ellipse,
+        "line" | "Line" => lumicraft_core::ShapeKind::Line,
+        _ => return Err("layout.shape_kind".to_string()),
+    };
+    let fill = req.fill_color.as_deref().map(hex_to_linear_rgb);
+    let stroke = req.stroke_color.as_deref().map(hex_to_linear_rgb);
+    let transform = lumicraft_core::FrameTransform {
+        x: req.x,
+        y: req.y,
+        width: req.width,
+        height: req.height,
+        ..lumicraft_core::FrameTransform::default()
+    };
+    let (revision, node_id) = state
+        .service
+        .layout_add_shape(
+            &req.asset_id,
+            req.expected_revision,
+            kind,
+            transform,
+            fill,
+            stroke,
+            req.stroke_permille,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision, "nodeId": node_id }))
+}
+
+/// 十六进制颜色（#rrggbb）→ 线性 RGB。非法输入回退黑色。
+fn hex_to_linear_rgb(hex: &str) -> lumicraft_core::LinearRgb {
+    let text = hex.trim().trim_start_matches('#');
+    if text.len() != 6 {
+        return lumicraft_core::LinearRgb {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+        };
+    }
+    let value = |range: std::ops::Range<usize>| -> f32 {
+        u8::from_str_radix(&text[range], 16)
+            .map(f32::from)
+            .unwrap_or(0.0)
+            / 255.0
+    };
+    let srgb_to_linear = |c: f32| -> f32 {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    lumicraft_core::LinearRgb {
+        r: srgb_to_linear(value(0..2)),
+        g: srgb_to_linear(value(2..4)),
+        b: srgb_to_linear(value(4..6)),
+    }
+}

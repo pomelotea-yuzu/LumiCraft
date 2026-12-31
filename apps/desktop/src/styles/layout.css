@@ -55,6 +55,22 @@
 .layout-canvas-surface .layout-frame { outline: none; }
 .layout-canvas-surface .layout-frame.selected { border-color: #e8c877 !important; box-shadow: 0 0 0 2px rgba(232,200,119,0.35); }
 .layout-canvas-surface .layout-frame:focus-visible { outline: 2px solid #e8c877; outline-offset: 1px; }
+/* V4-19 任务7 · 缩放柄与旋转柄：设计像素下的视图覆盖。 */
+.layout-canvas-surface .layout-handle {
+  position: absolute; width: 12px; height: 12px; background: #e8c877;
+  border: 1px solid #7a5c1e; border-radius: 2px; z-index: 3;
+}
+.layout-canvas-surface .layout-handle-nw { left: -7px; top: -7px; cursor: nwse-resize; }
+.layout-canvas-surface .layout-handle-ne { right: -7px; top: -7px; cursor: nesw-resize; }
+.layout-canvas-surface .layout-handle-sw { left: -7px; bottom: -7px; cursor: nesw-resize; }
+.layout-canvas-surface .layout-handle-se { right: -7px; bottom: -7px; cursor: nwse-resize; }
+.layout-canvas-surface .layout-handle-rot { width: 12px; height: 12px; border-radius: 50%; cursor: grab; }
+.layout-canvas-surface .layout-frame[data-framing="1"] { cursor: grab; }
+.layout-canvas-surface .layout-frame[data-framing="1"]::after {
+  content: ""; position: absolute; left: var(--framing-cx, 50%); top: var(--framing-cy, 50%);
+  width: 10px; height: 10px; margin: -5px; border-radius: 50%;
+  background: rgba(232,200,119,0.9); pointer-events: none;
+}
 #layout-current { font-size: 0.9em; line-height: 1.5; }
 /* V4-19 任务3 · 对象列表与属性：与画布选中同步；属性只读展示。 */
 #layout-object-list, #layout-object-props { display: flex; flex-direction: column; gap: 2px; margin-bottom: 10px; }
@@ -267,3 +283,24 @@ body[data-panning="1"] #view-canvas { cursor: grabbing !important; }
   flex-wrap: wrap;
 }
 
+
+/* V4-19 任务9 · 属性编辑表单：标签+输入行、应用按钮与工具栏分隔。 */
+.layout-prop-field {
+  display: flex; align-items: center; gap: 4px; font-size: 0.8em; margin: 2px 0;
+}
+.layout-prop-field span { flex: 0 0 auto; color: var(--muted, #b9a06a); }
+.layout-prop-field input {
+  flex: 1 1 auto; min-width: 0; font: inherit; font-size: 0.85em;
+  padding: 1px 4px; border: 1px solid var(--line); border-radius: 3px;
+  background: var(--surface-2, #2a2a2a); color: inherit;
+}
+.layout-prop-num { width: 52px; }
+.layout-prop-color { width: 48px; padding: 0; height: 20px; }
+.layout-prop-text { width: 100%; }
+.layout-prop-align { width: 64px; }
+.layout-prop-apply {
+  font: inherit; font-size: 0.8em; padding: 2px 10px; margin: 4px 0; border-radius: 4px;
+  border: 1px solid var(--line); background: var(--surface-2, #2a2a2a); color: inherit; cursor: pointer;
+}
+.layout-prop-apply:hover { border-color: var(--accent, #e8c877); color: var(--gold-text, #e8c877); }
+.layout-toolbar-sep { width: 1px; height: 18px; background: var(--line); margin: 0 2px; }

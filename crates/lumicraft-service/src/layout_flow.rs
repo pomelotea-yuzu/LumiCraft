@@ -818,6 +818,115 @@ impl EditorService {
             .map_err(layout_archive_error)
     }
 
+    /// V4-19 任务9 · 编辑文字节点（内容/样式/位置），一次确认。
+    ///
+    /// # Errors
+    /// 作品不存在、节点非文字、文档非法或修订过期时返回稳定错误。
+    pub fn layout_edit_text(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        node_id: u64,
+        edit: &lumicraft_core::TextEdit,
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        lumicraft_core::edit_text_node(&mut document, node_id, edit)
+            .map_err(|_| ServiceError::Fault("layout.text_edit"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(layout_archive_error)
+    }
+
+    /// V4-19 任务9 · 编辑形状节点（种类/填充/描边/位置/显隐），一次确认。
+    ///
+    /// # Errors
+    /// 作品不存在、节点非形状、文档非法或修订过期时返回稳定错误。
+    pub fn layout_edit_shape(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        node_id: u64,
+        edit: &lumicraft_core::ShapeEdit,
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        lumicraft_core::edit_shape_node(&mut document, node_id, edit)
+            .map_err(|_| ServiceError::Fault("layout.shape_edit"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(layout_archive_error)
+    }
+
+    /// V4-19 任务9 · 加入基础装饰形状（矩形/椭圆/线条），一次确认。
+    ///
+    /// # Errors
+    /// 作品不存在、形状内容非法或修订过期时返回稳定错误。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "形状外观参数一次性下发，拆结构体反而让命令层多一次转写"
+    )]
+    pub fn layout_add_shape(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        kind: lumicraft_core::ShapeKind,
+        transform: lumicraft_core::FrameTransform,
+        fill: Option<lumicraft_core::LinearRgb>,
+        stroke: Option<lumicraft_core::LinearRgb>,
+        stroke_permille: u16,
+        display_name: &str,
+    ) -> Result<(u64, u64), ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        let node_id = lumicraft_core::add_shape(
+            &mut document,
+            kind,
+            transform,
+            fill,
+            stroke,
+            stroke_permille,
+            "",
+        )
+        .map_err(|_| ServiceError::Fault("layout.shape_add"))?;
+        let revision = archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(layout_archive_error)?;
+        Ok((revision, node_id))
+    }
+
     /// 逐条把作品待放栏解析为确切绑定：已验且能取到确认文档的给出 `Some`，
     /// 未验/失联/无确认文档的给出 `None` 与稳定原因。返回与待放栏等长的两列。
     fn resolve_pending_bindings(

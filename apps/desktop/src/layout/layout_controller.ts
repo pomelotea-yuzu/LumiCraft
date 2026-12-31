@@ -21,13 +21,16 @@ import {
 } from "./layout_scope.js";
 import { serializeView } from "./layout_workspace.js";
 import { reorderFrames as reorderLayoutFrames } from "./layout_canvas_gesture.js";
-import { renderCanvas as renderCanvasUntyped } from "./layout_canvas_view.js";
+import { renderCanvasStage, type CanvasStage } from "./layout_canvas_stage.js";
+import { createViewport, fitViewport, type ViewportState } from "./layout_viewport.js";
 import { createLayoutPanel } from "./layout_panel.js";
 import { hexToLinear, linearToHex } from "../develop/portrait_features_controller.js";
 import { photoDialogFilter } from "../shared/open_formats.js";
 
-/** 画布渲染返回的释放函数（layout_canvas_view 的 disposer）。 */
-type CanvasDisposer = () => void;
+/** 舞台接受的文档形状（控制器口径的别名）。 */
+type StageDocumentParam = LayoutDocumentLike & {
+  root?: { children?: Array<Record<string, unknown>> };
+};
 
 /** 排版文档对前端的最小形状（Core serde 的 snake_case 与历史 camelCase 并存）。 */
 interface LayoutDocumentLike {
@@ -69,6 +72,9 @@ interface LayoutPanelApi {
   replacePending(pendingIndex: number, binding: unknown): Promise<boolean>;
   placeAuto(pendingIndex: number | null, preferredNodeId: number | null): Promise<{ frameId: number; createdFrame: boolean } | null>;
   replaceFrameFromPending(pendingIndex: number, nodeId: number): Promise<boolean>;
+  addShape(kind: string): Promise<number | null>;
+  editText(nodeId: number, edit: Record<string, unknown>): Promise<boolean>;
+  editShape(nodeId: number, edit: Record<string, unknown>): Promise<boolean>;
   buildGrid(spec: { rows: number; columns: number; margin: number; gutter: number }, name?: string): Promise<Record<string, unknown> | null>;
   rearrange(nodeIds: number[], slotTransforms: unknown[], name?: string): Promise<boolean>;
   moveLayer(sourceId: number, orderedIds: number[], name?: string): Promise<boolean>;
@@ -89,16 +95,6 @@ interface LayoutPanelApi {
   advanceTicket(batchId: string, action: string, rowId?: string | null, extra?: Record<string, unknown>): Promise<unknown>;
 }
 
-/** 画布视图的类型边界：容器、文档与回调都按控制器口径收窄。 */
-const renderCanvas = renderCanvasUntyped as (
-  container: HTMLElement,
-  document: LayoutDocumentLike | null,
-  opts: {
-    selectedId?: number | null;
-    onSelect?: (nodeId: number) => void;
-    onCommit?: (nodeId: number, transform: Record<string, unknown>) => Promise<boolean>;
-  },
-) => CanvasDisposer;
 
 /** 控制器依赖：由桌面壳注入，便于隔离构建与测试。 */
 export interface LayoutControllerDeps {
@@ -230,7 +226,11 @@ export function createLayoutController(deps: LayoutControllerDeps) {
 
   let selectedFrame: number | null = null;
   let selectionAsset = "";
-  let canvasDisposer: CanvasDisposer | null = null;
+  let stage: CanvasStage | null = null;
+  let viewport: ViewportState = createViewport();
+  let viewportAsset = "";
+  let framingNodeId: number | null = null;
+  let viewSaveTimer: number | null = null;
   let inspectUrl: string | null = null;
   let builtinCards: BuiltinCard[] | null = null;
 
@@ -446,15 +446,17 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     }
     const canvasEl = el("layout-canvas");
     if (canvasEl) {
-      canvasDisposer?.();
-      canvasDisposer = renderCanvas(canvasEl, s.document, {
+      stage?.dispose();
+      stage = renderCanvasStage(canvasEl, s.document as StageDocumentParam, {
         selectedId: selectedFrame,
-        onSelect: (id: number) => {
+        framingNodeId,
+        onSelect: (id: number | null) => {
           selectedFrame = id;
-          syncBorderInputs(id);
+          if (id !== null) syncBorderInputs(id);
+          renderObjectList();
           renderObjectProps();
           const note = el("layout-frame-note");
-          if (note) note.textContent = `已选画框 ${id}`;
+          if (note) note.textContent = id === null ? "已取消选择" : `已选画框 ${id}`;
         },
         onCommit: (id: number, transform: Record<string, unknown>) =>
           panel.editFrame(id, transform).then((ok: boolean) => {
@@ -462,7 +464,38 @@ export function createLayoutController(deps: LayoutControllerDeps) {
             if (ok) renderCurrent();
             return ok;
           }),
+        onFramingCommit: (id: number, framing) =>
+          panel.editFrame(id, { framing }).then((ok: boolean) => {
+            layoutStatus(ok ? "取景已应用（一次确认）" : "取景提交失败");
+            framingNodeId = null;
+            syncFramingButtons();
+            if (ok) renderCurrent();
+            return ok;
+          }),
+        onEscape: () => {
+          if (framingNodeId !== null) {
+            framingNodeId = null;
+            syncFramingButtons();
+            layoutStatus("已取消框内取景，恢复确认画面");
+            renderCurrent();
+          }
+        },
+        onViewChange: (next) => {
+          viewport = next;
+          const label = el("layout-zoom-label");
+          if (label && stage) label.textContent = stage.zoomLabel();
+          scheduleViewSave();
+        },
       });
+      // 切作品或首次打开：从已存视图恢复；无记录则适窗。
+      if (viewportAsset !== s.assetId) {
+        viewportAsset = s.assetId;
+        const saved = parseViewState(s.viewState);
+        viewport = saved ?? (stage ? (stage.fit(), stage.viewport()) : viewport);
+      }
+      stage.setViewport(viewport);
+      const label = el("layout-zoom-label");
+      if (label) label.textContent = stage.zoomLabel();
     }
     renderObjectProps();
     const list = el("layout-pending-list");
@@ -537,6 +570,80 @@ export function createLayoutController(deps: LayoutControllerDeps) {
         list.appendChild(row);
       });
     });
+  }
+
+  /** 解析已存视图状态（无效或空返回 null，由调用方适窗）。 */
+  function parseViewState(raw: string): ViewportState | null {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as { zoom?: number; panX?: number; panY?: number };
+      if (typeof parsed.zoom !== "number" || parsed.zoom <= 0) return null;
+      return {
+        zoom: parsed.zoom,
+        panX: Number(parsed.panX ?? 0),
+        panY: Number(parsed.panY ?? 0),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** 视口变化防抖保存（视图状态不进修订）。 */
+  function scheduleViewSave(): void {
+    if (viewSaveTimer !== null) win.clearTimeout(viewSaveTimer);
+    viewSaveTimer = win.setTimeout(() => {
+      viewSaveTimer = null;
+      if (!panel.state.assetId) return;
+      const serialize = serializeView as (
+        state: unknown,
+        view: { selection: number[]; zoom: number; panX: number; panY: number },
+      ) => string;
+      void panel.touchView(serialize(panel.state, {
+        selection: selectedFrame === null ? [] : [selectedFrame],
+        zoom: viewport.zoom,
+        panX: viewport.panX,
+        panY: viewport.panY,
+      }));
+    }, 400) as unknown as number;
+  }
+
+  /** 取景按钮显隐：进入后显示完成/取消，退出显示入口。 */
+  function syncFramingButtons(): void {
+    const enter = el("layout-enter-framing");
+    const done = el("layout-exit-framing");
+    const cancel = el("layout-cancel-framing");
+    const inFraming = framingNodeId !== null;
+    if (enter) enter.hidden = inFraming;
+    if (done) done.hidden = !inFraming;
+    if (cancel) cancel.hidden = !inFraming;
+  }
+
+  /** 进入框内取景：进入后拖动改中心，完成一次确认，Esc 取消。 */
+  function enterFraming(): void {
+    if (selectedFrame === null) {
+      layoutStatus("先选中一个画框再进入框内取景");
+      return;
+    }
+    framingNodeId = selectedFrame;
+    syncFramingButtons();
+    layoutStatus("框内取景：在框内拖动改中心；完成前外框保持原样");
+    renderCurrent();
+  }
+
+  function exitFraming(commit: boolean): void {
+    if (framingNodeId === null) return;
+    const id = framingNodeId;
+    framingNodeId = null;
+    syncFramingButtons();
+    if (!commit) {
+      layoutStatus("已取消框内取景，恢复确认画面");
+      renderCurrent();
+      return;
+    }
+    // 完成取景：无拖动时无变化不写历史；有预览中心时按预览提交。
+    layoutStatus("取景保持原样（无变化）");
+    void id;
+    renderCurrent();
   }
 
   /** 失联原因稳定码 → 界面文案。 */
@@ -757,6 +864,142 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     } else {
       propRow(kind.label, "按当前版本解释显示");
     }
+    appendEditForm(props, node, kind.key);
+    if (kind.key !== "frame") {
+      const visibility = document.createElement("button");
+      visibility.type = "button";
+      visibility.className = "layout-prop-apply";
+      visibility.textContent = node.visible === false ? "显示对象" : "隐藏对象";
+      registry.add(visibility, "click", () => {
+        const nextVisible = node.visible === false;
+        void (kind.key === "text"
+          ? panel.editText(nodeIdOf(node) ?? 0, { visible: nextVisible })
+          : kind.key === "shape"
+            ? panel.editShape(nodeIdOf(node) ?? 0, { visible: nextVisible })
+            : panel.editFrame(nodeIdOf(node) ?? 0, { visible: nextVisible })
+        ).then((ok: boolean) => {
+          layoutStatus(ok ? (nextVisible ? "已显示对象" : "已隐藏对象") : "显隐提交失败");
+          if (ok) renderCurrent();
+        });
+      });
+      props.appendChild(visibility);
+    }
+  }
+
+  /**
+   * 任务9 · 所选对象的编辑表单：画框样式（内外留白/圆角/描边/投影）、
+   * 文字（内容/字号/对齐）、形状（填充/描边）与通用位置，各自一步确认。
+   */
+  function appendEditForm(props: HTMLElement, node: LayoutNodeLike, key: string): void {
+    const id = nodeIdOf(node) ?? 0;
+    const field = (label: string, value: string, cls: string): HTMLInputElement => {
+      const wrap = document.createElement("label");
+      wrap.className = "layout-prop-field";
+      const span = document.createElement("span");
+      span.textContent = label;
+      const input = document.createElement("input");
+      input.className = cls;
+      input.value = value;
+      wrap.append(span, input);
+      props.appendChild(wrap);
+      return input;
+    };
+    const applyButton = (title: string): HTMLButtonElement => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "layout-prop-apply";
+      button.textContent = title;
+      props.appendChild(button);
+      return button;
+    };
+    if (key === "frame") {
+      const frame = nodeKindFrame(node)?.Frame;
+      if (!frame) return;
+      const border = (frame.border ?? {}) as Record<string, unknown>;
+      const shadow = border.shadow as Record<string, unknown> | null;
+      const outerPad = field("外留白‰", String(border.outer_pad_permille ?? 0), "layout-prop-num");
+      const innerPad = field("内留白‰", String(border.inner_pad_permille ?? 0), "layout-prop-num");
+      const radius = field("圆角‰", String(border.radius_permille ?? 0), "layout-prop-num");
+      const stroke = field("描边‰", String(border.stroke_permille ?? 0), "layout-prop-num");
+      const strokeColor = field("描边色", linearToHex(colorParts(border.stroke_color)), "layout-prop-color");
+      const shadowBlur = field("投影模糊‰", String(shadow?.blur_permille ?? 0), "layout-prop-num");
+      const apply = applyButton("应用画框样式");
+      registry.add(apply, "click", () => {
+        const edit: Record<string, unknown> = {
+          border: {
+            outer_pad_permille: readIntInput(outerPad, 0, 1000, 0),
+            inner_pad_permille: readIntInput(innerPad, 0, 500, 0),
+            radius_permille: readIntInput(radius, 0, 500, 0),
+            stroke_permille: readIntInput(stroke, 0, 200, 0),
+            stroke_color: hexToLinear(strokeColor.value || "#000000"),
+          },
+        };
+        const blur = readIntInput(shadowBlur, 0, 1000, 0);
+        if (blur > 0) {
+          edit.border = {
+            ...(edit.border as Record<string, unknown>),
+            shadow: {
+              offset_x_permille: 0,
+              offset_y_permille: 20,
+              blur_permille: blur,
+              color: { r: 0, g: 0, b: 0 },
+              density_percent: 40,
+            },
+          };
+        }
+        void panel.editFrame(id, edit).then((ok: boolean) => {
+          layoutStatus(ok ? "画框样式已应用（一步确认）" : "样式提交失败");
+          if (ok) renderCurrent();
+        });
+      });
+      return;
+    }
+    if (key === "text") {
+      const text = (node.kind as { Text?: Record<string, unknown> }).Text;
+      if (!text) return;
+      const lines = (text.lines ?? []) as string[];
+      const content = field("内容", lines.join("\n"), "layout-prop-text");
+      const fontSize = field("字号", String(text.font_size ?? 24), "layout-prop-num");
+      const align = field("对齐", String(text.align ?? "Left"), "layout-prop-align");
+      const apply = applyButton("应用文字");
+      registry.add(apply, "click", () => {
+        void panel.editText(id, {
+          lines: content.value.split("\n").filter((line) => line.length > 0),
+          font_size: readIntInput(fontSize, 1, 4_096, 24),
+          align: ["Left", "Center", "Right"].includes(align.value) ? align.value : "Left",
+        }).then((ok: boolean) => {
+          layoutStatus(ok ? "文字已应用（字形按 Core Text 重排）" : "文字提交失败");
+          if (ok) renderCurrent();
+        });
+      });
+      return;
+    }
+    if (key === "shape") {
+      const shape = (node.kind as { Shape?: Record<string, unknown> }).Shape;
+      if (!shape) return;
+      const fill = field("填充色", shape.fill ? linearToHex(colorParts(shape.fill)) : "", "layout-prop-color");
+      const stroke = field("描边色", shape.stroke ? linearToHex(colorParts(shape.stroke)) : "", "layout-prop-color");
+      const strokeW = field("描边‰", String(shape.stroke_permille ?? 0), "layout-prop-num");
+      const apply = applyButton("应用装饰外观");
+      registry.add(apply, "click", () => {
+        const edit: Record<string, unknown> = {
+          stroke_permille: readIntInput(strokeW, 0, 200, 0),
+        };
+        if (fill.value) edit.fill = hexToLinear(fill.value);
+        if (edit.fill) edit.clear_fill = false;
+        if (stroke.value) edit.stroke = hexToLinear(stroke.value);
+        void panel.editShape(id, edit).then((ok: boolean) => {
+          layoutStatus(ok ? "装饰外观已应用" : "外观提交失败");
+          if (ok) renderCurrent();
+        });
+      });
+    }
+  }
+
+  /** 颜色对象 → 十六进制（非法回落黑色）。 */
+  function colorParts(color: unknown): [number, number, number] {
+    const c = color as { r?: number; g?: number; b?: number } | undefined;
+    return [c?.r ?? 0, c?.g ?? 0, c?.b ?? 0];
   }
 
   function findNodeById(root: LayoutNodeLike | null, id: number): LayoutNodeLike | null {
@@ -983,8 +1226,12 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     clearHandoff(handoff);
     syncBringSet();
     clearInspectImage();
-    canvasDisposer?.();
-    canvasDisposer = null;
+    stage?.dispose();
+    stage = null;
+    if (viewSaveTimer !== null) {
+      win.clearTimeout(viewSaveTimer);
+      viewSaveTimer = null;
+    }
     registry.dispose();
   }
 
@@ -1393,14 +1640,31 @@ export function createLayoutController(deps: LayoutControllerDeps) {
         if (ok) renderCurrent();
       });
     });
-    const canvasEl = el("layout-canvas");
-    if (canvasEl) {
-      registry.add(canvasEl, "wheel", (event: Event) => {
-        if (!panel.state.assetId) return;
-        const keyEvent = event as WheelEvent;
-        void panel.touchView(serializeView(panel.state, { zoom: keyEvent.deltaY > 0 ? 1 : 2 }));
-      }, { passive: true });
+    for (const [buttonId, shapeKind, stroke] of [
+      ["layout-add-rect", "rect", 0],
+      ["layout-add-ellipse", "ellipse", 0],
+      ["layout-add-line", "line", 40],
+    ] as const) {
+      registry.add(el(buttonId), "click", () => {
+        void panel.addShape(shapeKind).then((nodeId: number | null) => {
+          if (nodeId !== null) {
+            selectedFrame = nodeId;
+            layoutStatus(`已加入装饰 ${nodeId}（可拖动与改外观）`);
+            renderCurrent();
+          } else {
+            layoutStatus("先新建或打开作品");
+          }
+        });
+      });
     }
+    registry.add(el("layout-enter-framing"), "click", () => enterFraming());
+    registry.add(el("layout-exit-framing"), "click", () => exitFraming(true));
+    registry.add(el("layout-cancel-framing"), "click", () => exitFraming(false));
+    registry.add(el("layout-fit-view"), "click", () => {
+      stage?.fit();
+      const label = el("layout-zoom-label");
+      if (label && stage) label.textContent = stage.zoomLabel();
+    });
   }
 
   async function pickExportDir(): Promise<string | null> {

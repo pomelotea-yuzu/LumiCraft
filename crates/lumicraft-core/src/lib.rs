@@ -97,9 +97,10 @@ pub use layout_grid::{
     GridBuildReport, GridSpec, build_grid, rearrange_frames, restore_empty_frame,
 };
 pub use layout_ops::{
-    FrameBorderEdit, FrameEdit, FrameFramingEdit, FrameTransformEdit, PlaceAutoReport,
-    adopt_foreground, edit_foreground_transform, edit_frame, place_pending, place_pending_auto,
-    replace_frame_binding, replace_frame_from_pending,
+    FrameBorderEdit, FrameEdit, FrameFramingEdit, FrameTransformEdit, PlaceAutoReport, ShapeEdit,
+    TextEdit, add_shape, adopt_foreground, edit_foreground_transform, edit_frame, edit_shape_node,
+    edit_text_node, place_pending, place_pending_auto, replace_frame_binding,
+    replace_frame_from_pending,
 };
 pub use layout_slice::{
     SliceConflict, SliceRect, order_slice_rects, resolve_slice_rects, resolve_target_size,

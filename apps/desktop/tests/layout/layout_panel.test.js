@@ -642,18 +642,23 @@ test("添加文字回执失败保留确认文档，取景零值原样提交", as
   assert.equal(edit.args.req.edit.framing.center_y_permille, 0);
 });
 
-test("编辑回执修订不符时报告冲突且不刷新状态", async () => {
+test("编辑回执修订不符时报告冲突并重读确认画面（V4-19 任务8）", async () => {
   const h = harness((name) => {
     if (name === "prod_layout_create_blank") return frameDoc(1);
     if (name === "prod_layout_edit_frame") return { revision: 9 };
-    return receipt();
+    // 写入判定失败：重读恢复最后一次确认文档及画面。
+    return frameDoc(1);
   });
   await h.panel.createBlank(1000, 800, "作品");
   const before = JSON.stringify(h.panel.state.document);
   assert.equal(await h.panel.editFrame(2, { transform: { x: 5 } }), false);
   assert.equal(h.panel.state.revision, 1);
-  assert.equal(JSON.stringify(h.panel.state.document), before);
+  assert.equal(JSON.stringify(h.panel.state.document), before, "恢复最后一次确认文档");
   assert.ok(h.errors.length >= 1, "冲突有可读反馈");
+  assert.ok(
+    h.calls.some((c) => c.name === "prod_layout_open"),
+    "失败后经档库重读确认画面",
+  );
 });
 
 test("inspectFrame 只读调用成像检查命令并返回字节", async () => {
