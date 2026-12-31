@@ -167,6 +167,40 @@ impl Archive {
             .map_err(|_| ArchiveError::Write("auto_mask_list_row"))
     }
 
+    /// V4-20 · 按确切来源修法（内容身份 + 显影键 + 类别）列出已确认覆盖对象身份。
+    ///
+    /// 与 [`Self::list_auto_mask_refs`] 分开：只命中该修订的显影前缀，不接受
+    /// 同源不同修法或别的区域的覆盖对象。
+    ///
+    /// # Errors
+    /// SQL 准备、查询或行解码失败时返回稳定错误。
+    pub fn list_auto_mask_refs_exact(
+        &self,
+        source_hex: &str,
+        develop_key: &str,
+        kind: &str,
+    ) -> Result<Vec<(String, String, String)>, ArchiveError> {
+        let conn = self.connection()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT object_id, content_id, kind FROM auto_mask
+                   WHERE source_hex = ?1 AND develop_key = ?2 AND kind = ?3
+                   ORDER BY created_at DESC",
+            )
+            .map_err(|_| ArchiveError::Write("auto_mask_list_prepare"))?;
+        let rows = statement
+            .query_map(params![source_hex, develop_key, kind], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|_| ArchiveError::Write("auto_mask_list_query"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ArchiveError::Write("auto_mask_list_row"))
+    }
+
     /// 核对覆盖对象身份是否存在且内容摘要一致（只读元数据，不解码 BLOB）。
     ///
     /// # Errors

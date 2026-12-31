@@ -1018,25 +1018,55 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     }
   }
 
-  // 列出来源框可用的命名蒙版候选。
+  // V4-20 任务8：列出来源框按确切来源修法可用的蒙版候选（主体覆盖 + 离线手绘蒙版），
+  // 带覆盖预览、裁后坐标包围盒、初始位置与作品修订/绑定身份；失败返回空清单。
   async function foregroundCandidates(frameId) {
+    if (!state.assetId) return null;
     try {
-      return await invoke("prod_layout_foreground_candidates", { assetId: state.assetId, frameId });
+      const result = await invoke("prod_layout_foreground_candidates", {
+        assetId: state.assetId,
+        frameId,
+      });
+      if (Array.isArray(result)) {
+        // 兼容旧后端：补上当前作品身份，界面按过期核验丢弃。
+        return {
+          assetId: state.assetId,
+          revision: state.revision,
+          frameId,
+          bindingKey: "",
+          candidates: result,
+          note: "",
+        };
+      }
+      return result && typeof result === "object" ? result : null;
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务8：逐个核验作品里的跨格前景（覆盖对象与映射是否仍可解释）。
+  async function foregroundDiagnostics() {
+    if (!state.assetId) return [];
+    try {
+      const rows = await invoke("prod_layout_foreground_diagnostics", { assetId: state.assetId });
+      return Array.isArray(rows) ? rows : [];
     } catch (error) {
       failWithRecord(error);
       return [];
     }
   }
 
-  // 从来源框 adopting 覆盖对象生成跨格前景（一步确认）。
-  // binding/mask/shadow 由调用方按确切来源修订与已核验覆盖对象组装。
-  async function adoptForeground(sourceFrameId, binding, mask, shadow, name) {
+  // 从来源框 adopted 覆盖对象生成跨格前景（一步确认）。
+  // binding/mask/shadow 由调用方按确切来源修订与已核验覆盖对象组装；
+  // expectedRevision 可为候选取得时的作品修订（过期由服务拒绝，不改作品）。
+  async function adoptForeground(sourceFrameId, binding, mask, shadow, name, expectedRevision) {
     if (!state.document || !state.assetId) return null;
     try {
       const receipt = await invoke("prod_layout_adopt_foreground", {
         req: {
           assetId: state.assetId,
-          expectedRevision: state.revision,
+          expectedRevision: expectedRevision ?? state.revision,
           sourceFrameId,
           binding,
           mask,
@@ -1501,6 +1531,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     exportWhole,
     exportContinue,
     foregroundCandidates,
+    foregroundDiagnostics,
     adoptForeground,
     editForeground,
     buildGrid,

@@ -1222,18 +1222,34 @@ pub async fn prod_layout_inspect_frame(
     Ok(tauri::ipc::Response::new(bytes))
 }
 
-/// 列出来源框可用的命名蒙版候选（只读）。
+/// V4-20 任务8 · 列出来源框可用的蒙版候选（只读）：按确切来源修法列出已确认主体覆盖
+/// 与离线手绘蒙版，带覆盖预览、裁后坐标包围盒、初始位置与作品/绑定身份。
 #[tauri::command]
 pub fn prod_layout_foreground_candidates(
     state: State<'_, ProdState>,
     asset_id: String,
     frame_id: u64,
 ) -> Result<serde_json::Value, String> {
-    let candidates = state
+    state.ensure_archive();
+    let list = state
         .service
         .layout_foreground_candidates(&asset_id, frame_id)
         .map_err(|e| state.fail(e))?;
-    Ok(serde_json::Value::Array(candidates))
+    serde_json::to_value(list).map_err(|_| "layout.foreground_candidates".to_string())
+}
+
+/// V4-20 任务8 · 逐个核验作品里的跨格前景（覆盖对象与映射是否仍可解释）。
+#[tauri::command]
+pub fn prod_layout_foreground_diagnostics(
+    state: State<'_, ProdState>,
+    asset_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let rows = state
+        .service
+        .layout_foreground_diagnostics(&asset_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(rows).map_err(|_| "layout.foreground_candidates".to_string())
 }
 
 /// 从来源框采用命名蒙版生成跨格前景。
@@ -1296,11 +1312,11 @@ pub fn prod_layout_edit_foreground(
     req: LayoutEditForegroundReq,
 ) -> Result<serde_json::Value, String> {
     state.ensure_archive();
-    let edit: lumicraft_core::FrameTransformEdit =
+    let edit: lumicraft_core::ForegroundEdit =
         serde_json::from_value(req.edit).map_err(|_| "layout.edit_invalid".to_string())?;
     let revision = state
         .service
-        .layout_edit_foreground(
+        .layout_edit_foreground_node(
             &req.asset_id,
             req.expected_revision,
             req.node_id,

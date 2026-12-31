@@ -103,6 +103,7 @@ pub mod layout_caption;
 pub mod layout_export;
 pub mod layout_export_flow;
 mod layout_flow;
+pub mod layout_foreground;
 pub mod layout_glyphs;
 pub mod layout_render;
 pub mod layout_slice_plan;
@@ -308,6 +309,7 @@ pub use layout_export_flow::{LayoutExportPlan, plan_layout_export, plan_layout_e
 pub use layout_flow::{
     LayoutOpen, TemplateCleanupPreview, TemplatePreview, new_layout_asset_id, pending_from_binding,
 };
+pub use layout_foreground::{ForegroundCandidate, ForegroundCandidateList, ForegroundDiagnostic};
 pub use layout_glyphs::{
     CoreTextAssembler, GlyphAssembleRequest, GlyphLayout, GlyphLine, GlyphPlacement, GlyphRaster,
     GlyphRasterRequest, GlyphRasterizer, layout_identity, parse_glyph_raster, rasterize_glyphs,

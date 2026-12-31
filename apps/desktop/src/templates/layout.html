@@ -127,6 +127,15 @@
         <div id="layout-object-list" role="list"></div>
         <div class="layout-list-title">所选对象属性</div>
         <div id="layout-object-props" role="list" aria-live="polite"></div>
+        <!-- V4-20 任务8 · 跨格主体蒙版候选：覆盖预览、裁后包围盒、初始位置与显式采用/取消 -->
+        <section id="layout-fg-picker" aria-label="选择跨格主体蒙版" hidden>
+          <div class="layout-fg-picker-head">
+            <strong>选择主体覆盖</strong>
+            <button id="layout-fg-cancel" type="button" title="取消选择蒙版，不修改作品">取消</button>
+          </div>
+          <div id="layout-fg-note" class="layout-prop-row" role="status" aria-live="polite"></div>
+          <div id="layout-fg-candidates" role="list"></div>
+        </section>
         <details id="layout-pending-fold">
           <summary>待放栏（按确认顺序）</summary>
           <div id="layout-pending-list" role="list"></div>

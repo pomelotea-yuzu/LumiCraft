@@ -859,6 +859,7 @@ pub fn run() {
             production::layout::prod_layout_inspect_frame,
             production::layout::prod_layout_foreground_candidates,
             production::layout::prod_layout_adopt_foreground,
+            production::layout::prod_layout_foreground_diagnostics,
             production::layout::prod_layout_edit_foreground,
             production::layout::prod_layout_build_grid,
             production::layout::prod_layout_build_grid_from_source,

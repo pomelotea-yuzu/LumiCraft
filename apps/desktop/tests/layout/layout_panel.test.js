@@ -452,20 +452,58 @@ test("editForeground 传 transform 部分更新", async () => {
     return [];
   });
   await h.panel.createBlank(1920, 1080, "作品");
-  assert.equal(await h.panel.editForeground(10, { x: 100 }), true);
+  assert.equal(await h.panel.editForeground(10, { transform: { x: 100 } }), true);
   const call = h.calls.find((c) => c.name === "prod_layout_edit_foreground");
-  assert.deepEqual(call.args.req.edit, { x: 100 });
+  assert.deepEqual(call.args.req.edit, { transform: { x: 100 } });
 });
 
-test("foregroundCandidates 返回真实覆盖对象身份", async () => {
+test("foregroundCandidates 回显候选覆盖与作品/绑定身份，foregroundDiagnostics 返回逐层诊断", async () => {
   const h = harness((name) => {
     if (name === "prod_layout_create_blank") return receipt(1);
-    if (name === "prod_layout_foreground_candidates") return [{ objectId: "o1", contentId: "h1", kind: "subject" }];
+    if (name === "prod_layout_foreground_candidates") {
+      return {
+        assetId: "w1",
+        revision: 1,
+        frameId: 2,
+        bindingKey: "bk",
+        candidates: [
+          { objectId: "o1", contentId: "h1", kind: "subject", gridWidth: 16, gridHeight: 24, preview: [1, 2] },
+        ],
+        note: "",
+      };
+    }
+    if (name === "prod_layout_foreground_diagnostics") {
+      return [{ nodeId: 10, resolvable: false, reason: "layout.mask_missing" }];
+    }
     return [];
   });
   await h.panel.createBlank(1920, 1080, "作品");
   const list = await h.panel.foregroundCandidates(2);
-  assert.equal(list[0].objectId, "o1");
+  assert.equal(list.assetId, "w1");
+  assert.equal(list.revision, 1);
+  assert.equal(list.bindingKey, "bk");
+  assert.equal(list.candidates[0].objectId, "o1");
+  const call = h.calls.find((c) => c.name === "prod_layout_foreground_candidates");
+  assert.equal(call.args.assetId, "w1");
+  assert.equal(call.args.frameId, 2);
+  const diag = await h.panel.foregroundDiagnostics();
+  assert.equal(diag[0].reason, "layout.mask_missing");
+  assert.equal(h.calls.find((c) => c.name === "prod_layout_foreground_diagnostics").args.assetId, "w1");
+});
+
+test("adoptForeground 可带候选取得时的期望修订（旧候选由服务拒绝）", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_adopt_foreground") return { revision: 2, nodeId: 10 };
+    if (name === "prod_layout_open") return receipt(2);
+    return [];
+  });
+  await h.panel.createBlank(1920, 1080, "作品");
+  const binding = { content_id: "abc", variant_id: "", revision: 3 };
+  const mask = { object_id: "brush:2", content_id: "hash", enabled: true, inset: 0, feather: 0 };
+  await h.panel.adoptForeground(2, binding, mask, null, "主体", 1);
+  const call = h.calls.find((c) => c.name === "prod_layout_adopt_foreground");
+  assert.equal(call.args.req.expectedRevision, 1, "使用候选取得时的作品修订而非当前修订");
 });
 
 test("setSlices 写入行列留隙并采纳回执", async () => {

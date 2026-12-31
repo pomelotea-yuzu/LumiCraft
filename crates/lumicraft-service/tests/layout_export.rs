@@ -315,14 +315,11 @@ fn freeze_chooses_free_name_and_run_never_overwrites_conflicting_file() {
 }
 
 #[test]
-fn freeze_rejects_unsupported_nodes_with_stable_reason() {
+fn visible_foreground_reports_missing_coverage_and_hidden_layer_does_not_block() {
     let seeded = seed_layout("unsupported");
-    let mut document = seeded
-        .service
-        .layout_open(&seeded.asset_id)
-        .unwrap()
-        .document;
-    // 前景（跨格主体）在 V4-20 任务8-9 之前仍不支持正式整幅输出。
+    let opened = seeded.service.layout_open(&seeded.asset_id).unwrap();
+    let mut document = opened.document.clone();
+    // 可见前景缺绑定与覆盖：预检/执行要指出受影响层，不得静默丢弃。
     document.root.children.push(LayoutNode {
         node_id: 99,
         name: "跨格主体".to_string(),
@@ -345,22 +342,42 @@ fn freeze_rejects_unsupported_nodes_with_stable_reason() {
         locked: false,
         children: Vec::new(),
     });
-    // 直接对冻结计划检查与落盘后再冻结走同一拒绝口径。
-    let plan = plan_layout_export(&document, &seeded.out_dir, 320, "png", "x");
-    assert!(plan.is_err());
-    seeded
+    let revision = seeded
         .service
-        .layout_commit_step(&seeded.asset_id, 3, "含前景", &document, "")
+        .layout_commit_step(&seeded.asset_id, opened.revision, "含前景", &document, "")
         .unwrap();
     let error = seeded
         .service
-        .layout_export_freeze(&seeded.asset_id, &seeded.out_dir, 320, "png", "x")
+        .layout_export_freeze(&seeded.asset_id, &seeded.out_dir, 320, "png", "含前景")
         .err()
         .unwrap();
     assert!(
-        error.stable_code().contains("unsupported_foreground"),
-        "{}",
+        error.stable_code().contains("foreground_binding_missing")
+            || error.stable_code().contains("foreground_mask_unverified"),
+        "原因: {}",
         error.stable_code()
+    );
+    // 隐藏该层后按当前画面重新预检与出片成功（隐藏节点退出有效依赖）。
+    document.root.children.iter_mut().for_each(|node| {
+        if node.node_id == 99 {
+            node.visible = false;
+        }
+    });
+    let revision = seeded
+        .service
+        .layout_commit_step(&seeded.asset_id, revision, "隐藏前景", &document, "")
+        .unwrap();
+    assert!(revision > opened.revision);
+    let ticket = seeded
+        .service
+        .layout_export_freeze(&seeded.asset_id, &seeded.out_dir, 320, "png", "隐藏前景")
+        .unwrap();
+    let ticket = seeded.service.layout_export_run(&ticket.batch_id).unwrap();
+    assert_eq!(
+        ticket.rows[0].state,
+        RowState::Published,
+        "隐藏前景不应阻止出片: {:?}",
+        ticket.rows[0].reason
     );
     std::fs::remove_dir_all(&seeded.root).ok();
 }

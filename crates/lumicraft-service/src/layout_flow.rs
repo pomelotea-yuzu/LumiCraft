@@ -1267,61 +1267,56 @@ impl EditorService {
             .map_err(layout_archive_error)
     }
 
-    /// 列出来源框可用的覆盖对象候选（只读，不写盘）。
+    /// V4-20 任务8 · 列出来源框可用的蒙版候选（只读，不写盘）。
     ///
-    /// 只返回档库里已按该来源确切内容身份确认保存的覆盖对象身份；这些对象绑定
-    /// 裁后照片坐标，可直接用于前景。未验/失联返回空列表。供「添加跨格主体」展示。
+    /// 按选中画框绑定的**确切照片修法**计算：已确认主体覆盖按同一内容身份、显影键
+    /// 与源网格筛选；另列出该修法确认文档里的离线手绘蒙版。候选带覆盖预览、
+    /// 裁后坐标包围盒与跟随来源框的初始位置，并附作品修订与绑定摘要供丢弃过期候选。
     ///
     /// # Errors
-    /// 作品不存在、框不存在或无工作区时返回稳定错误。
+    /// 作品或画框不存在、画框未绑定、绑定与确认文档网格不一致或存档读取失败时返回稳定错误。
     pub fn layout_foreground_candidates(
         &self,
         asset_id: &str,
         frame_id: u64,
-    ) -> Result<Vec<serde_json::Value>, ServiceError> {
+    ) -> Result<crate::layout_foreground::ForegroundCandidateList, ServiceError> {
         let archive = self.layout_archive()?;
         let record = archive
             .load_layout_asset(asset_id)
             .map_err(|_| ServiceError::Fault("layout.open"))?
             .ok_or(ServiceError::Fault("layout.missing"))?;
-        let frame = record
-            .document
-            .root
-            .children
-            .iter()
-            .find(|n| n.node_id == frame_id)
+        let frame = find_layout_node(&record.document.root, frame_id)
             .ok_or(ServiceError::Fault("layout.frame_not_found"))?;
         let lumicraft_core::LayoutNodeKind::Frame {
+            framing,
+            border,
             binding: Some(binding),
             ..
         } = &frame.kind
         else {
             return Err(ServiceError::Fault("layout.frame_unbound"));
         };
-        let objects = archive
-            .list_auto_mask_refs(&binding.content_id)
-            .map_err(|_| ServiceError::Fault("layout.mask_list"))?;
-        Ok(objects
-            .into_iter()
-            .map(|(object_id, content_id, kind)| {
-                serde_json::json!({
-                    "objectId": object_id,
-                    "contentId": content_id,
-                    "kind": kind,
-                    "name": kind,
-                    "id": object_id,
-                })
-            })
-            .collect())
+        crate::layout_foreground::candidate_list(
+            self,
+            &archive,
+            asset_id,
+            record.revision,
+            frame_id,
+            binding,
+            &frame.transform,
+            *framing,
+            border.inner_pad_permille,
+        )
     }
 
-    /// 从来源框采用命名蒙版生成跨格前景（一次确认）。
+    /// V4-20 任务8 · 从来源框采用已核验蒙版生成跨格前景（一次确认）。
     ///
-    /// 覆盖对象引用须经核验：`mask` 的 `object_id`/`content_id` 对应用户确认的已存覆盖，
-    /// 绑定裁后照片坐标；服务不凭文件名猜覆盖。
+    /// 接纳时核对作品修订、源框仍绑定同一照片修法、覆盖引用对应当前修法下可解释的
+    /// 候选（已确认主体覆盖或离线手绘蒙版）及网格；过期或不可解释的引用一律拒绝，
+    /// 不留下半成品修订。
     ///
     /// # Errors
-    /// 作品不存在、源框非画框、绑定/覆盖非法、修订过期或写盘失败时返回稳定错误。
+    /// 作品不存在、修订过期、源框非画框或绑定已变、覆盖无法核验、文档非法或写盘失败时返回稳定错误。
     #[allow(clippy::too_many_arguments)]
     pub fn layout_adopt_foreground(
         &self,
@@ -1334,19 +1329,32 @@ impl EditorService {
         display_name: &str,
     ) -> Result<(u64, u64), ServiceError> {
         let archive = self.layout_archive()?;
-        // 覆盖对象引用须先核验：有 object_id 时必须是档库已确认对象且摘要一致；
-        // 否则拒绝，避免伪造引用进入作品。
-        if !mask.object_id.is_empty()
-            && !archive
-                .verify_auto_mask_identity(&mask.object_id, &mask.content_id)
-                .map_err(|_| ServiceError::Fault("layout.mask_verify"))?
-        {
-            return Err(ServiceError::Fault("layout.mask_unverified"));
-        }
         let record = archive
             .load_layout_asset(asset_id)
             .map_err(|_| ServiceError::Fault("layout.open"))?
             .ok_or(ServiceError::Fault("layout.missing"))?;
+        if record.revision != expected_revision {
+            return Err(ServiceError::Stale("layout.stale_revision"));
+        }
+        let frame_binding = {
+            let frame = find_layout_node(&record.document.root, source_frame_id)
+                .ok_or(ServiceError::Fault("layout.frame_not_found"))?;
+            let lumicraft_core::LayoutNodeKind::Frame {
+                binding: Some(actual),
+                ..
+            } = &frame.kind
+            else {
+                return Err(ServiceError::Fault("layout.frame_unbound"));
+            };
+            actual.clone()
+        };
+        if frame_binding != binding {
+            return Err(ServiceError::Fault("layout.frame_binding_changed"));
+        }
+        if !mask.is_filled() || !mask.enabled {
+            return Err(ServiceError::Fault("layout.mask_unverified"));
+        }
+        crate::layout_foreground::verify_adoption(self, &archive, &binding, &mask)?;
         let mut document = record.document;
         let node_id = lumicraft_core::adopt_foreground(
             &mut document,
@@ -1367,6 +1375,59 @@ impl EditorService {
             )
             .map_err(layout_archive_error)?;
         Ok((revision, node_id))
+    }
+
+    /// V4-20 任务9 · 编辑跨格前景（独立变换、投影、显隐与锁定），一次确认。
+    ///
+    /// # Errors
+    /// 作品不存在、节点非前景、参数越界、投影同时给出与清除、修订过期或写盘失败时返回稳定错误。
+    pub fn layout_edit_foreground_node(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        node_id: u64,
+        edit: &lumicraft_core::ForegroundEdit,
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        lumicraft_core::edit_foreground_node(&mut document, node_id, edit)
+            .map_err(|_| ServiceError::Fault("layout.edit_foreground"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(layout_archive_error)
+    }
+
+    /// V4-20 任务8 · 逐个核验作品里的跨格前景：覆盖对象与映射是否仍可解释。
+    ///
+    /// 旧引用无法核验来源修订或映射时给出对应层与稳定原因，供界面提示重新选择覆盖。
+    ///
+    /// # Errors
+    /// 作品不存在或存档读取失败时返回稳定错误；失联项体现在返回行里。
+    pub fn layout_foreground_diagnostics(
+        &self,
+        asset_id: &str,
+    ) -> Result<Vec<crate::layout_foreground::ForegroundDiagnostic>, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        Ok(crate::layout_foreground::diagnostics(
+            self,
+            &archive,
+            &record.document,
+        ))
     }
 
     /// 独立编辑前景的外框变换（移动/缩放/旋转/翻转），一次确认。
@@ -2213,7 +2274,7 @@ impl EditorService {
     ///
     /// # Errors
     /// 状态锁失败或全部候选核验失败时返回稳定错误。
-    fn resolve_source_multi(
+    pub(crate) fn resolve_source_multi(
         &self,
         content_id: &str,
         variant_id: &str,
@@ -2782,14 +2843,19 @@ impl EditorService {
     }
 }
 
-/// 裁后尺寸：有裁剪矩形时取矩形范围，否则用输入有效尺寸。
+/// 裁后尺寸：有裁剪矩形时取矩形范围；无裁框时成片网格随构图角换宽高
+/// （四分之一转交换宽高，细转为零时）。带扩展段不改变网格尺寸。
 pub(crate) fn effective_crop_size(
     document: &lumicraft_core::EditDocument,
     input: (u32, u32),
 ) -> (u32, u32) {
-    match document.crop {
-        Some(crop) => (crop.width.max(1), crop.height.max(1)),
-        None => input,
+    if let Some(crop) = document.crop {
+        return (crop.width.max(1), crop.height.max(1));
+    }
+    if document.framing.quarter_turns % 2 == 1 {
+        (input.1.max(1), input.0.max(1))
+    } else {
+        input
     }
 }
 
@@ -3001,28 +3067,58 @@ mod tests {
         );
     }
 
-    fn insert_test_auto_mask(service: &EditorService, object_id: &str, content_id: &str) {
-        let archive = service.archive_handle().unwrap();
-        let conn = archive.test_connection();
-        let rect = serde_json::json!({"x":0,"y":0,"width":2,"height":2}).to_string();
-        conn.execute(
-            "INSERT INTO auto_mask (object_id, kind, schema, source_hex, develop_key, source_w, source_h, rect, width, height, content_id, mapping_version, result_version, provider_version, os_version, samples, created_at)
-             VALUES (?1, 'subject', 1, 'src', 'dk', 2, 2, ?2, 2, 2, ?3, 1, 1, 'p', 'os', X'0000803f0000803f0000803f0000803f', 0)",
-            rusqlite::params![object_id, rect, content_id],
-        ).unwrap();
-    }
-
     #[test]
     fn adopt_foreground_and_edit_is_independent_of_source() {
         let (_dir, service) = service_with_archive("fg");
         let created = service.layout_create_blank(1000, 800, "跨格作品").unwrap();
+        let binding = PhotoBinding {
+            content_id: "src".to_string(),
+            variant_id: String::new(),
+            revision: 2,
+            crop_width: 8,
+            crop_height: 8,
+            input_interpretation: "8:8".to_string(),
+            imaging_deps: "dep".to_string(),
+        };
         let (rev2, frame_id) = service
-            .layout_add_frame(&created.asset_id, 1, sample_binding("src"), "跨格作品")
+            .layout_add_frame(&created.asset_id, 1, binding.clone(), "跨格作品")
             .unwrap();
-        insert_test_auto_mask(&service, "obj-1", "mask-hash");
+        // 离线手绘蒙版：该修法确认文档含画笔选区并已存档库，无需来源文件或分析对象。
+        let mut confirmed = lumicraft_core::EditDocument::default();
+        confirmed.local_regions.push(lumicraft_core::LocalRegion {
+            id: 1,
+            enabled: true,
+            geometry: lumicraft_core::RegionGeometry::Brush {
+                strokes: vec![lumicraft_core::BrushStroke {
+                    erase: false,
+                    radius: 2.0,
+                    feather: 0.0,
+                    paths: vec![vec![lumicraft_core::GradientEnd { x: 4.0, y: 4.0 }]],
+                }],
+            },
+            params: lumicraft_core::ParamSet::new(),
+        });
+        service
+            .archive_handle()
+            .unwrap()
+            .store_layout_confirmed_document(
+                &binding.content_id,
+                &binding.variant_id,
+                binding.revision,
+                &confirmed,
+            )
+            .unwrap();
+        let list = service
+            .layout_foreground_candidates(&created.asset_id, frame_id)
+            .unwrap();
+        let brush = list
+            .candidates
+            .iter()
+            .find(|candidate| candidate.kind == "brush")
+            .expect("离线手绘蒙版候选");
         let mask = lumicraft_core::LayoutMaskRef {
-            object_id: "obj-1".to_string(),
-            content_id: "mask-hash".to_string(),
+            object_id: brush.object_id.clone(),
+            content_id: brush.content_id.clone(),
             enabled: true,
             inset: 0,
             feather: 2,
@@ -3032,7 +3128,7 @@ mod tests {
                 &created.asset_id,
                 rev2,
                 frame_id,
-                sample_binding("src"),
+                binding,
                 mask,
                 None,
                 "主体",

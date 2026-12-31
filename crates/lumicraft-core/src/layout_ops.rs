@@ -641,6 +641,55 @@ pub fn edit_foreground_transform(
     document.validate()
 }
 
+/// V4-20 任务9 · 前景节点的部分编辑：外框变换、投影、显隐与锁定。
+///
+/// 与来源画框无关：编辑前景不改变源框绑定、框内取景或照片内容。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ForegroundEdit {
+    pub transform: Option<FrameTransformEdit>,
+    pub visible: Option<bool>,
+    pub locked: Option<bool>,
+    /// 轮廓投影；`None` 保持当前投影。
+    pub shadow: Option<crate::LayoutShadow>,
+    /// 显式清除投影（与 `shadow` 同给时拒绝）。
+    pub clear_shadow: bool,
+}
+
+/// 按节点 ID 编辑前景节点（变换／投影／显隐／锁定），随后整文档校验。
+///
+/// # Errors
+/// 节点不存在、非前景、投影参数同时给出与清除、参数越界或编辑后文档非法时返回稳定诊断码。
+pub fn edit_foreground_node(
+    document: &mut LayoutDocument,
+    node_id: u64,
+    edit: &ForegroundEdit,
+) -> Result<(), LayoutDocumentError> {
+    if edit.clear_shadow && edit.shadow.is_some() {
+        return Err(LayoutDocumentError::Border);
+    }
+    let node =
+        find_node_mut(&mut document.root, node_id).ok_or(LayoutDocumentError::FrameNotFound)?;
+    if !node.kind.is_foreground() {
+        return Err(LayoutDocumentError::FrameNotFound);
+    }
+    if let Some(transform) = edit.transform.as_ref() {
+        apply_transform_edit(&mut node.transform, transform);
+    }
+    if let Some(visible) = edit.visible {
+        node.visible = visible;
+    }
+    if let Some(locked) = edit.locked {
+        node.locked = locked;
+    }
+    if (edit.clear_shadow || edit.shadow.is_some())
+        && let LayoutNodeKind::Foreground(fg) = &mut node.kind
+    {
+        fg.shadow.clone_from(&edit.shadow);
+    }
+    document.validate()
+}
+
 fn apply_transform_edit(t: &mut crate::FrameTransform, edit: &FrameTransformEdit) {
     if let Some(v) = edit.x {
         t.x = v;

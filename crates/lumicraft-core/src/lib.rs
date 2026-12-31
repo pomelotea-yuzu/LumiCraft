@@ -93,18 +93,18 @@ pub use layout_batch::{
     fillable_frame_count,
 };
 pub use layout_eval::{
-    LayoutInputs, LayoutMaskField, LayoutNodeAsset, compose_layout, layout_mask_key, shape_key,
-    text_glyph_key,
+    LayoutInputs, LayoutMaskField, LayoutNodeAsset, compose_layout, layout_mask_key,
+    map_source_coverage_to_output, shape_key, text_glyph_key,
 };
 pub use layout_grid::{
     GridBuildReport, GridSpec, build_grid, rearrange_frames, restore_empty_frame,
 };
 pub use layout_ops::{
-    BadgeEdit, CaptionEdit, FrameBorderEdit, FrameEdit, FrameFramingEdit, FrameTransformEdit,
-    PlaceAutoReport, ShapeEdit, TextEdit, add_badge, add_caption, add_shape, adopt_foreground,
-    edit_badge_node, edit_caption_node, edit_foreground_transform, edit_frame, edit_shape_node,
-    edit_text_node, place_pending, place_pending_auto, replace_frame_binding,
-    replace_frame_from_pending,
+    BadgeEdit, CaptionEdit, ForegroundEdit, FrameBorderEdit, FrameEdit, FrameFramingEdit,
+    FrameTransformEdit, PlaceAutoReport, ShapeEdit, TextEdit, add_badge, add_caption, add_shape,
+    adopt_foreground, edit_badge_node, edit_caption_node, edit_foreground_node,
+    edit_foreground_transform, edit_frame, edit_shape_node, edit_text_node, place_pending,
+    place_pending_auto, replace_frame_binding, replace_frame_from_pending,
 };
 pub use layout_slice::{
     SliceConflict, SliceRect, order_slice_rects, resolve_slice_rects, resolve_target_size,
@@ -120,7 +120,7 @@ pub use photo_layout::{
     LAYOUT_ENGINE_VERSION, LAYOUT_OPERATOR_VERSION, LAYOUT_TREE_VERSION, LayoutDocument,
     LayoutDocumentError, LayoutMaskRef, LayoutNode, LayoutNodeKind, LayoutShadow, LinearRgb,
     MAX_LAYOUT_NODES, MAX_SLICE_AXIS, MAX_SLICE_CELLS, PendingPhoto, PhotoBinding, ShapeContent,
-    ShapeKind, SliceCrop, SliceSettings, TextAlign, TextContent,
+    ShapeKind, SliceCrop, SliceSettings, TextAlign, TextContent, brush_mask_identity,
 };
 
 pub use analysis::{
@@ -277,8 +277,8 @@ pub use light_color_patch::{LightColorPatchParts, keys as light_color_keys};
 pub use local::{
     AutoStroke, BrushStroke, LOCAL_ADJUSTMENT_KEYS, LocalOps, LocalRegion, MAX_BRUSH_RADIUS,
     MAX_LOCAL_POINTS, MAX_LOCAL_REGIONS, MAX_LOCAL_STROKES, MAX_STROKE_POINTS, MIN_BRUSH_RADIUS,
-    RegionGeometry, RegionId, SubjectCutout, compose_strokes, compose_strokes_from, linear_weight,
-    radial_weight, validate_regions,
+    RegionGeometry, RegionId, SubjectCutout, canonical_brush_strokes, compose_strokes,
+    compose_strokes_from, linear_weight, radial_weight, validate_regions,
 };
 pub use lut::{
     LOCAL_LUT_CANONICAL_TAG, LOCAL_LUT_CANONICAL_VERSION, LOCAL_LUT_INTERPRETATION,

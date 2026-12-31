@@ -106,8 +106,10 @@ interface LayoutPanelApi {
   addTextLayer(input: Record<string, unknown>): Promise<{ ok?: boolean; layout?: Record<string, unknown> } | null>;
   previewTemplate(options?: Record<string, unknown>, workId?: string): Promise<Record<string, unknown> | null>;
   saveTemplate(name: string, options?: Record<string, unknown>, workId?: string): Promise<unknown>;
-  foregroundCandidates(frameId: number): Promise<Array<Record<string, unknown>>>;
-  adoptForeground(sourceFrameId: number, binding: unknown, mask: unknown, shadow: unknown, name?: string): Promise<unknown>;
+  foregroundCandidates(frameId: number): Promise<Record<string, unknown> | null>;
+  foregroundDiagnostics(): Promise<Array<Record<string, unknown>>>;
+  adoptForeground(sourceFrameId: number, binding: unknown, mask: unknown, shadow: unknown, name?: string, expectedRevision?: number): Promise<unknown>;
+  editForeground(nodeId: number, edit: Record<string, unknown>, name?: string): Promise<boolean>;
   setSlices(rows: number, columns: number, gutter: number, name?: string): Promise<boolean>;
   setSliceOrder(order: number[], name?: string): Promise<boolean>;
   slicePlan(longEdge: number, baseName: string): Promise<Record<string, unknown> | null>;
@@ -300,6 +302,16 @@ export function createLayoutController(deps: LayoutControllerDeps) {
   let captionDraft: CaptionDraft | null = null;
   // V4-20 任务2 · 题签解析回执序号：只接纳最新请求且作用域与当前作品/修订/来源框一致的回执。
   let captionResolveSeq = 0;
+  // V4-20 任务8 · 跨格主体蒙版候选：请求序号与候选快照（作品/修订/画框/绑定身份）。
+  let fgCandidateSeq = 0;
+  let fgPicker: {
+    assetId: string;
+    revision: number;
+    frameId: number;
+    bindingKey: string;
+    note: string;
+    candidates: Array<Record<string, unknown>>;
+  } | null = null;
   // V4-20 任务4 · 个人模板清理后小图缓存：按模板身份+修订键存对象 URL，列表刷新即释放。
   const templateThumbs = new Map<string, string>();
   // 进行中的小图请求键：列表多次刷新不重复请求；完成后按缓存重绘卡片。
@@ -1119,30 +1131,47 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     row(`格式：${png ? "PNG（保留透明）" : "JPEG（按线性白铺底）"}`);
     row(`目录：${precheck.dir}`);
     row(`文件名：${precheck.plan.fileName as string}`);
-    // 有效依赖状态：已放框逐个核验 + 预检回执中的未支持提示。
-    void panel.frameResolution().then((rows) => {
+    // 有效依赖状态：已放框与可见跨格前景逐个核验；隐藏前景退出有效依赖。
+    void Promise.all([panel.frameResolution(), panel.foregroundDiagnostics()]).then(([rows, fgRows]) => {
       if (precheck === null || body.isConnected === false) return;
-      const missing = rows.filter((r) => r.resolvable !== true);
+      const missingFrames = rows.filter((r) => r.resolvable !== true);
+      // 隐藏的跨格前景退出有效依赖：只按当前可见层阻止接纳。
+      const activeFg = fgRows.filter((r) => {
+        const node = findNodeById(
+          (panel.state.document?.root ?? null) as LayoutNodeLike | null,
+          Number(r.nodeId ?? 0),
+        );
+        return node === null || node.visible !== false;
+      });
+      const missingFg = activeFg.filter((r) => r.resolvable !== true);
+      const missingCount = missingFrames.length + missingFg.length;
       const deps = document.createElement("div");
       deps.className = "layout-prop-row";
-      if (missing.length === 0) {
+      if (missingCount === 0) {
         deps.dataset.tone = "ok";
-        deps.textContent = `有效依赖齐全（${rows.length} 个来源框）`;
+        deps.textContent = `有效依赖齐全（${rows.length} 个来源框${activeFg.length ? `、${activeFg.length} 个跨格前景` : ""}）`;
       } else {
         deps.dataset.tone = "warn";
-        deps.textContent = `有效依赖缺失 ${missing.length} 项：`;
-        for (const m of missing) {
+        deps.textContent = `有效依赖缺失 ${missingCount} 项：`;
+        for (const m of missingFrames) {
           const item = document.createElement("div");
           item.className = "layout-prop-row layout-frame-missing";
           item.dataset.tone = "warn";
           item.textContent = `框 ${m.nodeId}：${reasonText(String(m.reason ?? ""))}`;
           deps.appendChild(item);
         }
+        for (const m of missingFg) {
+          const item = document.createElement("div");
+          item.className = "layout-prop-row layout-fg-missing";
+          item.dataset.tone = "warn";
+          item.textContent = `跨格前景 ${m.nodeId}：${reasonText(String(m.reason ?? ""))}（恢复同一覆盖后重试，或隐藏该层）`;
+          deps.appendChild(item);
+        }
       }
       body.appendChild(deps);
-      if (accept) accept.hidden = missing.length > 0;
+      if (accept) accept.hidden = missingCount > 0;
     });
-    if (accept) accept.hidden = false;
+    if (accept) accept.hidden = true;
   }
 
   /** 失联原因稳定码 → 界面文案（兼容带 service.fault. 前缀的稳定码）。 */
@@ -1161,6 +1190,18 @@ export function createLayoutController(deps: LayoutControllerDeps) {
       "source.mismatch": "组图成员文件已变化",
       "source.temporary": "来源暂时不可读，可稍后重试",
       "pending.unverified": "来源未核验：放入前需重连或换片",
+      "layout.mask_missing": "覆盖对象失联：原覆盖对象已不可读",
+      "layout.mask_mismatch": "覆盖身份与所存引用不符",
+      "layout.mask_grid": "覆盖与当前来源照片网格或构图不一致",
+      "layout.mask_unverified": "来源修订或覆盖暂无法核验",
+      "layout.frame_binding_changed": "画框绑定的照片修法已变化",
+      "layout.stale_revision": "作品已有新修订，请刷新后重新确认",
+      "layout_export.foreground_binding_missing": "跨格前景缺少照片绑定",
+      "layout_export.foreground_mask_missing": "跨格前景覆盖失联：原覆盖对象已不可读",
+      "layout_export.foreground_mask_mismatch": "跨格前景覆盖与确认修法不符",
+      "layout_export.foreground_mask_grid": "跨格前景覆盖与照片网格或显影不一致",
+      "layout_export.foreground_mask_unverified": "跨格前景覆盖无法核验",
+      "layout_export.foreground_grid": "跨格前景覆盖网格与裁后照片不一致",
     };
     return table[key] ?? `来源不可用（${key}）`;
   }
@@ -1290,6 +1331,15 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     props.replaceChildren();
     const s = panel.state;
     const doc = s.document;
+    // V4-20 任务8：换对象、换作品或修订变化后旧候选作废并收起候选区。
+    if (fgPicker && (
+      s.assetId !== fgPicker.assetId
+      || s.revision !== fgPicker.revision
+      || selectedFrame !== fgPicker.frameId
+    )) {
+      clearForegroundPicker();
+    }
+    renderForegroundPicker();
     if (!s.assetId || !doc) return;
     const propRow = (label: string, value: string): void => {
       const row = document.createElement("div");
@@ -1419,6 +1469,49 @@ export function createLayoutController(deps: LayoutControllerDeps) {
         }
         props.appendChild(wrap);
       });
+    } else if (kind.key === "foreground") {
+      const fg = (node.kind as { Foreground?: Record<string, unknown> }).Foreground;
+      if (fg) {
+        const mask = (fg.mask ?? {}) as Record<string, unknown>;
+        const objectId = String(mask.object_id ?? "");
+        const isBrush = objectId.startsWith("brush:");
+        propRow("来源框", `框 ${Number(fg.source_frame_id ?? 0)}（仅溯源，换片不改已采用前景）`);
+        propRow("覆盖", isBrush ? `离线手绘蒙版 · ${objectId}` : `主体覆盖 · ${objectId.slice(0, 10)}`);
+        const fgNodeId = selectedFrame;
+        const fgAssetId = panel.state.assetId;
+        void panel.foregroundDiagnostics().then((rows) => {
+          if (selectedFrame !== fgNodeId || panel.state.assetId !== fgAssetId) return;
+          const row = rows.find((r) => Number(r.nodeId) === fgNodeId);
+          if (!row) return;
+          const wrap = document.createElement("div");
+          wrap.className = "layout-prop-row layout-fg-status";
+          const text = document.createElement("span");
+          if (row.resolvable === true) {
+            wrap.dataset.tone = "ok";
+            text.textContent = "覆盖已核验：按确认修法的网格与内容身份可映射";
+            wrap.appendChild(text);
+          } else {
+            wrap.dataset.tone = "warn";
+            text.textContent = `覆盖无法核验：${reasonText(String(row.reason ?? "layout.mask_unverified"))}`;
+            const retry = document.createElement("button");
+            retry.type = "button";
+            retry.className = "layout-fg-reselect";
+            retry.textContent = "重新选择覆盖";
+            retry.title = "回到来源框重新查看蒙版候选并确认采用";
+            registry.add(retry, "click", () => {
+              const sourceFrame = Number(fg.source_frame_id ?? 0);
+              if (sourceFrame > 0) {
+                selectedFrame = sourceFrame;
+                renderObjectList();
+                renderObjectProps();
+                openForegroundPicker();
+              }
+            });
+            wrap.append(text, retry);
+          }
+          props.appendChild(wrap);
+        });
+      }
     } else if (kind.key === "caption") {
       const caption = captionPayload(node);
       if (caption) {
@@ -1456,7 +1549,9 @@ export function createLayoutController(deps: LayoutControllerDeps) {
               ? panel.editCaption(nodeIdOf(node) ?? 0, { visible: nextVisible })
               : kind.key === "badge"
                 ? panel.editBadge(nodeIdOf(node) ?? 0, { visible: nextVisible })
-                : panel.editFrame(nodeIdOf(node) ?? 0, { visible: nextVisible })
+                : kind.key === "foreground"
+                  ? panel.editForeground(nodeIdOf(node) ?? 0, { visible: nextVisible })
+                  : panel.editFrame(nodeIdOf(node) ?? 0, { visible: nextVisible })
         ).then((ok: boolean) => {
           layoutStatus(ok ? (nextVisible ? "已显示对象" : "已隐藏对象") : "显隐提交失败");
           if (ok) renderCurrent();
@@ -1596,6 +1691,77 @@ export function createLayoutController(deps: LayoutControllerDeps) {
           },
         }).then((ok: boolean) => {
           layoutStatus(ok ? "标识位置已应用（一步确认）" : "标识提交失败");
+          if (ok) renderCurrent();
+        });
+      });
+      return;
+    }
+    if (key === "foreground") {
+      const fg = (node.kind as { Foreground?: Record<string, unknown> }).Foreground;
+      if (!fg) return;
+      const t = node.transform ?? {};
+      const tx = field("X", String(t.x ?? 0), "layout-prop-num");
+      const ty = field("Y", String(t.y ?? 0), "layout-prop-num");
+      const tw = field("宽", String(t.width ?? 100), "layout-prop-num");
+      const th = field("高", String(t.height ?? 100), "layout-prop-num");
+      const angle = field("旋转°", String(Number(t.angle_millideg ?? 0) / 1000), "layout-prop-num");
+      const flip = (label: string, checked: boolean): HTMLInputElement => {
+        const wrap = document.createElement("label");
+        wrap.className = "layout-prop-field";
+        const span = document.createElement("span");
+        span.textContent = label;
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.checked = checked;
+        wrap.append(span, box);
+        props.appendChild(wrap);
+        return box;
+      };
+      const flipH = flip("水平翻转", t.flip_h === true);
+      const flipV = flip("垂直翻转", t.flip_v === true);
+      const shadow = (fg.shadow ?? null) as Record<string, unknown> | null;
+      const shX = field("投影 X‰", String(shadow?.offset_x_permille ?? 0), "layout-prop-num");
+      const shY = field("投影 Y‰", String(shadow?.offset_y_permille ?? 0), "layout-prop-num");
+      const shBlur = field("投影柔化‰", String(shadow?.blur_permille ?? 0), "layout-prop-num");
+      const shDensity = field("投影浓度%", String(shadow?.density_percent ?? 0), "layout-prop-num");
+      const shColor = field(
+        "投影色",
+        linearToHex(colorParts(shadow?.color)),
+        "layout-prop-color",
+      );
+      const apply = applyButton("应用前景变换与投影");
+      registry.add(apply, "click", () => {
+        const degrees = Number(angle.value);
+        const millideg = Number.isFinite(degrees) ? Math.round(degrees * 1000) : 0;
+        const shadowRgb = hexToLinear(shColor.value || "#000000");
+        void panel.editForeground(id, {
+          transform: {
+            x: readIntInput(tx, -16_384, 16_384, 0),
+            y: readIntInput(ty, -16_384, 16_384, 0),
+            width: Math.max(1, readIntInput(tw, 1, 16_384, 100)),
+            height: Math.max(1, readIntInput(th, 1, 16_384, 100)),
+            angle_millideg: Math.max(-360_000, Math.min(360_000, millideg)),
+            flip_h: flipH.checked === true,
+            flip_v: flipV.checked === true,
+          },
+          shadow: {
+            offset_x_permille: readIntInput(shX, -1000, 1000, 0),
+            offset_y_permille: readIntInput(shY, -1000, 1000, 0),
+            blur_permille: readIntInput(shBlur, 0, 1000, 0),
+            // 核心 LinearRgb 为具名通道对象。
+            color: { r: shadowRgb[0], g: shadowRgb[1], b: shadowRgb[2] },
+            density_percent: readIntInput(shDensity, 0, 100, 0),
+          },
+          clear_shadow: false,
+        }).then((ok: boolean) => {
+          layoutStatus(ok ? "前景变换与投影已应用（一步确认）" : "前景提交失败");
+          if (ok) renderCurrent();
+        });
+      });
+      const clear = applyButton("清除投影");
+      registry.add(clear, "click", () => {
+        void panel.editForeground(id, { clear_shadow: true }).then((ok: boolean) => {
+          layoutStatus(ok ? "已清除前景投影" : "清除投影失败");
           if (ok) renderCurrent();
         });
       });
@@ -2427,6 +2593,220 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     }
   }
 
+  // V4-20 任务8 · 跨格主体蒙版候选与显式采用。
+  function clearForegroundPicker(): void {
+    fgCandidateSeq += 1;
+    fgPicker = null;
+  }
+
+  function currentFrameNode(frameId: number): LayoutNodeLike | null {
+    const doc = panel.state.document;
+    if (!doc) return null;
+    return findNodeById(doc.root as LayoutNodeLike, frameId);
+  }
+
+  /** 选中框仍绑定同一照片修法、作品未换且修订未变；否则旧候选与迟到回执作废。 */
+  function foregroundStillCurrent(
+    assetId: string,
+    revision: number,
+    frameId: number,
+    bindingKey: string,
+  ): boolean {
+    if (panel.state.assetId !== assetId || panel.state.revision !== revision) return false;
+    if (selectedFrame !== frameId) return false;
+    const binding = nodeKindFrame(currentFrameNode(frameId))?.Frame?.binding ?? null;
+    return binding !== null && JSON.stringify(binding) === bindingKey;
+  }
+
+  /** 打开蒙版候选：按选中框绑定的确切照片修法列出并回显覆盖与初始位置。 */
+  function openForegroundPicker(): void {
+    const note = el("layout-grid-note");
+    if (selectedFrame === null) {
+      if (note) note.textContent = "先在画布选中一个已绑定照片的画框";
+      return;
+    }
+    const assetBefore = panel.state.assetId;
+    const revisionBefore = panel.state.revision;
+    const frameBefore = selectedFrame;
+    const frame = currentFrameNode(frameBefore);
+    const binding = nodeKindFrame(frame)?.Frame?.binding ?? null;
+    if (!assetBefore || !binding) {
+      if (note) note.textContent = "选中画框还没有绑定照片";
+      return;
+    }
+    const bindingKey = JSON.stringify(binding);
+    const seq = ++fgCandidateSeq;
+    fgPicker = null;
+    renderForegroundPicker();
+    void panel.foregroundCandidates(frameBefore).then((response) => {
+      if (seq !== fgCandidateSeq) return;
+      const stale = !foregroundStillCurrent(assetBefore, revisionBefore, frameBefore, bindingKey);
+      if (stale) {
+        if (note) note.textContent = "画框或作品已变化，请重新选择蒙版";
+        return;
+      }
+      if (!response || typeof response !== "object") {
+        if (note) note.textContent = "读取蒙版候选失败，请稍后重试";
+        return;
+      }
+      if (
+        String(response.assetId ?? "") !== assetBefore
+        || Number(response.revision ?? -1) !== revisionBefore
+        || Number(response.frameId ?? -1) !== frameBefore
+      ) {
+        if (note) note.textContent = "候选已过期（作品或画框已更新），请重新选择蒙版";
+        return;
+      }
+      const candidates = Array.isArray(response.candidates)
+        ? response.candidates as Array<Record<string, unknown>>
+        : [];
+      fgPicker = {
+        assetId: assetBefore,
+        revision: revisionBefore,
+        frameId: frameBefore,
+        bindingKey,
+        note: String(response.note ?? ""),
+        candidates,
+      };
+      renderForegroundPicker();
+      if (note) {
+        note.textContent = candidates.length === 0
+          ? (String(response.note || "") || "来源照片暂无可用主体覆盖或手绘蒙版：请回「局部」画选区后再添加")
+          : `可选蒙版 ${candidates.length} 个：查看覆盖预览与初始位置后点「采用」`;
+      }
+    }).catch(() => {
+      if (seq !== fgCandidateSeq) return;
+      if (note) note.textContent = "读取蒙版候选失败，请稍后重试";
+    });
+  }
+
+  /** 渲染候选清单：覆盖预览、裁后包围盒与初始位置；只有点「采用」才写作品。 */
+  function renderForegroundPicker(): void {
+    const picker = el("layout-fg-picker");
+    const host = el("layout-fg-candidates");
+    const noteEl = el("layout-fg-note");
+    if (!picker || !host) return;
+    if (!fgPicker) {
+      picker.hidden = true;
+      host.replaceChildren();
+      return;
+    }
+    picker.hidden = false;
+    if (noteEl) noteEl.textContent = fgPicker.note || "确认覆盖与初始位置后再采用；取消不改动作品";
+    host.replaceChildren();
+    fgPicker.candidates.forEach((candidate, index) => {
+      const objectId = String(candidate.objectId ?? "");
+      const kind = String(candidate.kind ?? "subject");
+      const card = document.createElement("div");
+      card.className = "layout-fg-candidate";
+      card.setAttribute("role", "listitem");
+      card.dataset.index = String(index);
+      card.dataset.objectId = objectId;
+      const title = document.createElement("strong");
+      title.className = "layout-fg-candidate-name";
+      title.textContent = String(candidate.name ?? (kind === "brush" ? "手绘蒙版" : "主体覆盖"));
+      const preview = document.createElement("canvas");
+      preview.className = "layout-fg-coverage";
+      preview.width = Number(candidate.previewWidth ?? 1);
+      preview.height = Number(candidate.previewHeight ?? 1);
+      drawCoveragePreview(preview, candidate);
+      const bbox = candidate.coverageBbox as Record<string, unknown> | null | undefined;
+      const placement = (candidate.initialPlacement ?? {}) as Record<string, unknown>;
+      const meta = document.createElement("div");
+      meta.className = "layout-fg-candidate-meta";
+      meta.textContent = [
+        `裁后坐标 ${Number(candidate.gridWidth ?? 0)} × ${Number(candidate.gridHeight ?? 0)}`,
+        `覆盖 ${(Number(candidate.coveragePermille ?? 0) / 10).toFixed(1)}%`,
+        bbox
+          ? `范围 (${Number(bbox.x ?? 0)}, ${Number(bbox.y ?? 0)}) ${Number(bbox.width ?? 0)} × ${Number(bbox.height ?? 0)}`
+          : "无有效覆盖像素",
+      ].join(" · ");
+      const placementEl = document.createElement("div");
+      placementEl.className = "layout-fg-candidate-placement";
+      placementEl.textContent = `初始位置 (${Number(placement.x ?? 0)}, ${Number(placement.y ?? 0)}) ${Number(placement.width ?? 0)} × ${Number(placement.height ?? 0)} · 跟随来源框取景与内留白`;
+      const noteLine = document.createElement("div");
+      noteLine.className = "layout-fg-candidate-note";
+      noteLine.textContent = String(candidate.note ?? "");
+      const adopt = document.createElement("button");
+      adopt.type = "button";
+      adopt.className = "layout-fg-adopt";
+      adopt.textContent = "采用";
+      adopt.title = "按当前来源修法与确认覆盖新增独立跨格主体（一步确认）";
+      registry.add(adopt, "click", () => {
+        adoptForegroundCandidate(index);
+      });
+      card.append(title, preview, meta, placementEl, noteLine, adopt);
+      host.appendChild(card);
+    });
+  }
+
+  /** 有 2D 上下文时画覆盖预览；无真实画布环境只保留文字信息。 */
+  function drawCoveragePreview(canvas: HTMLElement, candidate: Record<string, unknown>): void {
+    const preview = Array.isArray(candidate.preview) ? candidate.preview as number[] : [];
+    if (preview.length === 0) return;
+    const ctx = (canvas as HTMLCanvasElement).getContext?.("2d");
+    if (!ctx || typeof ctx.createImageData !== "function") return;
+    const w = Number(candidate.previewWidth ?? 1);
+    const h = Number(candidate.previewHeight ?? 1);
+    if (w <= 0 || h <= 0 || preview.length < w * h) return;
+    try {
+      const image = ctx.createImageData(w, h);
+      for (let i = 0; i < w * h; i += 1) {
+        const alpha = Math.max(0, Math.min(255, Number(preview[i] ?? 0)));
+        image.data[i * 4] = 255;
+        image.data[i * 4 + 1] = 255;
+        image.data[i * 4 + 2] = 255;
+        image.data[i * 4 + 3] = alpha;
+      }
+      ctx.putImageData(image, 0, 0);
+    } catch {
+      /* 桩环境：仅保留文字信息 */
+    }
+  }
+
+  /** 采用所选候选：再核对作品/画框/绑定未变，带候选取得时的修订提交。 */
+  function adoptForegroundCandidate(index: number): void {
+    const note = el("layout-grid-note");
+    const picker = fgPicker;
+    if (!picker) return;
+    if (!foregroundStillCurrent(picker.assetId, picker.revision, picker.frameId, picker.bindingKey)) {
+      clearForegroundPicker();
+      renderForegroundPicker();
+      if (note) note.textContent = "画框或作品已变化，请重新选择蒙版";
+      return;
+    }
+    const candidate = picker.candidates[index];
+    const binding = nodeKindFrame(currentFrameNode(picker.frameId))?.Frame?.binding ?? null;
+    if (!candidate || !binding) {
+      clearForegroundPicker();
+      renderForegroundPicker();
+      if (note) note.textContent = "候选或来源绑定已失效，请重新选择蒙版";
+      return;
+    }
+    const mask = {
+      object_id: String(candidate.objectId ?? ""),
+      content_id: String(candidate.contentId ?? ""),
+      enabled: true,
+      inset: Number(candidate.inset ?? 0),
+      feather: Number(candidate.feather ?? 0),
+    };
+    const { assetId, revision, frameId } = picker;
+    clearForegroundPicker();
+    renderForegroundPicker();
+    void panel.adoptForeground(frameId, binding, mask, null, undefined, revision).then((receipt: unknown) => {
+      if (!receipt) {
+        const message = panel.lastFail() || "添加失败：来源、蒙版或修订已变化，请重新选择覆盖";
+        if (note) note.textContent = message;
+        layoutStatus(message);
+        if (panel.state.assetId === assetId && panel.state.revision !== revision) renderCurrent();
+        return;
+      }
+      if (note) note.textContent = "已添加跨格主体";
+      layoutStatus("已添加跨格主体");
+      renderCurrent();
+    });
+  }
+
   function renderLists(): void {
     const works = panel.listCache().work as Array<Record<string, unknown>>;
     // 同名同时间的作品补可区分标识：短资产 ID 尾号。
@@ -2937,14 +3317,14 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     });
     const moveLayer = (targetOffset: number): void => {
       const note = el("layout-grid-note");
-      if (!selectedFrame) { if (note) note.textContent = "先在画布上选中一个画框"; return; }
+      if (!selectedFrame) { if (note) note.textContent = "先在画布上选中一个对象"; return; }
       const doc = panel.state.document;
       const ids = ((doc?.root?.children ?? []) as LayoutNodeLike[]).map((n) => nodeIdOf(n) ?? 0);
       const from = ids.indexOf(selectedFrame);
       const to = from + targetOffset;
       if (from < 0 || to < 0 || to >= ids.length) { if (note) note.textContent = "已到边界"; return; }
       const reordered = reorderLayoutFrames(doc, selectedFrame, ids[to], targetOffset > 0 ? "after" : "before");
-      if (!reordered) { if (note) note.textContent = "锁定框不能移动"; return; }
+      if (!reordered) { if (note) note.textContent = "锁定对象不能移动"; return; }
       void panel.moveLayer(selectedFrame, reordered).then((ok: boolean) => {
         if (note) note.textContent = ok ? "层序已更新" : "层序提交失败";
         if (ok) renderCurrent();
@@ -2953,53 +3333,14 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     registry.add(el("layout-layer-up"), "click", () => moveLayer(1));
     registry.add(el("layout-layer-down"), "click", () => moveLayer(-1));
     registry.add(el("layout-add-foreground"), "click", () => {
+      openForegroundPicker();
+    });
+    registry.add(el("layout-fg-cancel"), "click", () => {
+      clearForegroundPicker();
       const note = el("layout-grid-note");
-      if (!selectedFrame) { if (note) note.textContent = "先在画布选中一个已绑定照片的画框"; return; }
-      const assetBefore = panel.state.assetId;
-      const revisionBefore = panel.state.revision;
-      const frameBefore = selectedFrame;
-      const doc = panel.state.document;
-      const frame = ((doc?.root?.children ?? []) as LayoutNodeLike[])
-        .find((n) => nodeIdOf(n) === frameBefore) ?? null;
-      const binding = nodeKindFrame(frame)?.Frame?.binding ?? null;
-      if (!binding) { if (note) note.textContent = "选中画框还没有绑定照片"; return; }
-      const bindingKey = JSON.stringify(binding);
-      const stillCurrent = (): boolean => {
-        if (selectedFrame !== frameBefore) return false;
-        if (panel.state.assetId !== assetBefore || panel.state.revision !== revisionBefore) return false;
-        const currentDoc = panel.state.document;
-        const currentFrame = ((currentDoc?.root?.children ?? []) as LayoutNodeLike[])
-          .find((n) => nodeIdOf(n) === frameBefore) ?? null;
-        const currentBinding = nodeKindFrame(currentFrame)?.Frame?.binding ?? null;
-        return JSON.stringify(currentBinding) === bindingKey;
-      };
-      void panel.foregroundCandidates(frameBefore).then((candidates: Array<Record<string, unknown>>) => {
-        if (!stillCurrent()) { if (note) note.textContent = "画框或作品已变化，请重新选择蒙版"; return; }
-        if (!Array.isArray(candidates) || candidates.length === 0) {
-          if (note) note.textContent = "来源照片暂无可用命名蒙版：请回「局部」画选区后再添加";
-          return;
-        }
-        const names = candidates.map((c, i) => `${i + 1}. ${c.name || c.id}`).join("\n");
-        const pick = win.prompt(`选择要采用的蒙版（输入序号）：\n${names}`, "1");
-        if (pick === null) { if (note) note.textContent = "已取消选择蒙版"; return; }
-        const trimmed = String(pick).trim();
-        if (!/^\d+$/.test(trimmed)) { if (note) note.textContent = "未选择有效蒙版"; return; }
-        const idx = Number(trimmed) - 1;
-        const chosen = candidates[idx];
-        if (!Number.isInteger(idx) || !chosen) { if (note) note.textContent = "未选择有效蒙版"; return; }
-        if (!stillCurrent()) { if (note) note.textContent = "画框或作品已变化，请重新选择蒙版"; return; }
-        const mask = {
-          object_id: chosen.objectId,
-          content_id: chosen.contentId,
-          enabled: true,
-          inset: 0,
-          feather: 0,
-        };
-        void panel.adoptForeground(frameBefore, binding, mask, null).then((receipt: unknown) => {
-          if (note) note.textContent = receipt ? "已添加跨格主体" : "添加失败：来源或覆盖未核验";
-          if (receipt) renderCurrent();
-        });
-      });
+      if (note) note.textContent = "已取消选择蒙版：作品未改动";
+      layoutStatus("已取消选择蒙版：作品未改动");
+      renderForegroundPicker();
     });
     registry.add(el("layout-slice-apply"), "click", () => {
       const note = el("layout-slice-note");

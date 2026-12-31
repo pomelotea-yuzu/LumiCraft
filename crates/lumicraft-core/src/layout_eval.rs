@@ -273,8 +273,9 @@ fn binding_is_missing_fg(fg: &crate::ForegroundContent) -> bool {
 }
 
 /// 绘制跨格前景：共享源到画布映射（取景 + 内边距），解除框裁切与装饰，
-/// 用覆盖对象的逐像素 alpha 加权颜色，再在线性空间合成；投影沿主体轮廓。
-#[allow(clippy::too_many_arguments)]
+/// 用照片／覆盖的有效透明度加权颜色，再在线性空间合成；支持独立旋转与翻转，
+/// 投影按主体轮廓外扩并柔化（可落在主体及原来源框之外）。
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn draw_foreground(
     out: &mut [f32],
     w: u32,
@@ -286,104 +287,169 @@ fn draw_foreground(
     scale_x: f32,
     scale_y: f32,
 ) {
-    let left = transform.x as f32 * scale_x;
-    let top = transform.y as f32 * scale_y;
+    let cx = (transform.x as f32 + transform.width as f32 / 2.0) * scale_x;
+    let cy = (transform.y as f32 + transform.height as f32 / 2.0) * scale_y;
     let fw = transform.width as f32 * scale_x;
     let fh = transform.height as f32 * scale_y;
-    // 前景解除矩形/圆角裁切：映射取景只受内留白影响，不受外框圆角/描边影响。
-    let inner = (fg.inner_pad_permille as f32 / 1000.0) * fw.min(fh);
-    let x0 = (left + inner).round() as i32;
-    let y0 = (top + inner).round() as i32;
-    let x1 = (left + fw - inner).round() as i32;
-    let y1 = (top + fh - inner).round() as i32;
-    if x1 <= x0 || y1 <= y0 {
+    if fw <= 0.0 || fh <= 0.0 {
         return;
     }
-    // 投影先用主体轮廓（覆盖 alpha）生成，落在主体之后。
-    let aspect = (x1 - x0) as f32 / (y1 - y0).max(1) as f32;
+    // 前景解除矩形/圆角裁切：只受内留白影响，不受外框圆角/描边影响。
+    let inner = (fg.inner_pad_permille as f32 / 1000.0) * fw.min(fh);
+    let inner_hw = fw / 2.0 - inner;
+    let inner_hh = fh / 2.0 - inner;
+    if inner_hw <= 0.0 || inner_hh <= 0.0 {
+        return;
+    }
+    let aspect = inner_hw / inner_hh;
+    let rad = -(transform.angle_millideg as f32 / 1000.0) * std::f32::consts::PI / 180.0;
+    let (cos, sin) = (rad.cos(), rad.sin());
+    // 像素中心反投到前景局部坐标，再取框内取景与覆盖透明度；域外返回全零。
+    let sample_pixel = |px: i32, py: i32| -> [f32; 4] {
+        if px < 0 || py < 0 || px >= w as i32 || py >= h as i32 {
+            return [0.0; 4];
+        }
+        let dx = px as f32 + 0.5 - cx;
+        let dy = py as f32 + 0.5 - cy;
+        let mut lx = dx * cos - dy * sin;
+        let mut ly = dx * sin + dy * cos;
+        if transform.flip_h {
+            lx = -lx;
+        }
+        if transform.flip_v {
+            ly = -ly;
+        }
+        if lx.abs() > inner_hw || ly.abs() > inner_hh {
+            return [0.0; 4];
+        }
+        let u = (lx + inner_hw) / (2.0 * inner_hw);
+        let v = (ly + inner_hh) / (2.0 * inner_hh);
+        let mut sample = sample_cover(
+            asset,
+            u,
+            v,
+            aspect,
+            fg.framing.fit,
+            fg.framing.scale_percent,
+            fg.framing.center_x_permille,
+            fg.framing.center_y_permille,
+        );
+        if let Some(mask) = mask {
+            sample[3] *= mask.coverage[py as usize * w as usize + px as usize].clamp(0.0, 1.0);
+        }
+        sample
+    };
+    let extent_x = (fw / 2.0) * cos.abs() + (fh / 2.0) * sin.abs();
+    let extent_y = (fw / 2.0) * sin.abs() + (fh / 2.0) * cos.abs();
+    let base_min_x = (cx - extent_x).floor() as i32;
+    let base_max_x = (cx + extent_x).ceil() as i32;
+    let base_min_y = (cy - extent_y).floor() as i32;
+    let base_max_y = (cy + extent_y).ceil() as i32;
+
+    // 投影先用主体覆盖轮廓生成，落在主体之后；偏移与柔化后允许伸出主体边界。
     if let Some(shadow) = fg.shadow.as_ref()
         && shadow.density_percent > 0
     {
-        let ox = shadow.offset_x_permille as f32 / 1000.0 * fw;
-        let oy = shadow.offset_y_permille as f32 / 1000.0 * fh;
+        let ox = (shadow.offset_x_permille as f32 / 1000.0 * fw).round() as i32;
+        let oy = (shadow.offset_y_permille as f32 / 1000.0 * fh).round() as i32;
         let density = shadow.density_percent as f32 / 100.0;
+        let blur = (shadow.blur_permille as f32 / 1000.0 * fw.min(fh)).max(0.0);
+        let radius = if blur > 0.0 {
+            (blur.round() as i32).max(1)
+        } else {
+            0
+        };
+        // 两次可分离盒化扩散至多 2×半径，外边留同样余量让软边在域内衰减完。
+        let pad = if radius > 0 { radius * 2 + 1 } else { 0 };
+        let sx0 = base_min_x + ox - pad;
+        let sx1 = base_max_x + ox + pad;
+        let sy0 = base_min_y + oy - pad;
+        let sy1 = base_max_y + oy + pad;
+        let sw = (sx1 - sx0).max(1) as usize;
+        let sh = (sy1 - sy0).max(1) as usize;
+        let mut field = vec![0.0_f32; sw * sh];
+        for gy in 0..sh {
+            let py = sy0 + gy as i32;
+            for gx in 0..sw {
+                let px = sx0 + gx as i32;
+                let contour = sample_pixel(px - ox, py - oy);
+                field[gy * sw + gx] = contour[3].clamp(0.0, 1.0);
+            }
+        }
+        if radius > 0 {
+            let mut scratch = vec![0.0_f32; sw * sh];
+            for _ in 0..2 {
+                box_blur_rows(&field, &mut scratch, sw, sh, radius as usize);
+                box_blur_cols(&scratch, &mut field, sw, sh, radius as usize);
+            }
+        }
         let sc = [shadow.color.r, shadow.color.g, shadow.color.b, 1.0];
-        for py in y0.max(0)..y1.min(h as i32) {
-            for px in x0.max(0)..x1.min(w as i32) {
-                let u = (px as f32 + 0.5 - x0 as f32) / (x1 - x0) as f32;
-                let v = (py as f32 + 0.5 - y0 as f32) / (y1 - y0) as f32;
-                let alpha = foreground_alpha(asset, mask, u, v, px, py, w, aspect, fg);
-                if alpha <= 0.0 {
+        for gy in 0..sh {
+            let py = sy0 + gy as i32;
+            if py < 0 || py >= h as i32 {
+                continue;
+            }
+            for gx in 0..sw {
+                let px = sx0 + gx as i32;
+                if px < 0 || px >= w as i32 {
                     continue;
                 }
-                // 采样偏移处的轮廓：从投影落点反推主体位置。
-                let sx = px - ox.round() as i32;
-                let sy = py - oy.round() as i32;
-                if sx < x0 || sx >= x1 || sy < y0 || sy >= y1 {
-                    continue;
-                }
-                let su = (sx as f32 + 0.5 - x0 as f32) / (x1 - x0) as f32;
-                let sv = (sy as f32 + 0.5 - y0 as f32) / (y1 - y0) as f32;
-                let sa = foreground_alpha(asset, mask, su, sv, sx, sy, w, aspect, fg);
-                let a = sa * density;
+                let a = (field[gy * sw + gx].clamp(0.0, 1.0) * density).clamp(0.0, 1.0);
                 if a > 0.0 {
                     over(out, py as usize * w as usize + px as usize, sc, a);
                 }
             }
         }
     }
-    // 主体：源透明度和覆盖 alpha 加权颜色，先预乘再重采样，避免隐藏色染到边缘。
-    for py in y0.max(0)..y1.min(h as i32) {
-        for px in x0.max(0)..x1.min(w as i32) {
-            let u = (px as f32 + 0.5 - x0 as f32) / (x1 - x0) as f32;
-            let v = (py as f32 + 0.5 - y0 as f32) / (y1 - y0) as f32;
-            let sample = sample_cover(
-                asset,
-                u,
-                v,
-                aspect,
-                fg.framing.fit,
-                fg.framing.scale_percent,
-                fg.framing.center_x_permille,
-                fg.framing.center_y_permille,
-            );
-            let cov = foreground_alpha(asset, mask, u, v, px, py, w, aspect, fg);
-            let a = (sample[3] * cov).clamp(0.0, 1.0);
-            // source_over 内部按 alpha 预乘：这里只调制有效透明度，不重复乘颜色，
-            // 避免隐藏色（alpha=0 处的非零 RGB）在半透明边缘染出贡献。
-            let effective = [sample[0], sample[1], sample[2], a];
-            over(out, py as usize * w as usize + px as usize, effective, 1.0);
+
+    // 主体：照片透明度与覆盖透明度（服务装配时已乘入素材 alpha，另兼容画布覆盖场），
+    // 先预乘再重采样，避免隐藏色染到边缘。
+    for py in base_min_y.max(0)..base_max_y.min(h as i32) {
+        for px in base_min_x.max(0)..base_max_x.min(w as i32) {
+            let sample = sample_pixel(px, py);
+            if sample[3] <= 0.0 {
+                continue;
+            }
+            over(out, py as usize * w as usize + px as usize, sample, 1.0);
         }
     }
 }
 
-/// 前景覆盖 alpha：优先逐像素覆盖场，否则用源透明度；两者相乘。
-#[allow(clippy::too_many_arguments)]
-fn foreground_alpha(
-    asset: &LayoutNodeAsset,
-    mask: Option<&LayoutMaskField>,
-    u: f32,
-    v: f32,
-    px: i32,
-    py: i32,
-    w: u32,
-    frame_aspect: f32,
-    fg: &crate::ForegroundContent,
-) -> f32 {
-    let src = sample_cover(
-        asset,
-        u,
-        v,
-        frame_aspect,
-        fg.framing.fit,
-        fg.framing.scale_percent,
-        fg.framing.center_x_permille,
-        fg.framing.center_y_permille,
-    )[3];
-    let cov = mask.map_or(1.0, |m| {
-        m.coverage[py as usize * w as usize + px as usize].clamp(0.0, 1.0)
-    });
-    src * cov
+/// 单行盒化（按实际有效窗口长度归一，边缘不抬亮）。
+fn box_blur_rows(src: &[f32], dst: &mut [f32], w: usize, h: usize, radius: usize) {
+    let mut prefix = vec![0.0_f32; w + 1];
+    for y in 0..h {
+        let row = y * w;
+        let mut sum = 0.0_f32;
+        for x in 0..w {
+            sum += src[row + x];
+            prefix[x + 1] = sum;
+        }
+        for x in 0..w {
+            let lo = x.saturating_sub(radius);
+            let hi = (x + radius + 1).min(w);
+            let count = (hi - lo).max(1) as f32;
+            dst[row + x] = (prefix[hi] - prefix[lo]) / count;
+        }
+    }
+}
+
+/// 单列盒化（与行盒化同口径）。
+fn box_blur_cols(src: &[f32], dst: &mut [f32], w: usize, h: usize, radius: usize) {
+    let mut prefix = vec![0.0_f32; h + 1];
+    for x in 0..w {
+        let mut sum = 0.0_f32;
+        for y in 0..h {
+            sum += src[y * w + x];
+            prefix[y + 1] = sum;
+        }
+        for y in 0..h {
+            let lo = y.saturating_sub(radius);
+            let hi = (y + radius + 1).min(h);
+            let count = (hi - lo).max(1) as f32;
+            dst[y * w + x] = (prefix[hi] - prefix[lo]) / count;
+        }
+    }
 }
 
 /// 绘制一个画框：按外框变换逆映射到局部坐标，统一处理取景、圆角裁切、描边与翻转。
@@ -642,6 +708,41 @@ pub fn shape_key(shape: &ShapeContent) -> String {
 #[must_use]
 pub const fn layout_mask_key(mask: &LayoutMaskRef) -> (&str, u16) {
     ("layout-mask", mask.feather)
+}
+
+/// V4-20 · 把源网格 S 上的蒙版覆盖按该修法的构图几何映射到裁后照片网格 O。
+///
+/// 逐 O 像素中心反投到源坐标（已含直角转、细转、翻转、透视、长宽、缩放、位移与裁框），
+/// 由 `weight_at_source` 在有效源坐标处取样；落在源域或有效源四边形外为空覆盖。
+#[must_use]
+pub fn map_source_coverage_to_output(
+    geometry: &crate::FrameGeometry,
+    weight_at_source: &dyn Fn(f32, f32) -> f32,
+) -> Vec<f32> {
+    let output = geometry.output();
+    let source = geometry.source();
+    let (ow, oh) = (output.width, output.height);
+    let (sw, sh) = (f64::from(source.width), f64::from(source.height));
+    let mut out = vec![0.0_f32; ow as usize * oh as usize];
+    for y in 0..oh {
+        for x in 0..ow {
+            // 先把 O 像素中心换到构图网格 G：有效性判据与反投都吃 G 坐标。
+            let grid_point = geometry.output_to_grid(crate::geometry::Point::new(
+                f64::from(x) + 0.5,
+                f64::from(y) + 0.5,
+            ));
+            if !geometry.is_inside_source(grid_point) {
+                continue;
+            }
+            let point = geometry.grid_to_source(grid_point);
+            if point.x < 0.0 || point.y < 0.0 || point.x > sw || point.y > sh {
+                continue;
+            }
+            let weight = weight_at_source(point.x as f32, point.y as f32).clamp(0.0, 1.0);
+            out[y as usize * ow as usize + x as usize] = weight;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1297,5 +1398,353 @@ mod tests {
         let right = ((5 * 10 + 8) * SAMPLES) as usize;
         assert!(out[left + 1] > 0.9, "覆盖内渲染出绿色");
         assert_eq!(out[right + 3], 0.0, "覆盖外保持透明");
+    }
+
+    fn fg_binding() -> crate::PhotoBinding {
+        crate::PhotoBinding {
+            content_id: "c".to_string(),
+            variant_id: String::new(),
+            revision: 1,
+            crop_width: 4,
+            crop_height: 4,
+            input_interpretation: "4:4".to_string(),
+            imaging_deps: "d".to_string(),
+        }
+    }
+
+    fn foreground_node(
+        node_id: u64,
+        transform: FrameTransform,
+        inner_pad_permille: u16,
+        shadow: Option<crate::LayoutShadow>,
+    ) -> LayoutNode {
+        LayoutNode {
+            node_id,
+            name: "前景".to_string(),
+            kind: LayoutNodeKind::Foreground(crate::ForegroundContent {
+                source_frame_id: 2,
+                binding: Some(fg_binding()),
+                mask: LayoutMaskRef {
+                    object_id: "brush:1".to_string(),
+                    content_id: "m".to_string(),
+                    enabled: true,
+                    inset: 0,
+                    feather: 0,
+                },
+                framing: FrameFraming::default(),
+                inner_pad_permille,
+                shadow,
+            }),
+            transform,
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn foreground_rotates_flips_and_respects_inner_pad() {
+        // 90° 顺时针：左红右蓝 → 上红下蓝。
+        let mut doc = LayoutDocument::blank(4, 4);
+        doc.root.children.push(foreground_node(
+            10,
+            FrameTransform {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+                angle_millideg: 90_000,
+                flip_h: false,
+                flip_v: false,
+            },
+            0,
+            None,
+        ));
+        let inputs = LayoutInputs {
+            assets: vec![two_tone_asset(10, 4, 4)],
+            masks: Vec::new(),
+        };
+        let mut out = vec![0.0; 4 * 4 * SAMPLES];
+        compose_layout(&mut out, 4, 4, &doc, &inputs).unwrap();
+        assert_eq!(
+            pixel_at(&out, 4, 0, 0),
+            [1.0, 0.0, 0.0, 1.0],
+            "旋转后上半为原左半红"
+        );
+        assert_eq!(
+            pixel_at(&out, 4, 3, 3),
+            [0.0, 0.0, 1.0, 1.0],
+            "旋转后下半为原右半蓝"
+        );
+        // 水平翻转：左红右蓝 → 左蓝右红。
+        let mut flipped = doc.clone();
+        flipped.root.children[0].transform.angle_millideg = 0;
+        flipped.root.children[0].transform.flip_h = true;
+        let mut out = vec![0.0; 4 * 4 * SAMPLES];
+        compose_layout(&mut out, 4, 4, &flipped, &inputs).unwrap();
+        assert_eq!(pixel_at(&out, 4, 0, 1), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(pixel_at(&out, 4, 3, 1), [1.0, 0.0, 0.0, 1.0]);
+        // 内留白 250‰（4×4 上内收 1 像素）：四角透明，中心 2×2 可见。
+        let mut padded = LayoutDocument::blank(4, 4);
+        padded.root.children.push(foreground_node(
+            10,
+            FrameTransform {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+                ..FrameTransform::default()
+            },
+            250,
+            None,
+        ));
+        let white = LayoutNodeAsset {
+            node_id: 10,
+            width: 4,
+            height: 4,
+            samples: vec![1.0; 4 * 4 * SAMPLES],
+        };
+        let mut out = vec![0.0; 4 * 4 * SAMPLES];
+        compose_layout(
+            &mut out,
+            4,
+            4,
+            &padded,
+            &LayoutInputs {
+                assets: vec![white],
+                masks: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(pixel_at(&out, 4, 0, 0)[3], 0.0, "内留白外角透明");
+        assert_eq!(pixel_at(&out, 4, 3, 3)[3], 0.0, "内留白外角透明");
+        assert_eq!(pixel_at(&out, 4, 1, 1)[3], 1.0, "内留白内可见");
+        assert_eq!(pixel_at(&out, 4, 2, 2)[3], 1.0, "内留白内可见");
+    }
+
+    #[test]
+    fn foreground_soft_shadow_extends_outside_and_stays_behind_body() {
+        let mut doc = LayoutDocument::blank(24, 24);
+        doc.root.children.push(foreground_node(
+            10,
+            FrameTransform {
+                x: 10,
+                y: 10,
+                width: 4,
+                height: 4,
+                ..FrameTransform::default()
+            },
+            0,
+            Some(crate::LayoutShadow {
+                offset_x_permille: 0,
+                offset_y_permille: 500,
+                blur_permille: 500,
+                color: LinearRgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                },
+                density_percent: 60,
+            }),
+        ));
+        let green = LayoutNodeAsset {
+            node_id: 10,
+            width: 4,
+            height: 4,
+            samples: vec![0.0, 1.0, 0.0, 1.0]
+                .into_iter()
+                .cycle()
+                .take(4 * 4 * SAMPLES)
+                .collect(),
+        };
+        let mut out = vec![0.0; 24 * 24 * SAMPLES];
+        compose_layout(
+            &mut out,
+            24,
+            24,
+            &doc,
+            &LayoutInputs {
+                assets: vec![green],
+                masks: Vec::new(),
+            },
+        )
+        .unwrap();
+        // 主体不透明且在投影之上。
+        let body = pixel_at(&out, 24, 11, 11);
+        assert_eq!(body[3], 1.0);
+        assert!(body[1] > 0.9 && body[0] < 0.05, "主体保持绿色: {body:?}");
+        // 主体边界之外（y=15..20，原框与前景外）仍见软投影，且向外衰减。
+        let near = pixel_at(&out, 24, 11, 15)[3];
+        let mid = pixel_at(&out, 24, 11, 17)[3];
+        let far = pixel_at(&out, 24, 11, 18)[3];
+        let farther = pixel_at(&out, 24, 11, 22)[3];
+        assert!(mid > 0.0, "投影伸出前景盒外: {mid}");
+        assert!(
+            near > mid && mid > far,
+            "投影向外衰减: {near} > {mid} > {far}"
+        );
+        assert!(far >= 0.0 && near <= 0.6 + 1e-3, "密度受限: {near} / {far}");
+        assert_eq!(farther, 0.0, "投影远端归零");
+        // 主体内部不因投影变暗。
+        let inner = pixel_at(&out, 24, 11, 12);
+        assert!(
+            inner[1] > 0.9 && inner[3] > 0.999,
+            "主体覆盖投影: {inner:?}"
+        );
+    }
+
+    #[test]
+    fn foreground_layer_order_follows_children_order() {
+        let red = LayoutNodeAsset {
+            node_id: 2,
+            width: 4,
+            height: 4,
+            samples: vec![1.0, 0.0, 0.0, 1.0]
+                .into_iter()
+                .cycle()
+                .take(4 * 4 * SAMPLES)
+                .collect(),
+        };
+        let green = LayoutNodeAsset {
+            node_id: 10,
+            width: 4,
+            height: 4,
+            samples: vec![0.0, 1.0, 0.0, 1.0]
+                .into_iter()
+                .cycle()
+                .take(4 * 4 * SAMPLES)
+                .collect(),
+        };
+        let frame = LayoutNode {
+            node_id: 2,
+            name: "框".to_string(),
+            kind: LayoutNodeKind::Frame {
+                framing: FrameFraming::default(),
+                border: FrameBorder::default(),
+                binding: Some(crate::PhotoBinding {
+                    content_id: "p".to_string(),
+                    variant_id: String::new(),
+                    revision: 1,
+                    crop_width: 4,
+                    crop_height: 4,
+                    input_interpretation: "4:4".to_string(),
+                    imaging_deps: "d".to_string(),
+                }),
+                mask: None,
+            },
+            transform: FrameTransform {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+                ..FrameTransform::default()
+            },
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        };
+        let fg = foreground_node(
+            10,
+            FrameTransform {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+                ..FrameTransform::default()
+            },
+            0,
+            None,
+        );
+        let inputs = LayoutInputs {
+            assets: vec![red, green],
+            masks: Vec::new(),
+        };
+        // 前景在框后（先画框再画前景）：前景盖住框。
+        let mut doc = LayoutDocument::blank(4, 4);
+        doc.root.children.push(frame.clone());
+        doc.root.children.push(fg.clone());
+        let mut out = vec![0.0; 4 * 4 * SAMPLES];
+        compose_layout(&mut out, 4, 4, &doc, &inputs).unwrap();
+        let top = pixel_at(&out, 4, 1, 1);
+        assert!(top[1] > 0.9 && top[0] < 0.05, "前景在框上: {top:?}");
+        // 前景在框前（先画前景再画框）：框盖住前景。
+        let mut doc = LayoutDocument::blank(4, 4);
+        doc.root.children.push(fg);
+        doc.root.children.push(frame);
+        let mut out = vec![0.0; 4 * 4 * SAMPLES];
+        compose_layout(&mut out, 4, 4, &doc, &inputs).unwrap();
+        let top = pixel_at(&out, 4, 1, 1);
+        assert!(top[0] > 0.9 && top[1] < 0.05, "框在前景上: {top:?}");
+    }
+
+    #[test]
+    fn map_source_coverage_follows_quarter_turn_flip_and_deformation() {
+        use crate::document::Framing;
+        use crate::frame_extras::FrameExtras;
+        use crate::geometry::{Extent, FrameGeometry, Point};
+        // 源网格 8×4：左上 2×2 区域被覆盖。
+        let corner = |x: f32, y: f32| if x < 2.0 && y < 2.0 { 1.0 } else { 0.0 };
+        // 90° 顺时针 + 水平翻转：源左上 2×2 → 基准网格 (2..4, 0..2) → 翻转回 (0..2, 0..2)。
+        let flip = FrameExtras {
+            flip_h: true,
+            ..FrameExtras::default()
+        };
+        let geometry = FrameGeometry::new_extras(
+            Extent::new(8, 4),
+            Framing {
+                quarter_turns: 1,
+                angle_tenths: 0,
+            },
+            None,
+            Some(flip),
+        )
+        .unwrap();
+        assert_eq!(
+            (geometry.output().width, geometry.output().height),
+            (4, 8),
+            "直角转后裁后网格交换宽高"
+        );
+        let mapped = map_source_coverage_to_output(&geometry, &corner);
+        for y in 0..8u32 {
+            for x in 0..4u32 {
+                let expected = u8::from(x < 2 && y < 2);
+                let actual = mapped[(y * 4 + x) as usize];
+                assert_eq!(
+                    actual,
+                    f32::from(expected),
+                    "旋转+翻转后 (x={x}, y={y}) 覆盖应为 {expected}"
+                );
+            }
+        }
+        // 透视形变（p=+0.2）：有效源四边形收缩，仅四边形内的像素有覆盖，边界与几何判据一致。
+        let deformed = FrameExtras {
+            perspective_p_milli: 200,
+            ..FrameExtras::default()
+        };
+        let geometry =
+            FrameGeometry::new_extras(Extent::new(8, 4), Framing::NEUTRAL, None, Some(deformed))
+                .unwrap();
+        let full = map_source_coverage_to_output(&geometry, &|_, _| 1.0);
+        let mut covered = 0_u32;
+        for y in 0..4u32 {
+            for x in 0..8u32 {
+                let value = full[(y * 8 + x) as usize];
+                let inside =
+                    geometry.is_inside_source(Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5));
+                assert_eq!(
+                    value,
+                    if inside { 1.0 } else { 0.0 },
+                    "形变边界 (x={x}, y={y}) 与有效源四边形一致"
+                );
+                if value > 0.0 {
+                    covered += 1;
+                }
+            }
+        }
+        assert!(
+            covered > 0 && covered < 32,
+            "透视后部分格点落在有效源之外，实际 {covered}"
+        );
+        assert_eq!(full[(0 * 8 + 7) as usize], 0.0, "右缘被透视收出有效源");
     }
 }

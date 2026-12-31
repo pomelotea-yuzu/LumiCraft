@@ -565,6 +565,12 @@ pub struct LayoutMaskRef {
 }
 
 impl LayoutMaskRef {
+    /// 是否已填具体覆盖引用（非模板空槽）。
+    #[must_use]
+    pub fn is_filled(&self) -> bool {
+        !self.object_id.is_empty() && !self.content_id.is_empty()
+    }
+
     fn validate(&self) -> Result<(), LayoutDocumentError> {
         // 模板里的布局蒙版是未填充意图：两侧 ID 同时为空合法（待套用时重建）。
         let unfilled = self.object_id.is_empty() && self.content_id.is_empty();
@@ -599,6 +605,26 @@ impl LayoutMaskRef {
             format!("feather:{}", self.feather),
         ]
     }
+}
+
+/// V4-20 · 手绘蒙版的布局引用身份：`object_id = brush:<选区 ID>` 与内容摘要。
+///
+/// 覆盖保存在该修法确认文档的局部选区里，不需要分析对象即可在离线时映射采用；
+/// 摘要含构图几何身份，换裁切、旋转、翻转或形变后旧引用不再命中。
+#[must_use]
+pub fn brush_mask_identity(
+    geometry_id: &str,
+    region_id: u32,
+    strokes: &[crate::BrushStroke],
+) -> (String, String) {
+    let canonical = crate::local::canonical_brush_strokes(strokes);
+    let digest = crate::plan::digest(&[
+        "layout-brush-mask".to_string(),
+        geometry_id.to_string(),
+        region_id.to_string(),
+        canonical,
+    ]);
+    (format!("brush:{region_id}"), digest)
 }
 
 /// 文字对齐。

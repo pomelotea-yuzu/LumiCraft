@@ -1696,3 +1696,357 @@ test("套版生成与整批撤回界面：暂缓提示、丢回执查回、单�
   assert.ok(openCall, "打开该行生成的独立作品");
   assert.equal(doc.getElementById("layout-batch-view").hidden, true, "回到作品画布");
 });
+
+test("跨格主体候选：按确切修法回显覆盖与初始位置、取消不写作品、显式采用、旧候选作废与覆盖诊断（V4-20 任务8）", async () => {
+  const frameBinding = {
+    content_id: "cid-1", variant_id: "", revision: 2,
+    crop_width: 16, crop_height: 24, input_interpretation: "24:16", imaging_deps: "deps",
+  };
+  const bindingKey = JSON.stringify(frameBinding);
+  const framing = { fit: "Fill", scale_percent: 100, center_x_permille: 500, center_y_permille: 500 };
+  const foregroundDoc = (withForeground) => ({
+    canvasWidth: 240,
+    canvasHeight: 220,
+    pending: [],
+    root: {
+      children: [
+        {
+          node_id: 2,
+          name: "照片框",
+          kind: {
+            Frame: {
+              framing,
+              border: { outer_pad_permille: 0, inner_pad_permille: 0, radius_permille: 0, stroke_permille: 0, stroke_color: { r: 0, g: 0, b: 0 }, shadow: null },
+              binding: frameBinding,
+              mask: null,
+            },
+          },
+          transform: { x: 10, y: 12, width: 120, height: 90, angle_millideg: 0, flip_h: false, flip_v: false },
+          visible: true,
+          locked: false,
+          children: [],
+        },
+        ...(withForeground ? [{
+          node_id: 5,
+          name: "跨格主体 5",
+          kind: {
+            Foreground: {
+              source_frame_id: 2,
+              binding: frameBinding,
+              mask: { object_id: "brush:2", content_id: "mask-brush", enabled: true, inset: 0, feather: 0 },
+              framing,
+              inner_pad_permille: 0,
+              shadow: null,
+            },
+          },
+          transform: { x: 10, y: 12, width: 120, height: 90, angle_millideg: 0, flip_h: false, flip_v: false },
+          visible: true,
+          locked: false,
+          children: [],
+        }] : []),
+      ],
+    },
+  });
+  const subjectCandidate = {
+    objectId: "auto-1", contentId: "mask-1", kind: "subject", name: "主体覆盖",
+    enabled: true, inset: 0, feather: 0, gridWidth: 16, gridHeight: 24,
+    previewWidth: 32, previewHeight: 48, preview: new Array(32 * 48).fill(200),
+    coverageBbox: { x: 2, y: 3, width: 10, height: 16 }, coveragePermille: 450,
+    initialPlacement: { x: 10, y: 12, width: 120, height: 90, angleMillideg: 0, framing, innerPadPermille: 0 },
+    note: "已确认主体覆盖",
+  };
+  const brushCandidate = {
+    ...subjectCandidate,
+    objectId: "brush:2", contentId: "mask-2", kind: "brush", name: "手绘蒙版 2",
+    coverageBbox: { x: 0, y: 17, width: 6, height: 6 }, coveragePermille: 120,
+  };
+  let candidateResponse = {
+    assetId: "la-fg", revision: 2, frameId: 2, bindingKey,
+    candidates: [subjectCandidate, brushCandidate], note: "",
+  };
+  let holdCandidates = false;
+  let releaseCandidates = null;
+  let openedWithForeground = false;
+  let diagnosticsRows = [];
+  const adoptCalls = [];
+  const candidateCalls = [];
+  const { controller, doc, invoke, statuses } = makeController({
+    prod_layout_create_blank: { assetId: "la-fg", displayName: "前景作品", revision: 2, document: foregroundDoc(false), viewState: "" },
+    prod_layout_open: () => ({
+      assetId: "la-fg", displayName: "前景作品", revision: openedWithForeground ? 3 : 2,
+      document: foregroundDoc(openedWithForeground), viewState: "",
+    }),
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_foreground_candidates: (args) => {
+      candidateCalls.push(args);
+      if (holdCandidates) {
+        return new Promise((resolve) => { releaseCandidates = () => resolve(candidateResponse); });
+      }
+      return candidateResponse;
+    },
+    prod_layout_adopt_foreground: (args) => {
+      adoptCalls.push(args);
+      openedWithForeground = true;
+      return { ok: true, revision: 3, nodeId: 6 };
+    },
+    prod_layout_foreground_diagnostics: () => diagnosticsRows,
+  });
+  controller.createBlankFromHome(240, 220, "前景作品");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  // 选中已绑定画框后点「添加跨格主体」：按确切修法取得候选。
+  doc.getElementById("layout-object-list").children[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-add-foreground").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(candidateCalls[0].frameId, 2);
+  const picker = doc.getElementById("layout-fg-picker");
+  assert.equal(picker.hidden, false, "候选区展开");
+  const host = doc.getElementById("layout-fg-candidates");
+  assert.equal(host.children.length, 2, "列出主体覆盖与手绘蒙版");
+  const firstText = host.children[0].children.map((c) => String(c.textContent ?? "")).join("\n");
+  assert.match(firstText, /主体覆盖/, "候选项回显名称");
+  assert.match(firstText, /裁后坐标 16 × 24 · 覆盖 45\.0% · 范围 \(2, 3\) 10 × 16/, "回显裁后坐标与覆盖包围盒");
+  assert.match(firstText, /初始位置 \(10, 12\) 120 × 90 · 跟随来源框取景与内留白/, "回显初始位置");
+  const secondText = host.children[1].children.map((c) => String(c.textContent ?? "")).join("\n");
+  assert.match(secondText, /手绘蒙版 2/);
+  assert.match(secondText, /范围 \(0, 17\) 6 × 6/);
+  // 取消：不写作品、不发采用命令。
+  doc.getElementById("layout-fg-cancel").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(picker.hidden, true, "取消后隐藏候选区");
+  assert.equal(adoptCalls.length, 0, "取消不发出采用请求");
+  assert.ok(statuses.some((s) => s.includes("已取消选择蒙版")), "说明作品未改动");
+  // 重新打开并显式采用第一项：带候选取得时的修订、确切绑定与蒙版引用。
+  doc.getElementById("layout-add-foreground").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const adoptBtn = doc.getElementById("layout-fg-candidates").children[0]
+    .children.find((c) => c.textContent === "采用");
+  adoptBtn.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(adoptCalls.length, 1, "点采用才提交一次");
+  const req = adoptCalls[0].req;
+  assert.equal(req.expectedRevision, 2, "带候选取得时的作品修订");
+  assert.equal(req.sourceFrameId, 2);
+  assert.deepEqual(req.binding, frameBinding, "绑定为选中画框的确切照片修法");
+  assert.deepEqual(req.mask, { object_id: "auto-1", content_id: "mask-1", enabled: true, inset: 0, feather: 0 });
+  assert.ok(statuses.some((s) => s.includes("已添加跨格主体")), "采用后提示已添加");
+  assert.equal(doc.getElementById("layout-fg-picker").hidden, true);
+  // 候选迟到的旧修订回执：丢弃并提示过期，不写入。
+  candidateResponse = { ...candidateResponse, revision: 1, frameId: 2 };
+  doc.getElementById("layout-object-list").children[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-add-foreground").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(doc.getElementById("layout-fg-picker").hidden, true, "旧修订候选不展开");
+  assert.match(String(doc.getElementById("layout-grid-note").textContent ?? ""), /候选已过期/, "提示候选过期");
+  // 请求在途时换选对象：迟到候选作废。
+  candidateResponse = { ...candidateResponse, revision: 3 };
+  holdCandidates = true;
+  doc.getElementById("layout-add-foreground").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-object-list").children[1].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  releaseCandidates?.();
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(doc.getElementById("layout-fg-picker").hidden, true, "换选对象后迟到候选不展开");
+  assert.match(String(doc.getElementById("layout-grid-note").textContent ?? ""), /画框或作品已变化/, "提示重新选择蒙版");
+  holdCandidates = false;
+  // 已采用前景属性：诊断指出无法核验的层并提供「重新选择覆盖」回到来源框候选。
+  diagnosticsRows = [{ nodeId: 5, name: "跨格主体 5", sourceFrameId: 2, maskKind: "brush", resolvable: false, reason: "layout.mask_missing" }];
+  doc.getElementById("layout-object-list").children[1].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const propsText = doc.getElementById("layout-object-props").children
+    .flatMap((c) => c.children.length > 0 ? [String(c.textContent ?? ""), ...c.children.map((x) => String(x.textContent ?? ""))] : [String(c.textContent ?? "")])
+    .join("\n");
+  assert.match(propsText, /来源框：框 2（仅溯源，换片不改已采用前景）/, "前景属性显示来源框");
+  assert.match(propsText, /覆盖：离线手绘蒙版 · brush:2/, "前景属性显示覆盖种类与对象");
+  assert.match(propsText, /覆盖无法核验：覆盖对象失联：原覆盖对象已不可读/, "诊断指出无法核验原因");
+  const reselect = doc.getElementById("layout-object-props").children
+    .flatMap((c) => c.children ?? [])
+    .find((c) => c.textContent === "重新选择覆盖");
+  assert.ok(reselect, "提供重新选择覆盖入口");
+  const callsBeforeReselect = candidateCalls.length;
+  reselect.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(candidateCalls.length, callsBeforeReselect + 1, "重新按来源框请求候选");
+  assert.equal(candidateCalls.at(-1).frameId, 2);
+  assert.equal(doc.getElementById("layout-fg-picker").hidden, false, "候选区展开供重新确认");
+  // 覆盖可核验时正面确认。
+  diagnosticsRows = [{ nodeId: 5, name: "跨格主体 5", sourceFrameId: 2, maskKind: "brush", resolvable: true, reason: "" }];
+  doc.getElementById("layout-object-list").children[1].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const okText = doc.getElementById("layout-object-props").children
+    .flatMap((c) => c.children.length > 0 ? [...c.children.map((x) => String(x.textContent ?? ""))] : [String(c.textContent ?? "")])
+    .join("\n");
+  assert.match(okText, /覆盖已核验：按确认修法的网格与内容身份可映射/, "可核验时显示正面状态");
+});
+
+test("跨格前景属性：独立变换/旋转翻转/投影与清除、显隐与层序调整（V4-20 任务9）", async () => {
+  const frameBinding = {
+    content_id: "cid-1", variant_id: "", revision: 2,
+    crop_width: 16, crop_height: 24, input_interpretation: "24:16", imaging_deps: "deps",
+  };
+  const framing = { fit: "Fill", scale_percent: 100, center_x_permille: 500, center_y_permille: 500 };
+  const docWith = (visible = true) => ({
+    canvasWidth: 240, canvasHeight: 220, pending: [],
+    root: { children: [
+      {
+        node_id: 2, name: "照片框",
+        kind: { Frame: { framing, border: { outer_pad_permille: 0, inner_pad_permille: 0, radius_permille: 0, stroke_permille: 0, stroke_color: { r: 0, g: 0, b: 0 }, shadow: null }, binding: frameBinding, mask: null } },
+        transform: { x: 10, y: 12, width: 120, height: 90, angle_millideg: 0, flip_h: false, flip_v: false },
+        visible: true, locked: false, children: [],
+      },
+      {
+        node_id: 5, name: "跨格主体 5",
+        kind: { Foreground: {
+          source_frame_id: 2, binding: frameBinding,
+          mask: { object_id: "brush:2", content_id: "mask-brush", enabled: true, inset: 0, feather: 0 },
+          framing, inner_pad_permille: 0,
+          shadow: { offset_x_permille: 0, offset_y_permille: 0, blur_permille: 0, color: { r: 0, g: 0, b: 0 }, density_percent: 0 },
+        } },
+        transform: { x: 10, y: 12, width: 120, height: 90, angle_millideg: 0, flip_h: false, flip_v: false },
+        visible, locked: false, children: [],
+      },
+    ] },
+  });
+  let currentDoc = docWith(true);
+  let rev = 2;
+  const commitDocs = [];
+  const { controller, doc, invoke, statuses } = makeController({
+    prod_layout_create_blank: { assetId: "la-fgedit", displayName: "前景编辑", revision: 2, document: docWith(true), viewState: "" },
+    prod_layout_open: () => ({ assetId: "la-fgedit", displayName: "前景编辑", revision: rev, document: currentDoc, viewState: "" }),
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_foreground_diagnostics: () => [{ nodeId: 5, name: "跨格主体 5", sourceFrameId: 2, maskKind: "brush", resolvable: true, reason: "" }],
+    prod_layout_edit_foreground: (args) => {
+      rev += 1;
+      if (args.req.edit.visible !== undefined) {
+        currentDoc = docWith(args.req.edit.visible);
+      }
+      return { ok: true, revision: rev };
+    },
+    prod_layout_commit: (args) => {
+      commitDocs.push(args.req.document);
+      rev += 1;
+      currentDoc = args.req.document;
+      return { ok: true, revision: rev };
+    },
+  });
+  controller.createBlankFromHome(240, 220, "前景编辑");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  // 选中前景节点：显示覆盖与变换/投影表单。
+  doc.getElementById("layout-object-list").children[1].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  let props = doc.getElementById("layout-object-props");
+  const fieldInput = (label) => props.children.find(
+    (c) => c.className === "layout-prop-field" && c.children[0]?.textContent === label,
+  )?.children[1];
+  assert.ok(fieldInput("旋转°"), "前景属性提供旋转输入");
+  assert.ok(fieldInput("投影柔化‰"), "前景属性提供投影柔化");
+  fieldInput("旋转°").value = "30";
+  fieldInput("投影 X‰").value = "-300";
+  fieldInput("投影 Y‰").value = "300";
+  fieldInput("投影柔化‰").value = "100";
+  fieldInput("投影浓度%").value = "60";
+  fieldInput("投影色").value = "#000000";
+  const flipH = props.children.find(
+    (c) => c.className === "layout-prop-field" && c.children[0]?.textContent === "水平翻转",
+  )?.children[1];
+  assert.ok(flipH, "提供水平翻转开关");
+  flipH.checked = true;
+  props.children.find((c) => c.textContent === "应用前景变换与投影").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  let editCall = invoke.calls.filter((c) => c.cmd === "prod_layout_edit_foreground").at(-1);
+  assert.equal(editCall.args.req.nodeId, 5);
+  assert.deepEqual(editCall.args.req.edit.transform, {
+    x: 10, y: 12, width: 120, height: 90, angle_millideg: 30000, flip_h: true, flip_v: false,
+  });
+  assert.deepEqual(editCall.args.req.edit.shadow, {
+    offset_x_permille: -300, offset_y_permille: 300, blur_permille: 100,
+    color: { r: 0, g: 0, b: 0 }, density_percent: 60,
+  });
+  assert.equal(editCall.args.req.edit.clear_shadow, false);
+  assert.ok(statuses.some((s) => s.includes("前景变换与投影已应用")));
+  // 清除投影与显隐：都走前景节点编辑（不改变来源框）。
+  props = doc.getElementById("layout-object-props");
+  props.children.find((c) => c.textContent === "清除投影").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  editCall = invoke.calls.filter((c) => c.cmd === "prod_layout_edit_foreground").at(-1);
+  assert.deepEqual(editCall.args.req.edit, { clear_shadow: true });
+  props = doc.getElementById("layout-object-props");
+  props.children.find((c) => c.textContent === "隐藏对象").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  editCall = invoke.calls.filter((c) => c.cmd === "prod_layout_edit_foreground").at(-1);
+  assert.deepEqual(editCall.args.req.edit, { visible: false });
+  assert.ok(statuses.some((s) => s.includes("已隐藏对象")));
+  // 层序调整：上移一层把前景排到相邻框之上/之下（按根层子节点顺序提交整份文档）。
+  rev += 1;
+  doc.getElementById("layout-object-list").children[1].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-layer-down").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(commitDocs.length, 1, "层序调整提交整份文档一次确认");
+  const order = commitDocs[0].root.children.map((n) => n.node_id);
+  assert.deepEqual(order, [5, 2], "前景层序下移后位于相框之前（子节点靠后绘制在上）");
+});
+
+test("整幅预检显示跨格前景依赖缺失并阻止接纳；隐藏前景后放行（V4-20 任务9）", async () => {
+  const frameBinding = {
+    content_id: "cid-1", variant_id: "", revision: 2,
+    crop_width: 16, crop_height: 24, input_interpretation: "24:16", imaging_deps: "deps",
+  };
+  const framing = { fit: "Fill", scale_percent: 100, center_x_permille: 500, center_y_permille: 500 };
+  const docWith = (visible) => ({
+    canvasWidth: 240, canvasHeight: 220, pending: [],
+    root: { children: [
+      { node_id: 2, name: "照片框", kind: { Frame: { framing, border: { outer_pad_permille: 0, inner_pad_permille: 0, radius_permille: 0, stroke_permille: 0, stroke_color: { r: 0, g: 0, b: 0 }, shadow: null }, binding: frameBinding, mask: null } }, transform: { x: 0, y: 0, width: 100, height: 100, angle_millideg: 0, flip_h: false, flip_v: false }, visible: true, locked: false, children: [] },
+      { node_id: 5, name: "跨格主体 5", kind: { Foreground: { source_frame_id: 2, binding: frameBinding, mask: { object_id: "brush:2", content_id: "m", enabled: true, inset: 0, feather: 0 }, framing, inner_pad_permille: 0, shadow: null } }, transform: { x: 0, y: 0, width: 100, height: 100, angle_millideg: 0, flip_h: false, flip_v: false }, visible, locked: false, children: [] },
+    ] },
+  });
+  const { controller, doc } = makeController({
+    prod_layout_create_blank: { assetId: "la-fgpre", displayName: "前景预检", revision: 2, document: docWith(true), viewState: "" },
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_frame_resolution: () => [{ nodeId: 2, resolvable: true, reason: "" }],
+    prod_layout_foreground_diagnostics: () => [{ nodeId: 5, name: "跨格主体 5", sourceFrameId: 2, maskKind: "subject", resolvable: false, reason: "layout.mask_missing" }],
+    prod_layout_export_precheck: { width: 240, height: 220, format: "png", fileName: "前景预检.png", sourceRefs: [], glyphRefs: [] },
+    "plugin:dialog|open": "/out/dir",
+  });
+  controller.createBlankFromHome(240, 220, "前景预检");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-slice-edge").value = "240";
+  doc.getElementById("layout-export-whole").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const flatten = (el) => [String(el.textContent ?? ""), ...(el.children ?? []).flatMap(flatten)];
+  const texts = doc.getElementById("layout-precheck-body").children.flatMap(flatten);
+  assert.ok(texts.some((t) => t.includes("跨格前景 5：") && t.includes("覆盖对象失联") && t.includes("隐藏该层")), "预检指出受影响的跨格前景层: " + texts.join(" | "));
+  assert.equal(doc.getElementById("layout-precheck-accept").hidden, true, "可见前景覆盖失联阻止接纳");
+  // 隐藏该层后同一预检放行（隐藏节点退出有效依赖）。
+  const hidden = docWith(false);
+  controller.panel.state.document = hidden;
+  controller.renderCurrent();
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(doc.getElementById("layout-precheck-accept").hidden, false, "隐藏前景后可按当前画面接纳");
+  const textsOk = doc.getElementById("layout-precheck-body").children.map((r) => r.textContent);
+  assert.ok(textsOk.some((t) => t.includes("有效依赖齐全")), "依赖状态更新为齐全");
+});

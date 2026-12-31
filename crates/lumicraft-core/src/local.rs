@@ -1302,6 +1302,14 @@ pub fn canonical_regions(
     parts.join("||")
 }
 
+/// 手绘笔画数组的规范文本（供蒙版内容摘要与身份核对使用）。
+#[must_use]
+pub fn canonical_brush_strokes(strokes: &[BrushStroke]) -> String {
+    let mut body = String::new();
+    canonical_strokes(&mut body, strokes);
+    body
+}
+
 fn canonical_strokes(body: &mut String, strokes: &[BrushStroke]) {
     for stroke in strokes {
         let _ = write!(

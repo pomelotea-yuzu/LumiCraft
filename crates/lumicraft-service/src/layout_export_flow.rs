@@ -184,9 +184,6 @@ fn validate_export_support(document: &LayoutDocument) -> Result<(), ServiceError
                 continue;
             }
             match &node.kind {
-                LayoutNodeKind::Foreground(_) => {
-                    return Err(ServiceError::Fault("layout_export.unsupported_foreground"));
-                }
                 LayoutNodeKind::Group | LayoutNodeKind::Root => walk(&node.children)?,
                 LayoutNodeKind::Frame { mask, .. } => {
                     // 有效布局蒙版当前不可同源装配：fail closed，不静默丢弃。
@@ -197,12 +194,36 @@ fn validate_export_support(document: &LayoutDocument) -> Result<(), ServiceError
                 LayoutNodeKind::Text(_)
                 | LayoutNodeKind::Shape(_)
                 | LayoutNodeKind::Caption(_)
-                | LayoutNodeKind::Badge(_) => {}
+                | LayoutNodeKind::Badge(_)
+                | LayoutNodeKind::Foreground(_) => {}
             }
         }
         Ok(())
     }
     walk(&document.root.children)
+}
+
+/// V4-20 任务9 · 核对全部可见跨格前景的绑定、覆盖与网格（隐藏节点退出有效依赖）。
+fn verify_visible_foregrounds(
+    service: &EditorService,
+    archive: &Archive,
+    nodes: &[LayoutNode],
+) -> Result<(), ServiceError> {
+    for node in nodes {
+        if !node.visible {
+            continue;
+        }
+        match &node.kind {
+            LayoutNodeKind::Group | LayoutNodeKind::Root => {
+                verify_visible_foregrounds(service, archive, &node.children)?;
+            }
+            LayoutNodeKind::Foreground(fg) => {
+                let _ = foreground_photo_asset(service, archive, node.node_id, fg)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn document_has_text(document: &LayoutDocument) -> bool {
@@ -224,6 +245,11 @@ fn collect_source_refs(document: &LayoutDocument, out: &mut Vec<String>) {
                     binding: Some(binding),
                     ..
                 } => out.push(source_ref(binding)),
+                LayoutNodeKind::Foreground(fg) => {
+                    if let Some(binding) = fg.binding.as_ref() {
+                        out.push(source_ref(binding));
+                    }
+                }
                 LayoutNodeKind::Group | LayoutNodeKind::Root => walk(&node.children, out),
                 _ => {}
             }
@@ -594,6 +620,7 @@ impl EditorService {
         parse_format(format)?;
         validate_export_support(&document)?;
         verify_visible_badges(self, &archive, &document.root.children)?;
+        verify_visible_foregrounds(self, &archive, &document.root.children)?;
         let (width, height) = resolve_target_size(&document, long_edge)
             .map_err(|_| ServiceError::Fault("layout_export.target"))?;
         let (caption_texts, _) = prepare_caption_glyphs(self, &document, width, height)?;
@@ -636,6 +663,7 @@ impl EditorService {
         parse_format(format)?;
         validate_export_support(&record.document)?;
         verify_visible_badges(self, &archive, &record.document.root.children)?;
+        verify_visible_foregrounds(self, &archive, &record.document.root.children)?;
         let (width, height) = resolve_target_size(&record.document, long_edge)
             .map_err(|_| ServiceError::Fault("layout_export.target"))?;
         let (caption_texts, caption_glyphs) =
@@ -933,8 +961,9 @@ fn check_node_dependencies(
                 // 已接纳任务固定该对象的受管素材引用：缺失指出节点，同对象恢复后重试。
                 load_badge_asset(service, archive, badge)?;
             }
-            LayoutNodeKind::Foreground(_) => {
-                return Err(ServiceError::Fault("layout_export.unsupported_foreground"));
+            LayoutNodeKind::Foreground(fg) => {
+                // V4-20 任务9：前景按自己冻结的照片修法与覆盖求值；失联覆盖指出该层。
+                foreground_photo_asset(service, archive, node.node_id, fg)?;
             }
         }
     }
@@ -1312,8 +1341,10 @@ fn collect_node_inputs(
                     samples: raw.rgba.to_vec(),
                 });
             }
-            LayoutNodeKind::Foreground(_) => {
-                return Err(ServiceError::Fault("layout_export.unsupported_foreground"));
+            LayoutNodeKind::Foreground(fg) => {
+                inputs
+                    .assets
+                    .push(foreground_photo_asset(service, archive, node.node_id, fg)?);
             }
         }
     }
@@ -1581,12 +1612,22 @@ fn pack_working_rgba(image: &lumicraft_core::WorkingImage) -> Vec<f32> {
     out
 }
 
-fn frame_asset(
+/// 已渲染并核验的照片绑定：裁后照片素材、确认文档、构图几何、源尺寸与显影键。
+struct RenderedBindingPhoto {
+    asset: LayoutNodeAsset,
+    document: lumicraft_core::EditDocument,
+    geometry: lumicraft_core::FrameGeometry,
+    extent: (u32, u32),
+    develop_key: String,
+}
+
+/// 按确切照片绑定核验来源、确认文档与网格，并把裁后照片渲染为求值素材。
+fn render_binding_photo(
     service: &EditorService,
     archive: &Archive,
     node_id: u64,
     binding: &lumicraft_core::PhotoBinding,
-) -> Result<LayoutNodeAsset, ServiceError> {
+) -> Result<RenderedBindingPhoto, ServiceError> {
     let source = resolve_layout_source(archive, binding)?;
     let mut prepared = service.prepare_source_expected(&source.canonical_path, Some(&source))?;
     let extent = prepared.info.effective_size;
@@ -1609,6 +1650,19 @@ fn frame_asset(
     if crop_w != binding.crop_width || crop_h != binding.crop_height {
         return Err(ServiceError::Fault("layout_export.binding_size"));
     }
+    let geometry = lumicraft_core::FrameGeometry::new_extras(
+        lumicraft_core::Extent::new(extent.0, extent.1),
+        document.framing,
+        document.crop,
+        document.frame_extras.clone(),
+    )
+    .map_err(|_| ServiceError::Fault("layout_export.binding_invalid"))?;
+    let develop_key = lumicraft_io::snapshot_with_document(
+        prepared.session.source(),
+        &document,
+        binding.revision,
+    )
+    .develop_key();
     let session = std::sync::Arc::get_mut(&mut prepared.session)
         .ok_or(ServiceError::Fault("layout_export.session_shared"))?;
     session.set_input_profile(document.input_profile);
@@ -1618,12 +1672,173 @@ fn frame_asset(
         return Err(ServiceError::Fault("layout_export.render_size"));
     }
     let samples = pack_working_rgba(&image);
-    Ok(LayoutNodeAsset {
-        node_id,
-        width: crop_w,
-        height: crop_h,
-        samples,
+    Ok(RenderedBindingPhoto {
+        asset: LayoutNodeAsset {
+            node_id,
+            width: crop_w,
+            height: crop_h,
+            samples,
+        },
+        document,
+        geometry,
+        extent,
+        develop_key,
     })
+}
+
+fn frame_asset(
+    service: &EditorService,
+    archive: &Archive,
+    node_id: u64,
+    binding: &lumicraft_core::PhotoBinding,
+) -> Result<LayoutNodeAsset, ServiceError> {
+    Ok(render_binding_photo(service, archive, node_id, binding)?.asset)
+}
+
+/// V4-20 任务9 · 装配跨格前景：按自己冻结的照片修法渲染裁后照片，并把确认覆盖
+/// （已确认主体自动区含反选/手修，或离线手绘蒙版）映射到裁后网格后乘入透明度。
+fn foreground_photo_asset(
+    service: &EditorService,
+    archive: &Archive,
+    node_id: u64,
+    fg: &lumicraft_core::ForegroundContent,
+) -> Result<LayoutNodeAsset, ServiceError> {
+    use lumicraft_core::RegionGeometry;
+    let binding = fg.binding.as_ref().ok_or(ServiceError::Fault(
+        "layout_export.foreground_binding_missing",
+    ))?;
+    if !fg.mask.is_filled() {
+        return Err(ServiceError::Fault(
+            "layout_export.foreground_mask_unverified",
+        ));
+    }
+    let rendered = render_binding_photo(service, archive, node_id, binding)?;
+    let geometry_id = rendered.geometry.composition_id();
+    let mut mapped = if let Some(rest) = fg.mask.object_id.strip_prefix("brush:") {
+        let region_id: u32 = rest
+            .parse()
+            .map_err(|_| ServiceError::Fault("layout_export.foreground_mask_mismatch"))?;
+        let region = rendered
+            .document
+            .local_regions
+            .iter()
+            .find(|region| region.id == region_id)
+            .ok_or(ServiceError::Fault("layout_export.foreground_mask_missing"))?;
+        if !region.enabled {
+            return Err(ServiceError::Fault(
+                "layout_export.foreground_mask_mismatch",
+            ));
+        }
+        let RegionGeometry::Brush { strokes } = &region.geometry else {
+            return Err(ServiceError::Fault(
+                "layout_export.foreground_mask_mismatch",
+            ));
+        };
+        if strokes.is_empty() {
+            return Err(ServiceError::Fault(
+                "layout_export.foreground_mask_mismatch",
+            ));
+        }
+        let (expected_object, expected_content) =
+            lumicraft_core::brush_mask_identity(&geometry_id, region.id, strokes);
+        if fg.mask.object_id != expected_object
+            || !fg.mask.content_id.eq_ignore_ascii_case(&expected_content)
+        {
+            return Err(ServiceError::Fault(
+                "layout_export.foreground_mask_mismatch",
+            ));
+        }
+        lumicraft_core::map_source_coverage_to_output(&rendered.geometry, &|x, y| {
+            lumicraft_core::compose_strokes(strokes, x, y)
+        })
+    } else {
+        // 已确认主体覆盖：对象须在位、内容身份一致、属于该修法确认文档当前启用的主体区，
+        // 且来源／显影键／源网格与冻结修法一致。
+        let confirmed = rendered
+            .document
+            .local_regions
+            .iter()
+            .find_map(|region| match &region.geometry {
+                RegionGeometry::Auto {
+                    auto_kind: lumicraft_core::AutoRegionKind::Subject,
+                    object_id,
+                    inverted,
+                    strokes,
+                } if region.enabled && object_id == &fg.mask.object_id => {
+                    Some((*inverted, strokes.clone()))
+                }
+                _ => None,
+            })
+            .ok_or(ServiceError::Fault(
+                "layout_export.foreground_mask_mismatch",
+            ))?;
+        let loaded = archive.load_auto_mask_metered(&fg.mask.object_id, service.budget());
+        let (stored, _lease) = match loaded {
+            Ok(Some(stored)) => stored,
+            Ok(None) => {
+                return Err(ServiceError::Fault("layout_export.foreground_mask_missing"));
+            }
+            Err(error @ (ServiceError::Budget(_) | ServiceError::BudgetOverLimit(_))) => {
+                return Err(error);
+            }
+            Err(_) => {
+                return Err(ServiceError::Fault(
+                    "layout_export.foreground_mask_unverified",
+                ));
+            }
+        };
+        let reference = &stored.reference;
+        if reference.kind != lumicraft_core::AutoRegionKind::Subject
+            || !reference
+                .content_id
+                .eq_ignore_ascii_case(&fg.mask.content_id)
+        {
+            return Err(ServiceError::Fault(
+                "layout_export.foreground_mask_mismatch",
+            ));
+        }
+        if reference.source_size != rendered.extent
+            || !reference
+                .source_hex
+                .eq_ignore_ascii_case(&binding.content_id)
+            || reference.develop_key != rendered.develop_key
+        {
+            return Err(ServiceError::Fault("layout_export.foreground_mask_grid"));
+        }
+        let mask_binding = stored
+            .binding(&reference.expected_request())
+            .map_err(|_| ServiceError::Fault("layout_export.foreground_mask_mismatch"))?;
+        if !mask_binding
+            .coverage()
+            .content_id()
+            .eq_ignore_ascii_case(&reference.content_id)
+        {
+            return Err(ServiceError::Fault(
+                "layout_export.foreground_mask_mismatch",
+            ));
+        }
+        let cutout = lumicraft_core::SubjectCutout::new(
+            &mask_binding,
+            confirmed.0,
+            &confirmed.1,
+            rendered.extent,
+        )
+        .map_err(|_| ServiceError::Fault("layout_export.foreground_mask_grid"))?;
+        lumicraft_core::map_source_coverage_to_output(&rendered.geometry, &|x, y| {
+            cutout.weight_at(x, y)
+        })
+    };
+    let mut asset = rendered.asset;
+    if mapped.len() != asset.width as usize * asset.height as usize
+        || mapped.len() * 4 != asset.samples.len()
+    {
+        return Err(ServiceError::Fault("layout_export.foreground_grid"));
+    }
+    for (index, coverage) in mapped.drain(..).enumerate() {
+        let alpha = asset.samples[index * 4 + 3] * coverage.clamp(0.0, 1.0);
+        asset.samples[index * 4 + 3] = alpha;
+    }
+    Ok(asset)
 }
 
 fn text_asset(
