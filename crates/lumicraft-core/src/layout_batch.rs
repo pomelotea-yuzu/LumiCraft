@@ -16,7 +16,9 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::photo_layout::{FrameFraming, PendingPhoto, PhotoBinding};
+use crate::photo_layout::{
+    FrameFraming, LayoutDocument, LayoutNodeKind, PendingPhoto, PhotoBinding,
+};
 
 /// 一行套版的确切来源与逐行微调。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,6 +31,12 @@ pub struct LayoutBatchRow {
     pub variant_id: String,
     pub revision: u64,
     pub display_name: String,
+    /// V4-20：带入时冻结的选片条目身份（同一原片两个修法/同名不同文件各自定位）。
+    #[serde(default)]
+    pub item_id: String,
+    /// V4-20：带入时的来源工作区条目身份（核验与重连用）。
+    #[serde(default)]
+    pub source_photo_id: String,
     /// 冻结的照片绑定；`None` 表示来源不可用。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<PhotoBinding>,
@@ -42,6 +50,9 @@ pub struct LayoutBatchRow {
     /// 逐行题签手动覆盖：字段类别 → 文本。
     #[serde(default)]
     pub caption_overrides: Vec<(String, String)>,
+    /// V4-20：最近一次「生成作品」回填的作品 ID（空表示尚未生成）。
+    #[serde(default)]
+    pub work_asset_id: String,
 }
 
 impl LayoutBatchRow {
@@ -60,11 +71,14 @@ impl LayoutBatchRow {
             variant_id,
             revision,
             display_name,
+            item_id: String::new(),
+            source_photo_id: String::new(),
             binding: None,
             usable: true,
             reason: None,
             framing: None,
             caption_overrides: Vec::new(),
+            work_asset_id: String::new(),
         }
     }
 
@@ -97,6 +111,38 @@ pub struct LayoutBatchDraft {
     /// 被排除的行 ID（不删除，便于整批撤销与恢复）。
     #[serde(default)]
     pub excluded: Vec<String>,
+    /// V4-20：草稿修订（保存/更新按期望修订条件写，确认时核对）。
+    #[serde(default)]
+    pub revision: u64,
+    /// V4-20：模板确认修订的快照；模板后续改动不影响既有草稿。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_snapshot: Option<LayoutDocument>,
+    /// V4-20：历次「生成作品」创建记录（整批撤回以该次创建为单位）。
+    #[serde(default)]
+    pub creations: Vec<LayoutBatchCreation>,
+}
+
+/// 一次创建中一行与生成作品的映射。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LayoutBatchCreationRow {
+    pub row_id: String,
+    pub work_asset_id: String,
+    /// 生成时作品的起始修订（之后大于此值即有独立编辑）。
+    pub work_revision: u64,
+}
+
+/// 一次「生成作品」的创建记录（重试或丢回执按草稿修订与纳入行身份查回原作品）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LayoutBatchCreation {
+    pub creation_id: String,
+    /// 提交时的草稿修订。
+    pub draft_revision: u64,
+    /// 提交时请求的纳入行 ID（丢回执重试按此核对同一提交）。
+    #[serde(default)]
+    pub submitted_rows: Vec<String>,
+    pub rows: Vec<LayoutBatchCreationRow>,
 }
 
 impl LayoutBatchDraft {
@@ -114,11 +160,22 @@ impl LayoutBatchDraft {
             scope,
             rows: Vec::new(),
             excluded: Vec::new(),
+            revision: 0,
+            template_snapshot: None,
+            creations: Vec::new(),
         }
     }
 
     fn next_row_id(&self) -> String {
-        format!("{}:r{}", self.draft_id, self.rows.len())
+        // 行 ID 稳定且不随行数/排除变化重复：取第一个未被占用的序号。
+        let mut index = self.rows.len();
+        loop {
+            let candidate = format!("{}:r{}", self.draft_id, index);
+            if !self.rows.iter().any(|row| row.row_id == candidate) {
+                return candidate;
+            }
+            index += 1;
+        }
     }
 
     /// 从待放栏逐条加入一行；行 ID 独立于内容身份分配。
@@ -135,6 +192,8 @@ impl LayoutBatchDraft {
             photo.revision,
             photo.display_name.clone(),
         );
+        row.item_id.clone_from(&photo.item_id);
+        row.source_photo_id.clone_from(&photo.source_photo_id);
         row.binding = binding;
         self.rows.push(row);
         row_id
@@ -194,6 +253,22 @@ impl LayoutBatchDraft {
     pub fn all_row_ids(&self) -> Vec<String> {
         self.rows.iter().map(|r| r.row_id.clone()).collect()
     }
+}
+
+/// V4-20 · 模板中可填照片框的数量（空占位框）；逐张套版只接受恰好 1 个的模板。
+#[must_use]
+pub fn fillable_frame_count(document: &LayoutDocument) -> usize {
+    fn walk(node: &crate::LayoutNode) -> usize {
+        let mut count = usize::from(matches!(
+            &node.kind,
+            LayoutNodeKind::Frame { binding: None, .. }
+        ));
+        for child in &node.children {
+            count += walk(child);
+        }
+        count
+    }
+    walk(&document.root)
 }
 
 #[cfg(test)]
@@ -264,6 +339,66 @@ mod tests {
             .caption_overrides
             .push(("iso".into(), "400".into()));
         assert_eq!(draft.row(&r1).unwrap().identity(), before);
+    }
+
+    #[test]
+    fn single_fillable_frame_count_and_stable_row_ids() {
+        let mut doc = LayoutDocument::blank(100, 100);
+        doc.root.children.push(crate::LayoutNode {
+            node_id: 2,
+            name: "框".to_string(),
+            kind: LayoutNodeKind::Frame {
+                framing: FrameFraming::default(),
+                border: crate::FrameBorder::default(),
+                binding: None,
+                mask: None,
+            },
+            transform: crate::FrameTransform::default(),
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+        assert_eq!(fillable_frame_count(&doc), 1);
+        doc.root.children.push(crate::LayoutNode {
+            node_id: 3,
+            name: "文字".to_string(),
+            kind: LayoutNodeKind::Shape(crate::ShapeContent::default()),
+            transform: crate::FrameTransform::default(),
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+        assert_eq!(fillable_frame_count(&doc), 1, "非画框节点不计入");
+        doc.root.children.push(crate::LayoutNode {
+            node_id: 4,
+            name: "框二".to_string(),
+            kind: LayoutNodeKind::Frame {
+                framing: FrameFraming::default(),
+                border: crate::FrameBorder::default(),
+                binding: None,
+                mask: None,
+            },
+            transform: crate::FrameTransform::default(),
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+        assert_eq!(
+            fillable_frame_count(&doc),
+            2,
+            "两个可填框不接受为逐张套版模板"
+        );
+
+        let mut draft = LayoutBatchDraft::new("b5".into(), "tpl".into(), 1, "set".into());
+        let mut first = pending("a");
+        first.item_id = "item-1".into();
+        first.source_photo_id = "photo-1".into();
+        let r1 = draft.add_from_pending(&first, Some(binding("a")));
+        let row = draft.row(&r1).unwrap();
+        assert_eq!(row.item_id, "item-1");
+        assert_eq!(row.source_photo_id, "photo-1");
+        let r2 = draft.add_from_pending(&pending("b"), Some(binding("b")));
+        assert_ne!(r1, r2);
     }
 
     #[test]

@@ -323,13 +323,18 @@ impl Default for FrameFraming {
 
 impl FrameFraming {
     fn validate(&self) -> Result<(), LayoutDocumentError> {
-        if !(1..=800).contains(&self.scale_percent)
-            || self.center_x_permille > 1000
-            || self.center_y_permille > 1000
-        {
+        if !self.is_valid() {
             return Err(LayoutDocumentError::Framing);
         }
         Ok(())
+    }
+
+    /// V4-20 · 取景参数是否在合法范围内（逐行取景草稿核对用）。
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        (1..=800).contains(&self.scale_percent)
+            && self.center_x_permille <= 1000
+            && self.center_y_permille <= 1000
     }
 
     #[must_use]

@@ -698,3 +698,110 @@ test("模板预览与保存携带来源作品修订与目标模板期望修订�
   assert.equal(save.args.req.expectedTemplateRevision, 2);
   assert.equal(save.args.req.name, "新名");
 });
+
+test("createBatchDraft 从选片范围与待放栏建立套版草稿（V4-20 任务5）", async () => {
+  const draft = {
+    draftId: "lb1",
+    templateId: "tpl-1",
+    templateRevision: 1,
+    scope: "curation",
+    revision: 1,
+    rows: [
+      { rowId: "lb1:r0", itemId: "a", usable: true },
+      { rowId: "lb1:r1", itemId: "b", usable: false, reason: "source.missing" },
+    ],
+    excluded: [],
+  };
+  const h = harness(
+    (name) => {
+      if (name === "prod_layout_create_blank") return receipt(1);
+      if (name === "prod_layout_batch_create") return draft;
+      return [];
+    },
+    async () => ({
+      selectedIds: ["p2", "p1"],
+      entries: [
+        { photoId: "p1", contentId: "cid-1", variantId: "v1", revision: 2, displayName: "同名.png", usable: true },
+        { photoId: "p2", contentId: "cid-2", variantId: "v2", revision: 0, displayName: "同名.png", usable: false, reason: "source.missing" },
+        { photoId: "p3", contentId: "cid-3", variantId: "", revision: 1, displayName: "未选.png", usable: true },
+      ],
+    }),
+  );
+  await h.panel.createBlank(100, 100, "作品");
+  const created = await h.panel.createBatchDraft("tpl-1", 1, { source: "curation" });
+  assert.equal(created.draftId, "lb1");
+  assert.equal(h.panel.state.batchDraft.draftId, "lb1");
+  const call = h.calls.find((c) => c.name === "prod_layout_batch_create");
+  assert.equal(call.args.req.templateId, "tpl-1");
+  assert.equal(call.args.req.expectedTemplateRevision, 1);
+  assert.equal(call.args.req.scope, "curation");
+  assert.deepEqual(call.args.req.photos.map((p) => p.itemId), ["p1:v1:2", "p2:v2:0"], "按选片列表确认顺序与版本（未选条目不带入）");
+  assert.equal(call.args.req.photos[1].verified, false);
+  assert.equal(call.args.req.photos[1].unavailableReason, "source.missing");
+
+  // 命名组图交接结果（待放栏）作为来源时按待放顺序投影，不读选片。
+  h.panel.state.document.pending = [
+    { content_id: "pc", variant_id: "pv", revision: 3, display_name: "组图.png", item_id: "g1", source_photo_id: "sp1", source_revision: 3, verified: true, unavailable_reason: "" },
+  ];
+  await h.panel.createBatchDraft("tpl-1", 2, { source: "pending" });
+  const pendingCall = h.calls.filter((c) => c.name === "prod_layout_batch_create").at(-1);
+  assert.equal(pendingCall.args.req.scope, "pending");
+  assert.equal(pendingCall.args.req.expectedTemplateRevision, 2);
+  assert.equal(pendingCall.args.req.photos[0].itemId, "g1");
+  assert.equal(pendingCall.args.req.photos[0].contentId, "pc");
+});
+
+test("套版单行编辑与预览命令边界（V4-20 任务6）", async () => {
+  const saved = { draftId: "lb1", revision: 2, rows: [{ rowId: "r0" }], excluded: [] };
+  const h = harness((name) => {
+    if (name === "prod_layout_batch_row_preview") return new Uint8Array([137, 80, 78, 71]);
+    if (name === "prod_layout_batch_edit_row"
+      || name === "prod_layout_batch_retry_row"
+      || name === "prod_layout_batch_relink_row") return saved;
+    return [];
+  });
+  const preview = await h.panel.batchRowPreview("lb1", "r0", 160);
+  assert.ok(preview instanceof Uint8Array);
+  const previewCall = h.calls.find((c) => c.name === "prod_layout_batch_row_preview");
+  assert.deepEqual(previewCall.args, { draftId: "lb1", rowId: "r0", longEdge: 160 });
+  const edited = await h.panel.editBatchRow("lb1", 1, "r0", { framing: { fit: "Fill", scale_percent: 200 } });
+  assert.equal(edited.revision, 2);
+  assert.equal(h.panel.state.batchDraft.revision, 2, "保存后更新当前草稿");
+  const editCall = h.calls.find((c) => c.name === "prod_layout_batch_edit_row");
+  assert.equal(editCall.args.req.draftId, "lb1");
+  assert.equal(editCall.args.req.expectedRevision, 1);
+  assert.equal(editCall.args.req.rowId, "r0");
+  assert.equal(editCall.args.req.edit.framing.scale_percent, 200);
+  await h.panel.retryBatchRow("lb1", 2, "r0");
+  const retryCall = h.calls.find((c) => c.name === "prod_layout_batch_retry_row");
+  assert.equal(retryCall.args.expectedRevision, 2);
+  await h.panel.relinkBatchRow("lb1", 2, "r0", "/tmp/moved.png");
+  const relinkCall = h.calls.find((c) => c.name === "prod_layout_batch_relink_row");
+  assert.equal(relinkCall.args.candidatePath, "/tmp/moved.png");
+});
+
+test("confirmBatchDraft 与 withdrawBatch 命令边界（V4-20 任务7）", async () => {
+  const report = {
+    draft: { draftId: "lb1", revision: 2, rows: [], creations: [] },
+    creationId: "bc1",
+    created: [{ rowId: "r0", workAssetId: "w9", displayName: "套版 · 横图.png" }],
+    skipped: [{ rowId: "r1", reason: "layout_batch.excluded" }],
+    duplicate: false,
+  };
+  const withdrawn = { draft: { draftId: "lb1", revision: 3, rows: [], creations: [] }, withdrawn: true, edited: [], removedWorks: ["w9"] };
+  const h = harness((name) => {
+    if (name === "prod_layout_batch_confirm") return report;
+    if (name === "prod_layout_batch_withdraw") return withdrawn;
+    return [];
+  });
+  const confirmed = await h.panel.confirmBatchDraft("lb1", 1, ["r0", "r1"], "套版");
+  assert.equal(confirmed.creationId, "bc1");
+  assert.equal(h.panel.state.batchDraft.revision, 2, "确认后更新当前草稿（含行→作品映射）");
+  const confirmCall = h.calls.find((c) => c.name === "prod_layout_batch_confirm");
+  assert.deepEqual(confirmCall.args.req, { draftId: "lb1", expectedRevision: 1, rowIds: ["r0", "r1"], namePrefix: "套版" });
+  const done = await h.panel.withdrawBatch("lb1", 2, "bc1");
+  assert.equal(done.withdrawn, true);
+  assert.equal(h.panel.state.batchDraft.revision, 3);
+  const withdrawCall = h.calls.find((c) => c.name === "prod_layout_batch_withdraw");
+  assert.deepEqual(withdrawCall.args, { draftId: "lb1", expectedRevision: 2, creationId: "bc1" });
+});

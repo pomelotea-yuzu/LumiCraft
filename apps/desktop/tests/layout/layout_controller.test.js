@@ -1279,3 +1279,420 @@ test("首屏个人模板：清理后小图缓存、同名区分、按修订建�
     globalThis.URL = originalURL;
   }
 });
+
+test("逐张套版入口：选模板、从选片或待放栏建草稿并列出/打开套版草稿（V4-20 任务5）", async () => {
+  const docWithPending = () => ({
+    canvasWidth: 800,
+    canvasHeight: 600,
+    root: { children: [] },
+    pending: [
+      { content_id: "pc", variant_id: "pv", revision: 3, display_name: "组图.png", item_id: "g1", source_photo_id: "sp1", source_revision: 3, verified: true, unavailable_reason: "" },
+    ],
+  });
+  let drafts = [];
+  const { controller, doc, invoke, statuses } = makeController({
+    prod_layout_create_blank: { assetId: "w1", displayName: "套版作品", revision: 1, document: { canvasWidth: 800, canvasHeight: 600, root: { children: [] }, pending: [] }, viewState: "" },
+    prod_layout_open: () => ({ assetId: "w1", displayName: "套版作品", revision: 1, document: docWithPending(), viewState: "" }),
+    prod_layout_list: (args) => (args.kind === "template"
+      ? [
+          { assetId: "tpl-1", displayName: "单框边框", revision: 2, canvasWidth: 320, canvasHeight: 240 },
+          { assetId: "tpl-2", displayName: "双框拼图", revision: 1, canvasWidth: 320, canvasHeight: 240 },
+        ]
+      : []),
+    prod_layout_builtin_templates: [],
+    prod_layout_tickets: [],
+    prod_layout_batch_list: () => drafts,
+    prod_layout_batch_create: (args) => {
+      const created = {
+        draftId: "lb-new",
+        templateId: args.req.templateId,
+        templateRevision: args.req.expectedTemplateRevision,
+        scope: args.req.scope,
+        revision: 1,
+        rows: args.req.photos.map((photo, index) => ({ rowId: `lb-new:r${index}`, itemId: photo.itemId, usable: true })),
+        excluded: [],
+      };
+      drafts = [created];
+      return created;
+    },
+    prod_layout_batch_open: () => drafts[0],
+    readCuration: async () => ({ entries: [] }),
+  });
+  await controller.refreshLists();
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const sel = doc.getElementById("layout-batch-template");
+  assert.equal(sel.children.length, 2, "模板下拉列出个人模板");
+  assert.match(sel.children[0].textContent, /单框边框 · r2/);
+  sel.value = "tpl-1";
+  assert.equal(doc.getElementById("layout-batch-list").children[0].textContent.includes("无"), true);
+  // 未打开作品（无待放栏）→ 从选片范围建草稿（此处空选片会失败提示）。
+  doc.getElementById("layout-batch-create").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(statuses.some((s) => s.includes("选片范围为空")), "无来源时给出原因");
+  // 打开带待放栏的作品（命名组图交接确认结果）→ 按待放顺序套版。
+  await controller.panel.open("w1");
+  await new Promise((r) => setTimeout(r, 0));
+  controller.renderCurrent();
+  doc.getElementById("layout-batch-create").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const createCall = invoke.calls.find((c) => c.cmd === "prod_layout_batch_create");
+  assert.ok(createCall, "调用套版草稿创建");
+  assert.equal(createCall.args.req.templateId, "tpl-1");
+  assert.equal(createCall.args.req.expectedTemplateRevision, 2, "用卡片展示的模板修订");
+  assert.equal(createCall.args.req.scope, "pending", "命名组图交接后的待放栏作来源");
+  assert.equal(createCall.args.req.photos[0].itemId, "g1");
+  assert.equal(controller.panel.state.batchDraft.draftId, "lb-new");
+  // 刷新后草稿列表出现，可点开（原确认输入）。
+  controller.renderCurrent();
+  await controller.refreshLists();
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const rows = doc.getElementById("layout-batch-list").children;
+  assert.ok(rows.length >= 1 && rows[0].textContent.includes("1 行"), "列出已保存套版草稿");
+  rows[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const openCall = invoke.calls.find((c) => c.cmd === "prod_layout_batch_open");
+  assert.equal(openCall.args.draftId, "lb-new");
+});
+
+test("套版草稿行视图：按行清单、所选行预览防串帧、单行取景/题签/排除/来源处理（V4-20 任务6）", async () => {
+  const createdUrls = [];
+  const revokedUrls = [];
+  const originalBlob = globalThis.Blob;
+  const originalURL = globalThis.URL;
+  globalThis.Blob = class { constructor(parts) { this.parts = parts; } };
+  globalThis.URL = class extends (originalURL ?? Object) {
+    static createObjectURL(blob) { const u = `blob:row-${createdUrls.length}`; createdUrls.push({ u, blob }); return u; }
+    static revokeObjectURL(u) { revokedUrls.push(u); }
+  };
+  try {
+    let draft = {
+      draftId: "lb-row",
+      templateId: "tpl-1",
+      templateRevision: 1,
+      scope: "curation",
+      revision: 1,
+      excluded: [],
+      rows: [
+        { rowId: "r-a", itemId: "a", displayName: "横图.png", variantId: "variant-a", revision: 2, usable: true, binding: { content_id: "cid-a" }, framing: null, captionOverrides: [] },
+        { rowId: "r-b", itemId: "b", displayName: "竖图.png", variantId: "variant-b", revision: 1, usable: false, reason: "service.fault.layout.source_missing", framing: null, captionOverrides: [] },
+      ],
+    };
+    let previewRequests = [];
+    let holdPreview = false;
+    let heldResolve = null;
+    const applyEdit = (edit) => {
+      if (edit.framing) draft.rows[0].framing = edit.framing;
+      if (edit.clearFraming) draft.rows[0].framing = null;
+      if (edit.captionOverride) {
+        draft.rows[0].captionOverrides = draft.rows[0].captionOverrides
+          .filter(([k]) => k !== edit.captionOverride.kind)
+          .concat([[edit.captionOverride.kind, edit.captionOverride.text]]);
+      }
+      if (edit.clearCaptionKind) {
+        draft.rows[0].captionOverrides = draft.rows[0].captionOverrides.filter(([k]) => k !== edit.clearCaptionKind);
+      }
+      if (edit.excluded === true && !draft.excluded.includes("r-a")) draft.excluded.push("r-a");
+      if (edit.excluded === false) draft.excluded = draft.excluded.filter((id) => id !== "r-a");
+      draft = { ...draft, revision: draft.revision + 1 };
+      return draft;
+    };
+    const { controller, doc, invoke, statuses } = makeController({
+      prod_layout_list: (args) => (args.kind === "template"
+        ? [{ assetId: "tpl-1", displayName: "单框边框", revision: 1, canvasWidth: 40, canvasHeight: 20 }] : []),
+      prod_layout_builtin_templates: [],
+      prod_layout_tickets: [],
+      prod_layout_batch_list: () => [draft],
+      prod_layout_batch_open: () => draft,
+      prod_layout_batch_edit_row: (args) => applyEdit(args.req.edit),
+      prod_layout_batch_retry_row: () => {
+        // 重试仍不可用（来源未恢复）时保留原因。
+        draft = { ...draft, revision: draft.revision + 1 };
+        return draft;
+      },
+      prod_layout_batch_relink_row: () => {
+        draft = { ...draft, revision: draft.revision + 1, rows: draft.rows.map((r) => r.rowId === "r-b" ? { ...r, usable: true, reason: null, binding: { content_id: "cid-b" } } : r) };
+        return draft;
+      },
+      prod_layout_batch_row_preview: (args) => {
+        previewRequests.push(args);
+        if (holdPreview && args.rowId === "r-a" && args.longEdge === 800) {
+          return new Promise((resolve) => { heldResolve = () => resolve(new Uint8Array([137, 80, 78, 71])); });
+        }
+        return new Uint8Array([137, 80, 78, 71]);
+      },
+      "plugin:dialog|open": "/tmp/moved.png",
+    });
+    await controller.refreshLists();
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    const batchRowBtn = doc.getElementById("layout-batch-list").children[0];
+    holdPreview = true;
+    batchRowBtn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    const view = doc.getElementById("layout-batch-view");
+    assert.equal(view.hidden, false, "打开草稿进入行视图");
+    assert.equal(doc.getElementById("layout-canvas").hidden, true, "行视图占用画布区");
+    const rowsHost = doc.getElementById("layout-batch-rows");
+    assert.equal(rowsHost.children.length, 2, "清单按行列出");
+    const rowA = rowsHost.children[0];
+    const rowB = rowsHost.children[1];
+    const rowAText = rowA.children.map((c) => String(c.textContent ?? "")).join("|");
+    assert.match(rowAText, /1\. 横图\.png/, "显示当前照片");
+    assert.match(rowAText, /修法 iant-a · r2 · 模板默认取景 · 可用/, "显示修法/取景/状态");
+    const rowBText = rowB.children.map((c) => String(c.textContent ?? "")).join("|");
+    assert.match(rowBText, /2\. 竖图\.png/);
+    assert.match(rowBText, /不可用：原片失联/, "失联行显示原因");
+    // 所选行（第一行）优先请求实际预览；字图在可视窗口内也请求缩略图。
+    assert.ok(previewRequests.some((r) => r.rowId === "r-a" && r.longEdge === 800), "当前行请求实际版式预览");
+    assert.ok(previewRequests.some((r) => r.rowId === "r-a" && r.longEdge === 160), "可见行请求缩略图");
+    assert.ok(!previewRequests.some((r) => r.rowId === "r-b"), "不可用行不请求预览/缩略图");
+    // 快切到不可用行：不显示预览；迟到回执不覆盖（保持隐藏）。
+    rowB.dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    const props = doc.getElementById("layout-batch-row-props");
+    const propsText = props.children.map((c) => String(c.textContent ?? "")).join("\n");
+    assert.match(propsText, /文件：竖图\.png/);
+    assert.match(propsText, /状态：不可用：原片失联/);
+    assert.ok(props.children.some((c) => c.textContent === "重试来源"), "提供重试来源");
+    assert.ok(props.children.some((c) => c.textContent === "重连原片…"), "提供重连原片");
+    heldResolve?.();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(doc.getElementById("layout-batch-preview").hidden, true, "迟到预览不覆盖当前不可用行");
+    // 切回第一行：重新请求并显示预览。
+    holdPreview = false;
+    rowA.dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    const previewImg = doc.getElementById("layout-batch-preview");
+    assert.equal(previewImg.hidden, false, "所选行预览上屏");
+    assert.ok(String(previewImg.src).startsWith("blob:row-"));
+    // 单行取景微调：只提交本行取景。
+    const fieldInput = (label) => props.children.find(
+      (c) => c.className === "layout-prop-field" && c.children[0]?.textContent === label,
+    )?.children[1];
+    fieldInput("缩放%").value = "200";
+    fieldInput("中心 X").value = "900";
+    props.children.find((c) => c.textContent === "应用该行取景").dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    let editCall = invoke.calls.filter((c) => c.cmd === "prod_layout_batch_edit_row").at(-1);
+    assert.equal(editCall.args.req.rowId, "r-a");
+    assert.deepEqual(editCall.args.req.edit, { framing: { fit: "Fill", scale_percent: 200, center_x_permille: 900, center_y_permille: 500 } });
+    let rowsAfter = doc.getElementById("layout-batch-rows").children;
+    assert.match(rowsAfter[0].children.map((c) => String(c.textContent ?? "")).join("|"), /填充 · 200% · 中心 900\/500/);
+    assert.match(rowsAfter[1].children.map((c) => String(c.textContent ?? "")).join("|"), /模板默认取景/, "其他行取景不受影响");
+    // 题签覆盖与清除。
+    const propsNow = doc.getElementById("layout-batch-row-props");
+    const kindSel = propsNow.children.find((c) => c.className === "layout-prop-field" && c.children[0]?.textContent === "题签字段")?.children[1];
+    const textIn = propsNow.children.find((c) => c.className === "layout-prop-field" && c.children[0]?.textContent === "覆盖文本")?.children[1];
+    kindSel.value = "iso";
+    textIn.value = "HELLO";
+    propsNow.children.find((c) => c.textContent === "应用题签覆盖").dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    editCall = invoke.calls.filter((c) => c.cmd === "prod_layout_batch_edit_row").at(-1);
+    assert.deepEqual(editCall.args.req.edit, { captionOverride: { kind: "iso", text: "HELLO" } });
+    assert.match(
+      doc.getElementById("layout-batch-row-props").children.map((c) => String(c.textContent ?? "")).join("\n"),
+      /题签覆盖：iso=HELLO/,
+    );
+    // 排除再恢复：保留原取景与题签覆盖。
+    let propsEx = doc.getElementById("layout-batch-row-props");
+    propsEx.children.find((c) => c.textContent === "排除该行").dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    editCall = invoke.calls.filter((c) => c.cmd === "prod_layout_batch_edit_row").at(-1);
+    assert.deepEqual(editCall.args.req.edit, { excluded: true });
+    propsEx = doc.getElementById("layout-batch-row-props");
+    assert.ok(propsEx.children.some((c) => c.textContent === "恢复该行"), "排除后可恢复");
+    propsEx.children.find((c) => c.textContent === "恢复该行").dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    editCall = invoke.calls.filter((c) => c.cmd === "prod_layout_batch_edit_row").at(-1);
+    assert.deepEqual(editCall.args.req.edit, { excluded: false });
+    assert.match(
+      doc.getElementById("layout-batch-row-props").children.map((c) => String(c.textContent ?? "")).join("\n"),
+      /题签覆盖：iso=HELLO/,
+      "恢复后保留原题签设置",
+    );
+    // 失联行：重试与重连原片。
+    doc.getElementById("layout-batch-rows").children[1].dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    let propsB = doc.getElementById("layout-batch-row-props");
+    propsB.children.find((c) => c.textContent === "重试来源").dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    const retryCall = invoke.calls.find((c) => c.cmd === "prod_layout_batch_retry_row");
+    assert.equal(retryCall.args.rowId, "r-b");
+    propsB = doc.getElementById("layout-batch-row-props");
+    propsB.children.find((c) => c.textContent === "重连原片…").dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    const relinkCall = invoke.calls.find((c) => c.cmd === "prod_layout_batch_relink_row");
+    assert.equal(relinkCall.args.rowId, "r-b");
+    assert.equal(relinkCall.args.candidatePath, "/tmp/moved.png");
+    // 关闭草稿视图回到画布。
+    doc.getElementById("layout-batch-close").dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(doc.getElementById("layout-batch-view").hidden, true);
+    assert.equal(controller.panel.state.batchDraft, null);
+  } finally {
+    globalThis.Blob = originalBlob;
+    globalThis.URL = originalURL;
+  }
+});
+
+test("套版生成与整批撤回界面：暂缓提示、丢回执查回、单行生成、独立编辑阻止撤回与打开作品（V4-20 任务7）", async () => {
+  let draft = {
+    draftId: "lb-confirm",
+    templateId: "tpl-1",
+    templateRevision: 1,
+    scope: "curation",
+    revision: 1,
+    excluded: [],
+    rows: [
+      { rowId: "r0", itemId: "a", displayName: "横图.png", variantId: "va", revision: 1, usable: true, binding: { content_id: "cid-a" }, framing: null, captionOverrides: [], workAssetId: "" },
+      { rowId: "r1", itemId: "b", displayName: "竖图.png", variantId: "vb", revision: 1, usable: true, binding: { content_id: "cid-b" }, framing: null, captionOverrides: [], workAssetId: "la-work" },
+    ],
+    creations: [
+      { creationId: "bc-111111", draftRevision: 1, submittedRows: ["r1"], rows: [{ rowId: "r1", workAssetId: "la-work", workRevision: 1 }] },
+    ],
+  };
+  let confirmCalls = 0;
+  const { controller, doc, invoke, statuses } = makeController({
+    prod_layout_list: (args) => (args.kind === "template"
+      ? [{ assetId: "tpl-1", displayName: "单框边框", revision: 1, canvasWidth: 40, canvasHeight: 20 }] : []),
+    prod_layout_builtin_templates: [],
+    prod_layout_tickets: [],
+    prod_layout_batch_list: () => [draft],
+    prod_layout_batch_open: () => draft,
+    prod_layout_batch_row_preview: () => new Uint8Array([137, 80, 78, 71]),
+    prod_layout_batch_confirm: (args) => {
+      confirmCalls += 1;
+      if (confirmCalls === 1) {
+        draft = {
+          ...draft,
+          revision: draft.revision + 1,
+          rows: draft.rows.map((r) => (r.rowId === "r0" ? { ...r, workAssetId: "la-new0" } : r)),
+          creations: draft.creations.concat([{
+            creationId: "bc-222222",
+            draftRevision: draft.revision,
+            submittedRows: ["r0"],
+            rows: [{ rowId: "r0", workAssetId: "la-new0", workRevision: 1 }],
+          }]),
+        };
+        return {
+          draft,
+          creationId: "bc-222222",
+          created: [{ rowId: "r0", workAssetId: "la-new0", displayName: "套版 · 横图.png" }],
+          skipped: [],
+          duplicate: false,
+        };
+      }
+      // 丢回执重试：查回原作品，不重复创建。
+      return {
+        draft,
+        creationId: "bc-222222",
+        created: [{ rowId: "r0", workAssetId: "la-new0", displayName: "套版 · 横图.png" }],
+        skipped: [],
+        duplicate: true,
+      };
+    },
+    prod_layout_batch_withdraw: (args) => {
+      if (args.creationId === "bc-111111") {
+        return {
+          draft,
+          withdrawn: false,
+          edited: [{ workAssetId: "la-work", displayName: "套版 · 竖图.png", revision: 3 }],
+          removedWorks: [],
+        };
+      }
+      draft = {
+        ...draft,
+        revision: draft.revision + 1,
+        rows: draft.rows.map((r) => (r.rowId === "r0" ? { ...r, workAssetId: "" } : r)),
+        creations: draft.creations.filter((c) => c.creationId !== "bc-222222"),
+      };
+      return { draft, withdrawn: true, edited: [], removedWorks: ["la-new0"] };
+    },
+    prod_layout_open: () => ({
+      assetId: "la-work", displayName: "套版 · 竖图.png", revision: 1,
+      document: { canvasWidth: 40, canvasHeight: 20, root: { children: [] }, pending: [] },
+      viewState: "",
+    }),
+  });
+  await controller.refreshLists();
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-batch-list").children[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const actions = doc.getElementById("layout-batch-actions");
+  assert.match(actions.children.map((c) => String(c.textContent ?? "")).join("|"), /生成作品\|待生成 1 行/, "只把可生成行计入待生成");
+  const creationsHost = doc.getElementById("layout-batch-creations");
+  assert.equal(creationsHost.children.length, 1, "列出已有创建记录");
+  assert.match(creationsHost.children[0].textContent, /创建 111111 · 1 件/);
+  // 单行生成：仅生成所选行 r0。
+  const rowsHost = doc.getElementById("layout-batch-rows");
+  assert.match(rowsHost.children[1].children.map((c) => String(c.textContent ?? "")).join("|"), /已生成作品/, "已生成行显示作品映射");
+  rowsHost.children[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  let props = doc.getElementById("layout-batch-row-props");
+  const onlyOne = props.children.find((c) => c.textContent === "仅生成该行");
+  assert.ok(onlyOne, "可单行生成");
+  onlyOne.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  let confirmCall = invoke.calls.filter((c) => c.cmd === "prod_layout_batch_confirm").at(-1);
+  assert.deepEqual(confirmCall.args.req.rowIds, ["r0"]);
+  assert.equal(confirmCall.args.req.expectedRevision, 1);
+  assert.ok(statuses.some((s) => s.includes("已生成 1 件作品")), "单行生成显示实际创建行数");
+  // 再点「生成作品」：无可生成行 → 走丢回执查回路径并提示。
+  doc.getElementById("layout-batch-actions").children.find((c) => c.textContent === "生成作品").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  confirmCall = invoke.calls.filter((c) => c.cmd === "prod_layout_batch_confirm").at(-1);
+  assert.deepEqual(confirmCall.args.req.rowIds, [], "无待生成行时按原提交核对");
+  assert.ok(statuses.some((s) => s.includes("查回原作品")), "丢回执重试提示查回原作品");
+  // 已有独立编辑：撤回被拒并列出受影响作品、保留整次创建。
+  let withdrawButtons = doc.getElementById("layout-batch-creations").children.map(
+    (row) => row.children.find((c) => c.textContent === "撤回本次创建"),
+  );
+  assert.equal(withdrawButtons.length, 2, "两次创建各有撤回入口");
+  withdrawButtons[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(
+    statuses.some((s) => s.includes("未撤回") && s.includes("已有独立编辑") && s.includes("套版 · 竖图.png") && s.includes("保留整次创建结果")),
+    "列出受影响作品并保留整次创建",
+  );
+  assert.equal(doc.getElementById("layout-batch-creations").children.length, 2);
+  // 无独立编辑的创建可整批撤回：行回到可再确认状态。
+  withdrawButtons = doc.getElementById("layout-batch-creations").children.map(
+    (row) => row.children.find((c) => c.textContent === "撤回本次创建"),
+  );
+  withdrawButtons[1].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const withdrawCall = invoke.calls.filter((c) => c.cmd === "prod_layout_batch_withdraw").at(-1);
+  assert.equal(withdrawCall.args.creationId, "bc-222222");
+  assert.ok(statuses.some((s) => s.includes("已撤回创建")), "撤回成功提示");
+  const rowAfter = doc.getElementById("layout-batch-rows").children[0];
+  assert.match(rowAfter.children.map((c) => String(c.textContent ?? "")).join("|"), /可用/, "撤回后行可再确认");
+  assert.equal(doc.getElementById("layout-batch-creations").children.length, 1);
+  // 已生成行可打开独立作品（回到作品画布）。
+  doc.getElementById("layout-batch-rows").children[1].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  props = doc.getElementById("layout-batch-row-props");
+  props.children.find((c) => c.textContent === "打开作品").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const openCall = invoke.calls.find((c) => c.cmd === "prod_layout_open" && c.args.assetId === "la-work");
+  assert.ok(openCall, "打开该行生成的独立作品");
+  assert.equal(doc.getElementById("layout-batch-view").hidden, true, "回到作品画布");
+});

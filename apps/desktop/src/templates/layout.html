@@ -16,6 +16,8 @@
       <button id="layout-open" type="button" title="打开最近作品">打开作品</button>
       <button id="layout-add-frame" type="button" title="加入空照片框">加画框</button>
       <button id="layout-bring" type="button" title="从当前选片/组图范围按确认顺序带入待放栏">从选片带入</button>
+      <label>模板 <select id="layout-batch-template" aria-label="逐张套版模板" title="逐张套版使用的单框个人模板"></select></label>
+      <button id="layout-batch-create" type="button" title="用当前选片范围（或组图交接后的待放栏）按单框模板逐张套版并保存草稿">逐张套版</button>
       <button id="layout-bring-set" type="button" title="把刚发起的组图按确认顺序与版本带入待放栏" hidden>带入组图…</button>
       <button id="layout-add-text" type="button" title="加入文字（Core Text 装配）">加文字</button>
       <button id="layout-add-caption" type="button" title="从选中画框加入拍摄信息题签">加题签</button>
@@ -89,6 +91,8 @@
         <div id="layout-work-list" role="list"></div>
         <div class="layout-list-title">个人模板</div>
         <div id="layout-template-list" role="list"></div>
+        <div class="layout-list-title">套版草稿</div>
+        <div id="layout-batch-list" role="list"></div>
       </aside>
       <div id="layout-stage">
         <!-- V4-19 任务2 · 首屏：三类实际成片示例（随包小图）+ 空白画布；选中即建独立作品。 -->
@@ -99,6 +103,22 @@
           <div id="layout-personal-templates" role="list"></div>
         </section>
         <div id="layout-canvas" aria-label="排版画布" tabindex="0" hidden></div>
+        <!-- V4-20 任务6 · 逐张套版草稿：按行清单 + 所选行实际版式预览与单行设置 -->
+        <section id="layout-batch-view" aria-label="逐张套版草稿" hidden>
+          <div class="layout-batch-head">
+            <strong id="layout-batch-title"></strong>
+            <span id="layout-batch-actions"></span>
+            <button id="layout-batch-close" type="button" title="关闭套版草稿视图回到作品画布">关闭草稿</button>
+          </div>
+          <div id="layout-batch-creations" role="list" aria-live="polite"></div>
+          <div class="layout-batch-body">
+            <div id="layout-batch-rows" role="list"></div>
+            <div class="layout-batch-preview-pane">
+              <img id="layout-batch-preview" alt="所选行实际版式预览" hidden />
+              <div id="layout-batch-row-props" aria-live="polite"></div>
+            </div>
+          </div>
+        </section>
       </div>
       <aside id="layout-props" aria-label="对象与属性">
         <div class="layout-list-title">当前作品</div>

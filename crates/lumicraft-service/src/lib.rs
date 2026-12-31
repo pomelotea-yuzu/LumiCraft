@@ -97,6 +97,7 @@ pub mod layer_diagnostics;
 pub mod layer_thumbnails;
 pub mod layer_tree;
 pub mod layout_assets;
+pub mod layout_batch_flow;
 pub mod layout_builtin;
 pub mod layout_caption;
 pub mod layout_export;
@@ -287,6 +288,10 @@ pub use gesture::{
 };
 pub use layout_assets::{
     LayoutAssetProvider, assemble_layout_inputs, assemble_layout_inputs_with_masks,
+};
+pub use layout_batch_flow::{
+    BatchCaptionOverride, BatchConfirmCreated, BatchConfirmSkipped, BatchEditedWork, BatchRowEdit,
+    LayoutBatchConfirmReport, LayoutBatchWithdrawReport, new_batch_creation_id, new_batch_draft_id,
 };
 pub use layout_caption::{
     AutoFieldState, CAPTION_SEPARATOR, CaptionFieldReceipt, CaptionGlyphInfo, CaptionPreflight,

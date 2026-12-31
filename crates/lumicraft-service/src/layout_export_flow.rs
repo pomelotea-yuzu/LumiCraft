@@ -462,7 +462,7 @@ impl EditorService {
     }
 
     /// V4-20 · 把一份排版文档渲染为 PNG（画布检查、模板清理小图共用同一求值/编码）。
-    fn render_layout_document_png(
+    pub(crate) fn render_layout_document_png(
         &self,
         archive: &Archive,
         document: &LayoutDocument,

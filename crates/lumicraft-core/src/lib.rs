@@ -88,7 +88,10 @@ pub mod warp;
 pub mod warp_metrics;
 pub mod work;
 
-pub use layout_batch::{LayoutBatchDraft, LayoutBatchRow};
+pub use layout_batch::{
+    LayoutBatchCreation, LayoutBatchCreationRow, LayoutBatchDraft, LayoutBatchRow,
+    fillable_frame_count,
+};
 pub use layout_eval::{
     LayoutInputs, LayoutMaskField, LayoutNodeAsset, compose_layout, layout_mask_key, shape_key,
     text_glyph_key,

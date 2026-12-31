@@ -17,6 +17,8 @@ export function createLayoutState() {
     // 正在进行的确认（含期望修订），用于丢弃迟到回执。
     pending: null,
     dirty: false,
+    // V4-20：当前打开的逐张套版草稿（原确认输入快照）。
+    batchDraft: null,
   };
 }
 

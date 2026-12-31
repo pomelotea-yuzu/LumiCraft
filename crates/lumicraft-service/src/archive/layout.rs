@@ -73,6 +73,15 @@ CREATE TABLE IF NOT EXISTS layout_ticket (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS layout_ticket_state ON layout_ticket (state);
+CREATE TABLE IF NOT EXISTS layout_batch_draft (
+    draft_id TEXT PRIMARY KEY,
+    template_id TEXT NOT NULL,
+    template_revision INTEGER NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    payload TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS layout_confirmed_document (
     content_id TEXT NOT NULL,
     variant_id TEXT NOT NULL DEFAULT '',
@@ -927,6 +936,345 @@ impl Archive {
         .map_err(|_| ArchiveError::Write("layout_delete_asset"))?;
         tx.commit()
             .map_err(|_| ArchiveError::Write("layout_delete_commit"))
+    }
+
+    /// V4-20 · 新建持久套版草稿（修订 1）。
+    ///
+    /// # Errors
+    /// 序列化、主键冲突或写盘失败时返回存档错误。
+    pub fn create_layout_batch_draft(
+        &self,
+        draft: &mut lumicraft_core::LayoutBatchDraft,
+    ) -> Result<u64, ArchiveError> {
+        draft.revision = 1;
+        let payload = serde_json::to_string(draft)
+            .map_err(|_| ArchiveError::Write("layout_batch.serialize"))?;
+        let conn = self.connection()?;
+        let timestamp = now();
+        conn.execute(
+            "INSERT INTO layout_batch_draft (
+                 draft_id, template_id, template_revision, revision, payload, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?5)",
+            params![
+                draft.draft_id,
+                draft.template_id,
+                i64::try_from(draft.template_revision).unwrap_or(0),
+                payload,
+                timestamp,
+            ],
+        )
+        .map_err(|_| ArchiveError::Write("layout_batch.create"))?;
+        Ok(1)
+    }
+
+    /// V4-20 · 按期望修订保存套版草稿（条件写，失配整笔退回）。
+    ///
+    /// # Errors
+    /// 草稿不存在、修订过期、序列化或写盘失败时返回存档错误。
+    pub fn save_layout_batch_draft(
+        &self,
+        draft: &mut lumicraft_core::LayoutBatchDraft,
+        expected_revision: u64,
+    ) -> Result<u64, ArchiveError> {
+        let next = expected_revision
+            .checked_add(1)
+            .ok_or(ArchiveError::Write("layout_batch.revision"))?;
+        draft.revision = next;
+        let payload = serde_json::to_string(draft)
+            .map_err(|_| ArchiveError::Write("layout_batch.serialize"))?;
+        let conn = self.connection()?;
+        let timestamp = now();
+        let changed = conn
+            .execute(
+                "UPDATE layout_batch_draft
+                    SET template_id = ?2, template_revision = ?3, revision = ?4,
+                        payload = ?5, updated_at = ?6
+                  WHERE draft_id = ?1 AND revision = ?7",
+                params![
+                    draft.draft_id,
+                    draft.template_id,
+                    i64::try_from(draft.template_revision).unwrap_or(0),
+                    i64::try_from(next).unwrap_or(i64::MAX),
+                    payload,
+                    timestamp,
+                    i64::try_from(expected_revision).unwrap_or(-1),
+                ],
+            )
+            .map_err(|_| ArchiveError::Write("layout_batch.save"))?;
+        if changed == 0 {
+            return Err(ArchiveError::Write("layout_batch.stale"));
+        }
+        Ok(next)
+    }
+
+    /// V4-20 · 读取一份套版草稿（按原确认输入原样返回，不重新解析组序/模板）。
+    ///
+    /// # Errors
+    /// 存档查询失败或正文损坏时返回存档错误。
+    pub fn load_layout_batch_draft(
+        &self,
+        draft_id: &str,
+    ) -> Result<Option<lumicraft_core::LayoutBatchDraft>, ArchiveError> {
+        let conn = self.connection()?;
+        let payload: Option<String> = conn
+            .query_row(
+                "SELECT payload FROM layout_batch_draft WHERE draft_id = ?1",
+                params![draft_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("layout_batch.load"))?;
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        let draft = serde_json::from_str(&payload)
+            .map_err(|_| ArchiveError::Write("layout_batch.document"))?;
+        Ok(Some(draft))
+    }
+
+    /// V4-20 · 列出全部套版草稿（按最近更新排序）。
+    ///
+    /// # Errors
+    /// 存档查询或正文损坏时返回存档错误。
+    pub fn list_layout_batch_drafts(
+        &self,
+    ) -> Result<Vec<lumicraft_core::LayoutBatchDraft>, ArchiveError> {
+        let conn = self.connection()?;
+        let mut statement = conn
+            .prepare("SELECT payload FROM layout_batch_draft ORDER BY updated_at DESC")
+            .map_err(|_| ArchiveError::Write("layout_batch.list_prepare"))?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|_| ArchiveError::Write("layout_batch.list"))?;
+        let mut drafts = Vec::new();
+        for payload in rows {
+            let payload = payload.map_err(|_| ArchiveError::Write("layout_batch.list_row"))?;
+            drafts.push(
+                serde_json::from_str(&payload)
+                    .map_err(|_| ArchiveError::Write("layout_batch.document"))?,
+            );
+        }
+        Ok(drafts)
+    }
+
+    /// V4-20 · 按期望修订删除套版草稿；失配返回 `None`（不删）。
+    ///
+    /// # Errors
+    /// 存档写盘失败时返回存档错误。
+    pub fn delete_layout_batch_draft(
+        &self,
+        draft_id: &str,
+        expected_revision: u64,
+    ) -> Result<bool, ArchiveError> {
+        let conn = self.connection()?;
+        let changed = conn
+            .execute(
+                "DELETE FROM layout_batch_draft WHERE draft_id = ?1 AND revision = ?2",
+                params![draft_id, i64::try_from(expected_revision).unwrap_or(-1)],
+            )
+            .map_err(|_| ArchiveError::Write("layout_batch.delete"))?;
+        Ok(changed > 0)
+    }
+
+    /// V4-20 任务7 · 一笔事务生成套版作品并回填草稿行映射。
+    ///
+    /// 所有作品记录与草稿条件更新在同一事务内：任一插入失败或草稿期望修订失配整笔退回，
+    /// 不留下半成品作品或半更新的草稿。
+    ///
+    /// # Errors
+    /// 文档非法、作品 ID 已存在、草稿修订过期、序列化或写盘失败时返回存档错误。
+    pub fn confirm_layout_batch_draft(
+        &self,
+        draft: &mut lumicraft_core::LayoutBatchDraft,
+        expected_revision: u64,
+        works: &[(String, String, lumicraft_core::LayoutDocument)],
+    ) -> Result<u64, ArchiveError> {
+        for (_, _, document) in works {
+            document
+                .validate()
+                .map_err(|_| ArchiveError::Write("layout_confirm_invalid"))?;
+        }
+        let mut conn = self.connection()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ArchiveError::Write("layout_confirm_begin"))?;
+        let stored_revision: i64 = tx
+            .query_row(
+                "SELECT revision FROM layout_batch_draft WHERE draft_id = ?1",
+                params![draft.draft_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("layout_batch.missing"))?;
+        if stored_revision != i64::try_from(expected_revision).unwrap_or(-1) {
+            return Err(ArchiveError::Write("layout_batch.stale"));
+        }
+        let timestamp = now();
+        for (asset_id, display_name, document) in works {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM layout_asset WHERE asset_id = ?1)",
+                    params![asset_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| ArchiveError::Write("layout_confirm_probe"))?;
+            if exists {
+                return Err(ArchiveError::Write("layout_confirm_exists"));
+            }
+            let token = format!("l{timestamp}");
+            let text = serde_json::to_string(document)
+                .map_err(|_| ArchiveError::Write("layout_confirm_serialize"))?;
+            let key = document.identity();
+            tx.execute(
+                "INSERT INTO layout_asset (
+                     asset_id, kind, display_name, revision, revision_token,
+                     document_schema, engine, document, content_key, view_state, created_at, updated_at
+                 ) VALUES (?1, 'work', ?2, 1, ?3, ?4, ?5, ?6, ?7, '', ?8, ?8)",
+                params![
+                    asset_id,
+                    display_name,
+                    token,
+                    i64::from(lumicraft_core::LAYOUT_DOCUMENT_SCHEMA_VERSION),
+                    lumicraft_core::LAYOUT_ENGINE_VERSION,
+                    text,
+                    key,
+                    timestamp,
+                ],
+            )
+            .map_err(|_| ArchiveError::Write("layout_confirm_asset"))?;
+            tx.execute(
+                "INSERT INTO layout_step (
+                     step_id, asset_id, ordinal, revision, document_schema, engine, document, content_key, created_at
+                 ) VALUES ('s0', ?1, 0, 1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    asset_id,
+                    i64::from(lumicraft_core::LAYOUT_DOCUMENT_SCHEMA_VERSION),
+                    lumicraft_core::LAYOUT_ENGINE_VERSION,
+                    text,
+                    key,
+                    timestamp,
+                ],
+            )
+            .map_err(|_| ArchiveError::Write("layout_confirm_step"))?;
+            tx.execute(
+                "INSERT INTO layout_position (
+                     asset_id, current_step_id, undo_stack, redo_stack, next_step, revision, updated_at
+                 ) VALUES (?1, 's0', '[]', '[]', 1, 1, ?2)",
+                params![asset_id, timestamp],
+            )
+            .map_err(|_| ArchiveError::Write("layout_confirm_position"))?;
+        }
+        let next = expected_revision
+            .checked_add(1)
+            .ok_or(ArchiveError::Write("layout_confirm_revision"))?;
+        draft.revision = next;
+        let payload = serde_json::to_string(draft)
+            .map_err(|_| ArchiveError::Write("layout_confirm_draft_serialize"))?;
+        let changed = tx
+            .execute(
+                "UPDATE layout_batch_draft
+                    SET revision = ?2, payload = ?3, updated_at = ?4
+                  WHERE draft_id = ?1 AND revision = ?5",
+                params![
+                    draft.draft_id,
+                    i64::try_from(next).unwrap_or(i64::MAX),
+                    payload,
+                    timestamp,
+                    stored_revision,
+                ],
+            )
+            .map_err(|_| ArchiveError::Write("layout_confirm_draft"))?;
+        if changed == 0 {
+            return Err(ArchiveError::Write("layout_batch.stale"));
+        }
+        tx.commit()
+            .map_err(|_| ArchiveError::Write("layout_confirm_commit"))?;
+        Ok(next)
+    }
+
+    /// V4-20 任务7 · 一笔事务撤回一次套版创建：移除创建记录与所生成的作品记录，
+    /// 清空对应草稿行的作品映射并推进草稿修订（照片修法、已发布文件与任务不动）。
+    ///
+    /// # Errors
+    /// 草稿修订过期、创建记录不存在或写盘失败时返回存档错误。
+    pub fn withdraw_layout_batch_creation(
+        &self,
+        draft: &mut lumicraft_core::LayoutBatchDraft,
+        expected_revision: u64,
+        creation_id: &str,
+    ) -> Result<(u64, Vec<String>), ArchiveError> {
+        let mut conn = self.connection()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ArchiveError::Write("layout_withdraw_begin"))?;
+        let stored_revision: i64 = tx
+            .query_row(
+                "SELECT revision FROM layout_batch_draft WHERE draft_id = ?1",
+                params![draft.draft_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("layout_batch.missing"))?;
+        if stored_revision != i64::try_from(expected_revision).unwrap_or(-1) {
+            return Err(ArchiveError::Write("layout_batch.stale"));
+        }
+        let Some(position) = draft
+            .creations
+            .iter()
+            .position(|creation| creation.creation_id == creation_id)
+        else {
+            return Err(ArchiveError::Write("layout_batch.creation_missing"));
+        };
+        let creation = draft.creations.remove(position);
+        let mut removed_works = Vec::with_capacity(creation.rows.len());
+        let timestamp = now();
+        for row_map in &creation.rows {
+            removed_works.push(row_map.work_asset_id.clone());
+            if let Some(row) = draft.row_mut(&row_map.row_id)
+                && row.work_asset_id == row_map.work_asset_id
+            {
+                row.work_asset_id.clear();
+            }
+            tx.execute(
+                "DELETE FROM layout_position WHERE asset_id = ?1",
+                params![row_map.work_asset_id],
+            )
+            .map_err(|_| ArchiveError::Write("layout_withdraw_position"))?;
+            tx.execute(
+                "DELETE FROM layout_step WHERE asset_id = ?1",
+                params![row_map.work_asset_id],
+            )
+            .map_err(|_| ArchiveError::Write("layout_withdraw_step"))?;
+            tx.execute(
+                "DELETE FROM layout_asset WHERE asset_id = ?1",
+                params![row_map.work_asset_id],
+            )
+            .map_err(|_| ArchiveError::Write("layout_withdraw_asset"))?;
+        }
+        let next = expected_revision
+            .checked_add(1)
+            .ok_or(ArchiveError::Write("layout_withdraw_revision"))?;
+        draft.revision = next;
+        let payload = serde_json::to_string(draft)
+            .map_err(|_| ArchiveError::Write("layout_withdraw_serialize"))?;
+        let changed = tx
+            .execute(
+                "UPDATE layout_batch_draft
+                    SET revision = ?2, payload = ?3, updated_at = ?4
+                  WHERE draft_id = ?1 AND revision = ?5",
+                params![
+                    draft.draft_id,
+                    i64::try_from(next).unwrap_or(i64::MAX),
+                    payload,
+                    timestamp,
+                    stored_revision,
+                ],
+            )
+            .map_err(|_| ArchiveError::Write("layout_withdraw_draft"))?;
+        if changed == 0 {
+            return Err(ArchiveError::Write("layout_batch.stale"));
+        }
+        tx.commit()
+            .map_err(|_| ArchiveError::Write("layout_withdraw_commit"))?;
+        Ok((next, removed_works))
     }
 }
 

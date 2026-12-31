@@ -162,7 +162,7 @@ pub(crate) fn resolve_source_for_binding(
 }
 
 /// 候选路径字节核验：与目标内容身份一致才接受重连。
-fn verify_relink_candidate(
+pub(crate) fn verify_relink_candidate(
     service: &EditorService,
     candidate_path: &std::path::Path,
     content_id: &str,
@@ -1143,7 +1143,7 @@ impl EditorService {
     /// - 修法按带入时冻结的 `source_revision` 精确取回（共享确认文档或持久历史）；
     ///   0 表示旧档未记录或原片基线，回退当前确认或基线解释。
     /// - 结果连同确认文档一并持久保存，后续重开与来源改版都可重查。
-    fn resolve_pending_entry(
+    pub(crate) fn resolve_pending_entry(
         &self,
         archive: &std::sync::Arc<Archive>,
         photo: &PendingPhoto,

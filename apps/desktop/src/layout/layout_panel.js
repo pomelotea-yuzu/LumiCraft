@@ -106,6 +106,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     state.viewState = receipt.viewState || "";
     state.pending = null;
     state.dirty = false;
+    state.batchDraft = null;
     state.intent += 1;
   }
 
@@ -327,6 +328,232 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
         return true;
       }
       return false;
+    } catch (error) {
+      failWithRecord(error);
+      return false;
+    }
+  }
+
+  // V4-20 任务6：所选行实际版式预览（PNG 字节；与整幅出片共用求值与编码）。
+  async function batchRowPreview(draftId, rowId, longEdge) {
+    try {
+      return await invoke("prod_layout_batch_row_preview", {
+        draftId,
+        rowId,
+        longEdge: longEdge || 800,
+      });
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务6：单行编辑（取景微调/题签覆盖/排除恢复），按期望修订保存。
+  async function editBatchRow(draftId, expectedRevision, rowId, edit) {
+    try {
+      const draft = await invoke("prod_layout_batch_edit_row", {
+        req: { draftId, expectedRevision, rowId, edit },
+      });
+      if (!draft) return null;
+      state.batchDraft = draft;
+      return draft;
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务6：单行来源重试（重新解析确切文件与修法）。
+  async function retryBatchRow(draftId, expectedRevision, rowId) {
+    try {
+      const draft = await invoke("prod_layout_batch_retry_row", {
+        draftId,
+        expectedRevision,
+        rowId,
+      });
+      if (!draft) return null;
+      state.batchDraft = draft;
+      return draft;
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务6：单行重连原片（字节身份一致才迁移来源并重试）。
+  async function relinkBatchRow(draftId, expectedRevision, rowId, candidatePath) {
+    try {
+      const draft = await invoke("prod_layout_batch_relink_row", {
+        draftId,
+        expectedRevision,
+        rowId,
+        candidatePath,
+      });
+      if (!draft) return null;
+      state.batchDraft = draft;
+      return draft;
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务7：生成作品（事务化；无效行暂缓并保留原因；重复确认查回原作品）。
+  async function confirmBatchDraft(draftId, expectedRevision, rowIds, namePrefix) {
+    try {
+      const report = await invoke("prod_layout_batch_confirm", {
+        req: {
+          draftId,
+          expectedRevision,
+          rowIds: Array.isArray(rowIds) ? rowIds : [],
+          namePrefix: namePrefix || "套版",
+        },
+      });
+      if (!report) return null;
+      if (report.draft) state.batchDraft = report.draft;
+      return report;
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务7：整批撤回一次创建（另有独立编辑时列出受影响作品并保留整次创建）。
+  async function withdrawBatch(draftId, expectedRevision, creationId) {
+    try {
+      const report = await invoke("prod_layout_batch_withdraw", {
+        draftId,
+        expectedRevision,
+        creationId,
+      });
+      if (!report) return null;
+      if (report.draft) state.batchDraft = report.draft;
+      return report;
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务5：把选片范围（或当前待放栏＝命名组图确认结果）投影成有序来源条目。
+  async function batchSourcePhotos(source) {
+    if (source === "pending") {
+      const pending = Array.isArray(state.document?.pending) ? state.document.pending : [];
+      if (pending.length === 0) {
+        failWithRecord("当前作品没有待放照片：先从选片带入或完成组图交接");
+        return null;
+      }
+      // 统一成待放条目契约（camelCase）；核心仍按 snake_case/ camelCase 双收。
+      return pending.map((photo) => ({
+        contentId: photo.contentId ?? photo.content_id ?? "",
+        variantId: photo.variantId ?? photo.variant_id ?? "",
+        revision: photo.revision ?? 0,
+        displayName: photo.displayName ?? photo.display_name ?? "",
+        itemId: photo.itemId ?? photo.item_id ?? "",
+        sourcePhotoId: photo.sourcePhotoId ?? photo.source_photo_id ?? "",
+        sourceRevision: photo.sourceRevision ?? photo.source_revision ?? photo.revision ?? 0,
+        verified: photo.verified !== false,
+        unavailableReason: photo.unavailableReason ?? photo.unavailable_reason ?? "",
+      }));
+    }
+    const view = await readCuration();
+    if (!view || !Array.isArray(view.entries) || view.entries.length === 0) {
+      failWithRecord("选片范围为空，没有可套版的照片");
+      return null;
+    }
+    const selected = view.selectedIds ? new Set(view.selectedIds) : null;
+    const chosen = selected && selected.size > 0
+      ? view.entries.filter((e) => selected.has(e.photoId))
+      : view.entries;
+    const photos = chosen.map((e) => {
+      const contentId = e.contentId ?? e.content_id ?? "";
+      const variantId = e.variantId ?? e.variant_id ?? "";
+      const revision = e.revision ?? 0;
+      const sourcePhotoId = e.photoId ?? e.photo_id ?? "";
+      return {
+        contentId,
+        variantId,
+        revision,
+        displayName: e.displayName ?? e.display_name ?? e.name ?? "",
+        itemId: e.itemId ?? e.item_id ?? `${sourcePhotoId}:${variantId}:${revision}`,
+        sourcePhotoId,
+        sourceRevision: revision,
+        verified: e.usable === false ? false : true,
+        unavailableReason: e.usable === false ? (e.reason ?? "curation.unverified") : "",
+      };
+    }).filter((p) => p.contentId);
+    if (photos.length === 0) {
+      failWithRecord("选片条目缺少内容身份，无法套版");
+      return null;
+    }
+    return photos;
+  }
+
+  // V4-20 任务5：从单框模板与有序来源建立持久套版草稿（每行按确切文件/修法解析）。
+  async function createBatchDraft(templateId, expectedTemplateRevision, options = {}) {
+    const source = options?.source === "pending" ? "pending" : "curation";
+    try {
+      const photos = await batchSourcePhotos(source);
+      if (!photos) return null;
+      const draft = await invoke("prod_layout_batch_create", {
+        req: {
+          templateId,
+          expectedTemplateRevision,
+          scope: source,
+          photos,
+        },
+      });
+      if (!draft) return null;
+      state.batchDraft = draft;
+      status(`已保存套版草稿：${Array.isArray(draft.rows) ? draft.rows.length : 0} 行`);
+      return draft;
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务5：读取已保存套版草稿（原确认输入原样返回）。
+  async function openBatchDraft(draftId) {
+    try {
+      const draft = await invoke("prod_layout_batch_open", { draftId });
+      if (!draft) return null;
+      state.batchDraft = draft;
+      return draft;
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  async function listBatchDrafts() {
+    try {
+      const drafts = await invoke("prod_layout_batch_list");
+      return Array.isArray(drafts) ? drafts : [];
+    } catch (error) {
+      failWithRecord(error);
+      return [];
+    }
+  }
+
+  async function saveBatchDraft(draft, expectedRevision) {
+    try {
+      const saved = await invoke("prod_layout_batch_save", {
+        draft,
+        expectedRevision,
+      });
+      if (saved) state.batchDraft = saved;
+      return saved || null;
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  async function deleteBatchDraft(draftId, expectedRevision) {
+    try {
+      const receipt = await invoke("prod_layout_batch_delete", { draftId, expectedRevision });
+      return receipt?.ok === true;
     } catch (error) {
       failWithRecord(error);
       return false;
@@ -1252,6 +1479,17 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     editBadge,
     renameTemplate,
     templateThumbnail,
+    createBatchDraft,
+    openBatchDraft,
+    listBatchDrafts,
+    saveBatchDraft,
+    deleteBatchDraft,
+    batchRowPreview,
+    editBatchRow,
+    retryBatchRow,
+    relinkBatchRow,
+    confirmBatchDraft,
+    withdrawBatch,
     acceptTicket,
     tickets,
     advanceTicket,

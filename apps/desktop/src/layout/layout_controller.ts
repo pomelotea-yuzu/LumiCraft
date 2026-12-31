@@ -54,6 +54,7 @@ interface LayoutPanelApi {
     intent: number;
     pending: unknown;
     dirty: boolean;
+    batchDraft?: Record<string, unknown> | null;
   };
   listCache(): { work: unknown[]; template: unknown[] };
   /** 最近一次面板失败的真实原因（诊断透传）。 */
@@ -86,6 +87,17 @@ interface LayoutPanelApi {
   restoreBadge(nodeId: number, candidatePath: string): Promise<boolean>;
   renameTemplate(templateId: string, expectedRevision: number, name: string): Promise<Record<string, unknown> | null>;
   templateThumbnail(templateId: string, longEdge: number): Promise<unknown>;
+  createBatchDraft(templateId: string, expectedTemplateRevision: number, options?: Record<string, unknown>): Promise<Record<string, unknown> | null>;
+  openBatchDraft(draftId: string): Promise<Record<string, unknown> | null>;
+  listBatchDrafts(): Promise<Array<Record<string, unknown>>>;
+  saveBatchDraft(draft: Record<string, unknown>, expectedRevision: number): Promise<Record<string, unknown> | null>;
+  deleteBatchDraft(draftId: string, expectedRevision: number): Promise<boolean>;
+  batchRowPreview(draftId: string, rowId: string, longEdge: number): Promise<unknown>;
+  editBatchRow(draftId: string, expectedRevision: number, rowId: string, edit: Record<string, unknown>): Promise<Record<string, unknown> | null>;
+  retryBatchRow(draftId: string, expectedRevision: number, rowId: string): Promise<Record<string, unknown> | null>;
+  relinkBatchRow(draftId: string, expectedRevision: number, rowId: string, candidatePath: string): Promise<Record<string, unknown> | null>;
+  confirmBatchDraft(draftId: string, expectedRevision: number, rowIds: string[], namePrefix?: string): Promise<Record<string, unknown> | null>;
+  withdrawBatch(draftId: string, expectedRevision: number, creationId: string): Promise<Record<string, unknown> | null>;
   buildGrid(spec: { rows: number; columns: number; margin: number; gutter: number }, name?: string): Promise<Record<string, unknown> | null>;
   rearrange(nodeIds: number[], slotTransforms: unknown[], name?: string): Promise<boolean>;
   moveLayer(sourceId: number, orderedIds: number[], name?: string): Promise<boolean>;
@@ -292,6 +304,12 @@ export function createLayoutController(deps: LayoutControllerDeps) {
   const templateThumbs = new Map<string, string>();
   // 进行中的小图请求键：列表多次刷新不重复请求；完成后按缓存重绘卡片。
   const templateThumbPending = new Set<string>();
+  // V4-20 任务6 · 套版草稿行视图：选中行、预览序号防串帧、行缩略图与主预览对象 URL。
+  let selectedBatchRowId: string | null = null;
+  let batchPreviewSeq = 0;
+  let batchPreviewUrl: string | null = null;
+  const batchThumbUrls = new Map<string, string>();
+  const batchThumbPending = new Set<string>();
 
   /** 题签节点内容载荷（Core serde 的 `{ Caption: {...} }`）。 */
   function captionPayload(node: LayoutNodeLike | null): Record<string, unknown> | null {
@@ -793,6 +811,7 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     const s = panel.state;
     renderWelcome();
     clearInspectImage();
+    renderBatchView();
     const stillSameAsset = selectionAsset === s.assetId;
     // 选择可落在任一对象（画框/文字/形状/题签）；题签属性编辑期间保持当前对象。
     const selectedExists = stillSameAsset && selectedFrame !== null
@@ -1126,8 +1145,9 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     if (accept) accept.hidden = false;
   }
 
-  /** 失联原因稳定码 → 界面文案。 */
+  /** 失联原因稳定码 → 界面文案（兼容带 service.fault. 前缀的稳定码）。 */
   function reasonText(code: string): string {
+    const key = code.startsWith("service.fault.") ? code.slice("service.fault.".length) : code;
     const table: Record<string, string> = {
       "layout.source_missing": "原片失联：文件不存在或不可读",
       "layout.source_replaced": "原片已被同名文件替换",
@@ -1142,7 +1162,7 @@ export function createLayoutController(deps: LayoutControllerDeps) {
       "source.temporary": "来源暂时不可读，可稍后重试",
       "pending.unverified": "来源未核验：放入前需重连或换片",
     };
-    return table[code] ?? `来源不可用（${code}）`;
+    return table[key] ?? `来源不可用（${key}）`;
   }
 
   /**
@@ -1942,6 +1962,471 @@ export function createLayoutController(deps: LayoutControllerDeps) {
   }
 
   /** 渲染最近作品与模板列表。 */
+  // V4-20 任务6 · 套版草稿行视图与单行设置。
+  function batchDraftOf(): Record<string, unknown> | null {
+    const draft = panel.state.batchDraft;
+    return draft && typeof draft === "object" ? draft : null;
+  }
+
+  function batchRowsOf(draft: Record<string, unknown>): Array<Record<string, unknown>> {
+    return Array.isArray(draft.rows) ? draft.rows as Array<Record<string, unknown>> : [];
+  }
+
+  function clearBatchMedia(): void {
+    batchPreviewSeq += 1;
+    if (batchPreviewUrl && typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(batchPreviewUrl);
+    batchPreviewUrl = null;
+    for (const url of batchThumbUrls.values()) {
+      if (typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(url);
+    }
+    batchThumbUrls.clear();
+    batchThumbPending.clear();
+  }
+
+  function framingSummary(row: Record<string, unknown>): string {
+    const framing = row.framing as Record<string, unknown> | null | undefined;
+    if (!framing) return "模板默认取景";
+    const fit = framing.fit === "Adapt" ? "适应" : "填充";
+    return `${fit} · ${Number(framing.scale_percent ?? 100)}% · 中心 ${Number(framing.center_x_permille ?? 500)}/${Number(framing.center_y_permille ?? 500)}`;
+  }
+
+  function renderBatchView(): void {
+    const view = el("layout-batch-view");
+    const draft = batchDraftOf();
+    if (!view) return;
+    if (!draft) {
+      view.hidden = true;
+      return;
+    }
+    view.hidden = false;
+    const canvasEl = el("layout-canvas");
+    const welcome = el("layout-welcome");
+    if (canvasEl) canvasEl.hidden = true;
+    if (welcome) welcome.hidden = true;
+    const rows = batchRowsOf(draft);
+    if (selectedBatchRowId === null || !rows.some((r) => String(r.rowId ?? "") === selectedBatchRowId)) {
+      selectedBatchRowId = rows.length > 0 ? String(rows[0]?.rowId ?? "") : null;
+    }
+    const title = el("layout-batch-title");
+    if (title) {
+      const unusable = rows.filter((r) => r.usable === false).length;
+      title.textContent = `套版草稿 r${Number(draft.revision ?? 0)} · 模板修订 r${Number(draft.templateRevision ?? 0)} · ${rows.length} 行${unusable ? `（${unusable} 行不可用）` : ""}`;
+    }
+    renderBatchCreationControls(draft, rows);
+    const host = el("layout-batch-rows");
+    if (host) {
+      host.replaceChildren();
+      rows.forEach((row, index) => {
+        const rowId = String(row.rowId ?? "");
+        const excluded = Array.isArray(draft.excluded) && (draft.excluded as unknown[]).includes(rowId);
+        const item = document.createElement("button");
+        item.type = "button";
+        item.setAttribute("role", "listitem");
+        item.className = "layout-batch-row" + (rowId === selectedBatchRowId ? " selected" : "");
+        item.dataset.rowId = rowId;
+        const thumb = document.createElement("img");
+        thumb.className = "layout-batch-thumb";
+        thumb.alt = `${String(row.displayName ?? "照片")} 缩略图`;
+        thumb.dataset.thumbKey = `${String(draft.draftId ?? "")}:${Number(draft.revision ?? 0)}:${rowId}`;
+        const name = document.createElement("span");
+        name.className = "layout-batch-name";
+        name.textContent = `${index + 1}. ${String(row.displayName ?? "未命名")}`;
+        const meta = document.createElement("span");
+        meta.className = "layout-batch-meta";
+        const variant = String(row.variantId ?? "").slice(-6) || "原片";
+        const workId = String(row.workAssetId ?? "");
+        const stateText = excluded
+          ? "已排除"
+          : row.usable === false
+            ? `不可用：${reasonText(String(row.reason ?? ""))}`
+            : workId ? `已生成作品 ${workId.slice(-6)}` : "可用";
+        meta.textContent = `修法 ${variant} · r${Number(row.revision ?? 0)} · ${framingSummary(row)} · ${stateText}`;
+        if (excluded || row.usable === false) meta.dataset.tone = "warn";
+        item.append(thumb, name, meta);
+        registry.add(item, "click", () => {
+          if (selectedBatchRowId === rowId) return;
+          selectedBatchRowId = rowId;
+          renderBatchView();
+        });
+        host.appendChild(item);
+        scheduleBatchThumb(thumb, draft, row, index);
+      });
+    }
+    renderBatchRowProps(draft, rows);
+    scheduleBatchPreview(draft, rows);
+  }
+
+  /** 行缩略图按可见行请求（IntersectionObserver；无环境回退首屏可见窗口），当前行优先。 */
+  function scheduleBatchThumb(
+    img: HTMLImageElement,
+    draft: Record<string, unknown>,
+    row: Record<string, unknown>,
+    index: number,
+  ): void {
+    const key = img.dataset.thumbKey ?? "";
+    const cached = batchThumbUrls.get(key);
+    if (cached) {
+      img.src = cached;
+      return;
+    }
+    const rowId = String(row.rowId ?? "");
+    const load = (): void => {
+      if (batchThumbUrls.has(key) || batchThumbPending.has(key)) return;
+      if (row.usable === false) return;
+      batchThumbPending.add(key);
+      void panel.batchRowPreview(String(draft.draftId ?? ""), rowId, 160).then((bytes) => {
+        batchThumbPending.delete(key);
+        if (!bytes || typeof Blob === "undefined" || typeof URL.createObjectURL !== "function") return;
+        try {
+          const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: "image/png" }));
+          batchThumbUrls.set(key, url);
+          img.src = url;
+        } catch {
+          /* 无对象 URL 环境：仅保留状态文本 */
+        }
+      }).catch(() => {
+        batchThumbPending.delete(key);
+      });
+    };
+    if (rowId === selectedBatchRowId) {
+      load();
+      return;
+    }
+    if (typeof IntersectionObserver === "function") {
+      const observer = new IntersectionObserver((entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          observer.disconnect();
+          load();
+        }
+      });
+      observer.observe(img);
+    } else if (index < 8) {
+      load();
+    }
+  }
+
+  /** 所选行实际版式预览：序号与草稿修订/选中行双重校验，迟到回执不覆盖当前画面。 */
+  function scheduleBatchPreview(
+    draft: Record<string, unknown>,
+    rows: Array<Record<string, unknown>>,
+  ): void {
+    const img = el("layout-batch-preview") as HTMLImageElement | null;
+    if (!img) return;
+    const draftId = String(draft.draftId ?? "");
+    const revision = Number(draft.revision ?? 0);
+    const selected = rows.find((r) => String(r.rowId ?? "") === selectedBatchRowId);
+    const rowId = selected ? String(selected.rowId ?? "") : "";
+    const seq = ++batchPreviewSeq;
+    if (!selected || selected.usable === false) {
+      img.hidden = true;
+      img.removeAttribute("src");
+      return;
+    }
+    void panel.batchRowPreview(draftId, rowId, 800).then((bytes) => {
+      if (seq !== batchPreviewSeq) return;
+      const current = batchDraftOf();
+      if (!current || String(current.draftId ?? "") !== draftId || Number(current.revision ?? 0) !== revision) return;
+      if (selectedBatchRowId !== rowId) return;
+      if (!bytes || typeof Blob === "undefined" || typeof URL.createObjectURL !== "function") {
+        img.hidden = true;
+        return;
+      }
+      try {
+        const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: "image/png" }));
+        if (batchPreviewUrl && typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(batchPreviewUrl);
+        batchPreviewUrl = url;
+        img.src = url;
+        img.hidden = false;
+      } catch {
+        /* 无对象 URL 环境 */
+      }
+    }).catch(() => {});
+  }
+
+  /** V4-20 任务7 · 生成作品与整批撤回入口：显示实际创建/暂缓行，创建记录可逐次撤回。 */
+  function renderBatchCreationControls(
+    draft: Record<string, unknown>,
+    rows: Array<Record<string, unknown>>,
+  ): void {
+    const actions = el("layout-batch-actions");
+    const draftId = String(draft.draftId ?? "");
+    const revision = Number(draft.revision ?? 0);
+    const applyConfirmReport = (report: Record<string, unknown> | null, fallback: string): void => {
+      if (!report) {
+        layoutStatus(panel.lastFail() || fallback);
+        renderBatchView();
+        return;
+      }
+      const created = Array.isArray(report.created) ? report.created as Array<Record<string, unknown>> : [];
+      const skipped = Array.isArray(report.skipped) ? report.skipped as Array<Record<string, unknown>> : [];
+      const skipText = skipped
+        .map((item) => `${String(item.rowId ?? "").split(":")?.at(-1) ?? ""}：${reasonText(String(item.reason ?? ""))}`)
+        .join("；");
+      layoutStatus(
+        `已创建 ${created.length} 件作品${report.duplicate === true ? "（丢回执重试已查回原作品）" : ""}${skipped.length ? `；暂缓 ${skipped.length} 行（${skipText}）` : ""}`,
+      );
+      renderBatchView();
+    };
+    if (actions) {
+      actions.replaceChildren();
+      const usable = rows.filter((row) => row.usable !== false && !row.workAssetId
+        && !(Array.isArray(draft.excluded) && (draft.excluded as unknown[]).includes(String(row.rowId ?? ""))));
+      const generate = document.createElement("button");
+      generate.type = "button";
+      generate.id = "layout-batch-confirm";
+      generate.textContent = "生成作品";
+      generate.title = "事务化生成所有可用且纳入的行；无效行暂缓并保留原因";
+      registry.add(generate, "click", () => {
+        const rowIds = usable.map((row) => String(row.rowId ?? ""));
+        void panel.confirmBatchDraft(draftId, revision, rowIds, "套版").then((report) => {
+          applyConfirmReport(report, "生成作品失败：草稿已更新，请重新打开后确认");
+        });
+      });
+      actions.appendChild(generate);
+      const excludedCount = Array.isArray(draft.excluded) ? (draft.excluded as unknown[]).length : 0;
+      const hint = document.createElement("span");
+      hint.className = "layout-batch-hint";
+      hint.textContent = `待生成 ${usable.length} 行${excludedCount ? ` · 排除 ${excludedCount} 行` : ""}`;
+      actions.appendChild(hint);
+    }
+    const host = el("layout-batch-creations");
+    if (host) {
+      host.replaceChildren();
+      const creations = Array.isArray(draft.creations)
+        ? draft.creations as Array<Record<string, unknown>> : [];
+      for (const creation of creations) {
+        const creationId = String(creation.creationId ?? "");
+        const mapped = Array.isArray(creation.rows) ? creation.rows as Array<Record<string, unknown>> : [];
+        const row = document.createElement("div");
+        row.className = "layout-batch-creation";
+        row.dataset.creationId = creationId;
+        const label = document.createElement("span");
+        label.textContent = `创建 ${creationId.slice(-6)} · ${mapped.length} 件`;
+        const withdraw = document.createElement("button");
+        withdraw.type = "button";
+        withdraw.textContent = "撤回本次创建";
+        withdraw.title = "只处理排版创建记录，移回可再确认的草稿状态";
+        registry.add(withdraw, "click", () => {
+          void panel.withdrawBatch(draftId, revision, creationId).then((report) => {
+            if (!report) {
+              layoutStatus(panel.lastFail() || "撤回失败：草稿已更新，请重新打开");
+              return;
+            }
+            if (report.withdrawn === true) {
+              layoutStatus(`已撤回创建 ${creationId.slice(-6)}：已移回可再确认的草稿状态`);
+              renderBatchView();
+              return;
+            }
+            const edited = Array.isArray(report.edited) ? report.edited as Array<Record<string, unknown>> : [];
+            const names = edited
+              .map((work) => `${String(work.displayName ?? "")}（r${Number(work.revision ?? 0)}）`)
+              .join("、");
+            layoutStatus(`未撤回：${edited.length} 件作品已有独立编辑（${names}），保留整次创建结果，可继续逐件管理`);
+            renderBatchView();
+          });
+        });
+        row.append(label, withdraw);
+        host.appendChild(row);
+      }
+    }
+  }
+
+  function renderBatchRowProps(
+    draft: Record<string, unknown>,
+    rows: Array<Record<string, unknown>>,
+  ): void {
+    const host = el("layout-batch-row-props");
+    if (!host) return;
+    host.replaceChildren();
+    const row = rows.find((r) => String(r.rowId ?? "") === selectedBatchRowId);
+    if (!row) {
+      const empty = document.createElement("div");
+      empty.className = "layout-prop-row";
+      empty.textContent = "（无行）";
+      host.appendChild(empty);
+      return;
+    }
+    const draftId = String(draft.draftId ?? "");
+    const revision = Number(draft.revision ?? 0);
+    const rowId = String(row.rowId ?? "");
+    const excluded = Array.isArray(draft.excluded) && (draft.excluded as unknown[]).includes(rowId);
+    const propRow = (text: string, tone = ""): void => {
+      const div = document.createElement("div");
+      div.className = "layout-prop-row";
+      if (tone) div.dataset.tone = tone;
+      div.textContent = text;
+      host.appendChild(div);
+    };
+    propRow(`文件：${String(row.displayName ?? "未命名")}`);
+    propRow(`修法：${String(row.variantId ?? "").slice(-8) || "原片"} · r${Number(row.revision ?? 0)}`);
+    propRow(
+      `状态：${excluded ? "已排除（可恢复）" : row.usable === false ? `不可用：${reasonText(String(row.reason ?? ""))}` : "可用"}`,
+      excluded || row.usable === false ? "warn" : "ok",
+    );
+    propRow(`取景：${framingSummary(row)}`);
+    const workId = String(row.workAssetId ?? "");
+    if (workId) {
+      propRow(`已生成作品：${workId}`);
+    }
+    const overrides = Array.isArray(row.captionOverrides)
+      ? row.captionOverrides as Array<[string, string]> : [];
+    if (overrides.length > 0) {
+      propRow(`题签覆盖：${overrides.map(([kind, text]) => `${kind}=${text || "（留空）"}`).join("、")}`);
+    }
+    const applyEdit = (edit: Record<string, unknown>, okText: string): void => {
+      void panel.editBatchRow(draftId, revision, rowId, edit).then((saved) => {
+        if (!saved) {
+          layoutStatus("单行设置未保存：草稿已更新，请重新打开");
+          return;
+        }
+        layoutStatus(okText);
+        renderBatchView();
+      });
+    };
+    const fieldInput = (label: string, value: string, cls = "layout-prop-num"): HTMLInputElement => {
+      const wrap = document.createElement("label");
+      wrap.className = "layout-prop-field";
+      const span = document.createElement("span");
+      span.textContent = label;
+      const input = document.createElement("input");
+      input.className = cls;
+      input.value = value;
+      wrap.append(span, input);
+      host.appendChild(wrap);
+      return input;
+    };
+    const selectInput = (
+      label: string,
+      options: ReadonlyArray<readonly [string, string]>,
+      value: string,
+    ): HTMLSelectElement => {
+      const wrap = document.createElement("label");
+      wrap.className = "layout-prop-field";
+      const span = document.createElement("span");
+      span.textContent = label;
+      const sel = document.createElement("select");
+      for (const [optValue, optText] of options) {
+        const option = document.createElement("option");
+        option.value = optValue;
+        option.textContent = optText;
+        sel.appendChild(option);
+      }
+      sel.value = value;
+      wrap.append(span, sel);
+      host.appendChild(wrap);
+      return sel;
+    };
+    const actionButton = (text: string, onClick: () => void): void => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "layout-prop-apply";
+      button.textContent = text;
+      registry.add(button, "click", onClick);
+      host.appendChild(button);
+    };
+    if (workId) {
+      actionButton("打开作品", () => {
+        void panel.open(workId).then((opened: unknown) => {
+          if (opened) {
+            selectedBatchRowId = null;
+            clearBatchMedia();
+            renderCurrent();
+            layoutStatus("已打开该行生成的独立作品");
+          }
+        });
+      });
+    } else if (row.usable !== false && !excluded) {
+      actionButton("仅生成该行", () => {
+        void panel.confirmBatchDraft(draftId, revision, [rowId], "套版").then((report) => {
+          if (!report) {
+            layoutStatus(panel.lastFail() || "生成作品失败：草稿已更新或无可用行");
+            return;
+          }
+          const created = Array.isArray(report.created) ? report.created as Array<Record<string, unknown>> : [];
+          const skipped = Array.isArray(report.skipped) ? report.skipped as Array<Record<string, unknown>> : [];
+          layoutStatus(
+            created.length > 0
+              ? `已生成 ${created.length} 件作品${report.duplicate === true ? "（查回原作品）" : ""}${skipped.length ? `，暂缓 ${skipped.length} 行` : ""}`
+              : `该行暂缓：${skipped[0]?.reason ? reasonText(String(skipped[0].reason)) : "不可生成"}`,
+          );
+          renderBatchView();
+        });
+      });
+    }
+    // 单行取景微调（默认沿用模板取景数值）。
+    const currentFraming = (row.framing ?? {
+      fit: "Fill", scale_percent: 100, center_x_permille: 500, center_y_permille: 500,
+    }) as Record<string, unknown>;
+    const fitSel = selectInput("取景方式", [["Fill", "填充"], ["Adapt", "适应"]], String(currentFraming.fit ?? "Fill"));
+    const scaleIn = fieldInput("缩放%", String(currentFraming.scale_percent ?? 100));
+    const cxIn = fieldInput("中心 X", String(currentFraming.center_x_permille ?? 500));
+    const cyIn = fieldInput("中心 Y", String(currentFraming.center_y_permille ?? 500));
+    actionButton("应用该行取景", () => {
+      applyEdit({
+        framing: {
+          fit: ["Fill", "Adapt"].includes(fitSel.value) ? fitSel.value : "Fill",
+          scale_percent: readIntInput(scaleIn, 1, 800, 100),
+          center_x_permille: readCenterEndpoint(cxIn),
+          center_y_permille: readCenterEndpoint(cyIn),
+        },
+      }, "该行取景已保存（其他行不受影响）");
+    });
+    if (row.framing) {
+      actionButton("恢复模板取景", () => applyEdit({ clearFraming: true }, "已恢复模板默认取景"));
+    }
+    // 单行题签调整：字段覆盖（含留空）与清除。
+    const kindOptions: ReadonlyArray<readonly [string, string]> = [
+      ["camera", "机身"], ["lens", "镜头"], ["focal", "焦距"], ["aperture", "光圈"],
+      ["shutter", "快门"], ["iso", "感光度"], ["date", "日期"],
+    ];
+    const kindSel = selectInput("题签字段", kindOptions, "iso");
+    const textIn = fieldInput("覆盖文本", "", "layout-prop-text");
+    actionButton("应用题签覆盖", () => applyEdit(
+      { captionOverride: { kind: kindSel.value, text: textIn.value } },
+      "该行题签覆盖已保存",
+    ));
+    actionButton("清除该字段覆盖", () => applyEdit(
+      { clearCaptionKind: kindSel.value },
+      "已清除该字段的手动覆盖",
+    ));
+    // 排除 / 恢复（保留当行原有设置）。
+    actionButton(excluded ? "恢复该行" : "排除该行", () => applyEdit(
+      { excluded: !excluded },
+      excluded ? "已恢复该行（保留原设置）" : "已排除该行（保留原设置）",
+    ));
+    // 来源处理：重试 / 重连原片。
+    actionButton("重试来源", () => {
+      void panel.retryBatchRow(draftId, revision, rowId).then((saved) => {
+        if (!saved) {
+          layoutStatus("重试失败：草稿已更新，请重新打开");
+          return;
+        }
+        const updated = batchRowsOf(saved).find((r) => String(r.rowId ?? "") === rowId);
+        layoutStatus(
+          updated?.usable === false
+            ? `来源仍不可用：${reasonText(String(updated.reason ?? ""))}`
+            : "来源已核验，可继续预览或确认",
+        );
+        renderBatchView();
+      });
+    });
+    if (row.usable === false) {
+      actionButton("重连原片…", () => {
+        void pickSourceFile().then((path) => {
+          if (!path) return;
+          void panel.relinkBatchRow(draftId, revision, rowId, path).then((saved) => {
+            if (!saved) {
+              layoutStatus("重连失败：文件字节与行内容身份不一致");
+              return;
+            }
+            layoutStatus("已重连原片并重新解析该行");
+            renderBatchView();
+          });
+        });
+      });
+    }
+  }
+
   function renderLists(): void {
     const works = panel.listCache().work as Array<Record<string, unknown>>;
     // 同名同时间的作品补可区分标识：短资产 ID 尾号。
@@ -2001,6 +2486,68 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     build(el("layout-work-list"), "work");
     build(el("layout-template-list"), "template");
     renderPersonalTemplates();
+    renderBatchControls();
+  }
+
+  /** V4-20 任务5 · 套版模板选择与已保存草稿列表（单框模板逐张套版入口）。 */
+  function renderBatchControls(): void {
+    const sel = el("layout-batch-template") as HTMLSelectElement | null;
+    if (sel) {
+      const templates = panel.listCache().template as Array<Record<string, unknown>>;
+      const previous = sel.value;
+      sel.replaceChildren();
+      for (const entry of templates) {
+        const option = document.createElement("option");
+        option.value = String(entry.assetId ?? "");
+        option.textContent = `${String(entry.displayName ?? "模板")} · r${Number(entry.revision ?? 0)}`;
+        sel.appendChild(option);
+      }
+      if (templates.some((t) => String(t.assetId ?? "") === previous)) sel.value = previous;
+    }
+    const host = el("layout-batch-list");
+    if (!host) return;
+    host.replaceChildren();
+    void panel.listBatchDrafts().then((drafts) => {
+      if (!host.isConnected) return;
+      host.replaceChildren();
+      if (drafts.length === 0) {
+        const empty = document.createElement("div");
+        empty.textContent = "（无）选好单框模板后从选片范围或组图交接逐张套版";
+        host.appendChild(empty);
+        return;
+      }
+      for (const draft of drafts) {
+        const rows = Array.isArray(draft.rows) ? draft.rows as Array<Record<string, unknown>> : [];
+        const unusable = rows.filter((r) => r.usable === false).length;
+        const excluded = Array.isArray(draft.excluded) ? (draft.excluded as unknown[]).length : 0;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.setAttribute("role", "listitem");
+        btn.className = "layout-work-row";
+        btn.dataset.draftId = String(draft.draftId ?? "");
+        const name = document.createElement("span");
+        name.className = "layout-work-name";
+        name.textContent = `套版草稿 ${String(draft.draftId ?? "").slice(-6)}`;
+        const meta = document.createElement("span");
+        meta.className = "layout-work-meta";
+        meta.textContent = `${rows.length} 行${unusable ? ` · ${unusable} 行不可用` : ""}${excluded ? ` · 排除 ${excluded}` : ""} · r${Number(draft.revision ?? 0)}`;
+        btn.append(name, meta);
+        registry.add(btn, "click", () => {
+          void panel.openBatchDraft(String(draft.draftId ?? "")).then((opened) => {
+            if (!opened) {
+              layoutStatus("打开套版草稿失败");
+              return;
+            }
+            layoutStatus(`已打开套版草稿：${rows.length} 行（${String(opened.scope ?? "")}）`);
+            selectedBatchRowId = null;
+            clearBatchMedia();
+            renderCurrent();
+            renderBatchControls();
+          });
+        });
+        host.appendChild(btn);
+      }
+    });
   }
 
   function formatTime(seconds: number): string {
@@ -2081,6 +2628,7 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     }
     templateThumbs.clear();
     templateThumbPending.clear();
+    clearBatchMedia();
     sceneKey = "";
     registry.dispose();
   }
@@ -2250,6 +2798,36 @@ export function createLayoutController(deps: LayoutControllerDeps) {
         } else {
           layoutStatus("添加题签失败：先选中一个画框");
         }
+      });
+    });
+    registry.add(el("layout-batch-close"), "click", () => {
+      panel.state.batchDraft = null;
+      selectedBatchRowId = null;
+      clearBatchMedia();
+      renderCurrent();
+      layoutStatus("已关闭套版草稿视图");
+    });
+    registry.add(el("layout-batch-create"), "click", () => {
+      const templates = panel.listCache().template as Array<Record<string, unknown>>;
+      const templateId = select("layout-batch-template")?.value || "";
+      const entry = templates.find((t) => String(t.assetId ?? "") === templateId);
+      if (!entry) {
+        layoutStatus("先另存一个单框个人模板，再逐张套版");
+        return;
+      }
+      const revision = Number(entry.revision ?? 0);
+      const pending = Array.isArray(panel.state.document?.pending)
+        ? (panel.state.document?.pending as unknown[]) : [];
+      const source = pending.length > 0 ? "pending" : "curation";
+      void panel.createBatchDraft(templateId, revision, { source }).then((draft) => {
+        if (!draft) {
+          layoutStatus(panel.lastFail() || "套版草稿创建失败：模板须为单框且框架已清理照片引用");
+          return;
+        }
+        const rows = Array.isArray(draft.rows) ? draft.rows as Array<Record<string, unknown>> : [];
+        const unusable = rows.filter((r) => r.usable === false).length;
+        layoutStatus(`已保存套版草稿：${rows.length} 行${unusable ? `（${unusable} 行不可用，原因已保留）` : ""}`);
+        renderBatchControls();
       });
     });
     registry.add(el("layout-add-badge"), "click", () => {

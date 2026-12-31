@@ -719,6 +719,229 @@ pub fn prod_layout_preview_template(
     serde_json::to_value(preview).map_err(|_| "layout.template_preview".to_string())
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutBatchCreateReq {
+    pub template_id: String,
+    pub expected_template_revision: u64,
+    #[serde(default)]
+    pub scope: String,
+    pub photos: Vec<serde_json::Value>,
+}
+
+/// V4-20 任务5 · 从单框模板与有序选片/组图范围建立持久套版草稿。
+#[tauri::command]
+pub fn prod_layout_batch_create(
+    state: State<'_, ProdState>,
+    req: LayoutBatchCreateReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let photos = req
+        .photos
+        .iter()
+        .map(pending_photo_from_js)
+        .collect::<Result<Vec<_>, _>>()?;
+    let scope = if req.scope.is_empty() {
+        "curation"
+    } else {
+        req.scope.as_str()
+    };
+    let draft = state
+        .service
+        .layout_batch_create(
+            &req.template_id,
+            req.expected_template_revision,
+            scope,
+            &photos,
+        )
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(draft).map_err(|_| "layout_batch.serialize".to_string())
+}
+
+/// V4-20 任务5 · 读取套版草稿（原确认输入原样返回）。
+#[tauri::command]
+pub fn prod_layout_batch_open(
+    state: State<'_, ProdState>,
+    draft_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let draft = state
+        .service
+        .layout_batch_open(&draft_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(draft).map_err(|_| "layout_batch.serialize".to_string())
+}
+
+/// V4-20 任务5 · 列出套版草稿。
+#[tauri::command]
+pub fn prod_layout_batch_list(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let drafts = state
+        .service
+        .layout_batch_list()
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(drafts).map_err(|_| "layout_batch.serialize".to_string())
+}
+
+/// V4-20 任务5 · 按期望修订保存套版草稿。
+#[tauri::command]
+pub fn prod_layout_batch_save(
+    state: State<'_, ProdState>,
+    draft: serde_json::Value,
+    expected_revision: u64,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let draft: lumicraft_core::LayoutBatchDraft =
+        serde_json::from_value(draft).map_err(|_| "layout_batch.invalid".to_string())?;
+    let saved = state
+        .service
+        .layout_batch_save(draft, expected_revision)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(saved).map_err(|_| "layout_batch.serialize".to_string())
+}
+
+/// V4-20 任务5 · 按期望修订删除套版草稿。
+#[tauri::command]
+pub fn prod_layout_batch_delete(
+    state: State<'_, ProdState>,
+    draft_id: String,
+    expected_revision: u64,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let ok = state
+        .service
+        .layout_batch_delete(&draft_id, expected_revision)
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": ok }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutBatchEditRowReq {
+    pub draft_id: String,
+    pub expected_revision: u64,
+    pub row_id: String,
+    pub edit: serde_json::Value,
+}
+
+/// V4-20 任务6 · 套版单行编辑：取景微调、题签覆盖、排除/恢复（保留该行其余设置）。
+#[tauri::command]
+pub fn prod_layout_batch_edit_row(
+    state: State<'_, ProdState>,
+    req: LayoutBatchEditRowReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let edit: lumicraft_service::BatchRowEdit =
+        serde_json::from_value(req.edit).map_err(|_| "layout_batch.invalid".to_string())?;
+    let draft = state
+        .service
+        .layout_batch_edit_row(&req.draft_id, req.expected_revision, &req.row_id, &edit)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(draft).map_err(|_| "layout_batch.serialize".to_string())
+}
+
+/// V4-20 任务6 · 套版单行来源重试（重新解析确切文件与修法）。
+#[tauri::command]
+pub fn prod_layout_batch_retry_row(
+    state: State<'_, ProdState>,
+    draft_id: String,
+    expected_revision: u64,
+    row_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let draft = state
+        .service
+        .layout_batch_retry_row(&draft_id, expected_revision, &row_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(draft).map_err(|_| "layout_batch.serialize".to_string())
+}
+
+/// V4-20 任务6 · 套版单行重连原片（字节身份一致才迁移来源并重试）。
+#[tauri::command]
+pub fn prod_layout_batch_relink_row(
+    state: State<'_, ProdState>,
+    draft_id: String,
+    expected_revision: u64,
+    row_id: String,
+    candidate_path: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let draft = state
+        .service
+        .layout_batch_relink_row(
+            &draft_id,
+            expected_revision,
+            &row_id,
+            Path::new(&candidate_path),
+        )
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(draft).map_err(|_| "layout_batch.serialize".to_string())
+}
+
+/// V4-20 任务6 · 所选行实际版式预览（PNG 字节；与整幅出片共用求值与编码）。
+#[tauri::command]
+pub async fn prod_layout_batch_row_preview(
+    state: State<'_, ProdState>,
+    draft_id: String,
+    row_id: String,
+    long_edge: u32,
+) -> Result<tauri::ipc::Response, String> {
+    let service = state.service.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        service.layout_batch_row_preview(&draft_id, &row_id, long_edge.max(1))
+    })
+    .await
+    .map_err(|e| format!("layout_batch.preview.join:{e}"))?;
+    let bytes = result.map_err(|e| state.fail(e))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutBatchConfirmReq {
+    pub draft_id: String,
+    pub expected_revision: u64,
+    #[serde(default)]
+    pub row_ids: Vec<String>,
+    #[serde(default)]
+    pub name_prefix: String,
+}
+
+/// V4-20 任务7 · 生成作品：有效纳入行在一笔事务中生成独立作品并回填映射。
+#[tauri::command]
+pub fn prod_layout_batch_confirm(
+    state: State<'_, ProdState>,
+    req: LayoutBatchConfirmReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let report = state
+        .service
+        .layout_batch_confirm(
+            &req.draft_id,
+            req.expected_revision,
+            &req.row_ids,
+            &req.name_prefix,
+        )
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(report).map_err(|_| "layout_batch.serialize".to_string())
+}
+
+/// V4-20 任务7 · 整批撤回一次套版创建（只处理创建记录，移回可再确认草稿状态）。
+#[tauri::command]
+pub fn prod_layout_batch_withdraw(
+    state: State<'_, ProdState>,
+    draft_id: String,
+    expected_revision: u64,
+    creation_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let report = state
+        .service
+        .layout_batch_withdraw(&draft_id, expected_revision, &creation_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(report).map_err(|_| "layout_batch.serialize".to_string())
+}
+
 /// V4-20 · 旧模板清理预览：给出清理后的可复用文档与清单（不写盘）。
 #[tauri::command]
 pub fn prod_layout_preview_template_cleanup(
