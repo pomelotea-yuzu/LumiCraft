@@ -1938,6 +1938,9 @@ mod tests {
                     reason: None,
                     attempt,
                     sha256: sha,
+                    scene_index: 0,
+                    draft_row_id: String::new(),
+                    publish_intent: None,
                 }
             };
         LayoutTicket {
@@ -1951,6 +1954,9 @@ mod tests {
                 document_json: "{}".to_string(),
                 caption_texts: Vec::new(),
                 caption_glyphs: Vec::new(),
+                text_glyphs: Vec::new(),
+
+                text_glyphs_frozen: false,
             },
             rows: vec![
                 row("mix:r1", 1, RowState::Published, 1, None),
@@ -1960,6 +1966,12 @@ mod tests {
             ],
             stopped: false,
             frozen_revision: 1,
+            mode: "whole".to_string(),
+            scene_width: 0,
+            scene_height: 0,
+            scenes: Vec::new(),
+            draft_id: String::new(),
+            directory_key: String::new(),
         }
     }
 

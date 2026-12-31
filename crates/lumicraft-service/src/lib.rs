@@ -305,7 +305,10 @@ pub use layout_export::{
     LayoutExportFormat, LayoutExportSpec, compose_scene_linear, export_layout_bytes,
     export_slice_bytes, matches_canvas_aspect,
 };
-pub use layout_export_flow::{LayoutExportPlan, plan_layout_export, plan_layout_export_resolved};
+pub use layout_export_flow::{
+    ExportPreflightRow, LayoutExportPlan, LayoutExportPreflight, LayoutPreflightConfirmation,
+    plan_layout_export, plan_layout_export_resolved,
+};
 pub use layout_flow::{
     LayoutOpen, TemplateCleanupPreview, TemplatePreview, new_layout_asset_id, pending_from_binding,
 };
@@ -316,7 +319,10 @@ pub use layout_glyphs::{
     resolve_coretext_binary,
 };
 pub use layout_render::{FrozenLayoutAsset, FrozenLayoutRow, partition_rows, render_frozen_row};
-pub use layout_slice_plan::{SlicePlan, SlicePlanError, SlicePlanRow, build_slice_plan};
+pub use layout_slice_plan::{
+    SliceConflictInfo, SlicePlan, SlicePlanError, SlicePlanRow, SlicePreflight, build_slice_plan,
+    build_slice_preflight,
+};
 pub use layout_ticket::{
     FrozenCaptionGlyph, FrozenCaptionText, FrozenScene, LayoutTicket, LayoutTicketRow, RowState,
     begin_row, cancel_row, cancel_ticket, fail_row, publish_row, retry_unfinished,
@@ -926,6 +932,8 @@ pub struct EditorService {
     restore_hooks: Mutex<backup::bundle::restore::RestoreHooks>,
     /// V4-02：测试／诊断用的排版核对写回前钩子（模拟确认与核对交错）；生产为 None。
     layout_reconcile_hook: Mutex<Option<ReconcileHook>>,
+    /// V4-20 任务13：出片逐行派工前钩子（仅测试/诊断，用于模拟中途停止）。
+    layout_dispatch_hook: Mutex<Option<ReconcileHook>>,
     /// FIX10：测试／诊断用的历史读盘前钩子（模拟读盘期间切图/切版/新确认）。
     history_read_hook: Mutex<Option<ReconcileHook>>,
     trace: Arc<TraceLog>,
@@ -1208,6 +1216,7 @@ impl EditorService {
             boot_block: Mutex::new(None),
             restore_hooks: Mutex::new(backup::bundle::restore::RestoreHooks::default()),
             layout_reconcile_hook: Mutex::new(None),
+            layout_dispatch_hook: Mutex::new(None),
             history_read_hook: Mutex::new(None),
             trace: Arc::new(TraceLog::new()),
             archive: Mutex::new(None),
@@ -5555,6 +5564,13 @@ impl EditorService {
     /// V4-02 测试／诊断：排版核对的写回前钩子（模拟确认与核对交错；生产为 None）。
     pub fn set_layout_reconcile_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         if let Ok(mut slot) = self.layout_reconcile_hook.lock() {
+            *slot = hook.map(ReconcileHook);
+        }
+    }
+
+    /// V4-20 任务13 测试／诊断：逐行派工前钩子（模拟外部停止、尝试条件交错）。
+    pub fn set_layout_dispatch_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut slot) = self.layout_dispatch_hook.lock() {
             *slot = hook.map(ReconcileHook);
         }
     }

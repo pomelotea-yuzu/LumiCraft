@@ -908,6 +908,57 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
   }
 
   // 写入切片设置（一步确认）。
+  // V4-20 任务10：应用完整切片设置（裁切、切线、留隙与行列）；改行列须带 renumber 确认。
+  async function setSliceSettings(settings, renumber, name) {
+    if (!state.document || !state.assetId) return false;
+    try {
+      const receipt = await invoke("prod_layout_set_slice_settings", {
+        req: {
+          assetId: state.assetId,
+          expectedRevision: state.revision,
+          settings,
+          renumber: renumber === true,
+          name: name || state.displayName,
+        },
+      });
+      if (receipt && receipt.revision === state.revision + 1) {
+        await open(state.assetId);
+        return true;
+      }
+      return false;
+    } catch (error) {
+      failWithRecord(error);
+      return false;
+    }
+  }
+
+  // V4-20 任务10：切片预检（只读）——可行返回各片矩形与顺序；冲突返回受影响格/切线位置。
+  async function slicePreflight(longEdge, baseName) {
+    if (!state.assetId) return null;
+    try {
+      return await invoke("prod_layout_slice_preflight", {
+        assetId: state.assetId,
+        longEdge: longEdge || 1600,
+        baseName: baseName || "拼图",
+      });
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务10：可见跨格前景的覆盖叠加预览（与切片检查共用画布）。
+  async function foregroundOverlays() {
+    if (!state.assetId) return [];
+    try {
+      const rows = await invoke("prod_layout_foreground_overlays", { assetId: state.assetId });
+      return Array.isArray(rows) ? rows : [];
+    } catch (error) {
+      failWithRecord(error);
+      return [];
+    }
+  }
+
   async function setSlices(rows, columns, gutter, name) {
     if (!state.document || !state.assetId) return false;
     try {
@@ -965,7 +1016,9 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
   }
 
   // V3-27：整幅出片预检（只读）：返回目标尺寸、实际文件名与冻结引用摘要。
-  async function exportPrecheck(targetDir, longEdge, format, baseName) {
+  // V4-20 任务11：出片预检（whole 整幅 / slice 切片）：服务端核对场景、目标矩形、
+  // 格式、目录身份与文件名，返回绑定这些内容的确认凭证。
+  async function exportPrecheck(targetDir, longEdge, format, baseName, mode) {
     if (!state.assetId) {
       failWithRecord("先新建或打开作品");
       return null;
@@ -978,6 +1031,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
           longEdge: longEdge || 1600,
           format: format || "png",
           baseName: baseName || state.displayName || "作品",
+          mode: mode === "slice" ? "slice" : "whole",
         },
       });
     } catch (error) {
@@ -987,21 +1041,109 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
   }
 
   // V3-27：整幅出片：冻结当前作品、素材与字形后逐行发布，返回最新票。
-  async function exportWhole(targetDir, longEdge, format, baseName) {
+  // V4-20：带预检确认凭证时按凭证核对内容/目录/文件名（过期由服务拒绝，不覆盖原文件）。
+  async function exportWhole(targetDir, longEdge, format, baseName, preflight) {
     if (!state.assetId) {
       failWithRecord("先新建或打开作品");
       return null;
     }
+    const req = {
+      assetId: state.assetId,
+      targetDir,
+      longEdge: longEdge || 1600,
+      format: format || "png",
+      baseName: baseName || state.displayName || "作品",
+    };
+    if (preflight && typeof preflight === "object" && preflight.preflightKey) {
+      req.mode = preflight.mode === "slice" ? "slice" : "whole";
+      req.preflightKey = preflight.preflightKey;
+      req.fileName = preflight.fileName ?? "";
+      req.documentKey = preflight.documentKey ?? "";
+      req.directoryKey = preflight.directoryKey ?? "";
+      if (preflight.mode === "slice" && Array.isArray(preflight.rows)) {
+        req.fileNames = preflight.rows.map((row) => String(row.fileName ?? ""));
+      }
+    }
     try {
-      return await invoke("prod_layout_export_start", {
+      return await invoke("prod_layout_export_start", { req });
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务12：套版草稿逐行出片（按预检凭证冻结每行自己的场景并逐行写出）。
+  async function exportBatch(draftId, targetDir, longEdge, format, baseName, preflight) {
+    const rows = Array.isArray(preflight?.rows) ? preflight.rows : [];
+    try {
+      return await invoke("prod_layout_batch_export_start", {
         req: {
-          assetId: state.assetId,
+          draftId,
           targetDir,
           longEdge: longEdge || 1600,
           format: format || "png",
-          baseName: baseName || state.displayName || "作品",
+          baseName: baseName || "套版",
+          preflightKey: String(preflight?.preflightKey ?? ""),
+          fileNames: rows.map((row) => String(row.fileName ?? "")),
+          documentKey: String(preflight?.documentKey ?? ""),
+          directoryKey: String(preflight?.directoryKey ?? ""),
         },
       });
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务11：套版草稿逐行出片预检（只读）——实际导出行、编号空位、受阻与命名。
+  async function batchExportPreflight(draftId, targetDir, longEdge, format, baseName) {
+    try {
+      return await invoke("prod_layout_batch_export_preflight", {
+        req: {
+          draftId,
+          targetDir,
+          longEdge: longEdge || 1600,
+          format: format || "png",
+          baseName: baseName || "套版",
+        },
+      });
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务13：可续停止 / 只读状态核对 / 只补结算 / 解除停止并续跑。
+  async function exportStop(batchId) {
+    try {
+      return await invoke("prod_layout_export_stop", { batchId });
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  async function exportStatus(batchId) {
+    try {
+      return await invoke("prod_layout_export_status", { batchId });
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  async function exportReconcile(batchId) {
+    try {
+      return await invoke("prod_layout_export_reconcile", { batchId });
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  async function exportResume(batchId) {
+    try {
+      return await invoke("prod_layout_export_resume", { batchId });
     } catch (error) {
       failWithRecord(error);
       return null;
@@ -1524,12 +1666,21 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     tickets,
     advanceTicket,
     setSliceOrder,
+    setSliceSettings,
+    slicePreflight,
+    foregroundOverlays,
     setSlices,
     slicePlan,
     inspectFrame,
     exportPrecheck,
     exportWhole,
+    batchExportPreflight,
+    exportBatch,
     exportContinue,
+    exportStop,
+    exportStatus,
+    exportReconcile,
+    exportResume,
     foregroundCandidates,
     foregroundDiagnostics,
     adoptForeground,

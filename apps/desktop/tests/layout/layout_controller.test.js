@@ -1633,7 +1633,9 @@ test("套版生成与整批撤回界面：暂缓提示、丢回执查回、单�
   await new Promise((r) => setTimeout(r, 0));
   await new Promise((r) => setTimeout(r, 0));
   const actions = doc.getElementById("layout-batch-actions");
-  assert.match(actions.children.map((c) => String(c.textContent ?? "")).join("|"), /生成作品\|待生成 1 行/, "只把可生成行计入待生成");
+  const actionsText = actions.children.map((c) => String(c.textContent ?? "")).join("|");
+  assert.match(actionsText, /生成作品/, "提供生成作品入口");
+  assert.match(actionsText, /待生成 1 行/, "只把可生成行计入待生成");
   const creationsHost = doc.getElementById("layout-batch-creations");
   assert.equal(creationsHost.children.length, 1, "列出已有创建记录");
   assert.match(creationsHost.children[0].textContent, /创建 111111 · 1 件/);
@@ -2049,4 +2051,626 @@ test("整幅预检显示跨格前景依赖缺失并阻止接纳；隐藏前景�
   assert.equal(doc.getElementById("layout-precheck-accept").hidden, false, "隐藏前景后可按当前画面接纳");
   const textsOk = doc.getElementById("layout-precheck-body").children.map((r) => r.textContent);
   assert.ok(textsOk.some((t) => t.includes("有效依赖齐全")), "依赖状态更新为齐全");
+});
+
+test("切片编辑：同行列保序、改行列确认重编号、取消、预检叠加、所选片与主体覆盖检查（V4-20 任务10）", async () => {
+  const reverse = [8, 7, 6, 5, 4, 3, 2, 1, 0];
+  const slices3 = () => ({
+    rows: 3, columns: 3,
+    crop: { left_permille: 0, top_permille: 0, right_permille: 1000, bottom_permille: 1000 },
+    v_cuts_permille: [333, 666], h_cuts_permille: [333, 666],
+    v_gutters: [0, 0], h_gutters: [0, 0], order: [...reverse],
+  });
+  const docWith = (slices) => ({ canvasWidth: 300, canvasHeight: 300, pending: [], slices, root: { children: [] } });
+  let slices = slices3();
+  let revision = 2;
+  let preflightMode = "ok";
+  const setCalls = [];
+  const planFor = (rows, columns, order) => ({
+    targetWidth: 300, targetHeight: 300, rows, columns, jpegQuality: 92,
+    lines: Array.from({ length: rows * columns }, (_, pos) => {
+      const index = order ? order[pos] : pos;
+      const row = Math.floor(index / columns);
+      const column = index % columns;
+      return { ordinal: pos + 1, index, row, column, x: column * (300 / columns), y: row * (300 / rows), width: 300 / columns, height: 300 / rows, fileName: `拼图_${pos + 1}.png` };
+    }),
+  });
+  const { controller, doc, invoke, statuses } = makeController({
+    prod_layout_create_blank: { assetId: "la-sl", displayName: "切片作品", revision: 2, document: docWith(slices), viewState: "" },
+    prod_layout_open: () => ({ assetId: "la-sl", displayName: "切片作品", revision, document: docWith(slices), viewState: "" }),
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_slice_preflight: () => {
+      if (preflightMode === "conflict") {
+        return { conflict: { code: "layout_slice_plan.conflict.gutter", message: "留隙挤空：竖向第 2 条切线处无可用像素（line=1）", axis: "vertical", line: 1 } };
+      }
+      return { plan: planFor(Number(slices.rows), Number(slices.columns), slices.order) };
+    },
+    prod_layout_slice_plan: (args) => planFor(Number(slices.rows), Number(slices.columns), slices.order),
+    prod_layout_set_slice_settings: (args) => {
+      setCalls.push(args.req);
+      revision += 1;
+      slices = { ...slices, ...args.req.settings };
+      if (args.req.renumber) {
+        slices.order = Array.from({ length: Number(slices.rows) * Number(slices.columns) }, (_, i) => i);
+      }
+      return { ok: true, revision };
+    },
+    prod_layout_foreground_overlays: () => [{
+      nodeId: 5, x: 10, y: 20, width: 120, height: 90, angleMillideg: 90000,
+      flipH: true, flipV: false, previewWidth: 2, previewHeight: 2,
+      preview: [0, 255, 128, 64], coveragePermille: 320,
+    }],
+  });
+  const originalDocument = globalThis.document;
+  globalThis.document = doc;
+  const all = (root) => [root, ...(root.children ?? []).flatMap(all)];
+  const overlayBoxes = () => all(doc.getElementById("layout-canvas"))
+    .filter((node) => String(node.className ?? "").split(/\s+/).includes("layout-slice-box"));
+  const overlayFg = () => all(doc.getElementById("layout-canvas"))
+    .filter((node) => String(node.className ?? "").split(/\s+/).includes("layout-fg-coverage-layer"));
+  try {
+    controller.createBlankFromHome(300, 300, "切片作品");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    // 载入已有切片：清单折叠区展开（按需），首片为手动顺序的右下格；画布叠加 9 个实际区域与序号。
+    assert.equal(doc.getElementById("layout-slice-fold").hidden, false, "有切片时提供可展开清单");
+    const list = doc.getElementById("layout-slice-plan-list");
+    assert.equal(list.children.length, 9);
+    assert.match(list.children[0].textContent, /1\. \[2,2\] 100×100px · 拼图_1\.png/, "首片按手动顺序是右下格");
+    let boxes = overlayBoxes();
+    assert.equal(boxes.length, 9, "画布叠加实际切片区域");
+    assert.equal(boxes[0].dataset.sliceIndex, "8");
+    assert.equal(boxes[0].children.find((c) => String(c.className).includes("layout-slice-ordinal")).textContent, "1", "区域显示序号");
+    // 选中第二片：清单高亮、所选片信息与画布叠加突出。
+    list.children[1].children.find((c) => c.textContent === "选").dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    assert.match(String(doc.getElementById("layout-slice-selected").textContent), /所选片 2：\[2,1\] 100×100px → 拼图_2\.png/);
+    boxes = overlayBoxes();
+    const selected = boxes.find((box) => String(box.className).includes("selected"));
+    assert.ok(selected, "所选片在画布叠加突出");
+    assert.equal(selected.dataset.sliceIndex, "7");
+    // 同行列改裁切/切线/留隙：直接保存并保留原手动顺序。
+    doc.getElementById("layout-slice-crop-left").value = "100";
+    doc.getElementById("layout-slice-vcuts").value = "400,700";
+    doc.getElementById("layout-slice-vgutters").value = "10,12";
+    doc.getElementById("layout-slice-apply").dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(setCalls.length, 1);
+    assert.equal(setCalls[0].renumber, false);
+    assert.equal(setCalls[0].settings.rows, 3);
+    assert.equal(setCalls[0].settings.crop.left_permille, 100);
+    assert.deepEqual(setCalls[0].settings.v_cuts_permille, [400, 700]);
+    assert.deepEqual(setCalls[0].settings.v_gutters, [10, 12]);
+    assert.deepEqual(setCalls[0].settings.order, reverse, "同行列保序沿用原手动顺序");
+    assert.ok(statuses.some((s) => s.includes("保留出片顺序")), "提示保序");
+    // 改变行列：先出预览确认，不写作品；取消保留原设置。
+    doc.getElementById("layout-slice-rows").value = "2";
+    doc.getElementById("layout-slice-cols").value = "2";
+    doc.getElementById("layout-slice-vcuts").value = "500";
+    doc.getElementById("layout-slice-hcuts").value = "500";
+    doc.getElementById("layout-slice-vgutters").value = "";
+    doc.getElementById("layout-slice-hgutters").value = "";
+    doc.getElementById("layout-slice-apply").dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(setCalls.length, 1, "改行列先预览确认，不立即写入");
+    assert.equal(doc.getElementById("layout-slice-confirm").hidden, false);
+    assert.match(String(doc.getElementById("layout-slice-confirm-text").textContent), /新网格 2×2（共 4 片）· 确认按行重新编号 1…4/);
+    doc.getElementById("layout-slice-confirm-cancel").dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(doc.getElementById("layout-slice-confirm").hidden, true);
+    assert.equal(setCalls.length, 1, "取消不改作品");
+    assert.ok(statuses.some((s) => s.includes("已取消修改行列")), "取消提示");
+    assert.equal(Number(slices.rows), 3, "原切片保持");
+    // 再次应用并确认重新编号：按行 0..3，清单恢复 4 片行优先。
+    doc.getElementById("layout-slice-apply").dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    doc.getElementById("layout-slice-confirm-apply").dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(setCalls.length, 2);
+    assert.equal(setCalls[1].renumber, true);
+    assert.equal(setCalls[1].settings.rows, 2);
+    assert.equal(setCalls[1].settings.columns, 2);
+    assert.deepEqual(setCalls[1].settings.order, [0, 1, 2, 3], "按行重新编号 1…4");
+    assert.ok(statuses.some((s) => s.includes("按行重新编号")), "确认提示");
+    assert.equal(doc.getElementById("layout-slice-plan-list").children.length, 4);
+    assert.match(doc.getElementById("layout-slice-plan-list").children[0].textContent, /1\. \[0,0\] 150×150px/);
+    // 切片预检冲突：保留编辑状态并指出受影响切线；整幅入口不在该处被禁用。
+    preflightMode = "conflict";
+    doc.getElementById("layout-slice-plan").dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.match(String(doc.getElementById("layout-slice-note").textContent), /切片预检未通过：留隙挤空：竖向第 2 条切线处无可用像素.*整幅导出仍可用/);
+    assert.match(String(doc.getElementById("layout-slice-plan-list").children[0].textContent), /切片冲突：留隙挤空/);
+    assert.equal(overlayBoxes().length, 0, "冲突时不画错误叠加");
+    // 恢复可行预检，开启主体覆盖检查：叠加前景覆盖层（含旋转/翻转与覆盖占比）。
+    preflightMode = "ok";
+    doc.getElementById("layout-slice-plan").dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(overlayBoxes().length, 4);
+    const checkFg = doc.getElementById("layout-slice-check-fg");
+    checkFg.checked = true;
+    checkFg.dispatch("change");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.ok(invoke.calls.some((c) => c.cmd === "prod_layout_foreground_overlays"), "请求前景覆盖预览");
+    const fgLayers = overlayFg();
+    assert.equal(fgLayers.length, 1, "画布叠加主体覆盖层");
+    assert.equal(fgLayers[0].dataset.nodeId, "5");
+    assert.equal(fgLayers[0].dataset.coveragePermille, "320");
+    assert.match(String(fgLayers[0].style.transform), /rotate\(90deg\) scaleX\(-1\)/);
+    assert.equal(fgLayers[0].style.width, "120px");
+    // 关闭检查：前景覆盖层移除，切片区域仍在。
+    checkFg.checked = false;
+    checkFg.dispatch("change");
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(overlayFg().length, 0);
+    assert.equal(overlayBoxes().length, 4);
+  } finally {
+    globalThis.document = originalDocument;
+  }
+});
+
+test("切片换作品与迟到预检：旧清单/叠加/所选片作废，新作品无切片不显示叠加（V4-20 任务10）", async () => {
+  const slicesA = {
+    rows: 1, columns: 2,
+    crop: { left_permille: 0, top_permille: 0, right_permille: 1000, bottom_permille: 1000 },
+    v_cuts_permille: [500], h_cuts_permille: [], v_gutters: [0], h_gutters: [], order: [0, 1],
+  };
+  const docA = { canvasWidth: 200, canvasHeight: 100, pending: [], slices: slicesA, root: { children: [] } };
+  const docB = { canvasWidth: 300, canvasHeight: 200, pending: [], root: { children: [] } };
+  let releaseA = null;
+  let holdA = true;
+  const { controller, doc } = makeController({
+    prod_layout_create_blank: { assetId: "la-a", displayName: "作品甲", revision: 2, document: docA, viewState: "" },
+    prod_layout_open: (args) => (args.assetId === "la-a"
+      ? { assetId: "la-a", displayName: "作品甲", revision: 2, document: docA, viewState: "" }
+      : { assetId: "la-b", displayName: "作品乙", revision: 1, document: docB, viewState: "" }),
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_slice_preflight: () => {
+      const plan = {
+        targetWidth: 200, targetHeight: 100, rows: 1, columns: 2, jpegQuality: 92,
+        lines: [
+          { ordinal: 1, index: 0, row: 0, column: 0, x: 0, y: 0, width: 100, height: 100, fileName: "拼图_1.png" },
+          { ordinal: 2, index: 1, row: 0, column: 1, x: 100, y: 0, width: 100, height: 100, fileName: "拼图_2.png" },
+        ],
+      };
+      if (holdA) {
+        return new Promise((resolve) => { releaseA = () => resolve({ plan }); });
+      }
+      return { plan };
+    },
+  });
+  const originalDocument = globalThis.document;
+  globalThis.document = doc;
+  const all = (root) => [root, ...(root.children ?? []).flatMap(all)];
+  const overlayBoxes = () => all(doc.getElementById("layout-canvas"))
+    .filter((node) => String(node.className ?? "").split(/\s+/).includes("layout-slice-box"));
+  try {
+    controller.createBlankFromHome(200, 100, "作品甲");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(overlayBoxes().length, 0, "预检在途时不显示旧/空叠加");
+    holdA = false;
+    releaseA?.();
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(overlayBoxes().length, 2, "作品甲预检完成后显示两片叠加");
+    doc.getElementById("layout-slice-plan-list").children[1].children.find((c) => c.textContent === "选").dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    assert.match(String(doc.getElementById("layout-slice-selected").textContent), /所选片 2/);
+    // 切换到无切片作品乙：旧清单、叠加与所选片全部清除。
+    await controller.panel.open("la-b");
+    await new Promise((r) => setTimeout(r, 0));
+    controller.renderCurrent();
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(doc.getElementById("layout-slice-fold").hidden, true, "新作品无切片不显示旧清单");
+    assert.equal(overlayBoxes().length, 0, "换作后不残留旧作品叠加");
+    assert.match(String(doc.getElementById("layout-slice-selected").textContent), /所选片：未选/);
+    // 旧作品迟到的预检结果不得覆盖当前作品。
+    await controller.panel.open("la-a");
+    await new Promise((r) => setTimeout(r, 0));
+    controller.renderCurrent();
+    await new Promise((r) => setTimeout(r, 0));
+    holdA = true;
+    doc.getElementById("layout-slice-plan").dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    await controller.panel.open("la-b");
+    controller.renderCurrent();
+    await new Promise((r) => setTimeout(r, 0));
+    releaseA?.();
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(overlayBoxes().length, 0, "旧作品迟到预检不绘制到当前作品");
+    assert.equal(doc.getElementById("layout-slice-fold").hidden, true);
+  } finally {
+    globalThis.document = originalDocument;
+  }
+});
+
+test("整幅预检凭证：接纳带凭证、改内容/换目录/同名文件过期后清空预检并提示重新预检（V4-20 任务11）", async () => {
+  const precheckPlan = {
+    mode: "whole", width: 600, height: 400, format: "png", fileName: "全景.png",
+    preflightKey: "key-1", documentKey: "doc-1", directoryKey: "dir-1",
+    rows: [{ ordinal: 1, index: 0, row: 0, column: 0, x: 0, y: 0, width: 600, height: 400, fileName: "全景.png", format: "png", state: "ready" }],
+  };
+  let mode = "ok"; // ok | conflict
+  const startCalls = [];
+  const { controller, doc, invoke, statuses } = makeController({
+    prod_layout_create_blank: { assetId: "la-pf", displayName: "全景", revision: 2, document: { canvasWidth: 300, canvasHeight: 200, pending: [], root: { children: [] } }, viewState: "" },
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_frame_resolution: () => [],
+    prod_layout_foreground_diagnostics: () => [],
+    prod_layout_export_precheck: (args) => (mode === "ok"
+      ? precheckPlan
+      : { mode: "slice", width: 600, height: 400, format: "png", preflightKey: "", documentKey: "d", directoryKey: "x", rows: [], conflict: { code: "layout_slice_plan.conflict.gutter", message: "留隙挤空：竖向第 2 条切线处无可用像素（line=1）", axis: "vertical", line: 1 } }),
+    "plugin:dialog|open": "/out/dir",
+    prod_layout_export_start: (args) => {
+      startCalls.push(args);
+      if (startCalls.length === 1) {
+        return { ok: true, batchId: "b1", targetDir: "/out/dir", rows: [{ state: "published", fileName: "全景.png", width: 600, height: 400, bytes: 123 }] };
+      }
+      return Promise.reject("service.stale.layout_export.file_conflict");
+    },
+  });
+  controller.createBlankFromHome(300, 200, "全景");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-slice-edge").value = "600";
+  doc.getElementById("layout-export-format").value = "png";
+  doc.getElementById("layout-export-whole").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const bodyTexts = () => {
+    const flatten = (el) => [String(el.textContent ?? ""), ...(el.children ?? []).flatMap(flatten)];
+    return doc.getElementById("layout-precheck-body").children.flatMap(flatten).join("\n");
+  };
+  assert.match(bodyTexts(), /目标尺寸：600 × 400/);
+  assert.match(bodyTexts(), /导出范围：整幅/);
+  assert.match(bodyTexts(), /文件名：全景\.png/);
+  assert.match(bodyTexts(), /预检已锁定作品内容、目录身份与文件名/);
+  assert.equal(doc.getElementById("layout-precheck-accept").hidden, false);
+  // 接纳：带预检凭证并成功写出。
+  doc.getElementById("layout-precheck-accept").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(startCalls.length, 1);
+  assert.equal(startCalls[0].req.preflightKey, "key-1");
+  assert.equal(startCalls[0].req.fileName, "全景.png");
+  assert.equal(startCalls[0].req.documentKey, "doc-1");
+  assert.equal(startCalls[0].req.directoryKey, "dir-1");
+  assert.match(String(doc.getElementById("layout-export-note").textContent), /整幅成片已写出：\/out\/dir\/全景\.png/);
+  // 同名文件出现（服务拒绝）：清空预检、提示保留原文件并重新预检。
+  doc.getElementById("layout-export-whole").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-precheck-accept").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.match(String(doc.getElementById("layout-export-note").textContent), /同名文件.*保留原文件.*重新预检/);
+  assert.ok(statuses.some((s) => s.includes("同名文件") && s.includes("保留原文件")));
+  assert.match(bodyTexts(), /点「导出整幅…」选择目录后预检当前确认修订/, "过期凭证清空预检");
+  assert.equal(doc.getElementById("layout-precheck-accept").hidden, true);
+  // 切片范围预检：列出目标矩形与命名；冲突指出受影响切线并保持整幅可用提示。
+  mode = "conflict";
+  doc.getElementById("layout-export-mode").value = "slice";
+  doc.getElementById("layout-export-whole").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.match(bodyTexts(), /导出范围：切片（共 0 片）/);
+  assert.match(bodyTexts(), /切片预检未通过：留隙挤空：竖向第 2 条切线处无可用像素.*整幅导出仍可用/);
+  assert.equal(doc.getElementById("layout-precheck-accept").hidden, true);
+});
+
+test("套版草稿逐行出片预检报告：编号空位、受阻原因与命名（V4-20 任务11）", async () => {
+  const draft = {
+    draftId: "lb-pf", templateId: "tpl-1", templateRevision: 1, scope: "curation", revision: 1,
+    excluded: ["r4"], creations: [],
+    rows: [
+      { rowId: "r1", itemId: "a", displayName: "一.png", variantId: "va", revision: 1, usable: true, binding: { content_id: "cid-a" }, framing: null, captionOverrides: [], workAssetId: "w1" },
+      { rowId: "r2", itemId: "b", displayName: "二.png", variantId: "vb", revision: 1, usable: false, reason: "source.missing", framing: null, captionOverrides: [], workAssetId: "" },
+    ],
+  };
+  const { controller, doc, invoke } = makeController({
+    prod_layout_list: [],
+    prod_layout_builtin_templates: [],
+    prod_layout_tickets: [],
+    prod_layout_batch_list: () => [draft],
+    prod_layout_batch_open: () => draft,
+    prod_layout_batch_row_preview: () => new Uint8Array([137, 80, 78, 71]),
+    prod_layout_batch_export_preflight: (args) => ({
+      mode: "batch", draftId: args.req.draftId, revision: 1, rows: [
+        { ordinal: 1, state: "ready", width: 600, height: 400, fileName: "套版_1.png" },
+        { ordinal: 2, state: "blocked", reason: "layout_batch.not_generated", fileName: "" },
+        { ordinal: 3, state: "ready", width: 600, height: 400, fileName: "套版_3.png" },
+        { ordinal: 4, state: "blocked", reason: "layout_batch.excluded", fileName: "" },
+      ],
+      preflightKey: "bk1",
+    }),
+    "plugin:dialog|open": "/out/dir",
+  });
+  await controller.refreshLists();
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-batch-list").children[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const button = doc.getElementById("layout-batch-actions").children
+    .find((c) => c.id === "layout-batch-export-precheck");
+  assert.ok(button, "草稿视图提供逐行导出预检入口");
+  doc.getElementById("layout-slice-edge").value = "600";
+  doc.getElementById("layout-export-format").value = "png";
+  button.dispatch("click");
+  for (let i = 0; i < 6; i += 1) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  const call = invoke.calls.find((c) => c.cmd === "prod_layout_batch_export_preflight");
+  assert.ok(call);
+  assert.equal(call.args.req.draftId, "lb-pf");
+  assert.equal(call.args.req.targetDir, "/out/dir");
+  assert.equal(call.args.req.longEdge, 600);
+  assert.equal(call.args.req.format, "png");
+  assert.equal(call.args.req.baseName, "套版");
+  const report = doc.getElementById("layout-batch-export-report");
+  const text = report.children.map((c) => String(c.textContent ?? "")).join("\n");
+  assert.match(text, /套版整幅导出预检 · PNG · 长边 600 · 目录 \/out\/dir/);
+  assert.match(text, /1\. 就绪 600×400 → 套版_1\.png/);
+  assert.match(text, /2\. 受阻（保留编号空位）：尚未生成作品/);
+  assert.match(text, /3\. 就绪 600×400 → 套版_3\.png/);
+  assert.match(text, /4\. 受阻（保留编号空位）：已排除（保留编号空位）/);
+  assert.equal(report.children[1].dataset.ordinal, "1");
+  assert.equal(report.children[1].dataset.state, "ready");
+  assert.equal(report.children[1].dataset.fileName, "套版_1.png");
+  // 关闭草稿视图清除旧报告。
+  doc.getElementById("layout-batch-close").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(doc.getElementById("layout-batch-export-report").children.length, 0);
+});
+
+test("切片接纳出片：带逐行文件名与凭证、汇总写出片数；套版接纳出片与受阻原因（V4-20 任务12）", async () => {
+  const slicePlan = {
+    mode: "slice", width: 1600, height: 900, format: "png", fileName: "拼图_1.png",
+    preflightKey: "sk1", documentKey: "doc1", directoryKey: "dir1", conflict: null,
+    rows: [
+      { ordinal: 1, index: 8, row: 2, column: 2, x: 1066, y: 599, width: 534, height: 301, fileName: "拼图_1.png", format: "png", state: "ready" },
+      { ordinal: 2, index: 7, row: 2, column: 1, x: 533, y: 599, width: 533, height: 301, fileName: "拼图_2.png", format: "png", state: "ready" },
+    ],
+  };
+  const startCalls = [];
+  const { controller, doc, statuses } = makeController({
+    prod_layout_create_blank: { assetId: "la-s12", displayName: "切片作品", revision: 2, document: { canvasWidth: 1600, canvasHeight: 900, pending: [], slices: { rows: 3, columns: 3, order: [8, 7, 6, 5, 4, 3, 2, 1, 0] }, root: { children: [] } }, viewState: "" },
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_frame_resolution: () => [],
+    prod_layout_foreground_diagnostics: () => [],
+    prod_layout_export_precheck: () => slicePlan,
+    "plugin:dialog|open": "/out/dir",
+    prod_layout_export_start: (args) => {
+      startCalls.push(args);
+      return {
+        ok: true, batchId: "b-s", targetDir: "/out/dir",
+        rows: [
+          { state: "published", fileName: "拼图_1.png", width: 534, height: 301, bytes: 1000 },
+          { state: "published", fileName: "拼图_2.png", width: 533, height: 301, bytes: 1000 },
+        ],
+      };
+    },
+  });
+  controller.createBlankFromHome(1600, 900, "切片作品");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-slice-edge").value = "1600";
+  doc.getElementById("layout-export-format").value = "png";
+  doc.getElementById("layout-export-mode").value = "slice";
+  doc.getElementById("layout-export-whole").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const flatten = (el) => [String(el.textContent ?? ""), ...(el.children ?? []).flatMap(flatten)];
+  const bodyText = doc.getElementById("layout-precheck-body").children.flatMap(flatten).join("\n");
+  assert.match(bodyText, /导出范围：切片（共 2 片）/);
+  assert.match(bodyText, /1\. \[2,2\] \(1066,599\) 534×301 → 拼图_1\.png/);
+  assert.match(bodyText, /2\. \[2,1\] \(533,599\) 533×301 → 拼图_2\.png/);
+  assert.equal(doc.getElementById("layout-precheck-accept").hidden, false, "切片预检通过可接纳");
+  doc.getElementById("layout-precheck-accept").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(startCalls.length, 1);
+  assert.equal(startCalls[0].req.mode, "slice");
+  assert.equal(startCalls[0].req.preflightKey, "sk1");
+  assert.deepEqual(startCalls[0].req.fileNames, ["拼图_1.png", "拼图_2.png"]);
+  assert.match(String(doc.getElementById("layout-export-note").textContent), /切片成片已写出：2\/2 片 → \/out\/dir/);
+  assert.ok(statuses.some((s) => s.includes("切片成片已写出")));
+});
+
+test("套版接纳并出片：按预检凭证提交逐行文件名并显示写出/受阻结果（V4-20 任务12）", async () => {
+  const draft = {
+    draftId: "lb-out", templateId: "tpl-1", templateRevision: 1, scope: "curation", revision: 1,
+    excluded: [], creations: [],
+    rows: [
+      { rowId: "r1", itemId: "a", displayName: "一.png", variantId: "va", revision: 1, usable: true, binding: { content_id: "cid-a" }, framing: null, captionOverrides: [], workAssetId: "w1" },
+      { rowId: "r2", itemId: "b", displayName: "二.png", variantId: "vb", revision: 1, usable: false, reason: "source.missing", framing: null, captionOverrides: [], workAssetId: "" },
+    ],
+  };
+  const batchCalls = [];
+  let failStart = false;
+  const { controller, doc, invoke, statuses } = makeController({
+    prod_layout_list: [],
+    prod_layout_builtin_templates: [],
+    prod_layout_tickets: [],
+    prod_layout_batch_list: () => [draft],
+    prod_layout_batch_open: () => draft,
+    prod_layout_batch_row_preview: () => new Uint8Array([137, 80, 78, 71]),
+    prod_layout_batch_export_preflight: () => ({
+      mode: "batch", draftId: "lb-out", revision: 1, preflightKey: "bk1",
+      documentKey: "bdoc", directoryKey: "bdir",
+      rows: [
+        { ordinal: 1, state: "ready", width: 600, height: 400, fileName: "套版_1.png" },
+        { ordinal: 2, state: "blocked", reason: "layout_batch.not_generated", fileName: "" },
+        { ordinal: 3, state: "ready", width: 400, height: 600, fileName: "套版_3.png" },
+      ],
+    }),
+    prod_layout_batch_export_start: (args) => {
+      batchCalls.push(args);
+      if (failStart) {
+        return Promise.reject("service.stale.layout_export.file_conflict");
+      }
+      return {
+        ok: true, batchId: "b-batch", targetDir: "/out/dir",
+        rows: [
+          { state: "published", fileName: "套版_1.png", width: 600, height: 400, bytes: 10 },
+          { state: "failed", fileName: "套版_3.png", reason: "io.open.not_found" },
+        ],
+      };
+    },
+    "plugin:dialog|open": "/out/dir",
+  });
+  await controller.refreshLists();
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-batch-list").children[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const preBtn = doc.getElementById("layout-batch-actions").children
+    .find((c) => c.id === "layout-batch-export-precheck");
+  doc.getElementById("layout-slice-edge").value = "600";
+  preBtn.dispatch("click");
+  for (let i = 0; i < 6; i += 1) await new Promise((r) => setTimeout(r, 0));
+  const report = doc.getElementById("layout-batch-export-report");
+  const startBtn = report.children.find((c) => c.id === "layout-batch-export-start");
+  assert.ok(startBtn, "套版预检报告提供接纳并出片入口");
+  startBtn.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(batchCalls.length, 1);
+  assert.equal(batchCalls[0].req.draftId, "lb-out");
+  assert.equal(batchCalls[0].req.preflightKey, "bk1");
+  assert.deepEqual(batchCalls[0].req.fileNames, ["套版_1.png", "", "套版_3.png"]);
+  assert.equal(batchCalls[0].req.documentKey, "bdoc");
+  assert.equal(batchCalls[0].req.directoryKey, "bdir");
+  const resultText = report.children.map((c) => String(c.textContent ?? "")).join("\n");
+  assert.match(resultText, /套版出片部分完成：1\/2 行已写出；1 行受阻（io\.open\.not_found）/);
+  assert.ok(statuses.some((s) => s.includes("套版出片部分完成")));
+  // 再次预检得到新报告后接纳遇同名冲突：提示已保留原文件并请重新预检。
+  failStart = true;
+  preBtn.dispatch("click");
+  for (let i = 0; i < 6; i += 1) await new Promise((r) => setTimeout(r, 0));
+  const retryStart = doc.getElementById("layout-batch-export-report").children
+    .find((c) => c.id === "layout-batch-export-start");
+  retryStart.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const conflictText = doc.getElementById("layout-batch-export-report").children
+    .map((c) => String(c.textContent ?? "")).join("\n");
+  assert.match(conflictText, /同名文件.*保留原文件.*重新预检/);
+});
+
+test("任务面板：已发布行与编号保持、可续停止、核对补结算、冲突原因与继续（V4-20 任务13）", async () => {
+  let ticket = {
+    batchId: "b-13",
+    frozenRevision: 2,
+    mode: "slice",
+    stopped: false,
+    targetDir: "/out/dir",
+    rows: [
+      { ordinal: 1, fileName: "拼图_1.png", state: "published", bytes: 100, attempt: 1, reason: null },
+      { ordinal: 2, fileName: "拼图_2.png", state: "running", bytes: null, attempt: 1, reason: null },
+      { ordinal: 3, fileName: "拼图_3.png", state: "pending", bytes: null, attempt: 0, reason: null },
+    ],
+  };
+  const calls = [];
+  const { controller, doc, statuses } = makeController({
+    prod_layout_create_blank: { assetId: "la-13", displayName: "面板作品", revision: 2, document: { canvasWidth: 100, canvasHeight: 100, pending: [], root: { children: [] } }, viewState: "" },
+    prod_layout_list: [],
+    prod_layout_tickets: () => [ticket],
+    prod_layout_export_stop: () => {
+      calls.push("stop");
+      ticket = {
+        ...ticket,
+        stopped: true,
+        rows: ticket.rows.map((row, i) => (i === 0 ? row : { ...row, state: "notRun", reason: "layout_ticket.stopped" })),
+      };
+      return ticket;
+    },
+    prod_layout_export_reconcile: () => {
+      calls.push("reconcile");
+      ticket = {
+        ...ticket,
+        rows: ticket.rows.map((row, i) => (i === 1 ? { ...row, state: "published", bytes: 200, reason: null } : row)),
+      };
+      return ticket;
+    },
+    prod_layout_export_continue: () => {
+      calls.push("continue");
+      ticket = {
+        ...ticket,
+        rows: ticket.rows.map((row, i) => (i === 2 ? { ...row, state: "needsReconcile", reason: "layout_export.target_exists", attempt: 1 } : row)),
+      };
+      return ticket;
+    },
+    prod_layout_export_resume: () => {
+      calls.push("resume");
+      ticket = { ...ticket, stopped: false, rows: ticket.rows.map((row) => ({ ...row, state: "published", bytes: row.bytes ?? 300, reason: null })) };
+      return ticket;
+    },
+    prod_layout_advance_ticket: () => {
+      calls.push("cancel");
+      ticket = { ...ticket, rows: ticket.rows.map((row) => (row.state === "published" ? row : { ...row, state: "cancelled" })) };
+      return ticket;
+    },
+  });
+  controller.createBlankFromHome(100, 100, "面板作品");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const box = () => doc.getElementById("layout-ticket-list").children[0];
+  const all = (el) => [String(el.textContent ?? ""), ...(el.children ?? []).flatMap(all)];
+  const texts = () => all(box()).join("\n");
+  assert.match(texts(), /切片 b-13 · 修订 2 · 已发布 1\/3/);
+  assert.equal(box().querySelector?.("[data-ordinal='1']")?.dataset?.state ?? box().children[1].dataset.state, "published");
+  assert.equal(box().children[2].dataset.state, "running");
+  assert.equal(box().children[3].dataset.state, "pending");
+  const button = (id) => box().children.flatMap((c) => c.children ?? []).find((c) => c.id === id) ?? box().children.flatMap((c) => c.children ?? []).flatMap((c) => c.children ?? []).find((c) => c.id === id);
+  // 停止（可续）：首片仍已发布，其余 NotRun；停止按钮消失，出现「继续」。
+  button("layout-ticket-stop").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(calls, ["stop"]);
+  assert.match(texts(), /已发布 1\/3.*已停止（可续）/);
+  assert.equal(box().children[2].dataset.state, "notRun");
+  assert.match(texts(), /未派工（已停止）.*已停止（可续）：未派工行保留行号/);
+  assert.equal(button("layout-ticket-stop"), undefined);
+  assert.ok(button("layout-ticket-resume"), "停止后可继续");
+  // 核对：补结算丢失回执，不重新渲染。
+  button("layout-ticket-reconcile").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(box().children[2].dataset.state, "published");
+  assert.match(texts(), /已发布 2\/3/);
+  // 核对并续跑：单行占用冲突，提示原因并保留编号。
+  button("layout-ticket-continue").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(box().children[3].dataset.state, "needsReconcile");
+  assert.match(texts(), /待核对 1/);
+  assert.match(texts(), /3\. 拼图_3\.png · 待核对.*目标文件名已被占用/);
+  assert.match(String(doc.getElementById("layout-export-note").textContent), /2\/3 已发布；1 行待处理/);
+  // 继续：解除停止后只补剩余行，既有成片字节与编号保持。
+  button("layout-ticket-resume").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(box().children[1].dataset.state, "published");
+  assert.equal(box().children[1].dataset.ordinal, "1");
+  assert.equal(box().children[2].dataset.state, "published");
+  assert.equal(box().children[3].dataset.state, "published");
+  assert.match(texts(), /已发布 3\/3/);
+  assert.ok(statuses.some((s) => s.includes("任务已完成：3/3")));
 });

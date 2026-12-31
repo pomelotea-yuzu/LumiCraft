@@ -1408,6 +1408,23 @@ impl EditorService {
             .map_err(layout_archive_error)
     }
 
+    /// V4-20 任务10 · 可见跨格前景的覆盖叠加预览：按采用时的取景换算到可见内框，
+    /// 供画布切片检查看主体覆盖与切线交叠（隐藏前景不参与）。
+    ///
+    /// # Errors
+    /// 作品不存在、前景覆盖失联或无法核验、存档读取失败时返回稳定错误。
+    pub fn layout_foreground_overlays(
+        &self,
+        asset_id: &str,
+    ) -> Result<Vec<crate::layout_export_flow::ForegroundCoverageOverlay>, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        crate::layout_foreground::overlays(self, &archive, &record.document)
+    }
+
     /// V4-20 任务8 · 逐个核验作品里的跨格前景：覆盖对象与映射是否仍可解释。
     ///
     /// 旧引用无法核验来源修订或映射时给出对应层与稳定原因，供界面提示重新选择覆盖。
@@ -1496,6 +1513,76 @@ impl EditorService {
                 &record.view_state,
             )
             .map_err(layout_archive_error)
+    }
+
+    /// V4-20 任务10 · 应用完整切片设置（切线、裁切、留隙与行列），一步确认。
+    ///
+    /// 调整既有边界时保留已保存的出片顺序（按网格位置找回同一片）；改变行列数须显式
+    /// `renumber=true` 确认按行重新编号，否则拒绝且不改作品。
+    ///
+    /// # Errors
+    /// 作品不存在、改行列未确认重编号、切片设置非法、修订过期或写盘失败时返回稳定错误。
+    pub fn layout_set_slice_settings(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        mut settings: lumicraft_core::SliceSettings,
+        renumber: bool,
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        if let Some(current) = document.slices.as_ref() {
+            if current.rows != settings.rows || current.columns != settings.columns {
+                if !renumber {
+                    return Err(ServiceError::Fault("layout.slice_renumber_required"));
+                }
+                let cells = settings
+                    .cell_count()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or(ServiceError::Fault("layout.slices_invalid"))?;
+                settings.order = (0..cells).collect();
+            } else {
+                // 调整既有边界保序：网格位置未变，沿用已保存的手动出片顺序。
+                settings.order.clone_from(&current.order);
+            }
+        }
+        document.slices = Some(settings);
+        document
+            .validate()
+            .map_err(|_| ServiceError::Fault("layout.slices_invalid"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(layout_archive_error)
+    }
+
+    /// V4-20 任务10 · 切片预检（只读）：可行返回完整计划；几何冲突返回受影响格/切线位置。
+    ///
+    /// # Errors
+    /// 作品不存在、无切片设置或目标非法时返回稳定错误。
+    pub fn layout_slice_preflight(
+        &self,
+        asset_id: &str,
+        long_edge: u32,
+        base_name: &str,
+    ) -> Result<crate::layout_slice_plan::SlicePreflight, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        crate::layout_slice_plan::build_slice_preflight(&record.document, long_edge, base_name)
+            .map_err(|e| ServiceError::Fault(e.stable_code()))
     }
 
     /// 调整切片出片顺序（一步确认）：`order` 必须是位置索引的一个排列。
@@ -1606,13 +1693,14 @@ impl EditorService {
         use crate::layout_ticket_flow as flow;
         let archive = self.layout_archive()?;
         match action {
-            "start" => flow::start_row(&archive, batch_id, row_id.unwrap_or("")),
-            "publish" => flow::finish_row(&archive, batch_id, row_id.unwrap_or(""), bytes),
-            "fail" => flow::mark_row_failed(&archive, batch_id, row_id.unwrap_or(""), reason),
+            "start" => flow::start_row(&archive, batch_id, row_id.unwrap_or(""), None),
+            "publish" => flow::finish_row(&archive, batch_id, row_id.unwrap_or(""), bytes, None),
+            "fail" => flow::mark_row_failed(&archive, batch_id, row_id.unwrap_or(""), reason, None),
             "cancel" => match row_id {
                 Some(id) => flow::cancel_one_row(&archive, batch_id, id),
                 None => flow::cancel_all(&archive, batch_id),
             },
+            "stop" => flow::stop_resumable_ticket(&archive, batch_id),
             "resume" => flow::resume_ticket(&archive, batch_id),
             _ => Err(ServiceError::Fault("layout_ticket.action")),
         }

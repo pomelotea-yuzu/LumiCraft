@@ -596,6 +596,66 @@ fn sample_cover(
     bilinear(asset, ax, ay)
 }
 
+/// V4-20 · 按框内取景把可见区归一化坐标映射到裁后照片并采样单通道覆盖（0…1）。
+///
+/// 与 [`sample_cover`] 共用同一取景几何（填充/适应、相对缩放、归一化中心与夹紧），
+/// 供服务把前景覆盖叠加到画布时与成片位置一致。
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn sample_cover_scalar(
+    coverage: &[f32],
+    width: u32,
+    height: u32,
+    u: f32,
+    v: f32,
+    frame_aspect: f32,
+    fit: FrameFit,
+    scale_percent: u16,
+    center_x_permille: u32,
+    center_y_permille: u32,
+) -> f32 {
+    if width == 0 || height == 0 || coverage.len() != width as usize * height as usize {
+        return 0.0;
+    }
+    let fa = frame_aspect.max(1e-6);
+    let aa = width as f32 / height.max(1) as f32;
+    let base_w = match fit {
+        FrameFit::Fill => (aa / fa).max(1.0),
+        FrameFit::Adapt => (aa / fa).min(1.0),
+    };
+    let mut user = scale_percent as f32 / 100.0;
+    if matches!(fit, FrameFit::Fill) {
+        user = user.max(1.0);
+    }
+    let scale_w = (base_w * user).max(1e-6);
+    let scale_h = (scale_w / aa).max(1e-6);
+    let mut cx = center_x_permille as f32 / 1000.0;
+    let mut cy = center_y_permille as f32 / 1000.0;
+    if matches!(fit, FrameFit::Fill) {
+        let half_x = (0.5 / scale_w).min(0.5);
+        let half_y = (0.5 / (fa * scale_h)).min(0.5);
+        cx = cx.clamp(half_x, 1.0 - half_x);
+        cy = cy.clamp(half_y, 1.0 - half_y);
+    }
+    let ax = cx + (u - 0.5) / scale_w;
+    let ay = cy + ((v - 0.5) / fa) / scale_h;
+    if ax < 0.0 || ay < 0.0 || ax > 1.0 || ay > 1.0 {
+        return 0.0;
+    }
+    let x = ax * (width - 1) as f32;
+    let y = ay * (height - 1) as f32;
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let at = |ix: u32, iy: u32| coverage[iy as usize * width as usize + ix as usize];
+    let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
+    let bottom = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+    (top * (1.0 - fy) + bottom * fy).clamp(0.0, 1.0)
+}
+
 /// 预乘 alpha 的双线性采样：隐藏像素（alpha=0）的非零 RGB 不参与插值，
 /// 输出恢复为非预乘线性 RGBA 供 source-over 合成。
 fn bilinear(asset: &LayoutNodeAsset, u: f32, v: f32) -> [f32; 4] {

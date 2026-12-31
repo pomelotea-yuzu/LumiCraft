@@ -53,8 +53,52 @@ export interface FramingPayload {
   center_y_permille: number;
 }
 
+/** 画布切片叠加的一格：目标像素坐标（按目标尺寸换算到设计像素）。 */
+export interface SliceOverlayLine {
+  ordinal: number;
+  index: number;
+  row: number;
+  column: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** 画布前景覆盖叠加：可见内框设计坐标与覆盖预览（含旋转/翻转）。 */
+export interface SliceOverlayForeground {
+  nodeId: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  angleMillideg: number;
+  flipH: boolean;
+  flipV: boolean;
+  previewWidth: number;
+  previewHeight: number;
+  preview: number[];
+  coveragePermille: number;
+}
+
+/** 画布切片叠加数据：实际区域、序号、所选片与主体覆盖检查。 */
+export interface SliceOverlayData {
+  canvasWidth: number;
+  canvasHeight: number;
+  targetWidth: number;
+  targetHeight: number;
+  rows: number;
+  columns: number;
+  selectedIndex: number | null;
+  lines: SliceOverlayLine[];
+  showForeground: boolean;
+  foregrounds: SliceOverlayForeground[];
+}
+
 export interface StageOptions {
   selectedId: number | null;
+  /** 切片叠加（实际区域、序号、所选片与主体覆盖检查）；null 不显示。 */
+  sliceOverlay?: SliceOverlayData | null;
   /** 框内取景中的画框 ID；null 表示未进入取景。 */
   framingNodeId: number | null;
   onSelect: (nodeId: number | null) => void;
@@ -81,6 +125,8 @@ export interface StageHandle {
   setSceneImage(url: string | null): void;
   /** 当前视口下画布可见设计尺寸（实像请求的目标参考）。 */
   visibleCanvasExtent(): { width: number; height: number };
+  /** 更新切片叠加（不重建舞台与视口）。 */
+  setSliceOverlay(data: SliceOverlayData | null): void;
 }
 
 interface FrameBox {
@@ -119,6 +165,7 @@ export function renderCanvasStage(
       zoomLabel: () => "100%",
       setSceneImage: () => {},
       visibleCanvasExtent: () => ({ width: 0, height: 0 }),
+      setSliceOverlay: () => {},
     };
   }
   const doc = globalThis.document;
@@ -149,6 +196,87 @@ export function renderCanvasStage(
   sceneImage.style.height = `${ch}px`;
   sceneImage.hidden = true;
   surface.appendChild(sceneImage);
+
+  // V4-20 任务10 · 切片叠加：实际切片区域、序号、所选片与主体覆盖检查（不拦截手势）。
+  const sliceLayer = doc.createElement("div");
+  sliceLayer.className = "layout-slice-overlay";
+  sliceLayer.style.position = "absolute";
+  sliceLayer.style.left = "0";
+  sliceLayer.style.top = "0";
+  sliceLayer.style.width = `${cw}px`;
+  sliceLayer.style.height = `${ch}px`;
+  sliceLayer.style.pointerEvents = "none";
+  sliceLayer.hidden = true;
+  surface.appendChild(sliceLayer);
+  let sliceOverlay: SliceOverlayData | null = options.sliceOverlay ?? null;
+  function renderSliceOverlay(): void {
+    sliceLayer.replaceChildren();
+    const data = sliceOverlay;
+    if (!data) {
+      sliceLayer.hidden = true;
+      return;
+    }
+    sliceLayer.hidden = false;
+    const scaleX = data.canvasWidth / Math.max(1, data.targetWidth);
+    const scaleY = data.canvasHeight / Math.max(1, data.targetHeight);
+    for (const line of data.lines ?? []) {
+      const selected = data.selectedIndex !== null && line.index === data.selectedIndex;
+      const box = doc.createElement("div");
+      box.className = "layout-slice-box" + (selected ? " selected" : "");
+      box.dataset.sliceIndex = String(line.index);
+      box.dataset.ordinal = String(line.ordinal);
+      box.style.position = "absolute";
+      box.style.left = `${line.x * scaleX}px`;
+      box.style.top = `${line.y * scaleY}px`;
+      box.style.width = `${Math.max(1, line.width * scaleX)}px`;
+      box.style.height = `${Math.max(1, line.height * scaleY)}px`;
+      box.style.boxSizing = "border-box";
+      box.style.border = selected ? "2px solid #ffd166" : "1px dashed rgba(255,255,255,0.85)";
+      box.style.background = selected ? "rgba(255,209,102,0.16)" : "transparent";
+      const label = doc.createElement("span");
+      label.className = "layout-slice-ordinal";
+      label.textContent = String(line.ordinal);
+      box.appendChild(label);
+      sliceLayer.appendChild(box);
+    }
+    if (data.showForeground) {
+      for (const fg of data.foregrounds ?? []) {
+        const canvas = doc.createElement("canvas");
+        canvas.className = "layout-fg-coverage-layer";
+        canvas.dataset.nodeId = String(fg.nodeId);
+        canvas.dataset.coveragePermille = String(fg.coveragePermille);
+        canvas.width = Math.max(1, fg.previewWidth);
+        canvas.height = Math.max(1, fg.previewHeight);
+        canvas.style.position = "absolute";
+        canvas.style.left = `${fg.x}px`;
+        canvas.style.top = `${fg.y}px`;
+        canvas.style.width = `${fg.width}px`;
+        canvas.style.height = `${fg.height}px`;
+        canvas.style.transformOrigin = "center";
+        const flipX = fg.flipH ? " scaleX(-1)" : "";
+        const flipY = fg.flipV ? " scaleY(-1)" : "";
+        canvas.style.transform = `rotate(${fg.angleMillideg / 1000}deg)${flipX}${flipY}`;
+        const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+        if (ctx && typeof ctx.createImageData === "function") {
+          try {
+            const image = ctx.createImageData(canvas.width, canvas.height);
+            for (let i = 0; i < canvas.width * canvas.height; i += 1) {
+              const alpha = Math.max(0, Math.min(255, Number(fg.preview[i] ?? 0)));
+              image.data[i * 4] = 255;
+              image.data[i * 4 + 1] = 80;
+              image.data[i * 4 + 2] = 180;
+              image.data[i * 4 + 3] = Math.round(alpha * 0.5);
+            }
+            ctx.putImageData(image, 0, 0);
+          } catch {
+            /* 无真实画布时仅保留叠加节点 */
+          }
+        }
+        sliceLayer.appendChild(canvas);
+      }
+    }
+  }
+  renderSliceOverlay();
 
   // 手势编辑只作用于临时副本与 DOM 预览；确认后由上层重新渲染。
   const gestureState: GestureRef & { document: StageDocument | null } = {
@@ -630,6 +758,10 @@ export function renderCanvasStage(
       }
       sceneImage.src = url;
       sceneImage.hidden = false;
+    },
+    setSliceOverlay(data: SliceOverlayData | null): void {
+      sliceOverlay = data;
+      renderSliceOverlay();
     },
     visibleCanvasExtent(): { width: number; height: number } {
       // 视口内可见的画布设计尺寸（左右/上下取交集）。

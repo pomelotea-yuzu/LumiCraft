@@ -562,6 +562,10 @@ fn seed_source(tag: &str) -> Seeded {
         reason: reason.map(str::to_string),
         attempt,
         sha256,
+        scene_index: 0,
+        draft_row_id: String::new(),
+
+        publish_intent: None,
     };
     let ticket = LayoutTicket {
         batch_id: "mix-batch".to_string(),
@@ -574,6 +578,9 @@ fn seed_source(tag: &str) -> Seeded {
             document_json: serde_json::to_string(&document).unwrap(),
             caption_texts: Vec::new(),
             caption_glyphs: Vec::new(),
+            text_glyphs: Vec::new(),
+
+            text_glyphs_frozen: false,
         },
         rows: vec![
             row(
@@ -607,6 +614,13 @@ fn seed_source(tag: &str) -> Seeded {
         ],
         stopped: false,
         frozen_revision: doc_rev,
+        mode: "whole".to_string(),
+        scene_width: 0,
+        scene_height: 0,
+        scenes: Vec::new(),
+        draft_id: String::new(),
+
+        directory_key: String::new(),
     };
     service_a
         .archive()
@@ -3761,7 +3775,12 @@ fn migration_target_dir_replaced_after_confirm_stops_and_replans() {
     std::fs::create_dir_all(&target).unwrap();
     let ran = service_b.layout_export_run("mix-batch").unwrap();
     let r4 = ran.rows.iter().find(|row| row.row_id == "mix:r4").unwrap();
-    assert_eq!(r4.state, RowState::NeedsReconcile);
+    assert_eq!(
+        r4.state,
+        RowState::NeedsReconcile,
+        "r4 reason={:?}",
+        r4.reason
+    );
     assert_eq!(r4.reason.as_deref(), Some("migration.target_changed"));
     assert_eq!(
         std::fs::read_dir(&target).unwrap().flatten().count(),

@@ -843,3 +843,133 @@ test("confirmBatchDraft 与 withdrawBatch 命令边界（V4-20 任务7）", asyn
   const withdrawCall = h.calls.find((c) => c.name === "prod_layout_batch_withdraw");
   assert.deepEqual(withdrawCall.args, { draftId: "lb1", expectedRevision: 2, creationId: "bc1" });
 });
+
+test("setSliceSettings / slicePreflight / foregroundOverlays 命令边界（V4-20 任务10）", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_set_slice_settings") return { ok: true, revision: 2 };
+    if (name === "prod_layout_open") return receipt(2);
+    if (name === "prod_layout_slice_preflight") return { plan: { lines: [{ ordinal: 1, index: 0 }] } };
+    if (name === "prod_layout_foreground_overlays") return [{ nodeId: 5, coveragePermille: 300 }];
+    return [];
+  });
+  await h.panel.createBlank(300, 300, "切片作品");
+  const settings = {
+    rows: 2, columns: 2,
+    crop: { left_permille: 100, top_permille: 0, right_permille: 900, bottom_permille: 1000 },
+    v_cuts_permille: [500], h_cuts_permille: [500],
+    v_gutters: [10], h_gutters: [10], order: [0, 1, 2, 3],
+  };
+  assert.equal(await h.panel.setSliceSettings(settings, true), true);
+  const save = h.calls.find((c) => c.name === "prod_layout_set_slice_settings");
+  assert.equal(save.args.req.assetId, "w1");
+  assert.equal(save.args.req.expectedRevision, 1);
+  assert.equal(save.args.req.renumber, true);
+  assert.deepEqual(save.args.req.settings, settings);
+  const report = await h.panel.slicePreflight(800, "拼图");
+  assert.equal(report.plan.lines[0].ordinal, 1);
+  const pf = h.calls.find((c) => c.name === "prod_layout_slice_preflight");
+  assert.equal(pf.args.assetId, "w1");
+  assert.equal(pf.args.longEdge, 800);
+  assert.equal(pf.args.baseName, "拼图");
+  const overlays = await h.panel.foregroundOverlays();
+  assert.equal(overlays[0].nodeId, 5);
+  assert.equal(h.calls.find((c) => c.name === "prod_layout_foreground_overlays").args.assetId, "w1");
+});
+
+test("exportPrecheck 带导出范围、exportWhole 带预检凭证、batchExportPreflight 命令边界（V4-20 任务11）", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_export_precheck") return { mode: "slice", preflightKey: "k1", rows: [] };
+    if (name === "prod_layout_export_start") return { batchId: "b1", rows: [] };
+    if (name === "prod_layout_batch_export_preflight") return { rows: [{ ordinal: 1, state: "ready" }] };
+    return [];
+  });
+  await h.panel.createBlank(300, 200, "作品");
+  const pre = await h.panel.exportPrecheck("/out/dir", 800, "png", "作品", "slice");
+  assert.equal(pre.preflightKey, "k1");
+  const preCall = h.calls.find((c) => c.name === "prod_layout_export_precheck");
+  assert.equal(preCall.args.req.mode, "slice");
+  await h.panel.exportPrecheck("/out/dir", 800, "png", "作品");
+  assert.equal(
+    h.calls.filter((c) => c.name === "prod_layout_export_precheck").at(-1).args.req.mode,
+    "whole",
+    "默认整幅",
+  );
+  await h.panel.exportWhole("/out/dir", 800, "png", "作品", {
+    mode: "whole", preflightKey: "k1", fileName: "作品.png",
+    documentKey: "d1", directoryKey: "dir1",
+  });
+  const startCall = h.calls.find((c) => c.name === "prod_layout_export_start");
+  assert.equal(startCall.args.req.preflightKey, "k1");
+  assert.equal(startCall.args.req.fileName, "作品.png");
+  assert.equal(startCall.args.req.documentKey, "d1");
+  assert.equal(startCall.args.req.directoryKey, "dir1");
+  // 无凭证（旧流程）不带预检字段。
+  await h.panel.exportWhole("/out/dir", 800, "png", "作品");
+  const plainCall = h.calls.filter((c) => c.name === "prod_layout_export_start").at(-1);
+  assert.equal(plainCall.args.req.preflightKey, undefined);
+  const batch = await h.panel.batchExportPreflight("lb1", "/out/dir", 800, "jpeg", "套版");
+  assert.equal(batch.rows[0].ordinal, 1);
+  const batchCall = h.calls.find((c) => c.name === "prod_layout_batch_export_preflight");
+  assert.deepEqual(batchCall.args.req, {
+    draftId: "lb1", targetDir: "/out/dir", longEdge: 800, format: "jpeg", baseName: "套版",
+  });
+});
+
+test("exportWhole 切片预检带逐行文件名、exportBatch 套版出片命令边界（V4-20 任务12）", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_export_start") return { batchId: "b1", rows: [] };
+    if (name === "prod_layout_batch_export_start") return { batchId: "b2", rows: [] };
+    return [];
+  });
+  await h.panel.createBlank(300, 200, "作品");
+  await h.panel.exportWhole("/out/dir", 800, "png", "作品", {
+    mode: "slice", preflightKey: "sk1", fileName: "拼图_1.png",
+    documentKey: "d1", directoryKey: "dir1",
+    rows: [{ fileName: "拼图_1.png" }, { fileName: "拼图_2.png" }],
+  });
+  const sliceCall = h.calls.find((c) => c.name === "prod_layout_export_start");
+  assert.equal(sliceCall.args.req.mode, "slice");
+  assert.equal(sliceCall.args.req.preflightKey, "sk1");
+  assert.deepEqual(sliceCall.args.req.fileNames, ["拼图_1.png", "拼图_2.png"]);
+  await h.panel.exportBatch("lb1", "/out/dir", 800, "jpeg", "套版", {
+    preflightKey: "bk1", documentKey: "d2", directoryKey: "dir2",
+    rows: [{ ordinal: 1, fileName: "套版_1.jpg" }, { ordinal: 2, fileName: "" }, { ordinal: 3, fileName: "套版_3.jpg" }],
+  });
+  const batchCall = h.calls.find((c) => c.name === "prod_layout_batch_export_start");
+  assert.deepEqual(batchCall.args.req, {
+    draftId: "lb1",
+    targetDir: "/out/dir",
+    longEdge: 800,
+    format: "jpeg",
+    baseName: "套版",
+    preflightKey: "bk1",
+    fileNames: ["套版_1.jpg", "", "套版_3.jpg"],
+    documentKey: "d2",
+    directoryKey: "dir2",
+  });
+});
+
+test("任务面板停止/状态/核对/续跑命令边界（V4-20 任务13）", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_export_stop") return { batchId: "b1", stopped: true, rows: [{ ordinal: 1, state: "published" }, { ordinal: 2, state: "notRun" }] };
+    if (name === "prod_layout_export_status") return { batchId: "b1", stopped: true, rows: [] };
+    if (name === "prod_layout_export_reconcile") return { batchId: "b1", stopped: true, rows: [{ ordinal: 1, state: "published" }, { ordinal: 2, state: "needsReconcile", reason: "layout_export.target_exists" }] };
+    if (name === "prod_layout_export_resume") return { batchId: "b1", stopped: false, rows: [{ ordinal: 1, state: "published" }, { ordinal: 2, state: "published" }] };
+    return [];
+  });
+  await h.panel.createBlank(100, 100, "作品");
+  const stopped = await h.panel.exportStop("b1");
+  assert.equal(stopped.stopped, true);
+  assert.equal(h.calls.find((c) => c.name === "prod_layout_export_stop").args.batchId, "b1");
+  const status = await h.panel.exportStatus("b1");
+  assert.equal(status.batchId, "b1");
+  const reconciled = await h.panel.exportReconcile("b1");
+  assert.equal(reconciled.rows[1].state, "needsReconcile");
+  const resumed = await h.panel.exportResume("b1");
+  assert.equal(resumed.stopped, false);
+  assert.equal(h.calls.find((c) => c.name === "prod_layout_export_resume").args.batchId, "b1");
+});

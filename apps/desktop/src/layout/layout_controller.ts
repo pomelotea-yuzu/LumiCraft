@@ -111,12 +111,21 @@ interface LayoutPanelApi {
   adoptForeground(sourceFrameId: number, binding: unknown, mask: unknown, shadow: unknown, name?: string, expectedRevision?: number): Promise<unknown>;
   editForeground(nodeId: number, edit: Record<string, unknown>, name?: string): Promise<boolean>;
   setSlices(rows: number, columns: number, gutter: number, name?: string): Promise<boolean>;
+  setSliceSettings(settings: Record<string, unknown>, renumber: boolean, name?: string): Promise<boolean>;
   setSliceOrder(order: number[], name?: string): Promise<boolean>;
   slicePlan(longEdge: number, baseName: string): Promise<Record<string, unknown> | null>;
+  slicePreflight(longEdge: number, baseName: string): Promise<Record<string, unknown> | null>;
+  foregroundOverlays(): Promise<Array<Record<string, unknown>>>;
   inspectFrame(nodeId: number | null, longEdge: number): Promise<unknown>;
-  exportWhole(targetDir: string, longEdge: number, format: string, baseName: string): Promise<Record<string, unknown> | null>;
-  exportPrecheck(targetDir: string, longEdge: number, format: string, baseName: string): Promise<Record<string, unknown> | null>;
+  exportWhole(targetDir: string, longEdge: number, format: string, baseName: string, preflight?: Record<string, unknown> | null): Promise<Record<string, unknown> | null>;
+  exportPrecheck(targetDir: string, longEdge: number, format: string, baseName: string, mode?: string): Promise<Record<string, unknown> | null>;
+  batchExportPreflight(draftId: string, targetDir: string, longEdge: number, format: string, baseName: string): Promise<Record<string, unknown> | null>;
+  exportBatch(draftId: string, targetDir: string, longEdge: number, format: string, baseName: string, preflight: Record<string, unknown>): Promise<Record<string, unknown> | null>;
   exportContinue(batchId: string): Promise<Record<string, unknown> | null>;
+  exportStop(batchId: string): Promise<Record<string, unknown> | null>;
+  exportStatus(batchId: string): Promise<Record<string, unknown> | null>;
+  exportReconcile(batchId: string): Promise<Record<string, unknown> | null>;
+  exportResume(batchId: string): Promise<Record<string, unknown> | null>;
   tickets(): Promise<Array<Record<string, unknown>>>;
   advanceTicket(batchId: string, action: string, rowId?: string | null, extra?: Record<string, unknown>): Promise<unknown>;
 }
@@ -265,6 +274,7 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     dir: string;
     format: string;
     edge: number;
+    mode: string;
     plan: Record<string, unknown>;
   } | null = null;
   // 任务10 · 场景实像：序号防串帧；URL 随新帧替换并释放旧帧。
@@ -311,6 +321,33 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     bindingKey: string;
     note: string;
     candidates: Array<Record<string, unknown>>;
+  } | null = null;
+  // V4-20 任务10 · 切片：预检缓存、所选片、主体覆盖检查开关、改行列确认与同步键。
+  let slicePlanCache: {
+    assetId: string;
+    revision: number;
+    longEdge: number;
+    report: Record<string, unknown>;
+  } | null = null;
+  let sliceSelectedIndex: number | null = null;
+  let sliceShowForeground = false;
+  let slicePendingShape: {
+    settings: Record<string, unknown>;
+    rows: number;
+    columns: number;
+  } | null = null;
+  let sliceOverlaySeq = 0;
+  let sliceForegrounds: Array<Record<string, unknown>> = [];
+  let sliceSyncKey = "";
+  let sliceInputsKey = "";
+  // V4-20 任务12 · 套版逐行导出待接纳的预检上下文。
+  let batchExportPending: {
+    draftId: string;
+    dir: string;
+    edge: number;
+    format: string;
+    baseName: string;
+    report: Record<string, unknown>;
   } | null = null;
   // V4-20 任务4 · 个人模板清理后小图缓存：按模板身份+修订键存对象 URL，列表刷新即释放。
   const templateThumbs = new Map<string, string>();
@@ -906,6 +943,26 @@ export function createLayoutController(deps: LayoutControllerDeps) {
         stage.setSceneImage(sceneUrl);
       }
     }
+    // V4-20 任务10 · 换作品/换修订后同步切片输入、清单/叠加与所选片。
+    const sliceKey = `${s.assetId ?? ""}:${s.revision}`;
+    if (sliceKey !== sliceSyncKey) {
+      const assetChanged = sliceSyncKey.split(":")[0] !== String(s.assetId ?? "");
+      sliceSyncKey = sliceKey;
+      if (assetChanged) {
+        sliceSelectedIndex = null;
+        slicePendingShape = null;
+        sliceShowForeground = false;
+        sliceForegrounds = [];
+        const check = input("layout-slice-check-fg");
+        if (check) check.checked = false;
+        renderSliceConfirm();
+      }
+      if (sliceInputsKey.split(":")[0] !== String(s.assetId ?? "") || sliceInputsKey !== "manual") {
+        syncSliceInputs();
+      }
+      sliceInputsKey = sliceKey;
+      refreshSlicePreflight();
+    }
     renderObjectProps();
     const list = el("layout-pending-list");
     if (!list) return;
@@ -1127,10 +1184,40 @@ export function createLayoutController(deps: LayoutControllerDeps) {
       return;
     }
     const png = precheck.format === "png";
+    const mode = precheck.mode === "slice" ? "slice" : "whole";
+    const planRows = Array.isArray(precheck.plan.rows)
+      ? precheck.plan.rows as Array<Record<string, unknown>>
+      : [];
     row(`目标尺寸：${precheck.plan.width as number} × ${precheck.plan.height as number}`);
+    row(`导出范围：${mode === "slice" ? `切片（共 ${planRows.length} 片）` : "整幅"}`);
     row(`格式：${png ? "PNG（保留透明）" : "JPEG（按线性白铺底）"}`);
     row(`目录：${precheck.dir}`);
-    row(`文件名：${precheck.plan.fileName as string}`);
+    if (mode === "slice") {
+      const conflict = precheck.plan.conflict as Record<string, unknown> | undefined;
+      if (conflict) {
+        const warn = document.createElement("div");
+        warn.className = "layout-prop-row layout-slice-conflict";
+        warn.dataset.tone = "warn";
+        warn.textContent = `切片预检未通过：${String(conflict.message ?? conflict.code ?? "几何冲突")}（可继续调整切片；整幅导出仍可用）`;
+        body.appendChild(warn);
+      } else {
+        row("切片目标与命名（按保存的出片顺序）：");
+        for (const line of planRows) {
+          const item = document.createElement("div");
+          item.className = "layout-prop-row layout-preflight-row";
+          item.dataset.ordinal = String(line.ordinal ?? 0);
+          item.dataset.sliceIndex = String(line.index ?? 0);
+          item.textContent = `  ${Number(line.ordinal ?? 0)}. [${Number(line.row ?? 0)},${Number(line.column ?? 0)}] (${Number(line.x ?? 0)},${Number(line.y ?? 0)}) ${Number(line.width ?? 0)}×${Number(line.height ?? 0)} → ${String(line.fileName ?? "")}`;
+          body.appendChild(item);
+        }
+        row("切片预检已锁定内容、目录身份与文件名；核对后可接纳出片");
+      }
+    } else if (precheck.plan.preflightKey) {
+      row(`文件名：${precheck.plan.fileName as string}`);
+      row("预检已锁定作品内容、目录身份与文件名；改内容、换目录或出现同名文件需重新预检");
+    } else {
+      row(`文件名：${precheck.plan.fileName as string}`);
+    }
     // 有效依赖状态：已放框与可见跨格前景逐个核验；隐藏前景退出有效依赖。
     void Promise.all([panel.frameResolution(), panel.foregroundDiagnostics()]).then(([rows, fgRows]) => {
       if (precheck === null || body.isConnected === false) return;
@@ -1169,7 +1256,8 @@ export function createLayoutController(deps: LayoutControllerDeps) {
         }
       }
       body.appendChild(deps);
-      if (accept) accept.hidden = missingCount > 0;
+      const sliceConflict = mode === "slice" && Boolean(precheck?.plan?.conflict);
+      if (accept) accept.hidden = sliceConflict || missingCount > 0;
     });
     if (accept) accept.hidden = true;
   }
@@ -1202,6 +1290,30 @@ export function createLayoutController(deps: LayoutControllerDeps) {
       "layout_export.foreground_mask_grid": "跨格前景覆盖与照片网格或显影不一致",
       "layout_export.foreground_mask_unverified": "跨格前景覆盖无法核验",
       "layout_export.foreground_grid": "跨格前景覆盖网格与裁后照片不一致",
+      "layout_export.content_changed": "作品内容已变化：请重新预检后确认",
+      "layout_export.file_conflict": "预检后出现同名文件：已保留原文件，请重新预检获取新文件名",
+      "layout_export.preflight_stale": "预检已过期：请重新预检后确认",
+      "layout_export.work_missing": "生成的作品已不在档库",
+      "layout_export.target": "目标尺寸非法",
+      "layout_export.format": "导出格式不受支持",
+      "layout_export.mode": "导出范围非法",
+      "layout_batch.excluded": "已排除（保留编号空位）",
+      "layout_batch.not_generated": "尚未生成作品",
+      "layout_slice_plan.no_slices": "尚未设置切片",
+      "layout_slice_plan.target": "整幅目标尺寸非法",
+      "layout_export.no_rows": "没有可导出的行",
+      "layout_export.glyph_frozen_missing": "缺少冻结的文字字形",
+      "layout_export.glyph_changed": "冻结的字形与场景不一致",
+      "layout_export.slice_cache": "切片整幅缓冲不可用",
+      "layout_export.slice_bounds": "切片矩形越出整幅目标",
+      "layout_export.dir_changed": "确认后输出目录身份已变化：未写入新目录，请重新预检确认目标",
+      "layout_export.target_exists": "目标文件名已被占用（即使字节相同也保留原文件）：请核对成片或重新预检换名",
+      "layout_export.temp_missing": "成片已写出但发布意图暂存证据缺失：保留原文件，请核对后重新预检",
+      "layout_export.file_changed": "已发布成片内容变化或缺失：请核对原文件并重新预检",
+      "layout_export.file_mismatch": "已存在文件与本次成片摘要不符：保留原文件，请核对",
+      "layout_export.render_changed": "冻结行重算摘要与预期不一致：未发布，请核对依赖",
+      "layout_ticket.stopped": "已停止（可续）：未派工行保留行号，继续后只补剩余行",
+      "layout_ticket.attempt_stale": "旧尝试的领取或回执已过期，未推进较新结算",
     };
     return table[key] ?? `来源不可用（${key}）`;
   }
@@ -2024,21 +2136,184 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     return walk(root);
   }
 
-  /** 展示切片预检计划：逐行显示序号、网格位置、像素尺寸与文件名。 */
-  function showSlicePlan(plan: Record<string, unknown>): void {
-    let panelList = el("layout-slice-plan-list");
-    if (!panelList) {
-      panelList = document.createElement("div");
-      panelList.id = "layout-slice-plan-list";
-      panelList.setAttribute("role", "list");
-      el("layout-slice-tools")?.after(panelList);
+  // V4-20 任务10 · 切片设置、切线与裁切/留隙编辑、清单与画布叠加。
+  function currentSlices(): Record<string, unknown> | null {
+    const doc = panel.state.document as Record<string, unknown> | null;
+    const slices = doc?.slices;
+    return slices && typeof slices === "object" ? slices as Record<string, unknown> : null;
+  }
+
+  function defaultSliceCuts(count: number, divisions: number): number[] {
+    const list: number[] = [];
+    for (let i = 1; i < divisions; i += 1) list.push(Math.floor((i * 1000) / divisions));
+    return list.slice(0, Math.max(0, count));
+  }
+
+  /** 从当前作品切片设置回填输入框（切换作品/修订/重开时执行，避免覆盖正在编辑的字段）。 */
+  function syncSliceInputs(): void {
+    const slices = currentSlices();
+    const setValue = (id: string, value: string): void => {
+      const field = input(id);
+      if (field) field.value = value;
+    };
+    if (!slices) {
+      setValue("layout-slice-rows", "3");
+      setValue("layout-slice-cols", "3");
+      setValue("layout-slice-gutter", "0");
+      setValue("layout-slice-crop-left", "0");
+      setValue("layout-slice-crop-top", "0");
+      setValue("layout-slice-crop-right", "1000");
+      setValue("layout-slice-crop-bottom", "1000");
+      setValue("layout-slice-vcuts", "");
+      setValue("layout-slice-hcuts", "");
+      setValue("layout-slice-vgutters", "");
+      setValue("layout-slice-hgutters", "");
+      return;
     }
-    if (!panelList) return;
-    panelList.replaceChildren();
-    const title = document.createElement("div");
-    title.textContent = `整幅 ${plan.targetWidth}×${plan.targetHeight} · 固定 JPEG 质量 ${plan.jpegQuality}`;
-    panelList.appendChild(title);
-    const order = ((plan.lines ?? []) as Array<Record<string, unknown>>).map((l) => l.index);
+    const crop = (slices.crop ?? {}) as Record<string, unknown>;
+    const listText = (value: unknown): string => (
+      Array.isArray(value) ? (value as number[]).join(",") : ""
+    );
+    setValue("layout-slice-rows", String(Number(slices.rows ?? 3)));
+    setValue("layout-slice-cols", String(Number(slices.columns ?? 3)));
+    const vg = Array.isArray(slices.v_gutters) ? slices.v_gutters as number[] : [];
+    setValue("layout-slice-gutter", String(vg.length > 0 ? vg[0] : 0));
+    setValue("layout-slice-crop-left", String(Number(crop.left_permille ?? 0)));
+    setValue("layout-slice-crop-top", String(Number(crop.top_permille ?? 0)));
+    setValue("layout-slice-crop-right", String(Number(crop.right_permille ?? 1000)));
+    setValue("layout-slice-crop-bottom", String(Number(crop.bottom_permille ?? 1000)));
+    setValue("layout-slice-vcuts", listText(slices.v_cuts_permille));
+    setValue("layout-slice-hcuts", listText(slices.h_cuts_permille));
+    setValue("layout-slice-vgutters", listText(slices.v_gutters));
+    setValue("layout-slice-hgutters", listText(slices.h_gutters));
+  }
+
+  function parseSliceList(
+    text: string,
+    expected: number,
+  ): { ok: true; values: number[] | null } | { ok: false } {
+    const trimmed = text.trim();
+    if (!trimmed) return { ok: true, values: null };
+    const parts = trimmed.split(/[,，\s]+/).filter(Boolean);
+    const numbers = parts.map((part) => Number(part));
+    if (
+      numbers.length !== expected
+      || numbers.some((value) => !Number.isInteger(value) || value < 0 || value > 1000)
+    ) {
+      return { ok: false };
+    }
+    return { ok: true, values: numbers };
+  }
+
+  /** 从输入框组装完整切片设置；空白列表按当前设置或等分默认补齐。 */
+  function readSliceSettingsFromInputs():
+    | { ok: true; settings: Record<string, unknown>; rows: number; columns: number }
+    | { ok: false; message: string } {
+    const rows = readIntInput(input("layout-slice-rows"), 1, 64, 3);
+    const columns = readIntInput(input("layout-slice-cols"), 1, 64, 3);
+    const uniform = readIntInput(input("layout-slice-gutter"), 0, 4_096, 0);
+    const current = currentSlices();
+    const sameShape = Boolean(
+      current
+      && Number(current.rows) === rows
+      && Number(current.columns) === columns,
+    );
+    const curCrop = (current?.crop ?? {}) as Record<string, unknown>;
+    const crop = {
+      left_permille: readIntInput(input("layout-slice-crop-left"), 0, 1000, Number(curCrop.left_permille ?? 0)),
+      top_permille: readIntInput(input("layout-slice-crop-top"), 0, 1000, Number(curCrop.top_permille ?? 0)),
+      right_permille: readIntInput(input("layout-slice-crop-right"), 0, 1000, Number(curCrop.right_permille ?? 1000)),
+      bottom_permille: readIntInput(input("layout-slice-crop-bottom"), 0, 1000, Number(curCrop.bottom_permille ?? 1000)),
+    };
+    const vCount = Math.max(0, columns - 1);
+    const hCount = Math.max(0, rows - 1);
+    const vParsed = parseSliceList(input("layout-slice-vcuts")?.value ?? "", vCount);
+    if (!vParsed.ok) return { ok: false, message: `竖切线需 ${vCount} 个 0–1000 的整数（逗号分隔）` };
+    const hParsed = parseSliceList(input("layout-slice-hcuts")?.value ?? "", hCount);
+    if (!hParsed.ok) return { ok: false, message: `横切线需 ${hCount} 个 0–1000 的整数（逗号分隔）` };
+    const vgParsed = parseSliceList(input("layout-slice-vgutters")?.value ?? "", vCount);
+    if (!vgParsed.ok) return { ok: false, message: `竖留隙需 ${vCount} 个整数（逗号分隔）` };
+    const hgParsed = parseSliceList(input("layout-slice-hgutters")?.value ?? "", hCount);
+    if (!hgParsed.ok) return { ok: false, message: `横留隙需 ${hCount} 个整数（逗号分隔）` };
+    const fallbackCuts = (axis: "v" | "h", count: number, divisions: number): number[] => {
+      if (sameShape) {
+        const stored = axis === "v" ? current?.v_cuts_permille : current?.h_cuts_permille;
+        if (Array.isArray(stored) && stored.length === count) return [...(stored as number[])];
+      }
+      return defaultSliceCuts(count, divisions);
+    };
+    const fallbackGutters = (axis: "v" | "h", count: number): number[] => {
+      if (sameShape) {
+        const stored = axis === "v" ? current?.v_gutters : current?.h_gutters;
+        if (Array.isArray(stored) && stored.length === count) return [...(stored as number[])];
+      }
+      return Array.from({ length: count }, () => uniform);
+    };
+    const vCuts = vParsed.values ?? fallbackCuts("v", vCount, columns);
+    const hCuts = hParsed.values ?? fallbackCuts("h", hCount, rows);
+    const vGutters = vgParsed.values ?? fallbackGutters("v", vCount);
+    const hGutters = hgParsed.values ?? fallbackGutters("h", hCount);
+    const order = sameShape && Array.isArray(current?.order)
+      ? [...(current?.order as number[])]
+      : Array.from({ length: rows * columns }, (_, index) => index);
+    return {
+      ok: true,
+      rows,
+      columns,
+      settings: {
+        rows,
+        columns,
+        crop,
+        v_cuts_permille: vCuts,
+        h_cuts_permille: hCuts,
+        v_gutters: vGutters,
+        h_gutters: hGutters,
+        order,
+      },
+    };
+  }
+
+  function renderSliceConfirm(): void {
+    const box = el("layout-slice-confirm");
+    const text = el("layout-slice-confirm-text");
+    if (!box) return;
+    if (!slicePendingShape) {
+      box.hidden = true;
+      if (text) text.textContent = "";
+      return;
+    }
+    box.hidden = false;
+    if (text) {
+      const cells = slicePendingShape.rows * slicePendingShape.columns;
+      text.textContent = `新网格 ${slicePendingShape.rows}×${slicePendingShape.columns}（共 ${cells} 片）· 确认按行重新编号 1…${cells}（现有手动顺序不保留）`;
+    }
+  }
+
+  /** 切片清单（折叠区按需展开）：冲突位置、逐片尺寸与出片顺序/所选片。 */
+  function renderSlicePlanList(report: Record<string, unknown> | null): void {
+    const fold = el("layout-slice-fold");
+    const host = el("layout-slice-plan-list");
+    const selectedEl = el("layout-slice-selected");
+    if (!host) return;
+    host.replaceChildren();
+    const conflict = report?.conflict as Record<string, unknown> | undefined;
+    const plan = report?.plan as Record<string, unknown> | undefined;
+    if (selectedEl) selectedEl.textContent = "所选片：未选（点清单中的「选」定位）";
+    if (!report || (!plan && !conflict)) {
+      if (fold) fold.hidden = true;
+      return;
+    }
+    if (fold) fold.hidden = false;
+    if (conflict) {
+      const row = document.createElement("div");
+      row.className = "layout-slice-conflict";
+      row.dataset.tone = "warn";
+      row.textContent = `切片冲突：${String(conflict.message ?? conflict.code ?? "几何冲突")}`;
+      host.appendChild(row);
+      return;
+    }
+    const lines = (plan?.lines ?? []) as Array<Record<string, unknown>>;
+    const order = lines.map((line) => Number(line.index ?? 0));
     const move = (pos: number, delta: number): void => {
       const to = pos + delta;
       if (to < 0 || to >= order.length) return;
@@ -2046,16 +2321,30 @@ export function createLayoutController(deps: LayoutControllerDeps) {
       void panel.setSliceOrder(order.slice() as number[]).then((ok: boolean) => {
         if (ok) {
           layoutStatus("出片顺序已更新");
-          const edge = readIntInput(input("layout-slice-edge"), 1, 16_384, 1600);
-          void panel.slicePlan(edge, "拼图").then((next: Record<string, unknown> | null) => {
-            if (next) showSlicePlan(next);
-          });
+          refreshSlicePreflight();
         }
       });
     };
-    ((plan.lines ?? []) as Array<Record<string, unknown>>).forEach((line, pos) => {
+    lines.forEach((line, pos) => {
+      const index = Number(line.index ?? 0);
+      const selected = sliceSelectedIndex !== null && index === sliceSelectedIndex;
       const row = document.createElement("div");
+      row.className = "layout-slice-row" + (selected ? " selected" : "");
       row.setAttribute("role", "listitem");
+      row.dataset.sliceIndex = String(index);
+      const pick = document.createElement("button");
+      pick.type = "button";
+      pick.textContent = "选";
+      pick.title = "选中该片在画布叠加中突出显示";
+      registry.add(pick, "click", () => {
+        sliceSelectedIndex = index;
+        renderSlicePlanList(slicePlanCache?.report ?? report);
+        updateSliceOverlay();
+        const selectedLine = lines.find((l) => Number(l.index ?? 0) === index);
+        if (selectedEl && selectedLine) {
+          selectedEl.textContent = `所选片 ${Number(selectedLine.ordinal ?? 0)}：[${Number(selectedLine.row ?? 0)},${Number(selectedLine.column ?? 0)}] ${Number(selectedLine.width ?? 0)}×${Number(selectedLine.height ?? 0)}px → ${String(selectedLine.fileName ?? "")}`;
+        }
+      });
       const up = document.createElement("button");
       up.type = "button";
       up.textContent = "↑";
@@ -2066,14 +2355,148 @@ export function createLayoutController(deps: LayoutControllerDeps) {
       down.textContent = "↓";
       down.title = "下移出片顺序";
       registry.add(down, "click", () => move(pos, 1));
-      row.append(up, down, document.createTextNode(
-        ` ${line.ordinal}. [${line.row},${line.column}] ${line.width}×${line.height}px · ${line.fileName}`,
-      ));
-      panelList.appendChild(row);
+      row.append(
+        pick,
+        up,
+        down,
+        document.createTextNode(
+          ` ${line.ordinal}. [${line.row},${line.column}] ${line.width}×${line.height}px · ${line.fileName}`,
+        ),
+      );
+      host.appendChild(row);
+    });
+    const selectedLine = lines.find((line) => Number(line.index ?? 0) === sliceSelectedIndex);
+    if (selectedEl && selectedLine) {
+      selectedEl.textContent = `所选片 ${Number(selectedLine.ordinal ?? 0)}：[${Number(selectedLine.row ?? 0)},${Number(selectedLine.column ?? 0)}] ${Number(selectedLine.width ?? 0)}×${Number(selectedLine.height ?? 0)}px → ${String(selectedLine.fileName ?? "")}`;
+    }
+  }
+
+  /** 把画布叠加数据推给舞台：实际切片区域、序号、所选片与主体覆盖检查。 */
+  function updateSliceOverlay(): void {
+    if (!stage) return;
+    const s = panel.state;
+    const cache = slicePlanCache;
+    if (!cache || cache.assetId !== s.assetId || cache.revision !== s.revision) {
+      stage.setSliceOverlay(null);
+      return;
+    }
+    const plan = cache.report.plan as Record<string, unknown> | undefined;
+    if (!plan) {
+      stage.setSliceOverlay(null);
+      return;
+    }
+    const doc = s.document as Record<string, unknown> | null;
+    const cw = Number(doc?.canvasWidth ?? doc?.canvas_width ?? 0);
+    const ch = Number(doc?.canvasHeight ?? doc?.canvas_height ?? 0);
+    const lines = ((plan.lines ?? []) as Array<Record<string, unknown>>).map((line) => ({
+      ordinal: Number(line.ordinal ?? 0),
+      index: Number(line.index ?? 0),
+      row: Number(line.row ?? 0),
+      column: Number(line.column ?? 0),
+      x: Number(line.x ?? 0),
+      y: Number(line.y ?? 0),
+      width: Number(line.width ?? 0),
+      height: Number(line.height ?? 0),
+    }));
+    stage.setSliceOverlay({
+      canvasWidth: cw || Number(plan.targetWidth ?? 1),
+      canvasHeight: ch || Number(plan.targetHeight ?? 1),
+      targetWidth: Number(plan.targetWidth ?? 1),
+      targetHeight: Number(plan.targetHeight ?? 1),
+      rows: Number(plan.rows ?? 0),
+      columns: Number(plan.columns ?? 0),
+      selectedIndex: sliceSelectedIndex,
+      lines,
+      showForeground: sliceShowForeground,
+      foregrounds: sliceShowForeground
+        ? (sliceForegrounds as unknown as Array<{
+            nodeId: number; x: number; y: number; width: number; height: number;
+            angleMillideg: number; flipH: boolean; flipV: boolean;
+            previewWidth: number; previewHeight: number; preview: number[];
+            coveragePermille: number;
+          }>)
+        : [],
+    });
+  }
+
+  function applySliceReport(report: Record<string, unknown>, longEdge: number): void {
+    const note = el("layout-slice-note");
+    const s = panel.state;
+    if (!s.assetId) return;
+    slicePlanCache = {
+      assetId: s.assetId,
+      revision: s.revision,
+      longEdge,
+      report,
+    };
+    const conflict = report.conflict as Record<string, unknown> | undefined;
+    if (conflict) {
+      sliceSelectedIndex = null;
+      renderSlicePlanList(report);
+      updateSliceOverlay();
+      if (note) {
+        note.textContent = `切片预检未通过：${String(conflict.message ?? conflict.code ?? "几何冲突")}（可继续调整，整幅导出仍可用）`;
+      }
+      return;
+    }
+    const plan = report.plan as Record<string, unknown> | undefined;
+    if (!plan) {
+      if (note) note.textContent = "切片预检未返回计划";
+      return;
+    }
+    const lines = (plan.lines ?? []) as Array<Record<string, unknown>>;
+    if (sliceSelectedIndex !== null && !lines.some((l) => Number(l.index ?? 0) === sliceSelectedIndex)) {
+      sliceSelectedIndex = null;
+    }
+    renderSlicePlanList(report);
+    updateSliceOverlay();
+    const first = lines[0];
+    if (note) {
+      note.textContent = `整幅 ${plan.targetWidth}×${plan.targetHeight}，${lines.length} 片；首片 ${first?.width}×${first?.height} → ${first?.fileName}`;
+    }
+  }
+
+  /** 预检当前切片并刷新清单/叠加（缓存绑定作品与修订，过期回执丢弃）。 */
+  function refreshSlicePreflight(): void {
+    const s = panel.state;
+    const assetId = s.assetId;
+    const revision = s.revision;
+    const seq = ++sliceOverlaySeq;
+    if (!assetId || !currentSlices()) {
+      slicePlanCache = null;
+      sliceSelectedIndex = null;
+      slicePendingShape = null;
+      renderSliceConfirm();
+      renderSlicePlanList(null);
+      updateSliceOverlay();
+      return;
+    }
+    const edge = readIntInput(input("layout-slice-edge"), 1, 16_384, 1600);
+    void panel.slicePreflight(edge, s.displayName || "拼图").then((report) => {
+      if (seq !== sliceOverlaySeq) return;
+      if (panel.state.assetId !== assetId || panel.state.revision !== revision) return;
+      if (!report) {
+        slicePlanCache = null;
+        renderSlicePlanList(null);
+        updateSliceOverlay();
+        return;
+      }
+      applySliceReport(report, edge);
     });
   }
 
   /** 展示未结算排版工作票：逐行状态与取消/续跑入口。 */
+  /** V4-20 任务13 · 任务面板：可续停止、状态、核对、核对并续跑与取消。 */
+  const ticketStateText: Record<string, string> = {
+    pending: "待派工",
+    running: "在途",
+    published: "已发布",
+    failed: "失败",
+    cancelled: "已取消",
+    notRun: "未派工（已停止）",
+    needsReconcile: "待核对",
+  };
+
   function renderTickets(): void {
     const list = el("layout-ticket-list");
     if (!list) return;
@@ -2088,39 +2511,63 @@ export function createLayoutController(deps: LayoutControllerDeps) {
       for (const t of tickets) {
         const box = document.createElement("div");
         box.setAttribute("role", "listitem");
+        box.className = "layout-ticket-box";
+        box.dataset.batchId = String(t.batchId ?? "");
+        const rows = (t.rows ?? []) as Array<Record<string, unknown>>;
+        const published = rows.filter((row) => row.state === "published").length;
+        const blocked = rows.filter((row) => row.state === "needsReconcile").length;
+        const modeText = t.mode === "slice" ? "切片" : t.mode === "batch" ? "套版" : "整幅";
         const head = document.createElement("div");
-        head.textContent = `${t.batchId} · 修订 ${t.frozenRevision}${t.stopped ? " · 已停止" : ""}`;
+        head.className = "layout-ticket-head";
+        head.textContent = `${modeText} ${t.batchId} · 修订 ${t.frozenRevision} · 已发布 ${published}/${rows.length}${blocked ? ` · 待核对 ${blocked}` : ""}${t.stopped ? " · 已停止（可续）" : ""}`;
         box.appendChild(head);
-        for (const row of (t.rows ?? []) as Array<Record<string, unknown>>) {
+        for (const row of rows) {
           const line = document.createElement("div");
-          line.textContent = `  ${row.ordinal}. ${row.fileName} · ${row.state}${row.reason ? ` (${row.reason})` : ""}`;
+          line.className = "layout-ticket-row";
+          line.dataset.ordinal = String(row.ordinal ?? 0);
+          line.dataset.state = String(row.state ?? "");
+          const reason = row.reason ? `（${reasonText(String(row.reason))}）` : "";
+          line.textContent = `  ${row.ordinal}. ${row.fileName} · ${ticketStateText[String(row.state ?? "")] ?? row.state}${Number(row.attempt ?? 0) > 1 ? ` · 尝试 ${row.attempt}` : ""}${reason}`;
+          if (row.state === "needsReconcile" || row.state === "failed") line.dataset.tone = "warn";
+          if (row.state === "published") line.dataset.tone = "ok";
           box.appendChild(line);
         }
         const ops = document.createElement("div");
-        const resume = document.createElement("button");
-        resume.type = "button";
-        resume.textContent = "核对并续跑";
-        resume.title = "核对已写出文件（已发布行只补结算），其余按冻结行继续";
-        registry.add(resume, "click", () => {
-          void panel.exportContinue(t.batchId as string).then((latest: Record<string, unknown> | null) => {
-            renderTickets();
-            const note = el("layout-export-note");
-            const row = (latest?.rows as Array<Record<string, unknown>> | undefined)?.[0];
-            if (note && row) {
-              note.textContent = row.state === "published"
-                ? `整幅成片已写出：${latest?.targetDir}/${row.fileName}（${row.bytes ?? 0} 字节）`
-                : `续跑未完成：${row.state}${row.reason ? `（${row.reason}）` : ""}`;
-            }
+        ops.className = "layout-ticket-ops";
+        const batchId = String(t.batchId ?? "");
+        const addButton = (label: string, title: string, run: () => Promise<unknown>, id?: string): void => {
+          const button = document.createElement("button");
+          button.type = "button";
+          if (id) button.id = id;
+          button.textContent = label;
+          button.title = title;
+          registry.add(button, "click", () => {
+            void run().then((raw: unknown) => {
+              const latest = raw && typeof raw === "object" ? raw as Record<string, unknown> : null;
+              renderTickets();
+              const note = el("layout-export-note");
+              if (note && latest) {
+                const all = (latest.rows ?? []) as Array<Record<string, unknown>>;
+                const done = all.filter((row) => row.state === "published").length;
+                const pending = all.filter((row) => row.state !== "published" && row.state !== "cancelled");
+                note.textContent = pending.length === 0
+                  ? `任务已完成：${done}/${all.length} → ${String(latest.targetDir ?? "")}`
+                  : `任务未结算：${done}/${all.length} 已发布；${pending.length} 行待处理${pending[0]?.reason ? `（${reasonText(String(pending[0].reason))}）` : ""}`;
+                layoutStatus(note.textContent);
+              }
+            });
           });
-        });
-        const cancel = document.createElement("button");
-        cancel.type = "button";
-        cancel.textContent = "取消";
-        cancel.title = "取消未发布行，已发布文件不动";
-        registry.add(cancel, "click", () => {
-          void panel.advanceTicket(t.batchId as string, "cancel").then(() => renderTickets());
-        });
-        ops.append(resume, cancel);
+          ops.appendChild(button);
+        };
+        if (t.stopped !== true) {
+          addButton("停止（可续）", "先持久化暂停领取，未派工行保留行号，继续后只补剩余行", () => panel.exportStop(batchId), "layout-ticket-stop");
+        }
+        addButton("核对", "只读核对成片与发布意图，补结算丢失回执，不渲染不写文件", () => panel.exportReconcile(batchId), "layout-ticket-reconcile");
+        addButton("核对并续跑", "核对已发布行后只补未完成行，不覆盖既有成片", () => panel.exportContinue(batchId), "layout-ticket-continue");
+        if (t.stopped === true) {
+          addButton("继续", "解除停止并续跑剩余行", () => panel.exportResume(batchId), "layout-ticket-resume");
+        }
+        addButton("取消", "取消未发布行，已发布文件不动", () => panel.advanceTicket(batchId, "cancel"), "layout-ticket-cancel");
         box.appendChild(ops);
         list.appendChild(box);
       }
@@ -2162,6 +2609,9 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     if (!view) return;
     if (!draft) {
       view.hidden = true;
+      const reportEl = el("layout-batch-export-report");
+      if (reportEl) reportEl.replaceChildren();
+      batchExportPending = null;
       return;
     }
     view.hidden = false;
@@ -2349,6 +2799,31 @@ export function createLayoutController(deps: LayoutControllerDeps) {
         });
       });
       actions.appendChild(generate);
+      const exportPrecheck = document.createElement("button");
+      exportPrecheck.type = "button";
+      exportPrecheck.id = "layout-batch-export-precheck";
+      exportPrecheck.textContent = "导出整幅…";
+      exportPrecheck.title = "预检套版逐行整幅导出：核对实际导出行、编号空位、受阻原因与命名";
+      registry.add(exportPrecheck, "click", () => {
+        void (async (): Promise<void> => {
+          const dir = await pickExportDir();
+          if (!dir) {
+            const reportEl = el("layout-batch-export-report");
+            if (reportEl) reportEl.textContent = "已取消：未选择输出目录";
+            return;
+          }
+          const edge = readIntInput(input("layout-slice-edge"), 1, 16_384, 1600);
+          const format = select("layout-export-format")?.value || "png";
+          const report = await panel.batchExportPreflight(draftId, dir as string, edge, format, "套版");
+          if (!report) {
+            const reportEl = el("layout-batch-export-report");
+            if (reportEl) reportEl.textContent = panel.lastFail() || "套版预检失败";
+            return;
+          }
+          renderBatchExportReport(report, dir as string, edge, format);
+        })();
+      });
+      actions.appendChild(exportPrecheck);
       const excludedCount = Array.isArray(draft.excluded) ? (draft.excluded as unknown[]).length : 0;
       const hint = document.createElement("span");
       hint.className = "layout-batch-hint";
@@ -2395,6 +2870,89 @@ export function createLayoutController(deps: LayoutControllerDeps) {
         host.appendChild(row);
       }
     }
+  }
+
+  /** V4-20 任务11 · 套版逐行出片预检报告：实际导出行、编号空位与受阻原因。 */
+  function renderBatchExportReport(
+    report: Record<string, unknown>,
+    dir: string,
+    edge: number,
+    format: string,
+  ): void {
+    const host = el("layout-batch-export-report");
+    if (!host) return;
+    host.replaceChildren();
+    const title = document.createElement("div");
+    title.className = "layout-prop-row";
+    title.textContent = `套版整幅导出预检 · ${format === "png" ? "PNG" : "JPEG"} · 长边 ${edge} · 目录 ${dir} · 预检凭证已锁定当前内容与目录身份`;
+    host.appendChild(title);
+    const rows = Array.isArray(report.rows) ? report.rows as Array<Record<string, unknown>> : [];
+    if (rows.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "layout-prop-row";
+      empty.textContent = "（无行）";
+      host.appendChild(empty);
+      return;
+    }
+    for (const row of rows) {
+      const line = document.createElement("div");
+      line.className = "layout-prop-row layout-preflight-row";
+      line.dataset.ordinal = String(row.ordinal ?? 0);
+      line.dataset.state = String(row.state ?? "");
+      line.dataset.fileName = String(row.fileName ?? "");
+      if (row.state === "ready") {
+        line.textContent = `  ${Number(row.ordinal ?? 0)}. 就绪 ${Number(row.width ?? 0)}×${Number(row.height ?? 0)} → ${String(row.fileName ?? "")}`;
+      } else {
+        line.dataset.tone = "warn";
+        line.textContent = `  ${Number(row.ordinal ?? 0)}. 受阻（保留编号空位）：${reasonText(String(row.reason ?? ""))}`;
+      }
+      host.appendChild(line);
+    }
+    const draftId = String(report.draftId ?? panel.state.batchDraft?.draftId ?? "");
+    batchExportPending = { draftId, dir, edge, format, baseName: "套版", report };
+    const start = document.createElement("button");
+    start.type = "button";
+    start.id = "layout-batch-export-start";
+    start.textContent = "接纳并出片";
+    start.title = "按预检凭证冻结各就绪行的场景并逐行写出整幅成片";
+    registry.add(start, "click", () => {
+      const pending = batchExportPending;
+      if (!pending) return;
+      void panel.exportBatch(
+        pending.draftId,
+        pending.dir,
+        pending.edge,
+        pending.format,
+        pending.baseName,
+        pending.report,
+      ).then((ticket: Record<string, unknown> | null) => {
+        const result = document.createElement("div");
+        result.className = "layout-prop-row";
+        if (!ticket) {
+          const code = panel.lastFail() || "";
+          let message = "套版出片失败：依赖或目标在冻结时不可用，请重新预检";
+          if (code.includes("content_changed")) message = "作品内容已变化：请重新预检后确认";
+          else if (code.includes("dir_changed")) message = "输出目录身份已变化：请重新预检后确认";
+          else if (code.includes("file_conflict")) message = "预检后出现同名文件：已保留原文件，请重新预检获取新文件名后确认";
+          else if (code.includes("preflight_stale")) message = "预检已过期：请重新预检后确认";
+          result.dataset.tone = "warn";
+          result.textContent = message;
+          layoutStatus(message);
+        } else {
+          const createdRows = Array.isArray(ticket.rows) ? ticket.rows as Array<Record<string, unknown>> : [];
+          const published = createdRows.filter((item) => item.state === "published").length;
+          const failed = createdRows.filter((item) => item.state !== "published");
+          result.textContent = failed.length === 0
+            ? `套版成片已写出：${published}/${createdRows.length} 行 → ${String(ticket.targetDir ?? pending.dir)}`
+            : `套版出片部分完成：${published}/${createdRows.length} 行已写出；${failed.length} 行受阻（${String(failed[0]?.reason ?? failed[0]?.state ?? "")}），可在“排版出片任务”中核对并续跑`;
+          result.dataset.tone = failed.length === 0 ? "ok" : "warn";
+          layoutStatus(result.textContent);
+        }
+        host.appendChild(result);
+        renderTickets();
+      });
+    });
+    host.appendChild(start);
   }
 
   function renderBatchRowProps(
@@ -3184,6 +3742,9 @@ export function createLayoutController(deps: LayoutControllerDeps) {
       panel.state.batchDraft = null;
       selectedBatchRowId = null;
       clearBatchMedia();
+      const reportEl = el("layout-batch-export-report");
+      if (reportEl) reportEl.replaceChildren();
+      batchExportPending = null;
       renderCurrent();
       layoutStatus("已关闭套版草稿视图");
     });
@@ -3344,24 +3905,105 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     });
     registry.add(el("layout-slice-apply"), "click", () => {
       const note = el("layout-slice-note");
-      const rows = readIntInput(input("layout-slice-rows"), 1, 64, 3);
-      const columns = readIntInput(input("layout-slice-cols"), 1, 64, 3);
-      const gutter = readIntInput(input("layout-slice-gutter"), 0, 4_096, 0);
-      void panel.setSlices(rows, columns, gutter).then((ok: boolean) => {
-        if (note) note.textContent = ok ? `已设置 ${rows}×${columns} 切片` : "设置失败：先打开作品";
-        if (ok) renderCurrent();
+      const parsed = readSliceSettingsFromInputs();
+      if (!parsed.ok) {
+        if (note) note.textContent = parsed.message;
+        layoutStatus(parsed.message);
+        return;
+      }
+      const current = currentSlices();
+      const shapeChanged = Boolean(
+        current
+        && (Number(current.rows) !== parsed.rows || Number(current.columns) !== parsed.columns),
+      );
+      if (shapeChanged) {
+        slicePendingShape = {
+          settings: parsed.settings,
+          rows: parsed.rows,
+          columns: parsed.columns,
+        };
+        renderSliceConfirm();
+        if (note) {
+          note.textContent = `将改为 ${parsed.rows}×${parsed.columns}：需确认按行重新编号（现有手动顺序不保留）`;
+        }
+        return;
+      }
+      sliceInputsKey = "manual";
+      void panel.setSliceSettings(parsed.settings, false).then((ok: boolean) => {
+        const message = ok
+          ? (current
+              ? `已应用 ${parsed.rows}×${parsed.columns} 切片（保留出片顺序）`
+              : `已设置 ${parsed.rows}×${parsed.columns} 切片`)
+          : (panel.lastFail() || "切片设置提交失败");
+        if (note) note.textContent = message;
+        layoutStatus(message);
+        if (ok) {
+          slicePendingShape = null;
+          renderSliceConfirm();
+          renderCurrent();
+          refreshSlicePreflight();
+        }
       });
+    });
+    registry.add(el("layout-slice-confirm-apply"), "click", () => {
+      const pending = slicePendingShape;
+      if (!pending) return;
+      const note = el("layout-slice-note");
+      sliceInputsKey = "manual";
+      void panel.setSliceSettings(pending.settings, true).then((ok: boolean) => {
+        const message = ok
+          ? `已重新设置 ${pending.rows}×${pending.columns} 切片并按行重新编号`
+          : (panel.lastFail() || "切片设置提交失败");
+        if (note) note.textContent = message;
+        layoutStatus(message);
+        slicePendingShape = null;
+        renderSliceConfirm();
+        if (ok) {
+          sliceSelectedIndex = null;
+          renderCurrent();
+          refreshSlicePreflight();
+        }
+      });
+    });
+    registry.add(el("layout-slice-confirm-cancel"), "click", () => {
+      slicePendingShape = null;
+      renderSliceConfirm();
+      const note = el("layout-slice-note");
+      if (note) note.textContent = "已取消修改行列：保留原切片设置";
+      layoutStatus("已取消修改行列：保留原切片设置");
     });
     registry.add(el("layout-slice-plan"), "click", () => {
       const note = el("layout-slice-note");
       const edge = readIntInput(input("layout-slice-edge"), 1, 16_384, 1600);
-      void panel.slicePlan(edge, "拼图").then((plan: Record<string, unknown> | null) => {
-        if (!plan) { if (note) note.textContent = "预检失败：先设置切片"; return; }
-        const first = (plan.lines as Array<Record<string, unknown>> | undefined)?.[0];
-        if (note) {
-          note.textContent = `整幅 ${plan.targetWidth}×${plan.targetHeight}，${(plan.lines as unknown[] | undefined)?.length ?? 0} 片；首片 ${first?.width}×${first?.height} → ${first?.fileName}`;
+      const assetId = panel.state.assetId;
+      const revision = panel.state.revision;
+      const seq = ++sliceOverlaySeq;
+      void panel.slicePreflight(edge, "拼图").then((report) => {
+        if (seq !== sliceOverlaySeq) return;
+        if (panel.state.assetId !== assetId || panel.state.revision !== revision) return;
+        if (!report) {
+          if (note) note.textContent = panel.lastFail() || "预检失败：先设置切片";
+          return;
         }
-        showSlicePlan(plan);
+        applySliceReport(report, edge);
+      });
+    });
+    registry.add(el("layout-slice-check-fg"), "change", () => {
+      const box = input("layout-slice-check-fg");
+      sliceShowForeground = box?.checked === true;
+      if (!sliceShowForeground) {
+        sliceForegrounds = [];
+        updateSliceOverlay();
+        return;
+      }
+      const assetId = panel.state.assetId;
+      const revision = panel.state.revision;
+      const note = el("layout-slice-note");
+      void panel.foregroundOverlays().then((rows) => {
+        if (panel.state.assetId !== assetId || panel.state.revision !== revision) return;
+        sliceForegrounds = rows;
+        if (rows.length === 0 && note) note.textContent = "当前作品没有可见跨格前景";
+        updateSliceOverlay();
       });
     });
     // 任务13 · 「导出整幅」先预检（显示边界/透明铺底/目录/命名/依赖），
@@ -3381,16 +4023,26 @@ export function createLayoutController(deps: LayoutControllerDeps) {
         }
         const edge = readIntInput(input("layout-slice-edge"), 1, 16_384, 1600);
         const format = select("layout-export-format")?.value || "png";
+        const mode = select("layout-export-mode")?.value === "slice" ? "slice" : "whole";
         const baseName = s.displayName || "作品";
-        const plan = await panel.exportPrecheck(dir as string, edge, format, baseName) as Record<string, unknown> | null;
+        const plan = await panel.exportPrecheck(dir as string, edge, format, baseName, mode) as Record<string, unknown> | null;
         if (!plan) {
-          if (note) note.textContent = "预检失败：不支持导出的节点或规格非法";
+          if (note) note.textContent = panel.lastFail() || "预检失败：不支持导出的节点或规格非法";
           precheck = null;
           renderPrecheck();
           return;
         }
-        precheck = { assetId: s.assetId, revision: s.revision, dir: dir as string, format, edge, plan };
-        if (note) note.textContent = "预检完成：请核对边界、透明处理与目标后接纳出片";
+        precheck = { assetId: s.assetId, revision: s.revision, dir: dir as string, format, edge, mode, plan };
+        const conflict = plan.conflict as Record<string, unknown> | undefined;
+        if (note) {
+          if (mode === "slice") {
+            note.textContent = conflict
+              ? `切片预检未通过：${String(conflict.message ?? conflict.code ?? "几何冲突")}（整幅导出仍可用）`
+              : "切片预检完成：请核对目标矩形、顺序与命名";
+          } else {
+            note.textContent = "预检完成：请核对边界、透明处理与目标后接纳出片";
+          }
+        }
         renderPrecheck();
       })();
     });
@@ -3408,10 +4060,42 @@ export function createLayoutController(deps: LayoutControllerDeps) {
           return;
         }
         if (note) note.textContent = "正在冻结作品、素材与字形并出片…";
-        const ticket = await panel.exportWhole(current.dir, current.edge, current.format, s.displayName || "作品") as Record<string, unknown> | null;
-        const row = (ticket?.rows as Array<Record<string, unknown>> | undefined)?.[0];
+        const ticket = await panel.exportWhole(
+          current.dir,
+          current.edge,
+          current.format,
+          s.displayName || "作品",
+          current.plan,
+        ) as Record<string, unknown> | null;
+        const rows = (ticket?.rows as Array<Record<string, unknown>> | undefined) ?? [];
+        const row = rows[0];
         if (!ticket || !row) {
-          if (note) note.textContent = "接纳失败：依赖或目标在冻结时不可用，请重新预检";
+          const code = panel.lastFail() || "";
+          let message = "接纳失败：依赖或目标在冻结时不可用，请重新预检";
+          if (code.includes("content_changed")) message = "作品内容已变化：请重新预检后确认";
+          else if (code.includes("dir_changed")) message = "输出目录身份已变化：请重新预检后确认";
+          else if (code.includes("file_conflict")) message = "预检后出现同名文件：已保留原文件，请重新预检获取新文件名后确认";
+          else if (code.includes("preflight_stale")) message = "预检已过期：请重新预检后确认";
+          if (note) note.textContent = message;
+          layoutStatus(message);
+          if (
+            code.includes("content_changed")
+            || code.includes("dir_changed")
+            || code.includes("file_conflict")
+            || code.includes("preflight_stale")
+          ) {
+            precheck = null;
+            renderPrecheck();
+          }
+        } else if (current.mode === "slice") {
+          const published = rows.filter((item) => item.state === "published").length;
+          const failed = rows.filter((item) => item.state !== "published");
+          if (note) {
+            note.textContent = failed.length === 0
+              ? `切片成片已写出：${published}/${rows.length} 片 → ${String(ticket.targetDir ?? current.dir)}`
+              : `切片出片部分完成：${published}/${rows.length} 片已写出；${failed.length} 片受阻（首因：${String(failed[0]?.reason ?? failed[0]?.state ?? "")}），可在“排版出片任务”中核对并续跑`;
+          }
+          layoutStatus(failed.length === 0 ? "切片成片已写出" : "切片出片部分完成");
         } else if (row.state === "published") {
           if (note) {
             note.textContent = `整幅成片已写出：${ticket.targetDir}/${row.fileName}（${row.width}×${row.height}，${row.bytes ?? 0} 字节）`;

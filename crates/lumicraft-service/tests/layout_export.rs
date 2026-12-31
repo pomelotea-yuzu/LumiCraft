@@ -289,7 +289,11 @@ fn freeze_chooses_free_name_and_run_never_overwrites_conflicting_file() {
     // 冻结后、发布前目标被占用：不覆盖，只标该行原因。
     std::fs::write(seeded.out_dir.join("作品-1.png"), b"late arrival").unwrap();
     let ticket = seeded.service.layout_export_run(&ticket.batch_id).unwrap();
-    assert_eq!(ticket.rows[0].state, RowState::Failed);
+    assert_eq!(
+        ticket.rows[0].state,
+        RowState::NeedsReconcile,
+        "同名占用保留可核对状态"
+    );
     let reason = ticket.rows[0].reason.clone().unwrap_or_default();
     assert!(reason.contains("target_exists"), "原因: {reason}");
     assert_eq!(

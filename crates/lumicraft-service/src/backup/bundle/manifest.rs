@@ -762,6 +762,7 @@ fn collect_generative(conn: &Connection, c: &mut Collector) -> Result<(), Bundle
 }
 
 /// 冻结队列：照片与排版票据按真实序列化类型解析冻结输入，待续行同样要归集。
+#[allow(clippy::too_many_lines)]
 fn collect_frozen_queues(conn: &Connection, c: &mut Collector) -> Result<(), BundleError> {
     // 照片队列：记录内的冻结文档是内嵌 JSON 字符串，需按正式队列类型解析。
     let mut stmt = conn
@@ -831,18 +832,33 @@ fn collect_frozen_queues(conn: &Connection, c: &mut Collector) -> Result<(), Bun
                     role: "layout_queue",
                 };
                 collect_layout_text(&ticket.scene.document_json, &reference, c);
-                for source_ref in &ticket.scene.source_refs {
-                    if let Some(content_id) = source_ref
-                        .strip_prefix("source:")
-                        .and_then(|rest| rest.split(':').next())
-                    {
-                        c.add(
-                            DependencyKind::Original,
-                            content_id.to_string(),
-                            None,
-                            reference.clone(),
-                        );
+                for scene in std::iter::once(&ticket.scene).chain(ticket.scenes.iter()) {
+                    for source_ref in &scene.source_refs {
+                        if let Some(content_id) = source_ref
+                            .strip_prefix("source:")
+                            .and_then(|rest| rest.split(':').next())
+                        {
+                            c.add(
+                                DependencyKind::Original,
+                                content_id.to_string(),
+                                None,
+                                reference.clone(),
+                            );
+                        }
                     }
+                    for object_ref in &scene.object_refs {
+                        if let Some(content_id) = object_ref.strip_prefix("mask:") {
+                            c.add(
+                                DependencyKind::Original,
+                                content_id.to_string(),
+                                None,
+                                reference.clone(),
+                            );
+                        }
+                    }
+                }
+                for scene in &ticket.scenes {
+                    collect_layout_text(&scene.document_json, &reference, c);
                 }
             }
             Err(_) => collect_document_refs(
@@ -854,6 +870,43 @@ fn collect_frozen_queues(conn: &Connection, c: &mut Collector) -> Result<(), Bun
                 },
                 c,
             ),
+        }
+    }
+    // V4-20：待续套版草稿的模板快照与逐行绑定依赖随完整副本归集。
+    let mut stmt = conn
+        .prepare("SELECT draft_id, payload FROM layout_batch_draft")
+        .map_err(|_| BundleError::Scan("batch_draft_probe"))?;
+    let found = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(|_| BundleError::Scan("batch_draft_rows"))?;
+    for (draft_id, payload) in found {
+        let Some(text) = payload else {
+            continue;
+        };
+        let reference = Reference {
+            table: "layout_batch_draft",
+            row: draft_id,
+            role: "layout_batch_draft",
+        };
+        if let Ok(draft) = serde_json::from_str::<lumicraft_core::LayoutBatchDraft>(&text) {
+            if let Some(snapshot) = &draft.template_snapshot {
+                collect_layout_document(snapshot, &reference, c);
+            }
+            for row in &draft.rows {
+                if let Some(binding) = &row.binding {
+                    c.add(
+                        DependencyKind::Original,
+                        binding.content_id.clone(),
+                        None,
+                        reference.clone(),
+                    );
+                }
+            }
+        } else {
+            collect_document_refs(&text, &reference, c);
         }
     }
     Ok(())
@@ -1005,6 +1058,9 @@ fn collect_layout_document(document: &LayoutDocument, reference: &Reference, c: 
                     None,
                     reference.clone(),
                 );
+            }
+            LayoutNodeKind::Badge(badge) => {
+                collect_asset_ref(&badge.asset, reference, c);
             }
             _ => {}
         }
@@ -1640,10 +1696,20 @@ mod tests {
                 document_json: ticket_doc,
                 caption_texts: Vec::new(),
                 caption_glyphs: Vec::new(),
+                text_glyphs: Vec::new(),
+
+                text_glyphs_frozen: false,
             },
             rows: Vec::new(),
             stopped: false,
             frozen_revision: 4,
+            mode: "whole".to_string(),
+            scene_width: 0,
+            scene_height: 0,
+            scenes: Vec::new(),
+            draft_id: String::new(),
+
+            directory_key: String::new(),
         };
         conn.execute(
             "INSERT INTO layout_ticket (batch_id, payload) VALUES ('layout-1', ?1)",

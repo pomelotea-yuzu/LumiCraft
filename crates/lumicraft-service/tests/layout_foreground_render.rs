@@ -297,6 +297,27 @@ fn foreground_renders_rotated_soft_edge_shadow_and_layer_order_and_survives_fram
         .layout_commit_step(&asset_id, rev7, "前景成片", &document, "")
         .unwrap();
 
+    // 主体覆盖叠加预览：按采用时的取景换算到可见内框，带旋转与覆盖占比。
+    let overlays = service.layout_foreground_overlays(&asset_id).unwrap();
+    assert_eq!(overlays.len(), 1);
+    assert_eq!(overlays[0].node_id, fg_id);
+    assert_eq!((overlays[0].x, overlays[0].y), (100, 60));
+    assert_eq!((overlays[0].width, overlays[0].height), (96, 96));
+    assert_eq!(overlays[0].angle_millideg, 90_000);
+    assert_eq!(
+        overlays[0].preview.len(),
+        (overlays[0].preview_width * overlays[0].preview_height) as usize
+    );
+    assert!(
+        overlays[0].preview.iter().any(|value| *value > 100),
+        "覆盖预览含主体像素"
+    );
+    assert!(
+        overlays[0].coverage_permille > 0 && overlays[0].coverage_permille < 1000,
+        "覆盖占比: {}",
+        overlays[0].coverage_permille
+    );
+
     let out_dir = root.join("out");
     fs::create_dir_all(&out_dir).unwrap();
     let first = freeze_and_run(&service, &asset_id, &out_dir, "前景成片");
@@ -458,6 +479,13 @@ fn foreground_renders_rotated_soft_edge_shadow_and_layer_order_and_survives_fram
     assert_eq!(hidden_body[3], 0, "隐藏前景不参与输出: {hidden_body:?}");
     let hidden_shadow = px(&img4, 90, 101);
     assert_eq!(hidden_shadow[3], 0, "隐藏前景不留下投影: {hidden_shadow:?}");
+    assert!(
+        reopened
+            .layout_foreground_overlays(&asset_id)
+            .unwrap()
+            .is_empty(),
+        "隐藏前景不参与主体覆盖叠加"
+    );
     drop(reopened);
     let _ = fs::remove_dir_all(&root);
 }

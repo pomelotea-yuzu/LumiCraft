@@ -1175,6 +1175,55 @@ pub fn prod_layout_advance_ticket(
     serde_json::to_value(ticket).map_err(|_| "layout.ticket_serialize".to_string())
 }
 
+/// V4-20 任务10 · 应用完整切片设置（切线/裁切/留隙与行列；改行列须确认重新编号）。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutSetSliceSettingsReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub settings: serde_json::Value,
+    #[serde(default)]
+    pub renumber: bool,
+    pub name: String,
+}
+
+#[tauri::command]
+pub fn prod_layout_set_slice_settings(
+    state: State<'_, ProdState>,
+    req: LayoutSetSliceSettingsReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let settings: lumicraft_core::SliceSettings =
+        serde_json::from_value(req.settings).map_err(|_| "layout.slices_invalid".to_string())?;
+    let revision = state
+        .service
+        .layout_set_slice_settings(
+            &req.asset_id,
+            req.expected_revision,
+            settings,
+            req.renumber,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
+}
+
+/// V4-20 任务10 · 切片预检（只读）：可行返回各片矩形与顺序；冲突返回受影响格/切线位置。
+#[tauri::command]
+pub fn prod_layout_slice_preflight(
+    state: State<'_, ProdState>,
+    asset_id: String,
+    long_edge: u32,
+    base_name: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let report = state
+        .service
+        .layout_slice_preflight(&asset_id, long_edge, &base_name)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(report).map_err(|_| "layout.slice_plan".to_string())
+}
+
 /// 切片出片计划预检（只读）：返回目标尺寸、矩形、顺序与命名。
 #[tauri::command]
 pub fn prod_layout_slice_plan(
@@ -1236,6 +1285,20 @@ pub fn prod_layout_foreground_candidates(
         .layout_foreground_candidates(&asset_id, frame_id)
         .map_err(|e| state.fail(e))?;
     serde_json::to_value(list).map_err(|_| "layout.foreground_candidates".to_string())
+}
+
+/// V4-20 任务10 · 可见跨格前景的覆盖叠加预览（供画布切片检查与主体覆盖交叠）。
+#[tauri::command]
+pub fn prod_layout_foreground_overlays(
+    state: State<'_, ProdState>,
+    asset_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let rows = state
+        .service
+        .layout_foreground_overlays(&asset_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(rows).map_err(|_| "layout.foreground_overlay".to_string())
 }
 
 /// V4-20 任务8 · 逐个核验作品里的跨格前景（覆盖对象与映射是否仍可解释）。
@@ -1578,57 +1641,244 @@ pub struct LayoutExportReq {
     pub long_edge: u32,
     pub format: String,
     pub base_name: String,
+    /// V4-20 任务11：`whole`（默认）或 `slice`；预检与接纳共用。
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// 预检确认凭证（预检后内容/目录/文件名变化即失效）。
+    #[serde(default)]
+    pub preflight_key: Option<String>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub document_key: Option<String>,
+    #[serde(default)]
+    pub directory_key: Option<String>,
+    /// 切片逐行确认的文件名（按出片顺序）。
+    #[serde(default)]
+    pub file_names: Option<Vec<String>>,
 }
 
-/// 整幅出片预检（只读）：返回目标尺寸、实际文件名与冻结引用摘要。
-///
-/// V4-20：预检同时按实际来源解析可见题签并形成字形覆盖，等待/失败/缺字会在此拦下。
+/// V4-20 任务11 · 整幅／切片出片预检（只读）：核对实际场景、目标矩形、格式、目录身份与
+/// 文件名，返回确认凭证；兼容旧字段（width/height/format/fileName/sourceRefs/glyphRefs）。
 #[tauri::command]
 pub fn prod_layout_export_precheck(
     state: State<'_, ProdState>,
     req: LayoutExportReq,
 ) -> Result<serde_json::Value, String> {
     state.ensure_archive();
-    let plan = state
+    let mode = req.mode.as_deref().unwrap_or("whole");
+    let preflight = state
         .service
-        .layout_export_plan(
+        .layout_export_preflight(
             &req.asset_id,
             Path::new(&req.target_dir),
             req.long_edge,
             &req.format,
             &req.base_name,
+            mode,
         )
         .map_err(|e| state.fail(e))?;
-    Ok(serde_json::json!({
-        "width": plan.width,
-        "height": plan.height,
-        "format": plan.format,
-        "fileName": plan.file_name,
-        "sourceRefs": plan.source_refs,
-        "glyphRefs": plan.glyph_refs,
-    }))
+    serde_json::to_value(preflight).map_err(|_| "layout_export.preflight".to_string())
 }
 
 /// 整幅出片：冻结当前已确认作品、素材与字形，逐行求值编码并无覆盖发布。
+///
+/// 带预检凭证时按凭证核对内容、目录身份与文件名（变化则要求重新预检，不覆盖原文件）。
 #[tauri::command]
 pub fn prod_layout_export_start(
     state: State<'_, ProdState>,
     req: LayoutExportReq,
 ) -> Result<serde_json::Value, String> {
     state.ensure_archive();
+    let ticket = if let Some(key) = req.preflight_key.as_deref()
+        && !key.is_empty()
+    {
+        let confirmation = lumicraft_service::LayoutPreflightConfirmation {
+            key: key.to_string(),
+            file_name: req.file_name.clone().unwrap_or_default(),
+            document_key: req.document_key.clone().unwrap_or_default(),
+            directory_key: req.directory_key.clone().unwrap_or_default(),
+            mode: req.mode.clone().unwrap_or_else(|| "whole".to_string()),
+            file_names: req.file_names.clone().unwrap_or_default(),
+            draft_id: String::new(),
+        };
+        if req.mode.as_deref() == Some("slice") {
+            state
+                .service
+                .layout_export_freeze_slices_preflighted(
+                    &req.asset_id,
+                    Path::new(&req.target_dir),
+                    req.long_edge,
+                    &req.format,
+                    &req.base_name,
+                    &confirmation,
+                )
+                .map_err(|e| state.fail(e))?
+        } else {
+            state
+                .service
+                .layout_export_freeze_preflighted(
+                    &req.asset_id,
+                    Path::new(&req.target_dir),
+                    req.long_edge,
+                    &req.format,
+                    &req.base_name,
+                    &confirmation,
+                )
+                .map_err(|e| state.fail(e))?
+        }
+    } else {
+        state
+            .service
+            .layout_export_freeze(
+                &req.asset_id,
+                Path::new(&req.target_dir),
+                req.long_edge,
+                &req.format,
+                &req.base_name,
+            )
+            .map_err(|e| state.fail(e))?
+    };
     let ticket = state
         .service
-        .layout_export_freeze(
-            &req.asset_id,
+        .layout_export_run(&ticket.batch_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(&ticket).map_err(|_| "layout_export.serialize".to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutBatchExportPreflightReq {
+    pub draft_id: String,
+    pub target_dir: String,
+    pub long_edge: u32,
+    pub format: String,
+    pub base_name: String,
+}
+
+/// V4-20 任务11 · 套版草稿逐行出片预检（只读）：实际导出行、编号空位、受阻行与命名。
+#[tauri::command]
+pub fn prod_layout_batch_export_preflight(
+    state: State<'_, ProdState>,
+    req: LayoutBatchExportPreflightReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let preflight = state
+        .service
+        .layout_batch_export_preflight(
+            &req.draft_id,
             Path::new(&req.target_dir),
             req.long_edge,
             &req.format,
             &req.base_name,
         )
         .map_err(|e| state.fail(e))?;
+    serde_json::to_value(preflight).map_err(|_| "layout_export.preflight".to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutBatchExportStartReq {
+    pub draft_id: String,
+    pub target_dir: String,
+    pub long_edge: u32,
+    pub format: String,
+    pub base_name: String,
+    pub preflight_key: String,
+    #[serde(default)]
+    pub file_names: Vec<String>,
+    #[serde(default)]
+    pub document_key: String,
+    #[serde(default)]
+    pub directory_key: String,
+}
+
+/// V4-20 任务12 · 套版草稿逐行出片：按预检凭证冻结每行自己的场景并逐行写出。
+#[tauri::command]
+pub fn prod_layout_batch_export_start(
+    state: State<'_, ProdState>,
+    req: LayoutBatchExportStartReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let confirmation = lumicraft_service::LayoutPreflightConfirmation {
+        key: req.preflight_key,
+        file_name: String::new(),
+        document_key: req.document_key,
+        directory_key: req.directory_key,
+        mode: "batch".to_string(),
+        file_names: req.file_names,
+        draft_id: req.draft_id.clone(),
+    };
+    let ticket = state
+        .service
+        .layout_export_freeze_batch_preflighted(
+            &req.draft_id,
+            Path::new(&req.target_dir),
+            req.long_edge,
+            &req.format,
+            &req.base_name,
+            &confirmation,
+        )
+        .map_err(|e| state.fail(e))?;
     let ticket = state
         .service
         .layout_export_run(&ticket.batch_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(&ticket).map_err(|_| "layout_export.serialize".to_string())
+}
+
+/// V4-20 任务13 · 可续停止：持久化暂停领取，未派工行回到 NotRun，已发布行不动。
+#[tauri::command]
+pub fn prod_layout_export_stop(
+    state: State<'_, ProdState>,
+    batch_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let ticket = state
+        .service
+        .layout_export_stop(&batch_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(&ticket).map_err(|_| "layout_export.serialize".to_string())
+}
+
+/// V4-20 任务13 · 任务状态（只读核对文件与发布意图，不渲染不写文件）。
+#[tauri::command]
+pub fn prod_layout_export_status(
+    state: State<'_, ProdState>,
+    batch_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let ticket = state
+        .service
+        .layout_export_status(&batch_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(&ticket).map_err(|_| "layout_export.serialize".to_string())
+}
+
+/// V4-20 任务13 · 核对并只补结算（不渲染、不写新文件）。
+#[tauri::command]
+pub fn prod_layout_export_reconcile(
+    state: State<'_, ProdState>,
+    batch_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let ticket = state
+        .service
+        .layout_export_reconcile(&batch_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(&ticket).map_err(|_| "layout_export.serialize".to_string())
+}
+
+/// V4-20 任务13 · 解除可续停止并续跑：只补未完成行，已发布行和原文件不动。
+#[tauri::command]
+pub fn prod_layout_export_resume(
+    state: State<'_, ProdState>,
+    batch_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let ticket = state
+        .service
+        .layout_export_resume(&batch_id)
         .map_err(|e| state.fail(e))?;
     serde_json::to_value(&ticket).map_err(|_| "layout_export.serialize".to_string())
 }

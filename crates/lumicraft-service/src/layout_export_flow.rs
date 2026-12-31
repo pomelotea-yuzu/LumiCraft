@@ -42,7 +42,8 @@ use crate::layout_glyphs::{
     CoreTextAssembler, GlyphAssembleRequest, GlyphRasterRequest, layout_identity,
 };
 use crate::layout_ticket::{
-    FrozenCaptionGlyph, FrozenCaptionText, FrozenScene, LayoutTicket, LayoutTicketRow, RowState,
+    FrozenCaptionGlyph, FrozenCaptionText, FrozenScene, LayoutTicket, LayoutTicketRow,
+    PublishIntent, RowState, publish_row,
 };
 use crate::layout_ticket_flow::{freeze_scene, new_layout_ticket_id};
 use crate::{EditorService, lock};
@@ -60,6 +61,78 @@ pub struct LayoutExportPlan {
     pub source_refs: Vec<String>,
     /// 冻结的节点字形身份（节点 ID + 布局身份）。
     pub glyph_refs: Vec<String>,
+}
+
+/// V4-20 任务11 · 预检行：整幅单行、切片逐片或套版逐行（含受阻行保留逻辑位置）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportPreflightRow {
+    /// 逻辑编号（从 1 起；受阻行保留编号空位）。
+    pub ordinal: u32,
+    /// 网格位置索引（整幅为 0；切片为 row*columns+column；套版为行序号-1）。
+    pub index: u32,
+    pub row: u32,
+    pub column: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub file_name: String,
+    pub format: String,
+    /// `ready` 或 `blocked`。
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_asset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_row_id: Option<String>,
+}
+
+/// V4-20 任务11 · 出片预检结果：绑定实际场景、目标矩形、格式、目录身份与文件名。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutExportPreflight {
+    /// `whole` | `slice` | `batch`
+    pub mode: String,
+    pub asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+    /// 作品或草稿修订。
+    pub revision: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: String,
+    pub file_name: String,
+    pub source_refs: Vec<String>,
+    pub glyph_refs: Vec<String>,
+    /// 作品文档内容身份（套版为逐行内容身份摘要）。
+    pub document_key: String,
+    /// 目录身份（规范路径与文件系统身份）；换目录或目录被替换即变化。
+    pub directory_key: String,
+    pub rows: Vec<ExportPreflightRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<crate::layout_slice_plan::SliceConflictInfo>,
+    /// 确认凭证：内容、目录、规格或文件名任一变化即失效。
+    pub preflight_key: String,
+}
+
+/// 预检确认参数：接纳时按凭证核对，变化则要求重新预检。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LayoutPreflightConfirmation {
+    pub key: String,
+    pub file_name: String,
+    pub document_key: String,
+    pub directory_key: String,
+    /// `whole` | `slice` | `batch`
+    pub mode: String,
+    /// 切片/套版逐行预检确认的文件名列表（整幅可空，回退 `file_name`）。
+    pub file_names: Vec<String>,
+    /// 套版草稿 ID（仅 `batch`）。
+    pub draft_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,6 +418,169 @@ fn sanitize_base_name(base_name: &str) -> String {
     }
 }
 
+/// 目录身份：规范路径 + 文件系统 dev/ino；同路径换目录（替换）也会变化。
+fn directory_identity(path: &Path) -> Result<String, ServiceError> {
+    let meta =
+        std::fs::metadata(path).map_err(|_| ServiceError::Fault("layout_export.target_dir"))?;
+    if !meta.is_dir() {
+        return Err(ServiceError::Fault("layout_export.target_dir"));
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|_| ServiceError::Fault("layout_export.target_dir"))?;
+    let mut parts = vec![
+        "layout-dir".to_string(),
+        canonical.to_string_lossy().to_string(),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        parts.push(format!("dev:{}", meta.dev()));
+        parts.push(format!("ino:{}", meta.ino()));
+    }
+    Ok(lumicraft_core::plan::digest(&parts))
+}
+
+/// 预检命名：避开目录已有文件与本次计划已用名（同名文件出现时建议新名，不覆盖原文件）。
+fn choose_export_name(
+    target_dir: &Path,
+    stem: &str,
+    ext: &str,
+    used: &[String],
+) -> Result<String, ServiceError> {
+    for index in 0..10_000u32 {
+        let name = if index == 0 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem}-{index}.{ext}")
+        };
+        if !used.iter().any(|existing| existing == &name) && !target_dir.join(&name).exists() {
+            return Ok(name);
+        }
+    }
+    Err(ServiceError::Fault("layout_export.name_exhausted"))
+}
+
+/// 预检时核对实际场景依赖并收集冻结引用（与整幅预检/冻结共用口径）。
+fn export_scene_refs(
+    service: &EditorService,
+    archive: &Archive,
+    document: &LayoutDocument,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<String>, Vec<String>), ServiceError> {
+    validate_export_support(document)?;
+    verify_visible_badges(service, archive, &document.root.children)?;
+    verify_visible_foregrounds(service, archive, &document.root.children)?;
+    let (caption_texts, _) = prepare_caption_glyphs(service, document, width, height)?;
+    let caption_lines: BTreeMap<u64, Vec<String>> = caption_texts
+        .iter()
+        .map(|entry| (entry.node_id, entry.lines.clone()))
+        .collect();
+    let mut source_refs = Vec::new();
+    collect_source_refs(document, &mut source_refs);
+    let mut glyph_refs = Vec::new();
+    collect_glyph_refs(document, &caption_lines, &mut glyph_refs);
+    Ok((source_refs, glyph_refs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn whole_preflight_key(
+    asset_id: &str,
+    revision: u64,
+    document_key: &str,
+    directory_key: &str,
+    format: &str,
+    long_edge: u32,
+    base_name: &str,
+    width: u32,
+    height: u32,
+    file_name: &str,
+) -> String {
+    lumicraft_core::plan::digest(&[
+        "layout-preflight".to_string(),
+        "whole".to_string(),
+        asset_id.to_string(),
+        revision.to_string(),
+        document_key.to_string(),
+        directory_key.to_string(),
+        format.to_string(),
+        long_edge.to_string(),
+        base_name.to_string(),
+        format!("{width}x{height}"),
+        file_name.to_string(),
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slice_preflight_key(
+    asset_id: &str,
+    revision: u64,
+    document_key: &str,
+    directory_key: &str,
+    format: &str,
+    long_edge: u32,
+    base_name: &str,
+    width: u32,
+    height: u32,
+    rows: &[ExportPreflightRow],
+) -> String {
+    let mut parts = vec![
+        "layout-preflight".to_string(),
+        "slice".to_string(),
+        asset_id.to_string(),
+        revision.to_string(),
+        document_key.to_string(),
+        directory_key.to_string(),
+        format.to_string(),
+        long_edge.to_string(),
+        base_name.to_string(),
+        format!("{width}x{height}"),
+    ];
+    for row in rows {
+        parts.push(format!(
+            "{}:{}:{}:{}:{}x{}:{}",
+            row.ordinal, row.index, row.x, row.y, row.width, row.height, row.file_name
+        ));
+    }
+    lumicraft_core::plan::digest(&parts)
+}
+
+fn batch_preflight_key(
+    draft_id: &str,
+    draft_revision: u64,
+    directory_key: &str,
+    format: &str,
+    long_edge: u32,
+    base_name: &str,
+    rows: &[ExportPreflightRow],
+) -> String {
+    let mut parts = vec![
+        "layout-preflight".to_string(),
+        "batch".to_string(),
+        draft_id.to_string(),
+        draft_revision.to_string(),
+        directory_key.to_string(),
+        format.to_string(),
+        long_edge.to_string(),
+        base_name.to_string(),
+    ];
+    for row in rows {
+        parts.push(format!(
+            "{}:{:?}:{:?}:{}:{}x{}:{}:{}",
+            row.ordinal,
+            row.work_asset_id,
+            row.work_revision,
+            row.state,
+            row.width,
+            row.height,
+            row.file_name,
+            row.reason.clone().unwrap_or_default()
+        ));
+    }
+    lumicraft_core::plan::digest(&parts)
+}
+
 fn choose_file_name(target_dir: &Path, base_name: &str, ext: &str) -> Result<String, ServiceError> {
     let stem = sanitize_base_name(base_name);
     for index in 0..10_000u32 {
@@ -535,6 +771,8 @@ impl EditorService {
         );
         scene.caption_texts = caption_texts;
         scene.caption_glyphs = caption_glyphs;
+        scene.text_glyphs = prepare_text_glyphs(self, document, width, height)?;
+        scene.text_glyphs_frozen = true;
         let inputs = assemble_document_inputs(self, archive, &scene, document, width, height)?;
         let spec = LayoutExportSpec {
             width,
@@ -638,6 +876,710 @@ impl EditorService {
         )
     }
 
+    /// V4-20 任务11 · 整幅／切片出片预检（只读）：在服务端核对实际场景依赖、目标矩形、
+    /// 格式、目录身份与文件名，返回绑定这些内容的确认凭证。
+    ///
+    /// `mode` 为 `whole`（整幅）或 `slice`（切片）；切片几何冲突时返回 `conflict`
+    /// 并指出受影响的格或切线（整幅预检仍可独立进行）。
+    ///
+    /// # Errors
+    /// 作品不存在、目录或格式非法、目标尺寸非法、切片未设置、场景依赖缺失/未核验时返回稳定错误。
+    pub fn layout_export_preflight(
+        &self,
+        asset_id: &str,
+        target_dir: &Path,
+        long_edge: u32,
+        format: &str,
+        base_name: &str,
+        mode: &str,
+    ) -> Result<LayoutExportPreflight, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mode = match mode {
+            "" | "whole" => "whole",
+            "slice" => "slice",
+            _ => return Err(ServiceError::Fault("layout_export.mode")),
+        };
+        let directory_key = directory_identity(target_dir)?;
+        let export_format = parse_format(format)?;
+        let (width, height) = resolve_target_size(&record.document, long_edge)
+            .map_err(|_| ServiceError::Fault("layout_export.target"))?;
+        let (source_refs, glyph_refs) =
+            export_scene_refs(self, &archive, &record.document, width, height)?;
+        let document_key = record.document.identity();
+        let revision = record.revision;
+        if mode == "whole" {
+            let file_name = choose_export_name(
+                target_dir,
+                &sanitize_base_name(base_name),
+                export_format.extension(),
+                &[],
+            )?;
+            let key = whole_preflight_key(
+                asset_id,
+                revision,
+                &document_key,
+                &directory_key,
+                format,
+                long_edge,
+                base_name,
+                width,
+                height,
+                &file_name,
+            );
+            let rows = vec![ExportPreflightRow {
+                ordinal: 1,
+                index: 0,
+                row: 0,
+                column: 0,
+                x: 0,
+                y: 0,
+                width,
+                height,
+                file_name: file_name.clone(),
+                format: export_format.as_str().to_string(),
+                state: "ready".to_string(),
+                reason: None,
+                work_asset_id: None,
+                work_revision: None,
+                draft_row_id: None,
+            }];
+            return Ok(LayoutExportPreflight {
+                mode: "whole".to_string(),
+                asset_id: asset_id.to_string(),
+                draft_id: None,
+                revision,
+                width,
+                height,
+                format: export_format.as_str().to_string(),
+                file_name,
+                source_refs,
+                glyph_refs,
+                document_key,
+                directory_key,
+                rows,
+                conflict: None,
+                preflight_key: key,
+            });
+        }
+        // 切片选择：先核对整幅场景（上面已完成），再按保存的切片几何解析目标矩形与命名。
+        let slice_report =
+            crate::layout_slice_plan::build_slice_preflight(&record.document, long_edge, base_name)
+                .map_err(|error| ServiceError::Fault(error.stable_code()))?;
+        if let Some(conflict) = slice_report.conflict {
+            return Ok(LayoutExportPreflight {
+                mode: "slice".to_string(),
+                asset_id: asset_id.to_string(),
+                draft_id: None,
+                revision,
+                width,
+                height,
+                format: export_format.as_str().to_string(),
+                file_name: String::new(),
+                source_refs,
+                glyph_refs,
+                document_key,
+                directory_key,
+                rows: Vec::new(),
+                conflict: Some(conflict),
+                preflight_key: String::new(),
+            });
+        }
+        let plan = slice_report
+            .plan
+            .ok_or(ServiceError::Fault("layout_slice_plan.conflict"))?;
+        let stem_base = sanitize_base_name(base_name);
+        let mut used: Vec<String> = Vec::new();
+        let mut rows = Vec::with_capacity(plan.lines.len());
+        for line in plan.lines {
+            let stem = format!("{stem_base}_{}", line.ordinal);
+            let file_name =
+                choose_export_name(target_dir, &stem, export_format.extension(), &used)?;
+            used.push(file_name.clone());
+            rows.push(ExportPreflightRow {
+                ordinal: line.ordinal,
+                index: line.index,
+                row: line.row,
+                column: line.column,
+                x: line.x,
+                y: line.y,
+                width: line.width,
+                height: line.height,
+                file_name,
+                format: export_format.as_str().to_string(),
+                state: "ready".to_string(),
+                reason: None,
+                work_asset_id: None,
+                work_revision: None,
+                draft_row_id: None,
+            });
+        }
+        let preflight_key = slice_preflight_key(
+            asset_id,
+            revision,
+            &document_key,
+            &directory_key,
+            format,
+            long_edge,
+            base_name,
+            width,
+            height,
+            &rows,
+        );
+        let file_name = rows
+            .first()
+            .map_or_else(String::new, |row| row.file_name.clone());
+        Ok(LayoutExportPreflight {
+            mode: "slice".to_string(),
+            asset_id: asset_id.to_string(),
+            draft_id: None,
+            revision,
+            width,
+            height,
+            format: export_format.as_str().to_string(),
+            file_name,
+            source_refs,
+            glyph_refs,
+            document_key,
+            directory_key,
+            rows,
+            conflict: None,
+            preflight_key,
+        })
+    }
+
+    /// V4-20 任务11 · 套版草稿逐行出片预检：按生成作品的当前确认修订列出实际导出行。
+    ///
+    /// 未生成、已排除、作品缺失或场景依赖受阻的行保留状态与逻辑编号位置（文件名留空位）；
+    /// 修好后重新预检按同一规则建议原编号（同名文件出现时顺延后缀，不覆盖原文件）。
+    ///
+    /// # Errors
+    /// 套版草稿不存在、目录或格式非法时返回稳定错误；单行受阻体现在行状态里。
+    pub fn layout_batch_export_preflight(
+        &self,
+        draft_id: &str,
+        target_dir: &Path,
+        long_edge: u32,
+        format: &str,
+        base_name: &str,
+    ) -> Result<LayoutExportPreflight, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let draft = archive
+            .load_layout_batch_draft(draft_id)
+            .map_err(|_| ServiceError::Fault("layout_batch.load"))?
+            .ok_or(ServiceError::Fault("layout_batch.missing"))?;
+        let directory_key = directory_identity(target_dir)?;
+        let export_format = parse_format(format)?;
+        let stem_base = sanitize_base_name(base_name);
+        let mut used: Vec<String> = Vec::new();
+        let mut rows: Vec<ExportPreflightRow> = Vec::with_capacity(draft.rows.len());
+        let mut source_refs: Vec<String> = Vec::new();
+        let mut glyph_refs: Vec<String> = Vec::new();
+        let mut doc_parts = vec![
+            "layout-batch-scenes".to_string(),
+            draft_id.to_string(),
+            draft.revision.to_string(),
+        ];
+        for (position, row) in draft.rows.iter().enumerate() {
+            let ordinal = u32::try_from(position + 1).unwrap_or(u32::MAX);
+            let mut out = ExportPreflightRow {
+                ordinal,
+                index: ordinal.saturating_sub(1),
+                row: 0,
+                column: 0,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                file_name: String::new(),
+                format: export_format.as_str().to_string(),
+                state: "blocked".to_string(),
+                reason: None,
+                work_asset_id: None,
+                work_revision: None,
+                draft_row_id: Some(row.row_id.clone()),
+            };
+            if draft.excluded.iter().any(|id| id == &row.row_id) {
+                out.reason = Some("layout_batch.excluded".to_string());
+                rows.push(out);
+                continue;
+            }
+            if row.work_asset_id.is_empty() {
+                out.reason = Some("layout_batch.not_generated".to_string());
+                rows.push(out);
+                continue;
+            }
+            out.work_asset_id = Some(row.work_asset_id.clone());
+            let Ok(Some(work)) = archive.load_layout_asset(&row.work_asset_id) else {
+                out.reason = Some("layout_export.work_missing".to_string());
+                rows.push(out);
+                continue;
+            };
+            out.work_revision = Some(work.revision);
+            let Ok((width, height)) = resolve_target_size(&work.document, long_edge) else {
+                out.reason = Some("layout_export.target".to_string());
+                rows.push(out);
+                continue;
+            };
+            let refs = match export_scene_refs(self, &archive, &work.document, width, height) {
+                Ok(refs) => refs,
+                Err(error) => {
+                    out.reason = Some(error.stable_code());
+                    rows.push(out);
+                    continue;
+                }
+            };
+            let stem = format!("{stem_base}_{ordinal}");
+            let file_name =
+                match choose_export_name(target_dir, &stem, export_format.extension(), &used) {
+                    Ok(name) => name,
+                    Err(error) => {
+                        out.reason = Some(error.stable_code());
+                        rows.push(out);
+                        continue;
+                    }
+                };
+            used.push(file_name.clone());
+            out.width = width;
+            out.height = height;
+            out.file_name = file_name;
+            out.state = "ready".to_string();
+            for reference in refs.0 {
+                if !source_refs.contains(&reference) {
+                    source_refs.push(reference);
+                }
+            }
+            for reference in refs.1 {
+                if !glyph_refs.contains(&reference) {
+                    glyph_refs.push(reference);
+                }
+            }
+            doc_parts.push(format!(
+                "{}:{}:{}",
+                row.row_id,
+                work.revision,
+                work.document.identity()
+            ));
+            rows.push(out);
+        }
+        let preflight_key = batch_preflight_key(
+            draft_id,
+            draft.revision,
+            &directory_key,
+            format,
+            long_edge,
+            base_name,
+            &rows,
+        );
+        let document_key = lumicraft_core::plan::digest(&doc_parts);
+        Ok(LayoutExportPreflight {
+            mode: "batch".to_string(),
+            asset_id: String::new(),
+            draft_id: Some(draft_id.to_string()),
+            revision: draft.revision,
+            width: 0,
+            height: 0,
+            format: export_format.as_str().to_string(),
+            file_name: String::new(),
+            source_refs,
+            glyph_refs,
+            document_key,
+            directory_key,
+            rows,
+            conflict: None,
+            preflight_key,
+        })
+    }
+
+    /// V4-20 任务11 · 按预检确认凭证冻结整幅出片票：内容、目录身份或文件名任一变化则拒绝，
+    /// 要求重新预检；同名文件已出现时保留原文件并拒绝发布。
+    ///
+    /// # Errors
+    /// 凭证为空、内容已变化、目录身份已变、同名文件出现、预检过期、依赖失联或写票失败时返回稳定错误。
+    pub fn layout_export_freeze_preflighted(
+        &self,
+        asset_id: &str,
+        target_dir: &Path,
+        long_edge: u32,
+        format: &str,
+        base_name: &str,
+        confirmation: &LayoutPreflightConfirmation,
+    ) -> Result<LayoutTicket, ServiceError> {
+        if confirmation.key.is_empty() || confirmation.file_name.is_empty() {
+            return Err(ServiceError::Stale("layout_export.preflight_stale"));
+        }
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let directory_key = directory_identity(target_dir)?;
+        parse_format(format)?;
+        let (width, height) = resolve_target_size(&record.document, long_edge)
+            .map_err(|_| ServiceError::Fault("layout_export.target"))?;
+        let document_key = record.document.identity();
+        let current_key = whole_preflight_key(
+            asset_id,
+            record.revision,
+            &document_key,
+            &directory_key,
+            format,
+            long_edge,
+            base_name,
+            width,
+            height,
+            &confirmation.file_name,
+        );
+        if current_key != confirmation.key {
+            if confirmation.document_key != document_key {
+                return Err(ServiceError::Stale("layout_export.content_changed"));
+            }
+            if confirmation.directory_key != directory_key {
+                return Err(ServiceError::Stale("layout_export.dir_changed"));
+            }
+            return Err(ServiceError::Stale("layout_export.preflight_stale"));
+        }
+        if target_dir.join(&confirmation.file_name).exists() {
+            return Err(ServiceError::Fault("layout_export.file_conflict"));
+        }
+        self.freeze_whole_ticket(
+            &archive,
+            &record,
+            target_dir,
+            long_edge,
+            format,
+            base_name,
+            Some(confirmation.file_name.as_str()),
+        )
+    }
+
+    /// V4-20 任务12 · 按预检确认凭证冻结切片出片票：整幅目标规格与共享场景冻结一次，
+    /// 每片行带确切目标矩形与文件名（出片顺序即行序）。
+    ///
+    /// # Errors
+    /// 凭证为空、内容或目录身份已变、同名文件出现、切片几何冲突、依赖失联或写票失败时返回稳定错误。
+    #[allow(clippy::too_many_lines)]
+    pub fn layout_export_freeze_slices_preflighted(
+        &self,
+        asset_id: &str,
+        target_dir: &Path,
+        long_edge: u32,
+        format: &str,
+        base_name: &str,
+        confirmation: &LayoutPreflightConfirmation,
+    ) -> Result<LayoutTicket, ServiceError> {
+        if confirmation.key.is_empty() || confirmation.file_names.is_empty() {
+            return Err(ServiceError::Stale("layout_export.preflight_stale"));
+        }
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let directory_key = directory_identity(target_dir)?;
+        let export_format = parse_format(format)?;
+        let (width, height) = resolve_target_size(&record.document, long_edge)
+            .map_err(|_| ServiceError::Fault("layout_export.target"))?;
+        let document_key = record.document.identity();
+        let slice_report =
+            crate::layout_slice_plan::build_slice_preflight(&record.document, long_edge, base_name)
+                .map_err(|error| ServiceError::Fault(error.stable_code()))?;
+        if slice_report.conflict.is_some() {
+            return Err(ServiceError::Stale("layout_export.preflight_stale"));
+        }
+        let plan = slice_report
+            .plan
+            .ok_or(ServiceError::Fault("layout_slice_plan.conflict"))?;
+        if plan.lines.len() != confirmation.file_names.len() {
+            return Err(ServiceError::Stale("layout_export.preflight_stale"));
+        }
+        let mut planned_rows = Vec::with_capacity(plan.lines.len());
+        for (position, line) in plan.lines.iter().enumerate() {
+            planned_rows.push(ExportPreflightRow {
+                ordinal: line.ordinal,
+                index: line.index,
+                row: line.row,
+                column: line.column,
+                x: line.x,
+                y: line.y,
+                width: line.width,
+                height: line.height,
+                file_name: confirmation.file_names[position].clone(),
+                format: export_format.as_str().to_string(),
+                state: "ready".to_string(),
+                reason: None,
+                work_asset_id: None,
+                work_revision: None,
+                draft_row_id: None,
+            });
+        }
+        let current_key = slice_preflight_key(
+            asset_id,
+            record.revision,
+            &document_key,
+            &directory_key,
+            format,
+            long_edge,
+            base_name,
+            width,
+            height,
+            &planned_rows,
+        );
+        if current_key != confirmation.key {
+            if confirmation.document_key != document_key {
+                return Err(ServiceError::Stale("layout_export.content_changed"));
+            }
+            if confirmation.directory_key != directory_key {
+                return Err(ServiceError::Stale("layout_export.dir_changed"));
+            }
+            return Err(ServiceError::Stale("layout_export.preflight_stale"));
+        }
+        for row in &planned_rows {
+            let name = &row.file_name;
+            if name.is_empty()
+                || name.contains('/')
+                || name.contains('\\')
+                || name == "."
+                || name == ".."
+            {
+                return Err(ServiceError::Stale("layout_export.preflight_stale"));
+            }
+            if target_dir.join(name).exists() {
+                return Err(ServiceError::Fault("layout_export.file_conflict"));
+            }
+        }
+        // 冻结整幅共享场景：题签文本与字形、普通文字字形覆盖均按目标尺度固化。
+        let (source_refs, glyph_refs) =
+            export_scene_refs(self, &archive, &record.document, width, height)?;
+        let (caption_texts, caption_glyphs) =
+            prepare_caption_glyphs(self, &record.document, width, height)?;
+        let text_glyphs = prepare_text_glyphs(self, &record.document, width, height)?;
+        let text_glyphs_frozen = true;
+        let document_json = serde_json::to_string(&record.document)
+            .map_err(|_| ServiceError::Fault("layout_export.serialize"))?;
+        let document_scene_key = lumicraft_core::plan::digest(std::slice::from_ref(&document_json));
+        let batch_id = new_layout_ticket_id();
+        let mut scene = freeze_scene(
+            document_json,
+            document_scene_key,
+            lumicraft_core::LAYOUT_ENGINE_VERSION,
+            source_refs,
+            glyph_refs,
+        );
+        scene.caption_texts = caption_texts;
+        scene.caption_glyphs = caption_glyphs;
+        scene.text_glyphs = text_glyphs;
+        scene.text_glyphs_frozen = text_glyphs_frozen;
+        let rows = plan
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(position, line)| LayoutTicketRow {
+                row_id: format!("{batch_id}:s{}", line.ordinal),
+                index: line.index,
+                ordinal: line.ordinal,
+                x: line.x,
+                y: line.y,
+                width: line.width,
+                height: line.height,
+                file_name: confirmation.file_names[position].clone(),
+                format: export_format.as_str().to_string(),
+                state: RowState::Pending,
+                bytes: None,
+                reason: None,
+                attempt: 0,
+                sha256: None,
+                scene_index: 0,
+                draft_row_id: String::new(),
+
+                publish_intent: None,
+            })
+            .collect();
+        let ticket = LayoutTicket {
+            batch_id,
+            target_dir: target_dir.to_string_lossy().to_string(),
+            scene,
+            rows,
+            stopped: false,
+            frozen_revision: record.revision,
+            mode: "slice".to_string(),
+            scene_width: width,
+            scene_height: height,
+            scenes: Vec::new(),
+            draft_id: String::new(),
+
+            directory_key: directory_key.clone(),
+        };
+        persist(&archive, &ticket, None)?;
+        let _ = self.remember_export_directory(target_dir);
+        Ok(ticket)
+    }
+
+    /// V4-20 任务12 · 按预检确认凭证冻结套版逐行出片票：每个就绪行冻结自己的作品场景
+    /// （题签、字形覆盖与来源），行引用对应场景，编号空位与文件名沿用确认计划。
+    ///
+    /// # Errors
+    /// 凭证为空、内容/目录变化、同名文件出现、没有可导出行、依赖失联或写票失败时返回稳定错误。
+    #[allow(clippy::too_many_lines)]
+    pub fn layout_export_freeze_batch_preflighted(
+        &self,
+        draft_id: &str,
+        target_dir: &Path,
+        long_edge: u32,
+        format: &str,
+        base_name: &str,
+        confirmation: &LayoutPreflightConfirmation,
+    ) -> Result<LayoutTicket, ServiceError> {
+        if confirmation.key.is_empty() {
+            return Err(ServiceError::Stale("layout_export.preflight_stale"));
+        }
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let draft = archive
+            .load_layout_batch_draft(draft_id)
+            .map_err(|_| ServiceError::Fault("layout_batch.load"))?
+            .ok_or(ServiceError::Fault("layout_batch.missing"))?;
+        let directory_key = directory_identity(target_dir)?;
+        let export_format = parse_format(format)?;
+        let fresh =
+            self.layout_batch_export_preflight(draft_id, target_dir, long_edge, format, base_name)?;
+        if fresh.rows.len() != confirmation.file_names.len() {
+            return Err(ServiceError::Stale("layout_export.preflight_stale"));
+        }
+        let mut confirmed_rows = fresh.rows.clone();
+        for (position, row) in confirmed_rows.iter_mut().enumerate() {
+            if row.state == "ready" {
+                row.file_name.clone_from(&confirmation.file_names[position]);
+            }
+        }
+        let current_key = batch_preflight_key(
+            draft_id,
+            fresh.revision,
+            &directory_key,
+            format,
+            long_edge,
+            base_name,
+            &confirmed_rows,
+        );
+        if current_key != confirmation.key {
+            if confirmation.document_key != fresh.document_key {
+                return Err(ServiceError::Stale("layout_export.content_changed"));
+            }
+            if confirmation.directory_key != directory_key {
+                return Err(ServiceError::Stale("layout_export.dir_changed"));
+            }
+            for row in &confirmed_rows {
+                if row.state == "ready"
+                    && !row.file_name.is_empty()
+                    && target_dir.join(&row.file_name).exists()
+                {
+                    return Err(ServiceError::Fault("layout_export.file_conflict"));
+                }
+            }
+            return Err(ServiceError::Stale("layout_export.preflight_stale"));
+        }
+        for row in &confirmed_rows {
+            if row.state == "ready" && target_dir.join(&row.file_name).exists() {
+                return Err(ServiceError::Fault("layout_export.file_conflict"));
+            }
+        }
+        let batch_id = new_layout_ticket_id();
+        let mut scenes: Vec<FrozenScene> = Vec::new();
+        let mut ticket_rows: Vec<LayoutTicketRow> = Vec::new();
+        for row in &confirmed_rows {
+            if row.state != "ready" {
+                continue;
+            }
+            let work_id = row
+                .work_asset_id
+                .as_deref()
+                .ok_or(ServiceError::Fault("layout_batch.not_generated"))?;
+            let work = archive
+                .load_layout_asset(work_id)
+                .map_err(|_| ServiceError::Fault("layout.open"))?
+                .ok_or(ServiceError::Fault("layout_export.work_missing"))?;
+            let (width, height) = resolve_target_size(&work.document, long_edge)
+                .map_err(|_| ServiceError::Fault("layout_export.target"))?;
+            let (source_refs, glyph_refs) =
+                export_scene_refs(self, &archive, &work.document, width, height)?;
+            let (caption_texts, caption_glyphs) =
+                prepare_caption_glyphs(self, &work.document, width, height)?;
+            let text_glyphs = prepare_text_glyphs(self, &work.document, width, height)?;
+            let text_glyphs_frozen = true;
+            let document_json = serde_json::to_string(&work.document)
+                .map_err(|_| ServiceError::Fault("layout_export.serialize"))?;
+            let document_scene_key =
+                lumicraft_core::plan::digest(std::slice::from_ref(&document_json));
+            let mut scene = freeze_scene(
+                document_json,
+                document_scene_key,
+                lumicraft_core::LAYOUT_ENGINE_VERSION,
+                source_refs,
+                glyph_refs,
+            );
+            scene.caption_texts = caption_texts;
+            scene.caption_glyphs = caption_glyphs;
+            scene.text_glyphs = text_glyphs;
+            scene.text_glyphs_frozen = text_glyphs_frozen;
+            let scene_index = scenes.len();
+            ticket_rows.push(LayoutTicketRow {
+                row_id: format!("{batch_id}:r{}", row.ordinal),
+                index: row.index,
+                ordinal: row.ordinal,
+                x: 0,
+                y: 0,
+                width,
+                height,
+                file_name: row.file_name.clone(),
+                format: export_format.as_str().to_string(),
+                state: RowState::Pending,
+                bytes: None,
+                reason: None,
+                attempt: 0,
+                sha256: None,
+                scene_index,
+                draft_row_id: row.draft_row_id.clone().unwrap_or_default(),
+
+                publish_intent: None,
+            });
+            scenes.push(scene);
+        }
+        if ticket_rows.is_empty() {
+            return Err(ServiceError::Fault("layout_export.no_rows"));
+        }
+        let scene = scenes[0].clone();
+        let ticket = LayoutTicket {
+            batch_id,
+            target_dir: target_dir.to_string_lossy().to_string(),
+            scene,
+            rows: ticket_rows,
+            stopped: false,
+            frozen_revision: draft.revision,
+            mode: "batch".to_string(),
+            scene_width: 0,
+            scene_height: 0,
+            scenes,
+            draft_id: draft_id.to_string(),
+
+            directory_key: directory_key.clone(),
+        };
+        persist(&archive, &ticket, None)?;
+        let _ = self.remember_export_directory(target_dir);
+        Ok(ticket)
+    }
+
     /// V3-27：预检并冻结整幅出片；返回已持久化工作票（未写文件）。
     ///
     /// # Errors
@@ -657,13 +1599,30 @@ impl EditorService {
             .load_layout_asset(asset_id)
             .map_err(|_| ServiceError::Fault("layout.open"))?
             .ok_or(ServiceError::Fault("layout.missing"))?;
+        self.freeze_whole_ticket(
+            &archive, &record, target_dir, long_edge, format, base_name, None,
+        )
+    }
+
+    /// 整幅出片冻结主体：按给定或新选文件名冻结当前作品、素材与字形并持久化工作票。
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn freeze_whole_ticket(
+        &self,
+        archive: &std::sync::Arc<Archive>,
+        record: &crate::archive::LayoutAssetRecord,
+        target_dir: &Path,
+        long_edge: u32,
+        format: &str,
+        base_name: &str,
+        fixed_file_name: Option<&str>,
+    ) -> Result<LayoutTicket, ServiceError> {
         if !target_dir.is_dir() {
             return Err(ServiceError::Fault("layout_export.target_dir"));
         }
         parse_format(format)?;
         validate_export_support(&record.document)?;
-        verify_visible_badges(self, &archive, &record.document.root.children)?;
-        verify_visible_foregrounds(self, &archive, &record.document.root.children)?;
+        verify_visible_badges(self, archive, &record.document.root.children)?;
+        verify_visible_foregrounds(self, archive, &record.document.root.children)?;
         let (width, height) = resolve_target_size(&record.document, long_edge)
             .map_err(|_| ServiceError::Fault("layout_export.target"))?;
         let (caption_texts, caption_glyphs) =
@@ -672,7 +1631,7 @@ impl EditorService {
             .iter()
             .map(|entry| (entry.node_id, entry.lines.clone()))
             .collect();
-        let plan = plan_layout_export_resolved(
+        let mut plan = plan_layout_export_resolved(
             &record.document,
             target_dir,
             long_edge,
@@ -680,6 +1639,20 @@ impl EditorService {
             base_name,
             &caption_lines,
         )?;
+        if let Some(name) = fixed_file_name {
+            if name.is_empty()
+                || name.contains('/')
+                || name.contains('\\')
+                || name == "."
+                || name == ".."
+            {
+                return Err(ServiceError::Fault("layout_export.file_name"));
+            }
+            if target_dir.join(name).exists() {
+                return Err(ServiceError::Fault("layout_export.file_conflict"));
+            }
+            plan.file_name = name.to_string();
+        }
         if document_has_text(&record.document) {
             self.coretext_binary()?;
         }
@@ -696,6 +1669,8 @@ impl EditorService {
         );
         scene.caption_texts = caption_texts;
         scene.caption_glyphs = caption_glyphs;
+        scene.text_glyphs = prepare_text_glyphs(self, &record.document, width, height)?;
+        scene.text_glyphs_frozen = true;
         let row = LayoutTicketRow {
             row_id: format!("{batch_id}:r1"),
             index: 0,
@@ -711,6 +1686,10 @@ impl EditorService {
             reason: None,
             attempt: 0,
             sha256: None,
+            scene_index: 0,
+            draft_row_id: String::new(),
+
+            publish_intent: None,
         };
         let ticket = LayoutTicket {
             batch_id,
@@ -719,10 +1698,64 @@ impl EditorService {
             rows: vec![row],
             stopped: false,
             frozen_revision: record.revision,
+            mode: "whole".to_string(),
+            scene_width: 0,
+            scene_height: 0,
+            scenes: Vec::new(),
+            draft_id: String::new(),
+
+            directory_key: directory_identity(target_dir).unwrap_or_default(),
         };
-        persist(&archive, &ticket, None)?;
+        persist(archive, &ticket, None)?;
         let _ = self.remember_export_directory(target_dir);
         Ok(ticket)
+    }
+
+    /// V4-20 任务13 · 可续停止：持久化暂停领取，未派工行回到 `NotRun`；
+    /// 正在发布的行保留发布意图供核对，已发布文件与行号不动。
+    ///
+    /// # Errors
+    /// 无存档、票不存在、迁移暂停或写盘失败时返回稳定错误。
+    pub fn layout_export_stop(&self, batch_id: &str) -> Result<LayoutTicket, ServiceError> {
+        let _guard = lock(&self.layout_export_lock)?;
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let _ = migration::access(&archive, "layout", batch_id)?;
+        crate::layout_ticket_flow::stop_resumable_ticket(&archive, batch_id)
+    }
+
+    /// V4-20 任务13 · 任务状态：核对实际文件与发布意图，不渲染、不写文件（只读）。
+    ///
+    /// # Errors
+    /// 无存档、票不存在或冻结文档损坏时返回稳定错误。
+    pub fn layout_export_status(&self, batch_id: &str) -> Result<LayoutTicket, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let mut ticket = archive
+            .load_layout_ticket(batch_id)
+            .map_err(|_| ServiceError::Fault("layout_ticket.load"))?
+            .ok_or(ServiceError::Fault("layout_ticket.missing"))?;
+        let target_dir = PathBuf::from(&ticket.target_dir);
+        reconcile_rows(&archive, &mut ticket, &target_dir);
+        Ok(ticket)
+    }
+
+    /// V4-20 任务13 · 解除可续停止并续跑：只复位未完成行，已发布行和原文件不动。
+    ///
+    /// # Errors
+    /// 无存档、票不存在、迁移暂停、冻结文档损坏或写盘失败时返回稳定错误。
+    pub fn layout_export_resume(&self, batch_id: &str) -> Result<LayoutTicket, ServiceError> {
+        {
+            let _guard = lock(&self.layout_export_lock)?;
+            let archive = self
+                .archive_handle()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            let _ = migration::access(&archive, "layout", batch_id)?;
+            crate::layout_ticket_flow::resume_ticket(&archive, batch_id)?;
+        }
+        self.layout_export_run(batch_id)
     }
 
     /// V3-27：执行整幅出片票：先按冻结摘要核对已写出文件（已发布行仅补结算），
@@ -748,14 +1781,57 @@ impl EditorService {
             .map_err(|_| ServiceError::Fault("layout_ticket.load"))?
             .ok_or(ServiceError::Fault("layout_ticket.missing"))?;
         let target_dir = PathBuf::from(&ticket.target_dir);
-        let document: LayoutDocument = serde_json::from_str(&ticket.scene.document_json)
-            .map_err(|_| ServiceError::Fault("layout_export.document_corrupt"))?;
-        reconcile_rows(&mut ticket, &target_dir);
+        let scenes: Vec<FrozenScene> = if ticket.scenes.is_empty() {
+            vec![ticket.scene.clone()]
+        } else {
+            ticket.scenes.clone()
+        };
+        let documents: Vec<LayoutDocument> = scenes
+            .iter()
+            .map(|scene| {
+                serde_json::from_str(&scene.document_json)
+                    .map_err(|_| ServiceError::Fault("layout_export.document_corrupt"))
+            })
+            .collect::<Result<_, _>>()?;
+        let slice_target = if ticket.is_slice() {
+            Some((ticket.scene_width, ticket.scene_height))
+        } else {
+            None
+        };
+        reconcile_rows(&archive, &mut ticket, &target_dir);
         persist(&archive, &ticket, expected_generation)?;
         if ticket.stopped {
             return Ok(ticket);
         }
+        let current_dir = directory_identity(&target_dir).unwrap_or_default();
+        if authorized.is_none()
+            && !ticket.directory_key.is_empty()
+            && current_dir != ticket.directory_key
+        {
+            return Ok(ticket);
+        }
+        let mut render_cache = RowRenderCache::default();
         for index in 0..ticket.rows.len() {
+            // 每轮复核票的暂停状态与目录身份：停止后不再派工、不写新目录。
+            if ticket.stopped {
+                break;
+            }
+            if let Some(hook) = self
+                .layout_dispatch_hook
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone())
+            {
+                (hook.0)();
+                let fresh = archive
+                    .load_layout_ticket(batch_id)
+                    .map_err(|_| ServiceError::Fault("layout_ticket.load"))?
+                    .ok_or(ServiceError::Fault("layout_ticket.missing"))?;
+                if fresh.stopped {
+                    ticket = fresh;
+                    break;
+                }
+            }
             let runnable = matches!(
                 ticket.rows[index].state,
                 RowState::Pending | RowState::Failed | RowState::NotRun
@@ -786,15 +1862,30 @@ impl EditorService {
             } else {
                 None
             };
+            let doc_index = if ticket.scenes.is_empty() {
+                0
+            } else {
+                ticket.rows[index]
+                    .scene_index
+                    .min(documents.len().saturating_sub(1))
+            };
+            let scene = ticket.scene_for_row(&ticket.rows[index]).clone();
+            let document = documents
+                .get(doc_index)
+                .ok_or(ServiceError::Fault("layout_export.document_corrupt"))?;
             execute_row(
                 self,
                 &archive,
                 &mut ticket,
-                &document,
+                &scene,
+                document,
+                slice_target,
                 index,
                 authorized_target.as_ref(),
+                &mut render_cache,
             )?;
         }
+        drop(render_cache);
         persist(&archive, &ticket, expected_generation)?;
         Ok(ticket)
     }
@@ -816,7 +1907,7 @@ impl EditorService {
             .map_err(|_| ServiceError::Fault("layout_ticket.load"))?
             .ok_or(ServiceError::Fault("layout_ticket.missing"))?;
         let target_dir = PathBuf::from(&ticket.target_dir);
-        reconcile_rows(&mut ticket, &target_dir);
+        reconcile_rows(&archive, &mut ticket, &target_dir);
         match access {
             MigrationAccess::Paused(_) => return Ok(ticket),
             MigrationAccess::Ordinary => persist(&archive, &ticket, None)?,
@@ -836,42 +1927,125 @@ impl EditorService {
     }
 }
 
-/// 核对已写出文件：只有冻结摘要与文件内容一致才认定已发布；不改动、不覆盖任何既有文件。
-fn reconcile_rows(ticket: &mut LayoutTicket, target_dir: &Path) {
+/// 核对已写出文件与发布意图：只有目录身份、暂存与成片摘要与原尝试一致才补结算；
+/// 目录更换、同名占用或证据不足时保留现场并给出可核对状态，不改动、不覆盖任何既有文件。
+#[allow(clippy::single_match_else)]
+fn reconcile_rows(archive: &Archive, ticket: &mut LayoutTicket, target_dir: &Path) {
+    let current_dir = directory_identity(target_dir).unwrap_or_default();
+    // 迁移授权行的目录身份由 confirmed batch 的 dir_identity 复核，不按旧票的 directory_key 判变化。
+    let access = migration::access(archive, "layout", &ticket.batch_id).ok();
+    let dir_changed = !ticket.directory_key.is_empty()
+        && current_dir != ticket.directory_key
+        && !matches!(access, Some(MigrationAccess::Authorized(_)));
     for row in &mut ticket.rows {
-        let Some(expected) = row.sha256.clone() else {
+        if dir_changed {
+            if matches!(
+                row.state,
+                RowState::Pending
+                    | RowState::Failed
+                    | RowState::NotRun
+                    | RowState::Running
+                    | RowState::NeedsReconcile
+            ) {
+                row.state = RowState::NeedsReconcile;
+                row.reason = Some("layout_export.dir_changed".to_string());
+            }
             continue;
-        };
+        }
         let path = target_dir.join(&row.file_name);
         let meta = std::fs::metadata(&path)
             .ok()
             .filter(std::fs::Metadata::is_file);
-        match row.state {
-            RowState::Published => {
-                let intact =
-                    meta.is_some() && file_sha256(&path).as_deref() == Some(expected.as_str());
-                if !intact {
+        match &row.publish_intent {
+            Some(intent) => {
+                if !current_dir.is_empty() && intent.directory_identity != current_dir {
                     row.state = RowState::NeedsReconcile;
-                    row.reason = Some("layout_export.file_changed".to_string());
+                    row.reason = Some("layout_export.dir_changed".to_string());
+                    continue;
+                }
+                let temp_path = target_dir.join(&intent.temp_file_name);
+                let expected = intent.expected_sha256.as_str();
+                let final_ok = meta.is_some() && file_sha256(&path).as_deref() == Some(expected);
+                let temp_ok = file_sha256(&temp_path).as_deref() == Some(expected);
+                match row.state {
+                    RowState::Running | RowState::NeedsReconcile | RowState::Published => {
+                        if final_ok && temp_ok {
+                            // 原尝试的目录、暂存与成片摘要一致：只补结算，删除本次暂存。
+                            row.state = RowState::Published;
+                            row.bytes = meta.map(|info| info.len());
+                            row.reason = None;
+                            row.publish_intent = None;
+                            let _ = std::fs::remove_file(&temp_path);
+                        } else if final_ok {
+                            // 成片已在但原暂存证据缺失：保留原文件，转入可核对状态。
+                            row.state = RowState::NeedsReconcile;
+                            row.reason = Some("layout_export.temp_missing".to_string());
+                        } else if meta.is_some() {
+                            // 目标被同内容以外的文件占用：保留原文件并停住本行。
+                            row.state = RowState::NeedsReconcile;
+                            row.reason = Some("layout_export.target_exists".to_string());
+                        } else if temp_ok {
+                            // 发布意图之后尚未落地成片：清理本次暂存，回到可续状态重渲。
+                            let _ = std::fs::remove_file(&temp_path);
+                            row.state = RowState::Pending;
+                            row.reason = None;
+                            row.publish_intent = None;
+                        } else {
+                            row.state = RowState::Pending;
+                            row.reason = None;
+                            row.publish_intent = None;
+                        }
+                    }
+                    _ => {
+                        // 未发布意图的行遇到同名占用：保留原文件，标记可核对冲突。
+                        if meta.is_some() {
+                            row.state = RowState::NeedsReconcile;
+                            row.reason = Some("layout_export.target_exists".to_string());
+                        }
+                    }
                 }
             }
-            RowState::Running => match meta {
-                Some(info) if file_sha256(&path).as_deref() == Some(expected.as_str()) => {
-                    row.state = RowState::Published;
-                    row.bytes = Some(info.len());
-                    row.reason = None;
+            None => {
+                let Some(expected) = row.sha256.clone() else {
+                    // 尚无预期摘要：首次派工前遇到同名文件（即使字节相同）按冲突处理。
+                    if meta.is_some()
+                        && matches!(
+                            row.state,
+                            RowState::Pending | RowState::Failed | RowState::NotRun
+                        )
+                    {
+                        row.state = RowState::NeedsReconcile;
+                        row.reason = Some("layout_export.target_exists".to_string());
+                    }
+                    continue;
+                };
+                match row.state {
+                    RowState::Published => {
+                        let intact = meta.is_some()
+                            && file_sha256(&path).as_deref() == Some(expected.as_str());
+                        if !intact {
+                            row.state = RowState::NeedsReconcile;
+                            row.reason = Some("layout_export.file_changed".to_string());
+                        }
+                    }
+                    RowState::Running => match meta {
+                        Some(info) if file_sha256(&path).as_deref() == Some(expected.as_str()) => {
+                            row.state = RowState::Published;
+                            row.bytes = Some(info.len());
+                            row.reason = None;
+                        }
+                        Some(_) => {
+                            row.state = RowState::Failed;
+                            row.reason = Some("layout_export.file_mismatch".to_string());
+                        }
+                        None => {
+                            row.state = RowState::Pending;
+                            row.reason = None;
+                        }
+                    },
+                    _ => {}
                 }
-                Some(_) => {
-                    row.state = RowState::Failed;
-                    row.reason = Some("layout_export.file_mismatch".to_string());
-                }
-                None => {
-                    // 发布意图已持久、文件尚未写出：回到可续，按冻结行重渲后发布。
-                    row.state = RowState::Pending;
-                    row.reason = None;
-                }
-            },
-            _ => {}
+            }
         }
     }
 }
@@ -941,15 +2115,8 @@ fn check_node_dependencies(
                 }
             }
             LayoutNodeKind::Text(text) => {
-                let expected_ref = glyph_ref(node.node_id, text, &node.transform);
-                if !scene
-                    .object_refs
-                    .iter()
-                    .any(|reference| reference == &expected_ref)
-                {
-                    return Err(ServiceError::Fault("layout_export.glyph_changed"));
-                }
-                let _ = service.coretext_binary()?;
+                // V4-20 任务12：普通文字也按冻结字形覆盖核对（输出不依赖运行时字体/装配器）。
+                verify_frozen_text_glyph(service, scene, node, text)?;
             }
             LayoutNodeKind::Shape(_) => {}
             LayoutNodeKind::Caption(caption) => {
@@ -1044,13 +2211,24 @@ fn publish_relative_no_overwrite(
     clippy::too_many_lines,
     reason = "迁移授权行与普通行共用渲染，发布分别走目录句柄或普通路径"
 )]
+/// V4-20 任务12 · 一次运行内的整幅线性缓冲缓存（切片行共用一次求值；租约随缓存释放）。
+#[derive(Default)]
+struct RowRenderCache {
+    scenes: std::collections::HashMap<String, (Vec<f32>, crate::budget::BudgetLease)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 fn execute_row(
     service: &EditorService,
     archive: &Archive,
     ticket: &mut LayoutTicket,
+    scene: &FrozenScene,
     document: &LayoutDocument,
+    slice_target: Option<(u32, u32)>,
     index: usize,
     authorized_target: Option<&(u64, PathBuf, String)>,
+    render_cache: &mut RowRenderCache,
 ) -> Result<(), ServiceError> {
     let row = ticket.rows[index].clone();
     let target_path = authorized_target.map_or_else(
@@ -1058,7 +2236,32 @@ fn execute_row(
         |(_, path, _)| path.clone(),
     );
     let expected_generation = authorized_target.map(|(generation, _, _)| *generation);
-    let bytes = match render_row(service, archive, &ticket.scene, document, &row) {
+    let current_dir =
+        directory_identity(target_path.parent().unwrap_or(Path::new("."))).unwrap_or_default();
+    // 确认后同路径换目录：目录身份变化即停住本行，绝不写新目录。
+    if authorized_target.is_none()
+        && !ticket.directory_key.is_empty()
+        && current_dir != ticket.directory_key
+    {
+        mark_needs_reconcile(ticket, index, "layout_export.dir_changed");
+        persist(archive, ticket, expected_generation)?;
+        return Ok(());
+    }
+    // 首次派工前遇到同名文件（即使字节相同）：保留原文件并停在可核对状态。
+    if row.publish_intent.is_none() && target_path.exists() {
+        mark_needs_reconcile(ticket, index, "layout_export.target_exists");
+        persist(archive, ticket, expected_generation)?;
+        return Ok(());
+    }
+    let bytes = match render_row(
+        service,
+        archive,
+        scene,
+        document,
+        &row,
+        slice_target,
+        render_cache,
+    ) {
         Ok(bytes) => bytes,
         Err(error) => {
             mark_failed(ticket, index, &error.stable_code());
@@ -1070,14 +2273,12 @@ fn execute_row(
     if let Some(expected) = &row.sha256
         && !expected.eq_ignore_ascii_case(&actual_sha)
     {
-        // 冻结行重算摘要与原预期不符：不发布、不覆盖，留给用户核对。
         mark_failed(ticket, index, "layout_export.render_changed");
         persist(archive, ticket, expected_generation)?;
         return Ok(());
     }
     let mut authorized_handle = None;
     if let Some((generation, _, dir_identity)) = authorized_target {
-        // 领取时复核恢复身份与行计划：代次变化、暂停或授权失效则停住本行且不写盘。
         migration::ensure_row_authorized(
             archive,
             "layout",
@@ -1097,7 +2298,6 @@ fn execute_row(
             handle.identity().as_string() == *dir_identity && handle.still_resolves()
         });
         if !valid {
-            // 目录被替换或身份不符：受影响行停住并等待重新核对。
             mark_needs_reconcile(ticket, index, "migration.target_changed");
             let _ = migration::mark_row_requires_replan(
                 archive,
@@ -1111,7 +2311,6 @@ fn execute_row(
         }
         let opened = opened.map_err(|_| ServiceError::Fault("migration.target_changed"))?;
         if opened.exists(file_name).unwrap_or(true) {
-            // 确认后出现同名文件（即使同内容）：不覆盖、不复用，停住等待重新核对。
             mark_needs_reconcile(ticket, index, "migration.target_exists");
             let _ = migration::mark_row_requires_replan(
                 archive,
@@ -1125,13 +2324,27 @@ fn execute_row(
         }
         authorized_handle = Some(opened);
     }
-    // 写盘前先持久化发布意图与预期摘要：中断后重开可按行身份核对文件。
+    // 写盘前持久化发布意图（行、尝试号、目录身份、路径、文件名、暂存身份与预期摘要）。
+    let attempt = ticket.rows[index].attempt + 1;
+    let temp_file_name = format!(
+        ".lc-v420-{}-{}-a{attempt}.tmp",
+        sanitize_base_name(&ticket.batch_id),
+        sanitize_base_name(&row.row_id)
+    );
     {
         let intent = &mut ticket.rows[index];
         intent.state = RowState::Running;
-        intent.attempt += 1;
+        intent.attempt = attempt;
         intent.reason = None;
         intent.sha256 = Some(actual_sha.clone());
+        intent.publish_intent = Some(PublishIntent {
+            attempt,
+            directory_identity: current_dir.clone(),
+            path: target_path.to_string_lossy().to_string(),
+            file_name: row.file_name.clone(),
+            temp_file_name: temp_file_name.clone(),
+            expected_sha256: actual_sha.clone(),
+        });
     }
     persist(archive, ticket, expected_generation)?;
     if let (Some(handle), Some((generation, _, _))) =
@@ -1141,17 +2354,14 @@ fn execute_row(
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("layout");
-        let token = format!(
-            "{}-{}",
-            row.row_id.replace([':', '/'], "_"),
-            ticket.rows[index].attempt
-        );
+        let token = format!("{}-{}", row.row_id.replace([':', '/'], "_"), attempt);
         match publish_relative_no_overwrite(handle, file_name, &bytes, &actual_sha, &token) {
             Ok(bytes_written) => {
                 let settled = &mut ticket.rows[index];
                 settled.state = RowState::Published;
                 settled.bytes = Some(bytes_written);
                 settled.reason = None;
+                settled.publish_intent = None;
                 persist(archive, ticket, expected_generation)?;
             }
             Err(code) => {
@@ -1173,30 +2383,131 @@ fn execute_row(
         let _ = generation;
         return Ok(());
     }
-    match publish_no_overwrite(&target_path, &bytes, &actual_sha) {
+    // 普通行：从本次尝试的同目录暂存文件独占发布；结算前保留暂存供中断核对。
+    let parent = target_path
+        .parent()
+        .ok_or(ServiceError::Fault("layout_export.target_dir"))?;
+    let expected = actual_sha.to_ascii_lowercase();
+    let temp_path = parent.join(&temp_file_name);
+    let _ = std::fs::remove_file(&temp_path);
+    let staged = (|| -> Result<u64, String> {
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+                .map_err(|_| "layout_export.io".to_string())?;
+            file.write_all(&bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(|_| "layout_export.io".to_string())?;
+        }
+        if file_sha256(&temp_path).as_deref() != Some(expected.as_str()) {
+            return Err("layout_export.publish_digest".to_string());
+        }
+        match std::fs::hard_link(&temp_path, &target_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err("layout_export.target_exists".to_string());
+            }
+            Err(_) => {
+                // 文件系统不支持硬链接时退回 create_new 复制（绝不覆盖既有文件）。
+                let mut out = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target_path)
+                    .map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::AlreadyExists {
+                            "layout_export.target_exists".to_string()
+                        } else {
+                            "layout_export.io".to_string()
+                        }
+                    })?;
+                out.write_all(&bytes)
+                    .and_then(|()| out.sync_all())
+                    .map_err(|_| "layout_export.io".to_string())?;
+            }
+        }
+        if file_sha256(&target_path).as_deref() != Some(expected.as_str()) {
+            let _ = std::fs::remove_file(&target_path);
+            return Err("layout_export.publish_verify".to_string());
+        }
+        std::fs::metadata(&target_path)
+            .map(|meta| meta.len())
+            .map_err(|_| "layout_export.publish_verify".to_string())
+    })();
+    match staged {
         Ok(bytes_written) => {
-            let settled = &mut ticket.rows[index];
-            settled.state = RowState::Published;
-            settled.bytes = Some(bytes_written);
-            settled.reason = None;
+            publish_row(ticket, &row.row_id, bytes_written, Some(attempt))
+                .map_err(ServiceError::Fault)?;
+            let _ = std::fs::remove_file(&temp_path);
             persist(archive, ticket, expected_generation)?;
         }
         Err(code) => {
-            mark_failed(ticket, index, &code);
+            if code == "layout_export.target_exists" {
+                mark_needs_reconcile(ticket, index, &code);
+            } else {
+                mark_failed(ticket, index, &code);
+                let _ = std::fs::remove_file(&temp_path);
+            }
             persist(archive, ticket, expected_generation)?;
         }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_row(
     service: &EditorService,
     archive: &Archive,
     scene: &FrozenScene,
     document: &LayoutDocument,
     row: &LayoutTicketRow,
+    slice_target: Option<(u32, u32)>,
+    render_cache: &mut RowRenderCache,
 ) -> Result<Vec<u8>, ServiceError> {
     let format = parse_format(&row.format)?;
+    // 切片票：先按整幅规格求值一次（同票同场景复用缓存与预算租约），再按行矩形提取编码。
+    if let Some((sw, sh)) = slice_target {
+        let cache_key = format!("{}:{}x{}", scene.document_key, sw, sh);
+        if !render_cache.scenes.contains_key(&cache_key) {
+            let inputs = assemble_document_inputs(service, archive, scene, document, sw, sh)?;
+            let spec = LayoutExportSpec {
+                width: sw,
+                height: sh,
+                format: LayoutExportFormat::Png,
+                quality: 90,
+            };
+            let buffer_bytes = u64::from(sw)
+                .saturating_mul(u64::from(sh))
+                .saturating_mul(4)
+                .saturating_mul(4);
+            let lease = service.budget_lease_for_layout_scene(buffer_bytes)?;
+            let linear = crate::layout_export::compose_scene_linear(document, &inputs, &spec)?;
+            render_cache
+                .scenes
+                .insert(cache_key.clone(), (linear, lease));
+        }
+        let (linear, _lease) = render_cache
+            .scenes
+            .get(&cache_key)
+            .ok_or(ServiceError::Fault("layout_export.slice_cache"))?;
+        let rect = lumicraft_core::SliceRect {
+            index: row.index,
+            row: 0,
+            column: 0,
+            x: row.x,
+            y: row.y,
+            width: row.width,
+            height: row.height,
+        };
+        return crate::layout_export::export_slice_bytes(
+            linear,
+            (sw, sh),
+            &rect,
+            format.encoder(),
+            lumicraft_io::output::JPEG_QUALITY,
+        );
+    }
     let spec = LayoutExportSpec {
         width: row.width,
         height: row.height,
@@ -1300,16 +2611,21 @@ fn collect_node_inputs(
                 inputs.assets.push(asset);
             }
             LayoutNodeKind::Text(text) => {
-                let asset = text_asset(
-                    service,
-                    scene,
-                    node.node_id,
-                    text,
-                    &node.transform,
-                    scale_x,
-                    scale_y,
-                )?;
-                inputs.assets.push(asset);
+                // V4-20 任务12：用冻结字形覆盖率装配文字素材（字体移走/同名更换不影响输出）。
+                if let Some(glyph) = verify_frozen_text_glyph(service, scene, node, text)? {
+                    inputs
+                        .assets
+                        .push(caption_asset(node.node_id, text, glyph)?);
+                } else {
+                    inputs.assets.push(legacy_text_asset(
+                        service,
+                        node.node_id,
+                        text,
+                        &node.transform,
+                        scale_x,
+                        scale_y,
+                    )?);
+                }
             }
             LayoutNodeKind::Shape(shape) => {
                 inputs.assets.push(shape_asset(
@@ -1597,6 +2913,137 @@ fn prepare_caption_glyphs(
     Ok((texts, glyphs))
 }
 
+/// V4-20 任务12 · 冻结可见普通文字在目标尺度的字形覆盖（输出不依赖运行时字体/装配器）。
+fn prepare_text_glyphs(
+    service: &EditorService,
+    document: &LayoutDocument,
+    target_w: u32,
+    target_h: u32,
+) -> Result<Vec<FrozenCaptionGlyph>, ServiceError> {
+    fn walk(nodes: &[LayoutNode], out: &mut Vec<(u64, TextContent, FrameTransform)>) {
+        for node in nodes {
+            match &node.kind {
+                LayoutNodeKind::Text(text) => {
+                    out.push((node.node_id, text.clone(), node.transform));
+                }
+                LayoutNodeKind::Group | LayoutNodeKind::Root => walk(&node.children, out),
+                _ => {}
+            }
+        }
+    }
+    let mut tasks = Vec::new();
+    walk(&document.root.children, &mut tasks);
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let binary = service.coretext_binary()?;
+    let scale = (f64::from(target_w) / f64::from(document.canvas_width.max(1)))
+        .midpoint(f64::from(target_h) / f64::from(document.canvas_height.max(1)));
+    let assembler = CoreTextAssembler::new(binary);
+    let mut glyphs = Vec::with_capacity(tasks.len());
+    for (node_id, text, transform) in tasks {
+        let layout = assembler.assemble_process(&GlyphAssembleRequest::from_text(
+            &text,
+            transform.width.max(1),
+        ))?;
+        if layout.missing_glyphs > 0 {
+            return Err(ServiceError::Fault("layout_export.glyph_missing"));
+        }
+        let request = GlyphRasterRequest::from_text(
+            &text,
+            transform.width.max(1),
+            transform.height.max(1),
+            scale,
+        );
+        let seq = GLYPH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp =
+            std::env::temp_dir().join(format!("lc-v420-text-{}-{seq}.raster", std::process::id()));
+        let raster = assembler.rasterize(&request, &tmp)?;
+        let _ = std::fs::remove_file(&tmp);
+        let layout_json = serde_json::to_string(&layout)
+            .map_err(|_| ServiceError::Fault("layout_export.serialize"))?;
+        glyphs.push(FrozenCaptionGlyph {
+            node_id,
+            glyph_ref: glyph_ref(node_id, &text, &transform),
+            layout_json,
+            fonts: layout.fonts_used(),
+            missing_glyphs: layout.missing_glyphs,
+            width: raster.width,
+            height: raster.height,
+            coverage_base64: base64::engine::general_purpose::STANDARD.encode(&raster.coverage),
+        });
+    }
+    Ok(glyphs)
+}
+
+/// 核对并取回普通文字的冻结字形；缺冻结对象或身份不符时 fail closed。
+fn verify_frozen_text_glyph<'a>(
+    service: &EditorService,
+    scene: &'a FrozenScene,
+    node: &LayoutNode,
+    text: &TextContent,
+) -> Result<Option<&'a FrozenCaptionGlyph>, ServiceError> {
+    let expected = glyph_ref(node.node_id, text, &node.transform);
+    if !scene.object_refs.iter().any(|r| r == &expected) {
+        return Err(ServiceError::Fault("layout_export.glyph_changed"));
+    }
+    // 旧票（V3-24/27 及迁移副本）没有冻结普通文字字形：沿用运行时装配器口径。
+    if !scene.text_glyphs_frozen {
+        let _ = service.coretext_binary()?;
+        return Ok(None);
+    }
+    let frozen = scene
+        .text_glyphs
+        .iter()
+        .find(|entry| entry.node_id == node.node_id)
+        .ok_or(ServiceError::Fault("layout_export.glyph_frozen_missing"))?;
+    if expected != frozen.glyph_ref || frozen.missing_glyphs > 0 {
+        return Err(ServiceError::Fault("layout_export.glyph_changed"));
+    }
+    Ok(Some(frozen))
+}
+
+/// 旧票普通文字的运行时装配素材（仅 `text_glyphs_frozen == false` 时回退）。
+fn legacy_text_asset(
+    service: &EditorService,
+    node_id: u64,
+    text: &TextContent,
+    transform: &FrameTransform,
+    scale_x: f64,
+    scale_y: f64,
+) -> Result<LayoutNodeAsset, ServiceError> {
+    let binary = service.coretext_binary()?;
+    let assembler = CoreTextAssembler::new(binary);
+    let layout = assembler.assemble_process(&GlyphAssembleRequest::from_text(
+        text,
+        transform.width.max(1),
+    ))?;
+    let request = GlyphRasterRequest::from_text(
+        text,
+        transform.width.max(1),
+        transform.height.max(1),
+        scale_x.midpoint(scale_y),
+    );
+    let seq = GLYPH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!(
+        "lc-v420-legacy-text-{}-{seq}.raster",
+        std::process::id()
+    ));
+    let raster = assembler.rasterize(&request, &tmp)?;
+    let _ = std::fs::remove_file(&tmp);
+    let frozen = FrozenCaptionGlyph {
+        node_id,
+        glyph_ref: glyph_ref(node_id, text, transform),
+        layout_json: String::new(),
+        fonts: layout.fonts_used(),
+        missing_glyphs: layout.missing_glyphs,
+        width: raster.width,
+        height: raster.height,
+        coverage_base64: base64::engine::general_purpose::STANDARD.encode(&raster.coverage),
+    };
+    caption_asset(node_id, text, &frozen)
+}
+
 // 按冻结照片绑定取回该修订的确认文档：实现移至 crate::layout_flow，
 // 单放、网格填格与整幅装配共用同一解析口径（本文件经顶部 use 引入）。
 fn pack_working_rgba(image: &lumicraft_core::WorkingImage) -> Vec<f32> {
@@ -1697,29 +3144,24 @@ fn frame_asset(
 
 /// V4-20 任务9 · 装配跨格前景：按自己冻结的照片修法渲染裁后照片，并把确认覆盖
 /// （已确认主体自动区含反选/手修，或离线手绘蒙版）映射到裁后网格后乘入透明度。
-fn foreground_photo_asset(
+#[allow(clippy::too_many_arguments)]
+fn mapped_foreground_coverage(
     service: &EditorService,
     archive: &Archive,
-    node_id: u64,
     fg: &lumicraft_core::ForegroundContent,
-) -> Result<LayoutNodeAsset, ServiceError> {
+    binding: &lumicraft_core::PhotoBinding,
+    document: &lumicraft_core::EditDocument,
+    geometry: &lumicraft_core::FrameGeometry,
+    extent: (u32, u32),
+    develop_key: &str,
+) -> Result<Vec<f32>, ServiceError> {
     use lumicraft_core::RegionGeometry;
-    let binding = fg.binding.as_ref().ok_or(ServiceError::Fault(
-        "layout_export.foreground_binding_missing",
-    ))?;
-    if !fg.mask.is_filled() {
-        return Err(ServiceError::Fault(
-            "layout_export.foreground_mask_unverified",
-        ));
-    }
-    let rendered = render_binding_photo(service, archive, node_id, binding)?;
-    let geometry_id = rendered.geometry.composition_id();
-    let mut mapped = if let Some(rest) = fg.mask.object_id.strip_prefix("brush:") {
+    let geometry_id = geometry.composition_id();
+    if let Some(rest) = fg.mask.object_id.strip_prefix("brush:") {
         let region_id: u32 = rest
             .parse()
             .map_err(|_| ServiceError::Fault("layout_export.foreground_mask_mismatch"))?;
-        let region = rendered
-            .document
+        let region = document
             .local_regions
             .iter()
             .find(|region| region.id == region_id)
@@ -1748,86 +3190,109 @@ fn foreground_photo_asset(
                 "layout_export.foreground_mask_mismatch",
             ));
         }
-        lumicraft_core::map_source_coverage_to_output(&rendered.geometry, &|x, y| {
-            lumicraft_core::compose_strokes(strokes, x, y)
+        return Ok(lumicraft_core::map_source_coverage_to_output(
+            geometry,
+            &|x, y| lumicraft_core::compose_strokes(strokes, x, y),
+        ));
+    }
+    // 已确认主体覆盖：对象须在位、内容身份一致、属于该修法确认文档当前启用的主体区，
+    // 且来源／显影键／源网格与冻结修法一致。
+    let confirmed = document
+        .local_regions
+        .iter()
+        .find_map(|region| match &region.geometry {
+            RegionGeometry::Auto {
+                auto_kind: lumicraft_core::AutoRegionKind::Subject,
+                object_id,
+                inverted,
+                strokes,
+            } if region.enabled && object_id == &fg.mask.object_id => {
+                Some((*inverted, strokes.clone()))
+            }
+            _ => None,
         })
-    } else {
-        // 已确认主体覆盖：对象须在位、内容身份一致、属于该修法确认文档当前启用的主体区，
-        // 且来源／显影键／源网格与冻结修法一致。
-        let confirmed = rendered
-            .document
-            .local_regions
-            .iter()
-            .find_map(|region| match &region.geometry {
-                RegionGeometry::Auto {
-                    auto_kind: lumicraft_core::AutoRegionKind::Subject,
-                    object_id,
-                    inverted,
-                    strokes,
-                } if region.enabled && object_id == &fg.mask.object_id => {
-                    Some((*inverted, strokes.clone()))
-                }
-                _ => None,
-            })
-            .ok_or(ServiceError::Fault(
-                "layout_export.foreground_mask_mismatch",
-            ))?;
-        let loaded = archive.load_auto_mask_metered(&fg.mask.object_id, service.budget());
-        let (stored, _lease) = match loaded {
-            Ok(Some(stored)) => stored,
-            Ok(None) => {
-                return Err(ServiceError::Fault("layout_export.foreground_mask_missing"));
-            }
-            Err(error @ (ServiceError::Budget(_) | ServiceError::BudgetOverLimit(_))) => {
-                return Err(error);
-            }
-            Err(_) => {
-                return Err(ServiceError::Fault(
-                    "layout_export.foreground_mask_unverified",
-                ));
-            }
-        };
-        let reference = &stored.reference;
-        if reference.kind != lumicraft_core::AutoRegionKind::Subject
-            || !reference
-                .content_id
-                .eq_ignore_ascii_case(&fg.mask.content_id)
-        {
+        .ok_or(ServiceError::Fault(
+            "layout_export.foreground_mask_mismatch",
+        ))?;
+    let loaded = archive.load_auto_mask_metered(&fg.mask.object_id, service.budget());
+    let (stored, _lease) = match loaded {
+        Ok(Some(stored)) => stored,
+        Ok(None) => {
+            return Err(ServiceError::Fault("layout_export.foreground_mask_missing"));
+        }
+        Err(error @ (ServiceError::Budget(_) | ServiceError::BudgetOverLimit(_))) => {
+            return Err(error);
+        }
+        Err(_) => {
             return Err(ServiceError::Fault(
-                "layout_export.foreground_mask_mismatch",
+                "layout_export.foreground_mask_unverified",
             ));
         }
-        if reference.source_size != rendered.extent
-            || !reference
-                .source_hex
-                .eq_ignore_ascii_case(&binding.content_id)
-            || reference.develop_key != rendered.develop_key
-        {
-            return Err(ServiceError::Fault("layout_export.foreground_mask_grid"));
-        }
-        let mask_binding = stored
-            .binding(&reference.expected_request())
-            .map_err(|_| ServiceError::Fault("layout_export.foreground_mask_mismatch"))?;
-        if !mask_binding
-            .coverage()
-            .content_id()
-            .eq_ignore_ascii_case(&reference.content_id)
-        {
-            return Err(ServiceError::Fault(
-                "layout_export.foreground_mask_mismatch",
-            ));
-        }
-        let cutout = lumicraft_core::SubjectCutout::new(
-            &mask_binding,
-            confirmed.0,
-            &confirmed.1,
-            rendered.extent,
-        )
-        .map_err(|_| ServiceError::Fault("layout_export.foreground_mask_grid"))?;
-        lumicraft_core::map_source_coverage_to_output(&rendered.geometry, &|x, y| {
-            cutout.weight_at(x, y)
-        })
     };
+    let reference = &stored.reference;
+    if reference.kind != lumicraft_core::AutoRegionKind::Subject
+        || !reference
+            .content_id
+            .eq_ignore_ascii_case(&fg.mask.content_id)
+    {
+        return Err(ServiceError::Fault(
+            "layout_export.foreground_mask_mismatch",
+        ));
+    }
+    if reference.source_size != extent
+        || !reference
+            .source_hex
+            .eq_ignore_ascii_case(&binding.content_id)
+        || reference.develop_key != develop_key
+    {
+        return Err(ServiceError::Fault("layout_export.foreground_mask_grid"));
+    }
+    let mask_binding = stored
+        .binding(&reference.expected_request())
+        .map_err(|_| ServiceError::Fault("layout_export.foreground_mask_mismatch"))?;
+    if !mask_binding
+        .coverage()
+        .content_id()
+        .eq_ignore_ascii_case(&reference.content_id)
+    {
+        return Err(ServiceError::Fault(
+            "layout_export.foreground_mask_mismatch",
+        ));
+    }
+    let cutout =
+        lumicraft_core::SubjectCutout::new(&mask_binding, confirmed.0, &confirmed.1, extent)
+            .map_err(|_| ServiceError::Fault("layout_export.foreground_mask_grid"))?;
+    Ok(lumicraft_core::map_source_coverage_to_output(
+        geometry,
+        &|x, y| cutout.weight_at(x, y),
+    ))
+}
+
+fn foreground_photo_asset(
+    service: &EditorService,
+    archive: &Archive,
+    node_id: u64,
+    fg: &lumicraft_core::ForegroundContent,
+) -> Result<LayoutNodeAsset, ServiceError> {
+    let binding = fg.binding.as_ref().ok_or(ServiceError::Fault(
+        "layout_export.foreground_binding_missing",
+    ))?;
+    if !fg.mask.is_filled() {
+        return Err(ServiceError::Fault(
+            "layout_export.foreground_mask_unverified",
+        ));
+    }
+    let rendered = render_binding_photo(service, archive, node_id, binding)?;
+    let mut mapped = mapped_foreground_coverage(
+        service,
+        archive,
+        fg,
+        binding,
+        &rendered.document,
+        &rendered.geometry,
+        rendered.extent,
+        &rendered.develop_key,
+    )?;
     let mut asset = rendered.asset;
     if mapped.len() != asset.width as usize * asset.height as usize
         || mapped.len() * 4 != asset.samples.len()
@@ -1841,38 +3306,146 @@ fn foreground_photo_asset(
     Ok(asset)
 }
 
-fn text_asset(
-    service: &EditorService,
-    scene: &FrozenScene,
-    node_id: u64,
-    text: &TextContent,
+/// V4-20 任务10 · 前景覆盖叠加预览：按采用时的取景把覆盖换算到可见内框坐标，
+/// 与画布上的前景实像对齐，供切片检查时看主体覆盖与切线的交叠。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForegroundCoverageOverlay {
+    pub node_id: u64,
+    /// 可见内框（设计像素，未旋转矩形；由节点变换旋转/翻转）。
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub angle_millideg: i32,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub preview_width: u32,
+    pub preview_height: u32,
+    /// 行优先覆盖预览，0…255。
+    pub preview: Vec<u8>,
+    pub coverage_permille: u16,
+}
+
+struct ForegroundOverlayPreview {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    preview_width: u32,
+    preview_height: u32,
+    preview: Vec<u8>,
+    coverage_permille: u16,
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_arguments
+)]
+fn foreground_overlay_preview(
+    mapped: &[f32],
+    grid_w: u32,
+    grid_h: u32,
     transform: &FrameTransform,
-    scale_x: f64,
-    scale_y: f64,
-) -> Result<LayoutNodeAsset, ServiceError> {
-    let expected_ref = glyph_ref(node_id, text, transform);
-    if !scene.object_refs.iter().any(|r| r == &expected_ref) {
-        return Err(ServiceError::Fault("layout_export.glyph_changed"));
+    fg: &lumicraft_core::ForegroundContent,
+) -> ForegroundOverlayPreview {
+    let inner =
+        (f32::from(fg.inner_pad_permille) / 1000.0) * transform.width.min(transform.height) as f32;
+    let vis_w = (transform.width as f32 - 2.0 * inner).max(1.0);
+    let vis_h = (transform.height as f32 - 2.0 * inner).max(1.0);
+    let aspect = vis_w / vis_h;
+    let preview_max = 96.0_f32;
+    let scale = preview_max / vis_w.max(vis_h);
+    let pw = ((vis_w * scale).round() as u32).max(1);
+    let ph = ((vis_h * scale).round() as u32).max(1);
+    let mut preview = Vec::with_capacity((pw * ph) as usize);
+    let mut total = 0.0_f64;
+    for py in 0..ph {
+        for px in 0..pw {
+            let u = (px as f32 + 0.5) / pw as f32;
+            let v = (py as f32 + 0.5) / ph as f32;
+            let value = lumicraft_core::sample_cover_scalar(
+                mapped,
+                grid_w,
+                grid_h,
+                u,
+                v,
+                aspect,
+                fg.framing.fit,
+                fg.framing.scale_percent,
+                fg.framing.center_x_permille,
+                fg.framing.center_y_permille,
+            )
+            .clamp(0.0, 1.0);
+            total += f64::from(value);
+            preview.push((value * 255.0).round() as u8);
+        }
     }
-    let binary = service.coretext_binary()?;
-    let scale = scale_x.midpoint(scale_y);
-    let req = GlyphRasterRequest::from_text(text, transform.width, transform.height, scale);
-    let seq = GLYPH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp =
-        std::env::temp_dir().join(format!("lc-v327-glyph-{}-{seq}.raster", std::process::id()));
-    let raster = CoreTextAssembler::new(binary).rasterize(&req, &tmp)?;
-    let _ = std::fs::remove_file(&tmp);
-    let inverse = 1.0_f32 / 255.0;
-    let mut samples = Vec::with_capacity(raster.coverage.len() * 4);
-    for coverage in &raster.coverage {
-        let alpha = f32::from(*coverage) * inverse;
-        samples.extend_from_slice(&[text.color.r, text.color.g, text.color.b, alpha]);
+    let coverage_permille = ((total / f64::from(pw * ph)) * 1000.0)
+        .round()
+        .clamp(0.0, 1000.0) as u16;
+    ForegroundOverlayPreview {
+        x: transform.x + inner.round() as i32,
+        y: transform.y + inner.round() as i32,
+        width: vis_w.round().max(1.0) as u32,
+        height: vis_h.round().max(1.0) as u32,
+        preview_width: pw,
+        preview_height: ph,
+        preview,
+        coverage_permille,
     }
-    Ok(LayoutNodeAsset {
+}
+
+pub(crate) fn foreground_coverage_overlay(
+    service: &EditorService,
+    archive: &Archive,
+    node_id: u64,
+    transform: &FrameTransform,
+    fg: &lumicraft_core::ForegroundContent,
+) -> Result<ForegroundCoverageOverlay, ServiceError> {
+    let binding = fg.binding.as_ref().ok_or(ServiceError::Fault(
+        "layout_export.foreground_binding_missing",
+    ))?;
+    if !fg.mask.is_filled() {
+        return Err(ServiceError::Fault(
+            "layout_export.foreground_mask_unverified",
+        ));
+    }
+    let rendered = render_binding_photo(service, archive, node_id, binding)?;
+    let mapped = mapped_foreground_coverage(
+        service,
+        archive,
+        fg,
+        binding,
+        &rendered.document,
+        &rendered.geometry,
+        rendered.extent,
+        &rendered.develop_key,
+    )?;
+    let grid_w = rendered.geometry.output().width.max(1);
+    let grid_h = rendered.geometry.output().height.max(1);
+    if rendered.asset.width != grid_w
+        || rendered.asset.height != grid_h
+        || mapped.len() != grid_w as usize * grid_h as usize
+    {
+        return Err(ServiceError::Fault("layout_export.foreground_grid"));
+    }
+    let preview = foreground_overlay_preview(&mapped, grid_w, grid_h, transform, fg);
+    Ok(ForegroundCoverageOverlay {
         node_id,
-        width: raster.width,
-        height: raster.height,
-        samples,
+        x: preview.x,
+        y: preview.y,
+        width: preview.width,
+        height: preview.height,
+        angle_millideg: transform.angle_millideg,
+        flip_h: transform.flip_h,
+        flip_v: transform.flip_v,
+        preview_width: preview.preview_width,
+        preview_height: preview.preview_height,
+        preview: preview.preview,
+        coverage_permille: preview.coverage_permille,
     })
 }
 
@@ -1975,85 +3548,4 @@ fn shape_asset(
         height,
         samples,
     }
-}
-
-fn publish_no_overwrite(target: &Path, bytes: &[u8], expected_sha: &str) -> Result<u64, String> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| "layout_export.target_dir".to_string())?;
-    if !parent.is_dir() {
-        return Err("layout_export.target_dir".to_string());
-    }
-    let expected = expected_sha.to_ascii_lowercase();
-    if target.exists() {
-        return match file_sha256(target) {
-            Some(actual) if actual == expected => std::fs::metadata(target)
-                .map(|m| m.len())
-                .map_err(|_| "layout_export.io".to_string()),
-            _ => Err("layout_export.target_exists".to_string()),
-        };
-    }
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("layout");
-    let tmp = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|_| "layout_export.io".to_string())?;
-        file.write_all(bytes)
-            .map_err(|_| "layout_export.io".to_string())?;
-        file.sync_all()
-            .map_err(|_| "layout_export.io".to_string())?;
-    }
-    if file_sha256(&tmp).as_deref() != Some(expected.as_str()) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err("layout_export.publish_digest".to_string());
-    }
-    match std::fs::hard_link(&tmp, target) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err("layout_export.target_exists".to_string());
-        }
-        Err(_) => {
-            // 文件系统不支持硬链接时退回 create_new 复制（同样不覆盖既有文件）。
-            let mut out = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(target)
-            {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err("layout_export.target_exists".to_string());
-                }
-                Err(_) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err("layout_export.io".to_string());
-                }
-            };
-            let copied = out.write_all(bytes).and_then(|()| out.sync_all());
-            drop(out);
-            let _ = std::fs::remove_file(&tmp);
-            if copied.is_err() {
-                let _ = std::fs::remove_file(target);
-                return Err("layout_export.io".to_string());
-            }
-        }
-    }
-    // 回读核对最终文件摘要，作为结算成功的发布证据。
-    if file_sha256(target).as_deref() != Some(expected.as_str()) {
-        let _ = std::fs::remove_file(target);
-        return Err("layout_export.publish_verify".to_string());
-    }
-    std::fs::metadata(target)
-        .map(|m| m.len())
-        .map_err(|_| "layout_export.publish_verify".to_string())
 }

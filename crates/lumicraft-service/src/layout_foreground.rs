@@ -617,6 +617,40 @@ pub(crate) fn diagnostics(
     out
 }
 
+/// 可见跨格前景的覆盖叠加预览（只读，供画布切片检查看主体覆盖与切线交叠）。
+pub(crate) fn overlays(
+    service: &EditorService,
+    archive: &Archive,
+    document: &LayoutDocument,
+) -> Result<Vec<crate::layout_export_flow::ForegroundCoverageOverlay>, ServiceError> {
+    fn walk(
+        node: &LayoutNode,
+        service: &EditorService,
+        archive: &Archive,
+        out: &mut Vec<crate::layout_export_flow::ForegroundCoverageOverlay>,
+    ) -> Result<(), ServiceError> {
+        if !node.visible {
+            return Ok(());
+        }
+        if let LayoutNodeKind::Foreground(fg) = &node.kind {
+            out.push(crate::layout_export_flow::foreground_coverage_overlay(
+                service,
+                archive,
+                node.node_id,
+                &node.transform,
+                fg,
+            )?);
+        }
+        for child in &node.children {
+            walk(child, service, archive, out)?;
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(&document.root, service, archive, &mut out)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::too_many_lines)]

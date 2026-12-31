@@ -592,6 +592,11 @@ const POSITION_QUERIES: &[(&str, &str)] = &[
          ORDER BY batch_id",
     ),
     (
+        "layout_batch_draft",
+        "SELECT draft_id, template_id, template_revision, revision, length(payload), created_at, \
+                updated_at FROM layout_batch_draft ORDER BY draft_id",
+    ),
+    (
         "layout_confirmed_document",
         "SELECT content_id, variant_id, revision, document_schema, length(document), created_at \
          FROM layout_confirmed_document ORDER BY content_id, variant_id, revision",

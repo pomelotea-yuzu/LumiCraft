@@ -10,7 +10,7 @@ use crate::backup::bundle::migration::{self, MigrationAccess};
 use crate::error::ServiceError;
 use crate::layout_ticket::{
     FrozenScene, LayoutTicket, LayoutTicketRow, RowState, begin_row, cancel_row, cancel_ticket,
-    fail_row, publish_row, retry_unfinished, scene_objects_verified,
+    fail_row, publish_row, retry_unfinished, scene_objects_verified, stop_resumable,
 };
 
 /// 生成稳定批次 ID：时间纳秒 + 单调序列，只增不复用。
@@ -115,8 +115,11 @@ pub fn start_row(
     archive: &Archive,
     batch_id: &str,
     row_id: &str,
+    expected_attempt: Option<u64>,
 ) -> Result<LayoutTicket, ServiceError> {
-    advance_row(archive, batch_id, |t| begin_row(t, row_id))
+    advance_row(archive, batch_id, |t| {
+        begin_row(t, row_id, expected_attempt)
+    })
 }
 
 /// 发布一行（便捷封装）。
@@ -125,8 +128,11 @@ pub fn finish_row(
     batch_id: &str,
     row_id: &str,
     bytes: u64,
+    expected_attempt: Option<u64>,
 ) -> Result<LayoutTicket, ServiceError> {
-    advance_row(archive, batch_id, |t| publish_row(t, row_id, bytes))
+    advance_row(archive, batch_id, |t| {
+        publish_row(t, row_id, bytes, expected_attempt)
+    })
 }
 
 /// 失败一行（便捷封装）。
@@ -135,8 +141,11 @@ pub fn mark_row_failed(
     batch_id: &str,
     row_id: &str,
     reason: &str,
+    expected_attempt: Option<u64>,
 ) -> Result<LayoutTicket, ServiceError> {
-    advance_row(archive, batch_id, |t| fail_row(t, row_id, reason))
+    advance_row(archive, batch_id, |t| {
+        fail_row(t, row_id, reason, expected_attempt)
+    })
 }
 
 /// 取消一行（便捷封装）。
@@ -152,6 +161,17 @@ pub fn cancel_one_row(
 pub fn cancel_all(archive: &Archive, batch_id: &str) -> Result<LayoutTicket, ServiceError> {
     advance_row(archive, batch_id, |t| {
         cancel_ticket(t);
+        Ok(())
+    })
+}
+
+/// 可续停止：持久化暂停领取，未派工行回到 `NotRun`；已发布行不动。
+pub fn stop_resumable_ticket(
+    archive: &Archive,
+    batch_id: &str,
+) -> Result<LayoutTicket, ServiceError> {
+    advance_row(archive, batch_id, |t| {
+        stop_resumable(t);
         Ok(())
     })
 }
@@ -191,6 +211,8 @@ pub fn freeze_scene(
         document_json,
         caption_texts: Vec::new(),
         caption_glyphs: Vec::new(),
+        text_glyphs: Vec::new(),
+        text_glyphs_frozen: false,
     }
 }
 
@@ -224,6 +246,10 @@ pub fn ticket_rows(
             reason: None,
             attempt: 0,
             sha256: None,
+            scene_index: 0,
+            draft_row_id: String::new(),
+
+            publish_intent: None,
         })
         .collect()
 }
@@ -272,10 +298,20 @@ mod tests {
                     reason: None,
                     attempt: 0,
                     sha256: None,
+                    scene_index: 0,
+                    draft_row_id: String::new(),
+                    publish_intent: None,
                 })
                 .collect(),
             stopped: false,
             frozen_revision: 1,
+
+            mode: "whole".to_string(),
+            scene_width: 0,
+            scene_height: 0,
+            scenes: Vec::new(),
+            draft_id: String::new(),
+            directory_key: String::new(),
         }
     }
 
@@ -293,10 +329,10 @@ mod tests {
         let (_dir, a) = archive("dispatch");
         let t = ticket("b2");
         accept_layout_ticket(&a, &t, &["src".to_string(), "obj".to_string()]).unwrap();
-        start_row(&a, "b2", "b2:r1").unwrap();
-        finish_row(&a, "b2", "b2:r1", 100).unwrap();
-        start_row(&a, "b2", "b2:r2").unwrap();
-        mark_row_failed(&a, "b2", "b2:r2", "io").unwrap();
+        start_row(&a, "b2", "b2:r1", None).unwrap();
+        finish_row(&a, "b2", "b2:r1", 100, None).unwrap();
+        start_row(&a, "b2", "b2:r2", None).unwrap();
+        mark_row_failed(&a, "b2", "b2:r2", "io", None).unwrap();
         let pending = unfinished_tickets(&a).unwrap();
         assert_eq!(pending.len(), 1);
         resume_ticket(&a, "b2").unwrap();
@@ -310,8 +346,8 @@ mod tests {
         let (_dir, a) = archive("cancel");
         let t = ticket("b3");
         accept_layout_ticket(&a, &t, &["src".to_string(), "obj".to_string()]).unwrap();
-        start_row(&a, "b3", "b3:r1").unwrap();
-        finish_row(&a, "b3", "b3:r1", 10).unwrap();
+        start_row(&a, "b3", "b3:r1", None).unwrap();
+        finish_row(&a, "b3", "b3:r1", 10, None).unwrap();
         cancel_all(&a, "b3").unwrap();
         let t = load_layout_ticket(&a, "b3").unwrap();
         assert!(t.stopped);

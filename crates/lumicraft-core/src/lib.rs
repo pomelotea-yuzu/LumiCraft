@@ -94,7 +94,7 @@ pub use layout_batch::{
 };
 pub use layout_eval::{
     LayoutInputs, LayoutMaskField, LayoutNodeAsset, compose_layout, layout_mask_key,
-    map_source_coverage_to_output, shape_key, text_glyph_key,
+    map_source_coverage_to_output, sample_cover_scalar, shape_key, text_glyph_key,
 };
 pub use layout_grid::{
     GridBuildReport, GridSpec, build_grid, rearrange_frames, restore_empty_frame,

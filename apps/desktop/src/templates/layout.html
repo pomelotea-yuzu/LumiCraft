@@ -47,9 +47,14 @@
       <input id="layout-slice-cols" type="number" value="3" min="1" max="64" aria-label="切片列数">
       <label>留隙 <input id="layout-slice-gutter" type="number" value="0" min="0" aria-label="切片留隙"></label>
       <label>长边 <input id="layout-slice-edge" type="number" value="1600" min="1" aria-label="整幅长边"></label>
-      <button id="layout-slice-apply" type="button" title="写入切片设置（一步历史）">设置切片</button>
+      <button id="layout-slice-apply" type="button" title="写入切片设置（一步历史；同行列保序）">设置切片</button>
       <button id="layout-slice-plan" type="button" title="预检出片尺寸、顺序与命名">预检切片</button>
+      <label><input id="layout-slice-check-fg" type="checkbox" title="临时显示跨格主体覆盖与切线交叠"> 检查主体覆盖</label>
       <span id="layout-slice-note" role="status" aria-live="polite"></span>
+      <label>范围 <select id="layout-export-mode" aria-label="导出范围" title="整幅或切片">
+        <option value="whole">整幅</option>
+        <option value="slice">切片</option>
+      </select></label>
       <label>整幅格式 <select id="layout-export-format" aria-label="整幅成片格式" title="整幅出片格式">
         <option value="png">PNG</option>
         <option value="jpeg">JPEG</option>
@@ -85,6 +90,26 @@
       <label>字号 <input id="layout-text-size" type="number" value="24" min="1" aria-label="字号"></label>
       <span id="layout-font-note" role="status" aria-live="polite"></span>
     </div>
+    <div class="layout-toolbar" id="layout-slice-detail-tools">
+      <label>裁切 左‰ <input id="layout-slice-crop-left" type="number" value="0" min="0" max="1000" aria-label="切片裁切左"></label>
+      <label>上‰ <input id="layout-slice-crop-top" type="number" value="0" min="0" max="1000" aria-label="切片裁切上"></label>
+      <label>右‰ <input id="layout-slice-crop-right" type="number" value="1000" min="0" max="1000" aria-label="切片裁切右"></label>
+      <label>下‰ <input id="layout-slice-crop-bottom" type="number" value="1000" min="0" max="1000" aria-label="切片裁切下"></label>
+      <label>竖切线‰ <input id="layout-slice-vcuts" type="text" aria-label="竖切线千分比列表" placeholder="如 333,666" size="10"></label>
+      <label>横切线‰ <input id="layout-slice-hcuts" type="text" aria-label="横切线千分比列表" placeholder="如 333,666" size="10"></label>
+      <label>竖留隙 <input id="layout-slice-vgutters" type="text" aria-label="竖切线留隙像素列表" placeholder="如 20,20" size="8"></label>
+      <label>横留隙 <input id="layout-slice-hgutters" type="text" aria-label="横切线留隙像素列表" placeholder="如 20,20" size="8"></label>
+      <span id="layout-slice-selected" role="status" aria-live="polite"></span>
+    </div>
+    <div id="layout-slice-confirm" hidden>
+      <span id="layout-slice-confirm-text"></span>
+      <button id="layout-slice-confirm-apply" type="button" title="确认按行重新编号并写入新网格">确认按行重新编号</button>
+      <button id="layout-slice-confirm-cancel" type="button" title="取消修改行列，保留原切片设置">取消</button>
+    </div>
+    <details id="layout-slice-fold" hidden>
+      <summary>切片清单（按需展开）</summary>
+      <div id="layout-slice-plan-list" role="list"></div>
+    </details>
     <div class="layout-body">
       <aside id="layout-works" aria-label="作品与模板">
         <div class="layout-list-title">最近作品</div>
@@ -111,6 +136,7 @@
             <button id="layout-batch-close" type="button" title="关闭套版草稿视图回到作品画布">关闭草稿</button>
           </div>
           <div id="layout-batch-creations" role="list" aria-live="polite"></div>
+          <div id="layout-batch-export-report" aria-live="polite"></div>
           <div class="layout-batch-body">
             <div id="layout-batch-rows" role="list"></div>
             <div class="layout-batch-preview-pane">
