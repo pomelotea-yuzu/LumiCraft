@@ -861,3 +861,421 @@ test("整幅预检两步流程：预检显示规格与依赖，接纳前复核�
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(doc.getElementById("layout-precheck-accept").hidden, true, "缺件阻止接纳");
 });
+
+test("题签：从选中画框添加、增删排序字段、切取值方式、样式与缺失策略、取消与撤销", async () => {
+  const captionDoc = () => ({
+    canvasWidth: 1200,
+    canvasHeight: 900,
+    pending: [],
+    root: { children: [
+      {
+        node_id: 2,
+        name: "照片框",
+        kind: {
+          Frame: {
+            framing: { fit: "Fill", scale_percent: 100, center_x_permille: 500, center_y_permille: 500 },
+            border: { outer_pad_permille: 0, inner_pad_permille: 0, radius_permille: 0, stroke_permille: 0, stroke_color: { r: 0, g: 0, b: 0 }, shadow: null },
+            binding: null,
+            mask: null,
+          },
+        },
+        transform: { x: 20, y: 20, width: 400, height: 300, angle_millideg: 0, flip_h: false, flip_v: false },
+        visible: true,
+        locked: false,
+        children: [],
+      },
+      {
+        node_id: 3,
+        name: "题签 3",
+        kind: {
+          Caption: {
+            source_frame_id: 2,
+            fields: [
+              { kind: "Camera", format: "", value: "Auto" },
+              { kind: "Lens", format: "", value: { Manual: "手动镜头" } },
+            ],
+            style: {
+              font_family: "system", font_weight: 400, font_size: 24,
+              letter_spacing_permille: 0, line_height_permille: 1200,
+              color: { r: 1, g: 1, b: 1 }, align: "Left", wrap: true,
+            },
+            missing: "Omit",
+          },
+        },
+        transform: { x: 40, y: 340, width: 360, height: 64, angle_millideg: 0, flip_h: false, flip_v: false },
+        visible: true,
+        locked: false,
+        children: [],
+      },
+    ] },
+  });
+  let openedDoc = captionDoc();
+  const { controller, doc, invoke } = makeController({
+    prod_layout_create_blank: { ...frameReceipt("la-cap", "题签作品"), document: captionDoc() },
+    prod_layout_open: () => ({ assetId: "la-cap", displayName: "题签作品", revision: 4, document: openedDoc, viewState: "" }),
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_add_caption: { ok: true, revision: 5, nodeId: 4 },
+    prod_layout_edit_caption: { ok: true, revision: 6 },
+    prod_layout_navigate: () => ({ assetId: "la-cap", displayName: "题签作品", revision: 5, document: openedDoc, viewState: "" }),
+  });
+  controller.createBlankFromHome(1200, 900, "题签作品");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const findAll = (root, pred, out = []) => {
+    if (pred(root)) out.push(root);
+    for (const child of root.children ?? []) findAll(child, pred, out);
+    return out;
+  };
+  const byClass = (root, cls) => findAll(root, (el) => String(el.className ?? "").split(/\s+/).includes(cls));
+  const byText = (root, text) => findAll(root, (el) => el.textContent === text && (el.children ?? []).length === 0);
+
+  // 1. 选中照片框后点「加题签」：以选中框为来源，一步确认。
+  doc.getElementById("layout-object-list").children[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-add-caption").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const addCall = invoke.calls.find((c) => c.cmd === "prod_layout_add_caption");
+  assert.ok(addCall, "调用加题签命令");
+  assert.equal(addCall.args.req.sourceFrameId, 2, "来源为选中画框");
+  assert.equal(addCall.args.req.assetId, "la-cap");
+  assert.equal(typeof addCall.args.req.x, "number");
+  assert.equal(typeof addCall.args.req.width, "number");
+
+  // 2. 选中题签：属性摘要显示来源框、字段计数、样式与缺失策略。
+  controller.renderCurrent();
+  await new Promise((r) => setTimeout(r, 0));
+  const objectList = doc.getElementById("layout-object-list").children;
+  assert.match(objectList[1].textContent, /题签：题签 3/);
+  objectList[1].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const propsEl = doc.getElementById("layout-object-props");
+  const summary = propsEl.children.map((r) => r.textContent);
+  assert.ok(summary.some((t) => t.includes("来源框：框 2")), "显示来源框");
+  assert.ok(summary.some((t) => t.includes("2 项 · 自动 1 / 手动 1 / 隐藏 0")), "显示字段计数");
+  assert.ok(summary.some((t) => t.includes("system · 400 · 24px · 左对齐")), "显示文字样式");
+  assert.ok(summary.some((t) => t.includes("省略该项不留分隔符")), "显示缺失策略");
+
+  // 3. 添加字段（第一个未用类别为焦距）、切隐藏、排序（镜头移到最前）。
+  byText(propsEl, "＋ 添加字段")[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(byClass(propsEl, "layout-caption-kind").length, 3, "新增字段行");
+  const kindsAfterAdd = byClass(propsEl, "layout-caption-kind");
+  assert.equal(kindsAfterAdd[2].value, "FocalLength", "新增字段取第一个未用类别");
+  const modes = byClass(propsEl, "layout-caption-mode");
+  modes[2].value = "Hidden";
+  modes[2].dispatch("change");
+  // 第二行（手动镜头）上移：镜头排到首位。
+  const moveUps = byText(propsEl, "上移");
+  assert.equal(moveUps.length, 2, "第 2、3 行可上移");
+  moveUps[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const reorderedKinds = byClass(propsEl, "layout-caption-kind").map((s) => s.value);
+  assert.deepEqual(reorderedKinds, ["Lens", "Camera", "FocalLength"], "镜头排到首位");
+  const reorderedManuals = byClass(propsEl, "layout-caption-manual");
+  assert.equal(reorderedManuals[0].value, "手动镜头", "排序后手动值跟随字段行");
+  const reorderedModes = byClass(propsEl, "layout-caption-mode").map((s) => s.value);
+  assert.deepEqual(reorderedModes, ["Manual", "Auto", "Hidden"], "取值方式跟随字段行");
+
+  // 4. 样式、缺失策略与位置。
+  const propsNow = doc.getElementById("layout-object-props");
+  const fieldInput = (label) => propsNow.children.find((c) => c.className === "layout-prop-field" && c.children[0]?.textContent === label)?.children[1];
+  fieldInput("字体").value = "PingFang SC";
+  fieldInput("字号").value = "30";
+  fieldInput("对齐").value = "Center";
+  fieldInput("换行").value = "false";
+  const missingSel = byClass(propsNow, "layout-caption-missing")[0];
+  missingSel.value = "Placeholder";
+  missingSel.dispatch("change");
+  fieldInput("占位文字").value = "—";
+  fieldInput("X").value = "48";
+  fieldInput("Y").value = "312";
+  // 修改 Camera 行（现 index 1）的格式。
+  const formatsNow = byClass(propsNow, "layout-caption-format");
+  formatsNow[1].value = "机身：{v}";
+  byText(propsNow, "应用题签")[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const editCall = invoke.calls.find((c) => c.cmd === "prod_layout_edit_caption");
+  assert.ok(editCall, "调用编辑题签命令");
+  const edit = editCall.args.req.edit;
+  assert.equal(editCall.args.req.nodeId, 3);
+  assert.equal(edit.source_frame_id, 2);
+  assert.deepEqual(edit.fields.map((f) => f.kind), ["Lens", "Camera", "FocalLength"]);
+  assert.deepEqual(edit.fields[0].value, { Manual: "手动镜头" }, "手动覆盖保留");
+  assert.equal(edit.fields[1].format, "机身：{v}", "格式随行");
+  assert.equal(edit.fields[2].value, "Hidden", "隐藏切换");
+  assert.equal(edit.font_family, "PingFang SC");
+  assert.equal(edit.font_weight, 400);
+  assert.equal(edit.font_size, 30);
+  assert.equal(edit.align, "Center");
+  assert.equal(edit.wrap, false);
+  assert.deepEqual(edit.missing, { Placeholder: "—" }, "缺失策略保存为占位文字");
+  assert.deepEqual(edit.transform, { x: 48, y: 312, width: 360, height: 64 });
+
+  // 5. 取消：改字号但不应用 → 切到其他对象再切回，草稿丢弃并按文档重读。
+  const propsAfterEdit = doc.getElementById("layout-object-props");
+  const sizeInput = propsAfterEdit.children.find((c) => c.className === "layout-prop-field" && c.children[0]?.textContent === "字号")?.children[1];
+  sizeInput.value = "99";
+  doc.getElementById("layout-object-list").children[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-object-list").children[1].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const propsReset = doc.getElementById("layout-object-props");
+  const sizeReset = propsReset.children.find((c) => c.className === "layout-prop-field" && c.children[0]?.textContent === "字号")?.children[1];
+  assert.equal(sizeReset.value, "24", "取消后丢弃未提交草稿，重读文档样式");
+
+  // 6. 单步撤销走排版历史。
+  doc.getElementById("layout-undo").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const undoCall = invoke.calls.find((c) => c.cmd === "prod_layout_navigate");
+  assert.equal(undoCall.args.direction, "undo", "撤销一步");
+});
+
+test("题签解析：显示字段状态与缺字体提示，迟到或作用域不符的回执作废", async () => {
+  const captionDoc = () => ({
+    canvasWidth: 1200,
+    canvasHeight: 900,
+    pending: [],
+    root: { children: [
+      { node_id: 2, name: "照片框", kind: { Frame: { framing: { fit: "Fill", scale_percent: 100, center_x_permille: 500, center_y_permille: 500 }, border: { outer_pad_permille: 0, inner_pad_permille: 0, radius_permille: 0, stroke_permille: 0, stroke_color: { r: 0, g: 0, b: 0 }, shadow: null }, binding: { content_id: "cid-1", variant_id: "", revision: 2 }, mask: null } }, transform: { x: 20, y: 20, width: 400, height: 300, angle_millideg: 0 }, visible: true, locked: false, children: [] },
+      { node_id: 3, name: "题签 3", kind: { Caption: { source_frame_id: 2, fields: [{ kind: "Camera", format: "", value: "Auto" }, { kind: "Lens", format: "", value: { Manual: "手动镜头" } }], style: { font_family: "NoSuchFont", font_weight: 400, font_size: 24, letter_spacing_permille: 0, line_height_permille: 1200, color: { r: 1, g: 1, b: 1 }, align: "Left", wrap: true }, missing: "Omit" } }, transform: { x: 40, y: 340, width: 360, height: 64, angle_millideg: 0 }, visible: true, locked: false, children: [] },
+    ] },
+  });
+  let staleResolve = null;
+  let generationSeen = [];
+  const { controller, doc } = makeController({
+    prod_layout_create_blank: { assetId: "la-res", displayName: "题签解析", revision: 4, document: captionDoc(), viewState: "" },
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_caption_resolve: (args) => {
+      const gen = args.req.generation;
+      generationSeen.push(gen);
+      const base = {
+        scope: {
+          targetKind: "work", targetId: "la-res", revision: 4, captionNodeId: 3,
+          sourceFrameId: 2, contentId: "cid-1", variantId: "", bindingRevision: 2, requestGeneration: gen,
+        },
+        sourceState: "verified",
+        fields: [
+          { kind: "Camera", format: "", mode: "auto", status: "verified", text: "LumiCam X1" },
+          { kind: "Lens", format: "", mode: "manual", status: "manual", text: "手动镜头" },
+        ],
+        canAccept: true,
+        reasons: [],
+        line: "LumiCam X1 · 手动镜头",
+        glyphs: {
+          requestedFont: "NoSuchFont", primaryFont: "Helvetica", fontsUsed: ["Helvetica"],
+          fallbackFonts: ["Helvetica"], fontMissing: true, missingGlyphs: 0, lineCount: 1, layout: { lines: [] },
+        },
+        glyphError: null,
+      };
+      if (gen === 1) {
+        return new Promise((resolve) => { staleResolve = () => resolve({ ...base, line: "STALE", fields: [{ kind: "Camera", format: "", mode: "auto", status: "pending", text: null }] }); });
+      }
+      if (gen === 3) {
+        return { ...base, scope: { ...base.scope, revision: 3 }, canAccept: false, reasons: ["camera:pending"] };
+      }
+      return base;
+    },
+  });
+  controller.createBlankFromHome(1200, 900, "题签解析");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const list = doc.getElementById("layout-object-list");
+  // 第一次选中题签：发出代次 1 请求（延迟回执）。
+  list.children[1].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(generationSeen[0], 1, "首次解析带请求代次");
+  // 换选其他对象再选回：代次 2 立即返回；先前代次 1 的回执迟到。
+  list.children[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  list.children[1].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(generationSeen[1], 2);
+  const statusHost = () => doc.getElementById("layout-object-props").children.find((c) => c.className === "layout-caption-status");
+  const hostText = () => (statusHost()?.children ?? []).map((r) => r.textContent).join("\n");
+  assert.match(hostText(), /机身（自动）：已核验「LumiCam X1」/, "显示已核验字段");
+  assert.match(hostText(), /镜头（手动）：手动「手动镜头」/, "显示手动覆盖");
+  assert.match(hostText(), /排版字体：Helvetica/, "显示实际排版字体");
+  assert.match(hostText(), /字体「NoSuchFont」不可用，按回退字体 Helvetica 排版/, "缺字体提示与回退");
+  // 迟到回执被丢弃：不覆盖当前解析结果。
+  staleResolve?.();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.doesNotMatch(hostText(), /STALE/, "迟到回执不得覆盖当前结果");
+  // 作用域修订不符（换片/换修订后的旧回执）：不渲染。
+  controller.renderCurrent();
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const props = doc.getElementById("layout-object-props");
+  const host = props.children.find((c) => c.className === "layout-caption-status");
+  assert.equal(host?.children.length ?? 0, 0, "修订不符的解析回执作废");
+});
+
+test("本机标识：导入受管素材、位置变换、失联提示与原文件恢复（V4-20 任务4）", async () => {
+  const blankDoc = () => ({ canvasWidth: 800, canvasHeight: 600, pending: [], root: { children: [] } });
+  const badgeDoc = () => ({
+    canvasWidth: 800,
+    canvasHeight: 600,
+    pending: [],
+    root: { children: [
+      {
+        node_id: 9,
+        name: "标识 9",
+        kind: { Badge: { asset: { content_id: "badgecontent123456", width: 32, height: 16, interpolation: 1 } } },
+        transform: { x: 280, y: 260, width: 240, height: 80, angle_millideg: 0, flip_h: false, flip_v: false },
+        visible: true,
+        locked: false,
+        children: [],
+      },
+    ] },
+  });
+  let resolvable = false;
+  const { controller, doc, invoke } = makeController({
+    prod_layout_create_blank: { assetId: "la-bd", displayName: "标识作品", revision: 1, document: blankDoc(), viewState: "" },
+    prod_layout_open: () => ({ assetId: "la-bd", displayName: "标识作品", revision: 2, document: badgeDoc(), viewState: "" }),
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_import_badge: { ok: true, revision: 2, nodeId: 9 },
+    prod_layout_badge_resolution: () => [
+      { nodeId: 9, name: "标识 9", resolvable, reason: resolvable ? "" : "layout.badge_missing" },
+    ],
+    prod_layout_restore_badge: () => {
+      resolvable = true;
+      return { ok: true };
+    },
+    prod_layout_edit_badge: { ok: true, revision: 3 },
+    "plugin:dialog|open": "/tmp/badge.png",
+  });
+  controller.createBlankFromHome(800, 600, "标识作品");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  // 添加对象入口导入本机标识。
+  doc.getElementById("layout-add-badge").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const importCall = invoke.calls.find((c) => c.cmd === "prod_layout_import_badge");
+  assert.ok(importCall, "调用了本机标识导入");
+  assert.equal(importCall.args.req.sourcePath, "/tmp/badge.png");
+  assert.equal(importCall.args.req.width, 240);
+  assert.equal(importCall.args.req.height, 80);
+  // 导入后选中新标识：属性显示受管素材与失联原因（失联可定位节点并恢复）。
+  const findAll = (root, pred, out = []) => {
+    if (pred(root)) out.push(root);
+    for (const child of root.children ?? []) findAll(child, pred, out);
+    return out;
+  };
+  const propsEl = doc.getElementById("layout-object-props");
+  const texts = () => findAll(propsEl, () => true).map((el) => String(el.textContent ?? ""));
+  assert.ok(texts().some((t) => t.includes("受管素材：badgeconte")), "显示受管素材身份与尺寸");
+  assert.ok(texts().some((t) => t.includes("标识素材失联")), "失联时指出对应节点");
+  const restoreBtn = findAll(propsEl, (el) => el.textContent === "从原文件恢复…")[0];
+  assert.ok(restoreBtn, "提供从原文件恢复入口");
+  restoreBtn.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const restoreCall = invoke.calls.find((c) => c.cmd === "prod_layout_restore_badge");
+  assert.equal(restoreCall.args.nodeId, 9);
+  assert.equal(restoreCall.args.candidatePath, "/tmp/badge.png");
+  // 位置变换一步确认。
+  const fieldInput = (label) => propsEl.children.find(
+    (c) => c.className === "layout-prop-field" && c.children[0]?.textContent === label,
+  )?.children[1];
+  assert.ok(fieldInput("X"), "标识位置输入可见");
+  fieldInput("X").value = "120";
+  fieldInput("宽").value = "180";
+  const apply = findAll(propsEl, (el) => el.textContent === "应用标识位置")[0];
+  assert.ok(apply, "应用标识位置按钮可见");
+  apply.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const editCall = invoke.calls.find((c) => c.cmd === "prod_layout_edit_badge");
+  assert.ok(editCall, "调用了标识编辑");
+  assert.equal(editCall.args.req.nodeId, 9);
+  assert.equal(editCall.args.req.edit.transform.x, 120);
+  assert.equal(editCall.args.req.edit.transform.width, 180);
+  assert.equal(editCall.args.req.edit.transform.height, 80);
+});
+
+test("首屏个人模板：清理后小图缓存、同名区分、按修订建作与重命名（V4-20 任务4）", async () => {
+  const createdUrls = [];
+  const revokedUrls = [];
+  const originalBlob = globalThis.Blob;
+  const originalURL = globalThis.URL;
+  globalThis.Blob = class { constructor(parts) { this.parts = parts; } };
+  globalThis.URL = class extends (originalURL ?? Object) {
+    static createObjectURL(blob) { const u = `blob:tpl-${createdUrls.length}`; createdUrls.push({ u, blob }); return u; }
+    static revokeObjectURL(u) { revokedUrls.push(u); }
+  };
+  try {
+    let templates = [
+      { assetId: "tpl-a1234", displayName: "摄影边框", revision: 2, canvasWidth: 1200, canvasHeight: 800 },
+      { assetId: "tpl-b5678", displayName: "摄影边框", revision: 1, canvasWidth: 900, canvasHeight: 600 },
+    ];
+    const thumbCalls = [];
+    const { controller, doc, invoke, win } = makeController({
+      prod_layout_list: (args) => (args.kind === "template" ? templates : []),
+      prod_layout_builtin_templates: [],
+      prod_layout_tickets: [],
+      prod_layout_template_thumbnail: (args) => {
+        thumbCalls.push(args.req);
+        return new Uint8Array([137, 80, 78, 71]);
+      },
+      prod_layout_create_from_template: { assetId: "la-new", displayName: "套用 摄影边框", revision: 1, document: { root: { children: [] }, canvasWidth: 1200, canvasHeight: 800, pending: [] }, viewState: "" },
+      prod_layout_rename_template: { ok: true, revision: 3 },
+    });
+    await controller.refreshLists();
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    const host = doc.getElementById("layout-personal-templates");
+    assert.equal(host.children.length, 2, "首屏列出两张个人模板卡");
+    const cardTexts = host.children.map((c) => c.children.map((x) => String(x.textContent ?? "")).join("|"));
+    assert.match(cardTexts[0], /摄影边框/, "显示模板名");
+    assert.match(cardTexts[0], /个人模板 · r2 · 1200 × 800 #1234/, "同名模板按身份尾号区分并显示修订");
+    assert.match(cardTexts[1], /个人模板 · r1 · 900 × 600 #5678/);
+    // 清理后小图按模板请求并缓存为对象 URL。
+    assert.equal(thumbCalls.length, 2, "每张卡请求清理后小图");
+    assert.equal(thumbCalls[0].templateId, "tpl-a1234");
+    assert.equal(thumbCalls[0].longEdge, 320);
+    const thumb0 = host.children[0].children.find((c) => c.className === "layout-personal-thumb");
+    assert.equal(thumb0.src, "blob:tpl-0", "小图上屏");
+    // 单击「新建作品」：带已确认修订；模板已更新（回执 null）时刷新列表。
+    const createBtn = host.children[0].children.find((c) => c.textContent === "新建作品");
+    createBtn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    const createCall = invoke.calls.find((c) => c.cmd === "prod_layout_create_from_template");
+    assert.equal(createCall.args.templateId, "tpl-a1234");
+    assert.equal(createCall.args.expectedRevision, 2, "按卡片展示的已确认修订建作");
+    // 重命名：按期望修订追加。
+    win.prompt = () => "新名字边框";
+    controller.close();
+    controller.open();
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    const renameBtn = doc.getElementById("layout-personal-templates").children[0]
+      .children.find((c) => c.textContent === "重命名");
+    renameBtn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    const renameCall = invoke.calls.find((c) => c.cmd === "prod_layout_rename_template");
+    assert.equal(renameCall.args.templateId, "tpl-a1234");
+    assert.equal(renameCall.args.expectedRevision, 2);
+    assert.equal(renameCall.args.name, "新名字边框");
+    // 更新模板后列表刷新：旧修订小图缓存释放，新修订重新请求。
+    const callsBeforeUpdate = thumbCalls.length;
+    templates = [{ assetId: "tpl-a1234", displayName: "新名字边框", revision: 3, canvasWidth: 1200, canvasHeight: 800 }];
+    await controller.refreshLists();
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.ok(revokedUrls.length >= 1, "未再引用的旧修订小图释放");
+    const updatedHost = doc.getElementById("layout-personal-templates");
+    assert.equal(updatedHost.children.length, 1);
+    assert.equal(thumbCalls.length, callsBeforeUpdate + 1, "新修订重新请求清理后小图");
+    const newThumb = updatedHost.children[0].children.find((c) => c.className === "layout-personal-thumb");
+    assert.ok(String(newThumb.src).startsWith("blob:tpl-"), "新修订小图上屏");
+  } finally {
+    globalThis.Blob = originalBlob;
+    globalThis.URL = originalURL;
+  }
+});

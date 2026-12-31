@@ -7,8 +7,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ForegroundContent, FrameBorder, FrameFit, FrameFraming, FrameTransform, LayoutDocument,
-    LayoutDocumentError, LayoutMaskRef, LayoutNode, LayoutNodeKind, LayoutShadow, PhotoBinding,
+    Caption, CaptionField, CaptionMissingPolicy, CaptionStyle, ForegroundContent, FrameBorder,
+    FrameFit, FrameFraming, FrameTransform, LayoutDocument, LayoutDocumentError, LayoutMaskRef,
+    LayoutNode, LayoutNodeKind, LayoutShadow, PhotoBinding,
 };
 
 /// 框内取景的部分更新：只改显式给出的字段。
@@ -304,6 +305,174 @@ pub fn add_shape(
     });
     document.validate()?;
     Ok(node_id)
+}
+
+/// V4-20 · 题签节点的部分编辑：来源框、字段表、文字样式、缺失策略与位置。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CaptionEdit {
+    pub source_frame_id: Option<u64>,
+    pub fields: Option<Vec<CaptionField>>,
+    pub font_family: Option<String>,
+    pub font_weight: Option<u16>,
+    pub font_size: Option<u32>,
+    pub letter_spacing_permille: Option<i32>,
+    pub line_height_permille: Option<u16>,
+    pub color: Option<crate::LinearRgb>,
+    pub align: Option<crate::TextAlign>,
+    pub wrap: Option<bool>,
+    pub missing: Option<CaptionMissingPolicy>,
+    pub transform: Option<FrameTransformEdit>,
+    pub visible: Option<bool>,
+    pub locked: Option<bool>,
+}
+
+/// V4-20 · 从指定来源框加入一个题签节点（默认字段为机身、焦距、光圈、快门、感光度）。
+///
+/// # Errors
+/// 来源不是画框、节点数超限或加入后文档非法时返回稳定诊断码。
+pub fn add_caption(
+    document: &mut LayoutDocument,
+    source_frame_id: u64,
+    transform: FrameTransform,
+    display_name: &str,
+) -> Result<u64, LayoutDocumentError> {
+    if !document.frame_ids().contains(&source_frame_id) {
+        return Err(LayoutDocumentError::Caption);
+    }
+    let mut max_id = crate::ROOT_NODE_ID;
+    walk_max_id(&document.root, &mut max_id);
+    let node_id = max_id + 1;
+    document.root.children.push(LayoutNode {
+        node_id,
+        name: if display_name.is_empty() {
+            format!("题签 {node_id}")
+        } else {
+            display_name.to_string()
+        },
+        kind: LayoutNodeKind::Caption(Caption {
+            source_frame_id,
+            fields: Caption::default_fields(),
+            style: CaptionStyle::default(),
+            missing: CaptionMissingPolicy::default(),
+        }),
+        transform,
+        visible: true,
+        locked: false,
+        children: Vec::new(),
+    });
+    document.validate()?;
+    Ok(node_id)
+}
+
+/// 按节点 ID 编辑题签（来源框/字段/样式/缺失策略/位置），随后整文档校验。
+///
+/// # Errors
+/// 节点不存在、非题签，或编辑后文档非法时返回稳定诊断码。
+pub fn edit_caption_node(
+    document: &mut LayoutDocument,
+    node_id: u64,
+    edit: &CaptionEdit,
+) -> Result<(), LayoutDocumentError> {
+    let node =
+        find_any_node_mut(&mut document.root, node_id).ok_or(LayoutDocumentError::FrameNotFound)?;
+    match &mut node.kind {
+        LayoutNodeKind::Caption(caption) => {
+            if let Some(v) = edit.source_frame_id {
+                caption.source_frame_id = v;
+            }
+            if let Some(v) = &edit.fields {
+                caption.fields.clone_from(v);
+            }
+            if let Some(v) = &edit.font_family {
+                caption.style.font_family.clone_from(v);
+            }
+            if let Some(v) = edit.font_weight {
+                caption.style.font_weight = v;
+            }
+            if let Some(v) = edit.font_size {
+                caption.style.font_size = v;
+            }
+            if let Some(v) = edit.letter_spacing_permille {
+                caption.style.letter_spacing_permille = v;
+            }
+            if let Some(v) = edit.line_height_permille {
+                caption.style.line_height_permille = v;
+            }
+            if let Some(v) = edit.color {
+                caption.style.color = v;
+            }
+            if let Some(v) = edit.align {
+                caption.style.align = v;
+            }
+            if let Some(v) = edit.wrap {
+                caption.style.wrap = v;
+            }
+            if let Some(v) = &edit.missing {
+                caption.missing.clone_from(v);
+            }
+        }
+        _ => return Err(LayoutDocumentError::FrameNotFound),
+    }
+    apply_common_edit(node, edit.transform.as_ref(), edit.visible, edit.locked);
+    document.validate()
+}
+
+/// V4-20 · 加入本机标识节点（受管素材引用 + 布局变换；层序由节点顺序给出）。
+///
+/// # Errors
+/// 素材引用非法、节点数超限或加入后文档非法时返回稳定诊断码。
+pub fn add_badge(
+    document: &mut LayoutDocument,
+    asset: crate::CompositionAssetRef,
+    transform: FrameTransform,
+    display_name: &str,
+) -> Result<u64, LayoutDocumentError> {
+    let mut max_id = crate::ROOT_NODE_ID;
+    walk_max_id(&document.root, &mut max_id);
+    let node_id = max_id + 1;
+    document.root.children.push(LayoutNode {
+        node_id,
+        name: if display_name.is_empty() {
+            format!("标识 {node_id}")
+        } else {
+            display_name.to_string()
+        },
+        kind: LayoutNodeKind::Badge(crate::BadgeContent { asset }),
+        transform,
+        visible: true,
+        locked: false,
+        children: Vec::new(),
+    });
+    document.validate()?;
+    Ok(node_id)
+}
+
+/// V4-20 · 本机标识节点的部分编辑：位置/尺寸/旋转/翻转、显隐与锁定。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BadgeEdit {
+    pub transform: Option<FrameTransformEdit>,
+    pub visible: Option<bool>,
+    pub locked: Option<bool>,
+}
+
+/// 按节点 ID 编辑本机标识节点，随后整文档校验。
+///
+/// # Errors
+/// 节点不存在、非标识，或编辑后文档非法时返回稳定诊断码。
+pub fn edit_badge_node(
+    document: &mut LayoutDocument,
+    node_id: u64,
+    edit: &BadgeEdit,
+) -> Result<(), LayoutDocumentError> {
+    let node =
+        find_any_node_mut(&mut document.root, node_id).ok_or(LayoutDocumentError::FrameNotFound)?;
+    if !node.kind.is_badge() {
+        return Err(LayoutDocumentError::FrameNotFound);
+    }
+    apply_common_edit(node, edit.transform.as_ref(), edit.visible, edit.locked);
+    document.validate()
 }
 
 /// 树内任意节点定位（文字/形状/画框共用）。
@@ -728,7 +897,7 @@ pub fn replace_frame_from_pending(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FrameFraming, PendingPhoto};
+    use crate::{CaptionFieldValue, ExifFieldKind, FrameFraming, PendingPhoto};
 
     fn auto_binding(cid: &str) -> PhotoBinding {
         PhotoBinding {
@@ -1301,5 +1470,143 @@ mod tests {
             "",
         );
         assert_eq!(error.unwrap_err(), LayoutDocumentError::Shape);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn add_and_edit_caption_roundtrip_fields_style_and_missing_policy() {
+        let mut doc = doc_with_pending(0);
+        empty_frame(&mut doc, 2);
+        // 非画框来源被拒。
+        let error = add_caption(&mut doc, 99, crate::FrameTransform::default(), "");
+        assert_eq!(error.unwrap_err(), LayoutDocumentError::Caption);
+        let id = add_caption(
+            &mut doc,
+            2,
+            crate::FrameTransform {
+                x: 40,
+                y: 300,
+                width: 320,
+                height: 60,
+                ..crate::FrameTransform::default()
+            },
+            "",
+        )
+        .unwrap();
+        let node = doc.root.children.iter().find(|n| n.node_id == id).unwrap();
+        assert_eq!(node.name, format!("题签 {id}"));
+        match &node.kind {
+            LayoutNodeKind::Caption(caption) => {
+                assert_eq!(caption.source_frame_id, 2);
+                assert_eq!(
+                    caption.fields.iter().map(|f| f.kind).collect::<Vec<_>>(),
+                    vec![
+                        ExifFieldKind::Camera,
+                        ExifFieldKind::FocalLength,
+                        ExifFieldKind::Aperture,
+                        ExifFieldKind::Shutter,
+                        ExifFieldKind::Iso,
+                    ]
+                );
+                assert_eq!(caption.style.font_size, 24);
+                assert_eq!(caption.missing, CaptionMissingPolicy::Omit);
+            }
+            _ => panic!("应为题签"),
+        }
+        // 编辑字段：增、删、排序、格式与三种取值方式（手动含留空）。
+        let fields = vec![
+            CaptionField {
+                kind: ExifFieldKind::Date,
+                format: "{v}".to_string(),
+                value: CaptionFieldValue::Auto,
+            },
+            CaptionField {
+                kind: ExifFieldKind::Lens,
+                format: String::new(),
+                value: CaptionFieldValue::Manual(String::new()),
+            },
+            CaptionField {
+                kind: ExifFieldKind::Iso,
+                format: "ISO {v}".to_string(),
+                value: CaptionFieldValue::Hidden,
+            },
+        ];
+        edit_caption_node(
+            &mut doc,
+            id,
+            &CaptionEdit {
+                fields: Some(fields.clone()),
+                font_family: Some("PingFang SC".to_string()),
+                font_weight: Some(500),
+                font_size: Some(30),
+                letter_spacing_permille: Some(10),
+                line_height_permille: Some(1300),
+                color: Some(crate::LinearRgb {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                }),
+                align: Some(crate::TextAlign::Right),
+                wrap: Some(false),
+                missing: Some(CaptionMissingPolicy::Placeholder("—".to_string())),
+                transform: Some(FrameTransformEdit {
+                    y: Some(320),
+                    ..FrameTransformEdit::default()
+                }),
+                ..CaptionEdit::default()
+            },
+        )
+        .unwrap();
+        let node = doc.root.children.iter().find(|n| n.node_id == id).unwrap();
+        assert_eq!(node.transform.y, 320);
+        match &node.kind {
+            LayoutNodeKind::Caption(caption) => {
+                assert_eq!(caption.fields, fields);
+                assert_eq!(caption.style.font_family, "PingFang SC");
+                assert_eq!(caption.style.font_size, 30);
+                assert_eq!(caption.style.align, crate::TextAlign::Right);
+                assert_eq!(
+                    caption.missing,
+                    CaptionMissingPolicy::Placeholder("—".to_string())
+                );
+            }
+            _ => panic!("应为题签"),
+        }
+        // 空字段表 → 拒绝（失败编辑不提交：在副本上验证）。
+        let mut probe = doc.clone();
+        let error = edit_caption_node(
+            &mut probe,
+            id,
+            &CaptionEdit {
+                fields: Some(Vec::new()),
+                ..CaptionEdit::default()
+            },
+        );
+        assert_eq!(error.unwrap_err(), LayoutDocumentError::Caption);
+        // 换成不存在的来源框 → 拒绝。
+        let mut probe = doc.clone();
+        let error = edit_caption_node(
+            &mut probe,
+            id,
+            &CaptionEdit {
+                source_frame_id: Some(77),
+                ..CaptionEdit::default()
+            },
+        );
+        assert_eq!(error.unwrap_err(), LayoutDocumentError::Caption);
+        // 编辑文字节点走题签入口 → 类型不符。
+        let text_id = crate::add_shape(
+            &mut doc,
+            crate::ShapeKind::Rect,
+            crate::FrameTransform::default(),
+            Some(crate::LinearRgb::default()),
+            None,
+            0,
+            "",
+        )
+        .unwrap();
+        let error = edit_caption_node(&mut doc, text_id, &CaptionEdit::default());
+        assert_eq!(error.unwrap_err(), LayoutDocumentError::FrameNotFound);
+        assert!(doc.validate().is_ok());
     }
 }

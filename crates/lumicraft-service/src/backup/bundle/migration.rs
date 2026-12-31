@@ -1949,6 +1949,8 @@ mod tests {
                 source_refs: Vec::new(),
                 object_refs: Vec::new(),
                 document_json: "{}".to_string(),
+                caption_texts: Vec::new(),
+                caption_glyphs: Vec::new(),
             },
             rows: vec![
                 row("mix:r1", 1, RowState::Published, 1, None),

@@ -28,6 +28,39 @@ pub struct FrozenScene {
     pub object_refs: Vec<String>,
     /// 冻结的排版文档 JSON（typed，续跑按它重建场景）。
     pub document_json: String,
+    /// V4-20：冻结的可见题签解析文本（节点 ID → 文字行与字形身份；续跑不再读源片）。
+    #[serde(default)]
+    pub caption_texts: Vec<FrozenCaptionText>,
+    /// V4-20：可见题签在目标尺度的实际字体、字形记录与覆盖率（续跑直接装配）。
+    #[serde(default)]
+    pub caption_glyphs: Vec<FrozenCaptionGlyph>,
+}
+
+/// V4-20：冻结的题签解析结果（节点 ID → 排进画面的文字行与字形身份）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrozenCaptionText {
+    pub node_id: u64,
+    pub lines: Vec<String>,
+    /// 与 `object_refs` 中 `glyph:` 引用一致的字形身份。
+    pub glyph_ref: String,
+}
+
+/// V4-20：冻结的题签字形记录与目标尺度覆盖率（不可变场景依赖）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrozenCaptionGlyph {
+    pub node_id: u64,
+    pub glyph_ref: String,
+    /// Core Text 字形布局记录 JSON（含实际字体与回退位置）。
+    pub layout_json: String,
+    /// 实际采用的字体集合（含回退）。
+    pub fonts: Vec<String>,
+    pub missing_glyphs: usize,
+    /// 目标尺度覆盖率（8 位，行优先顶行在前，base64）。
+    pub width: u32,
+    pub height: u32,
+    pub coverage_base64: String,
 }
 
 /// 一行的冻结目标。
@@ -243,6 +276,8 @@ mod tests {
             source_refs: vec!["src-a".to_string()],
             object_refs: vec!["obj-a".to_string()],
             document_json: "{}".to_string(),
+            caption_texts: Vec::new(),
+            caption_glyphs: Vec::new(),
         }
     }
 

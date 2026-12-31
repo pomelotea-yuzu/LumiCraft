@@ -18,6 +18,7 @@
       <button id="layout-bring" type="button" title="从当前选片/组图范围按确认顺序带入待放栏">从选片带入</button>
       <button id="layout-bring-set" type="button" title="把刚发起的组图按确认顺序与版本带入待放栏" hidden>带入组图…</button>
       <button id="layout-add-text" type="button" title="加入文字（Core Text 装配）">加文字</button>
+      <button id="layout-add-caption" type="button" title="从选中画框加入拍摄信息题签">加题签</button>
       <button id="layout-undo" type="button" title="撤销一步（⌘Z）">撤销</button>
       <button id="layout-redo" type="button" title="重做一步（⇧⌘Z）">重做</button>
       <button id="layout-save-template" type="button" title="另存个人模板">另存模板</button>
@@ -36,6 +37,7 @@
       <button id="layout-add-rect" type="button" title="加入矩形装饰（可改填充与描边）">矩形</button>
       <button id="layout-add-ellipse" type="button" title="加入椭圆装饰">椭圆</button>
       <button id="layout-add-line" type="button" title="加入线条装饰">线条</button>
+      <button id="layout-add-badge" type="button" title="添加本机标识：导入透明静态图片为受管素材">本机标识</button>
       <span id="layout-grid-note" role="status" aria-live="polite"></span>
     </div>
     <div class="layout-toolbar" id="layout-slice-tools">
@@ -93,6 +95,8 @@
         <section id="layout-welcome" aria-label="排版示例">
           <div class="layout-welcome-title">从实际成片示例开始</div>
           <div id="layout-welcome-cards" role="list"></div>
+          <div class="layout-welcome-title">个人模板</div>
+          <div id="layout-personal-templates" role="list"></div>
         </section>
         <div id="layout-canvas" aria-label="排版画布" tabindex="0" hidden></div>
       </div>

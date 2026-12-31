@@ -158,8 +158,16 @@ fn fill_background(
             frame_id,
             fit,
             soften_permille,
+            empty_color,
         } => {
             let Some(asset) = inputs.assets.iter().find(|a| a.node_id == *frame_id) else {
+                // V4-20：空槽显示底色（透明或实色）；填图后按新片求值。
+                if let Some(color) = empty_color {
+                    let px = rgba(color);
+                    for i in 0..out.len() / SAMPLES {
+                        over(out, i, px, 1.0);
+                    }
+                }
                 return;
             };
             let _ = soften_permille;
@@ -247,8 +255,11 @@ fn compose_node(
                 scale_y,
             );
         }
-        LayoutNodeKind::Text(_) | LayoutNodeKind::Shape(_) | LayoutNodeKind::Caption(_) => {
-            // 文字/图形/题签的光栅结果由服务按目标分辨率装配为同名素材。
+        LayoutNodeKind::Text(_)
+        | LayoutNodeKind::Shape(_)
+        | LayoutNodeKind::Caption(_)
+        | LayoutNodeKind::Badge(_) => {
+            // 文字/图形/题签/本机标识的光栅结果由服务按目标分辨率装配为同名素材。
             let Some(asset) = inputs.assets.iter().find(|a| a.node_id == node.node_id) else {
                 return;
             };
@@ -672,6 +683,73 @@ mod tests {
         assert_eq!(out[0], 0.5);
         assert_eq!(out[1], 0.25);
         assert_eq!(out[3], 1.0);
+    }
+
+    #[test]
+    fn extend_background_uses_empty_color_then_frame_photo() {
+        let mut doc = LayoutDocument::blank(4, 2);
+        doc.root.children.push(LayoutNode {
+            node_id: 2,
+            name: "框".to_string(),
+            kind: LayoutNodeKind::Frame {
+                framing: FrameFraming::default(),
+                border: FrameBorder::default(),
+                binding: None,
+                mask: None,
+            },
+            transform: FrameTransform::default(),
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+        doc.background = CanvasBackground::Extend {
+            frame_id: 2,
+            fit: FrameFit::Fill,
+            soften_permille: 0,
+            empty_color: Some(LinearRgb {
+                r: 0.25,
+                g: 0.5,
+                b: 0.75,
+            }),
+        };
+        // 空槽：铺空槽底色。
+        let mut out = vec![0.0; 4 * 2 * SAMPLES];
+        compose_layout(&mut out, 4, 2, &doc, &LayoutInputs::default()).unwrap();
+        assert_eq!(&out[0..4], &[0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(&out[(7 * 4)..(7 * 4 + 4)], &[0.25, 0.5, 0.75, 1.0]);
+        // 填入新片：改由新片求值，不再用空槽底色。
+        let inputs = LayoutInputs {
+            assets: vec![LayoutNodeAsset {
+                node_id: 2,
+                width: 1,
+                height: 1,
+                samples: vec![0.0, 1.0, 0.0, 1.0],
+            }],
+            masks: Vec::new(),
+        };
+        let mut filled = vec![0.0; 4 * 2 * SAMPLES];
+        compose_layout(&mut filled, 4, 2, &doc, &inputs).unwrap();
+        assert_eq!(&filled[0..4], &[0.0, 1.0, 0.0, 1.0]);
+        // 旧文档缺省空槽底色为透明（None）。
+        doc.background = CanvasBackground::Extend {
+            frame_id: 2,
+            fit: FrameFit::Fill,
+            soften_permille: 0,
+            empty_color: None,
+        };
+        let mut transparent = vec![0.0; 4 * 2 * SAMPLES];
+        compose_layout(&mut transparent, 4, 2, &doc, &LayoutInputs::default()).unwrap();
+        assert!(transparent.iter().all(|v| *v == 0.0));
+        let legacy: CanvasBackground =
+            serde_json::from_str(r#"{"Extend":{"frame_id":2,"fit":"Fill","soften_permille":0}}"#)
+                .unwrap();
+        assert!(matches!(
+            legacy,
+            CanvasBackground::Extend {
+                empty_color: None,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -52,7 +52,7 @@ fn fake_glyphs(dir: &std::path::Path) -> PathBuf {
     let path = dir.join("fake-glyphs.sh");
     std::fs::write(
         &path,
-        "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--raster\" ]; then shift; raster=\"$1\"; fi\n  shift\ndone\n[ -n \"$raster\" ] || exit 3\nprintf 'LCGLYPH1 8 4\\n' > \"$raster\"\nhead -c 32 /dev/zero | LC_ALL=C tr '\\0' '\\377' >> \"$raster\"\n",
+        "#!/bin/sh\nraster=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--raster\" ]; then shift; raster=\"$1\"; fi\n  shift\ndone\nif [ -n \"$raster\" ]; then\n  printf 'LCGLYPH1 8 4\\n' > \"$raster\"\n  head -c 32 /dev/zero | LC_ALL=C tr '\\0' '\\377' >> \"$raster\"\nelse\n  printf '%s' '{\"text\":\"caption\",\"size\":24,\"maxWidth\":360,\"primaryFont\":\"Helvetica\",\"lineCount\":1,\"missingGlyphs\":0,\"lines\":[{\"glyphs\":[{\"index\":1,\"x\":0,\"y\":0,\"font\":\"Helvetica\"}]}]}'\nfi\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -192,6 +192,7 @@ fn extend_background_hidden_source_missing_blocks() {
         frame_id,
         fit: lumicraft_core::FrameFit::Fill,
         soften_permille: 0,
+        empty_color: None,
     };
     for node in &mut document.root.children {
         if node.node_id == frame_id {
@@ -221,9 +222,9 @@ fn extend_background_hidden_source_missing_blocks() {
     );
 }
 
-/// 可见的题签阻止接纳；隐藏的题签不再阻止。
+/// V4-20：可见题签（自动字段确认缺失）按缺失策略省略，不再阻止出片；隐藏题签也不影响。
 #[test]
-fn visible_caption_blocks_but_hidden_caption_passes() {
+fn visible_caption_with_confirmed_missing_does_not_block() {
     let seeded = seed("caption");
     let opened = seeded.service.layout_open(&seeded.asset_id).unwrap();
     let mut document = opened.document;
@@ -241,6 +242,8 @@ fn visible_caption_blocks_but_hidden_caption_passes() {
                 format: String::new(),
                 value: CaptionFieldValue::Auto,
             }],
+            style: lumicraft_core::CaptionStyle::default(),
+            missing: lumicraft_core::CaptionMissingPolicy::default(),
         }),
         transform: FrameTransform::default(),
         visible: true,
@@ -251,15 +254,19 @@ fn visible_caption_blocks_but_hidden_caption_passes() {
         .service
         .layout_commit_step(&seeded.asset_id, opened.revision, "依赖作品", &document, "")
         .unwrap();
-    let error = seeded
+    // 合成素材 PNG 无 EXIF：机身字段为「确认缺失」，按省略策略不留文字，不阻止出片。
+    let ticket = seeded
         .service
         .layout_export_freeze(&seeded.asset_id, &seeded.out_dir, 640, "png", "可见题签")
-        .unwrap_err();
-    assert!(
-        format!("{error}").contains("unsupported_caption"),
-        "可见题签阻止: {error}"
+        .unwrap();
+    let ticket = seeded.service.layout_export_run(&ticket.batch_id).unwrap();
+    assert_eq!(
+        ticket.rows[0].state,
+        lumicraft_service::RowState::Published,
+        "确认缺失的题签不阻止出片: {:?}",
+        ticket.rows[0].reason
     );
-    // 隐藏后通过。
+    // 隐藏后仍可冻结出片。
     let opened = seeded.service.layout_open(&seeded.asset_id).unwrap();
     let mut document = opened.document;
     for node in &mut document.root.children {

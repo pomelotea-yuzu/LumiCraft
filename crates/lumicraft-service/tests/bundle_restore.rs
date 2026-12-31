@@ -82,7 +82,7 @@ fn fake_glyphs(dir: &Path) -> PathBuf {
     let path = dir.join("fake-glyphs.sh");
     std::fs::write(
         &path,
-        "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--raster\" ]; then shift; raster=\"$1\"; fi\n  shift\ndone\n[ -n \"$raster\" ] || exit 3\nprintf 'LCGLYPH1 8 4\\n' > \"$raster\"\nhead -c 32 /dev/zero | LC_ALL=C tr '\\0' '\\377' >> \"$raster\"\n",
+        "#!/bin/sh\nraster=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--raster\" ]; then shift; raster=\"$1\"; fi\n  shift\ndone\nif [ -n \"$raster\" ]; then\n  printf 'LCGLYPH1 8 4\\n' > \"$raster\"\n  head -c 32 /dev/zero | LC_ALL=C tr '\\0' '\\377' >> \"$raster\"\nelse\n  printf '%s' '{\"text\":\"caption\",\"size\":24,\"maxWidth\":360,\"primaryFont\":\"Helvetica\",\"lineCount\":1,\"missingGlyphs\":0,\"lines\":[{\"glyphs\":[{\"index\":1,\"x\":0,\"y\":0,\"font\":\"Helvetica\"}]}]}'\nfi\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -572,6 +572,8 @@ fn seed_source(tag: &str) -> Seeded {
             source_refs: Vec::new(),
             object_refs: vec![glyph_ref],
             document_json: serde_json::to_string(&document).unwrap(),
+            caption_texts: Vec::new(),
+            caption_glyphs: Vec::new(),
         },
         rows: vec![
             row(

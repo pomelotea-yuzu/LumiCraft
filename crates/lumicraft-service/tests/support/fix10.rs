@@ -262,7 +262,7 @@ pub fn fake_glyphs(root: &Path) -> PathBuf {
     let path = root.join("fake-glyphs.sh");
     std::fs::write(
         &path,
-        "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--raster\" ]; then shift; raster=\"$1\"; fi\n  shift\ndone\n[ -n \"$raster\" ] || exit 3\nprintf 'LCGLYPH1 8 4\\n' > \"$raster\"\nhead -c 32 /dev/zero | LC_ALL=C tr '\\0' '\\377' >> \"$raster\"\n",
+        "#!/bin/sh\nraster=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--raster\" ]; then shift; raster=\"$1\"; fi\n  shift\ndone\nif [ -n \"$raster\" ]; then\n  printf 'LCGLYPH1 8 4\\n' > \"$raster\"\n  head -c 32 /dev/zero | LC_ALL=C tr '\\0' '\\377' >> \"$raster\"\nelse\n  printf '%s' '{\"text\":\"caption\",\"size\":24,\"maxWidth\":360,\"primaryFont\":\"Helvetica\",\"lineCount\":1,\"missingGlyphs\":0,\"lines\":[{\"glyphs\":[{\"index\":1,\"x\":0,\"y\":0,\"font\":\"Helvetica\"}]}]}'\nfi\n",
     )
     .unwrap();
     #[cfg(unix)]

@@ -678,3 +678,23 @@ test("inspectFrame 只读调用成像检查命令并返回字节", async () => {
   assert.equal(h.panel.state.revision, before.revision);
   assert.equal(JSON.stringify(h.panel.state.document), before.document);
 });
+
+test("模板预览与保存携带来源作品修订与目标模板期望修订（V4-20 任务3）", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_preview_template") return { emptiedFrames: [], workRevision: 1, templateRevision: 2 };
+    if (name === "prod_layout_save_template") return { templateId: "t1" };
+    return [];
+  });
+  await h.panel.createBlank(100, 100, "作品");
+  await h.panel.previewTemplate({ templateId: "t1", expectedTemplateRevision: 2 });
+  const preview = h.calls.find((c) => c.name === "prod_layout_preview_template");
+  assert.equal(preview.args.req.expectedWorkRevision, 1, "按来源作品当前修订核对");
+  assert.equal(preview.args.req.templateId, "t1", "明确选择更新哪个模板");
+  assert.equal(preview.args.req.expectedTemplateRevision, 2, "按目标模板期望修订核对");
+  await h.panel.saveTemplate("新名", { templateId: "t1", expectedTemplateRevision: 2 });
+  const save = h.calls.find((c) => c.name === "prod_layout_save_template");
+  assert.equal(save.args.req.expectedWorkRevision, 1);
+  assert.equal(save.args.req.expectedTemplateRevision, 2);
+  assert.equal(save.args.req.name, "新名");
+});

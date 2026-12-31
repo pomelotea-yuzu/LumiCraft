@@ -189,6 +189,8 @@ pub fn freeze_scene(
         source_refs,
         object_refs,
         document_json,
+        caption_texts: Vec::new(),
+        caption_glyphs: Vec::new(),
     }
 }
 

@@ -105,15 +105,25 @@ pub struct FrozenField {
     pub status: FrozenFieldStatus,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FrozenFieldStatus {
     Manual,
     Hidden,
     Verified,
     ConfirmedMissing,
-    /// 未核实：读取中或失败，预检需拦。
-    Unverified,
+    /// 自动字段仍在读取（未核实）：预检需拦，可重试、手动覆盖或隐藏。
+    Pending,
+    /// 自动字段读取失败（未核实）：预检需拦，带稳定原因。
+    ReadFailed,
+}
+
+impl FrozenFieldStatus {
+    /// 未核实（等待或读取失败）：预检不能接纳。
+    #[must_use]
+    pub fn is_unverified(self) -> bool {
+        matches!(self, Self::Pending | Self::ReadFailed)
+    }
 }
 
 /// 预检结果：是否可接纳，以及逐字段状态与原因。
@@ -139,10 +149,10 @@ pub fn freeze_caption(
     let mut reasons = Vec::new();
     let mut can_accept = true;
     for field in &caption.fields {
-        let frozen = freeze_field(field, resolver, missing_style);
-        if frozen.status == FrozenFieldStatus::Unverified {
+        let (frozen, reason) = freeze_field(field, resolver, missing_style);
+        if let Some(reason) = reason {
             can_accept = false;
-            reasons.push(format!("{}:{}", field.kind.as_str(), "unverified"));
+            reasons.push(reason);
         }
         fields.push(frozen);
     }
@@ -157,38 +167,58 @@ fn freeze_field(
     field: &CaptionField,
     resolver: &CaptionResolver,
     missing_style: Option<&str>,
-) -> FrozenField {
+) -> (FrozenField, Option<String>) {
     match &field.value {
-        CaptionFieldValue::Hidden => FrozenField {
-            kind: field.kind,
-            text: None,
-            status: FrozenFieldStatus::Hidden,
-        },
-        CaptionFieldValue::Manual(text) => FrozenField {
-            kind: field.kind,
-            text: Some(text.clone()),
-            status: FrozenFieldStatus::Manual,
-        },
-        CaptionFieldValue::Auto => {
-            let state = resolver.auto_state(field.kind);
-            match state {
-                AutoFieldState::Verified(value) => FrozenField {
+        CaptionFieldValue::Hidden => (
+            FrozenField {
+                kind: field.kind,
+                text: None,
+                status: FrozenFieldStatus::Hidden,
+            },
+            None,
+        ),
+        CaptionFieldValue::Manual(text) => (
+            FrozenField {
+                kind: field.kind,
+                text: Some(text.clone()),
+                status: FrozenFieldStatus::Manual,
+            },
+            None,
+        ),
+        CaptionFieldValue::Auto => match resolver.auto_state(field.kind) {
+            AutoFieldState::Verified(value) => (
+                FrozenField {
                     kind: field.kind,
                     text: Some(format_value(field, &value)),
                     status: FrozenFieldStatus::Verified,
                 },
-                AutoFieldState::ConfirmedMissing => FrozenField {
+                None,
+            ),
+            AutoFieldState::ConfirmedMissing => (
+                FrozenField {
                     kind: field.kind,
                     text: missing_style.map(str::to_string),
                     status: FrozenFieldStatus::ConfirmedMissing,
                 },
-                AutoFieldState::Pending | AutoFieldState::ReadFailed(_) => FrozenField {
+                None,
+            ),
+            AutoFieldState::Pending => (
+                FrozenField {
                     kind: field.kind,
                     text: None,
-                    status: FrozenFieldStatus::Unverified,
+                    status: FrozenFieldStatus::Pending,
                 },
-            }
-        }
+                Some(format!("{}:pending", field.kind.as_str())),
+            ),
+            AutoFieldState::ReadFailed(code) => (
+                FrozenField {
+                    kind: field.kind,
+                    text: None,
+                    status: FrozenFieldStatus::ReadFailed,
+                },
+                Some(format!("{}:read_failed:{}", field.kind.as_str(), code)),
+            ),
+        },
     }
 }
 
@@ -210,6 +240,169 @@ pub fn render_caption_line(frozen: &CaptionPreflight, separator: &str) -> String
         .filter(|t| !t.is_empty())
         .collect::<Vec<_>>()
         .join(separator)
+}
+
+/// 题签字段之间的分隔符；缺失或隐藏字段不留多余分隔符。
+pub const CAPTION_SEPARATOR: &str = " · ";
+
+/// V4-20 · 题签回执的作用域：作品或套版行、修订、来源框、绑定与请求代次。
+/// 换片、换框、切行或离开后，作用域不符的回执作废。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptionScope {
+    /// `work`（作品）或后续的套版行。
+    pub target_kind: String,
+    pub target_id: String,
+    pub revision: u64,
+    pub caption_node_id: u64,
+    pub source_frame_id: u64,
+    pub content_id: String,
+    pub variant_id: String,
+    pub binding_revision: u64,
+    pub request_generation: u64,
+}
+
+/// 单个字段的解析视图（取值方式、状态与实际排进画面的文本）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedCaptionField {
+    pub kind: ExifFieldKind,
+    pub format: String,
+    /// `auto` | `manual` | `hidden`
+    pub mode: String,
+    pub status: FrozenFieldStatus,
+    pub text: Option<String>,
+}
+
+/// 题签字形信息：实际字体、回退位置与缺字提示（画布与输出检查共用）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptionGlyphInfo {
+    pub requested_font: String,
+    pub primary_font: String,
+    pub fonts_used: Vec<String>,
+    /// 与主字体不同的实际回退字体。
+    pub fallback_fonts: Vec<String>,
+    /// 请求的字体族不可用（实际按回退字体排版）。
+    pub font_missing: bool,
+    pub missing_glyphs: usize,
+    pub line_count: usize,
+    pub layout: crate::layout_glyphs::GlyphLayout,
+}
+
+/// 一份题签解析回执：解析字段、可接纳状态、排进画面的文字与字形信息。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptionResolution {
+    pub scope: CaptionScope,
+    /// `verified` | `empty` | `failed:<code>`
+    pub source_state: String,
+    pub fields: Vec<ResolvedCaptionField>,
+    pub can_accept: bool,
+    pub reasons: Vec<String>,
+    pub line: String,
+    pub glyphs: Option<CaptionGlyphInfo>,
+    pub glyph_error: Option<String>,
+}
+
+/// 由实际读取的字段状态构造解析器（来源身份与代次与回执口径一致）。
+#[must_use]
+pub fn resolver_from_states(
+    frame_content_id: &str,
+    states: &[(ExifFieldKind, AutoFieldState)],
+) -> CaptionResolver {
+    let mut resolver = CaptionResolver::new(frame_content_id.to_string());
+    let generation = resolver.generation;
+    for (kind, state) in states {
+        resolver.accept(CaptionFieldReceipt {
+            frame_content_id: frame_content_id.to_string(),
+            request_generation: generation,
+            kind: *kind,
+            state: state.clone(),
+        });
+    }
+    resolver
+}
+
+/// 由题签定义与解析器形成字段视图与排进画面的文字（缺失策略取题签自身设置）。
+#[must_use]
+pub fn resolve_caption(
+    caption: &Caption,
+    resolver: &CaptionResolver,
+    source_state: &str,
+) -> (CaptionPreflight, String, Vec<ResolvedCaptionField>) {
+    let pre = freeze_caption(caption, resolver, caption.missing.placeholder());
+    let line = render_caption_line(&pre, CAPTION_SEPARATOR);
+    let fields = caption
+        .fields
+        .iter()
+        .zip(pre.fields.iter())
+        .map(|(field, frozen)| {
+            let mode = match &field.value {
+                CaptionFieldValue::Auto => "auto",
+                CaptionFieldValue::Manual(_) => "manual",
+                CaptionFieldValue::Hidden => "hidden",
+            };
+            ResolvedCaptionField {
+                kind: field.kind,
+                format: field.format.clone(),
+                mode: mode.to_string(),
+                status: frozen.status,
+                text: frozen.text.clone(),
+            }
+        })
+        .collect();
+    let _ = source_state;
+    (pre, line, fields)
+}
+
+/// 请求的字体族是否不在实际使用的字体里（`system` 与空表示系统字体，不判缺）。
+#[must_use]
+pub fn requested_font_missing(requested: &str, fonts_used: &[String]) -> bool {
+    let requested = requested.trim();
+    if requested.is_empty() || requested.eq_ignore_ascii_case("system") {
+        return false;
+    }
+    let key: String = requested
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if key.is_empty() {
+        return false;
+    }
+    !fonts_used.iter().any(|font| {
+        let used: String = font
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        used.contains(&key)
+    })
+}
+
+/// 由 Core Text 布局记录形成字形信息（实际字体、回退与缺字）。
+#[must_use]
+pub fn glyph_info(
+    requested_font: &str,
+    layout: &crate::layout_glyphs::GlyphLayout,
+) -> CaptionGlyphInfo {
+    let fonts_used = layout.fonts_used();
+    let fallback_fonts: Vec<String> = fonts_used
+        .iter()
+        .filter(|font| **font != layout.primary_font)
+        .cloned()
+        .collect();
+    CaptionGlyphInfo {
+        requested_font: requested_font.to_string(),
+        primary_font: layout.primary_font.clone(),
+        font_missing: requested_font_missing(requested_font, &fonts_used),
+        fonts_used,
+        fallback_fonts,
+        missing_glyphs: layout.missing_glyphs,
+        line_count: layout.line_count,
+        layout: layout.clone(),
+    }
 }
 
 /// 把自动字段结果转成可缓存的核验记录：只存已核验或确认缺失，未核实不缓存。
@@ -294,7 +487,7 @@ pub fn identity_field_text(
             (None, None) => None,
         },
         ExifFieldKind::Date => meta.date_time_original.clone(),
-        ExifFieldKind::Lens => meta.body_serial.clone(),
+        ExifFieldKind::Lens => meta.lens_model.clone(),
         ExifFieldKind::FocalLength
         | ExifFieldKind::Aperture
         | ExifFieldKind::Shutter
@@ -389,7 +582,7 @@ mod tests {
             color_space: None,
             date_time_original: Some("2026:12:21 10:30:00".to_string()),
             body_serial: Some("SN123".to_string()),
-            lens_model: None,
+            lens_model: Some("FE 35mm F1.4 GM".to_string()),
         };
         assert_eq!(
             identity_field_text(Some(&m), ExifFieldKind::Camera),
@@ -401,7 +594,8 @@ mod tests {
         );
         assert_eq!(
             identity_field_text(Some(&m), ExifFieldKind::Lens),
-            Some("SN123".to_string())
+            Some("FE 35mm F1.4 GM".to_string()),
+            "镜头型号取 LensModel，不用机身序号顶替"
         );
         assert_eq!(
             identity_field_text(Some(&m), ExifFieldKind::Iso),
@@ -440,6 +634,8 @@ mod tests {
                     value: CaptionFieldValue::Auto,
                 },
             ],
+            style: lumicraft_core::CaptionStyle::default(),
+            missing: lumicraft_core::CaptionMissingPolicy::default(),
         }
     }
 
@@ -491,8 +687,8 @@ mod tests {
         let pre = freeze_caption(&caption(), &resolver, None);
         assert_eq!(
             pre.fields[0].status,
-            FrozenFieldStatus::Unverified,
-            "换片后不采用旧值"
+            FrozenFieldStatus::Pending,
+            "换片后不采用旧值（回到等待核验）"
         );
     }
 
@@ -538,6 +734,9 @@ mod tests {
         let pre = freeze_caption(&caption(), &resolver, None);
         assert!(!pre.can_accept);
         assert_eq!(pre.reasons.len(), 2, "读失败与读取中都要拦");
+        assert_eq!(pre.fields[0].status, FrozenFieldStatus::ReadFailed);
+        assert_eq!(pre.fields[2].status, FrozenFieldStatus::Pending);
+        assert!(pre.reasons[0].contains("read_failed"), "{:?}", pre.reasons);
         assert_eq!(
             render_caption_line(&pre, " · "),
             "手动镜头",

@@ -352,6 +352,26 @@ impl CoreTextAssembler {
         GlyphLayout::from_json(json.trim())
     }
 
+    /// V4-20：产品路径装配（调用真实 Core Text 辅助程序）。
+    ///
+    /// # Errors
+    /// 装配器不可用、退出码非 0 或输出非法时返回稳定错误。
+    pub fn assemble_process(
+        &self,
+        req: &GlyphAssembleRequest,
+    ) -> Result<GlyphLayout, ServiceError> {
+        self.assemble(req, |binary, args| {
+            let output = std::process::Command::new(binary)
+                .args(args)
+                .output()
+                .map_err(|_| ServiceError::Fault("layout_glyphs.spawn"))?;
+            if !output.status.success() {
+                return Err(ServiceError::Fault("layout_glyphs.assembler_failed"));
+            }
+            Ok(output.stdout)
+        })
+    }
+
     /// V3-27：按目标采样倍率光栅化同一文字样式；复用包内或注入的辅助程序。
     ///
     /// # Errors

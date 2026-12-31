@@ -19,9 +19,12 @@
     clippy::similar_names
 )]
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use base64::Engine as _;
 
 use lumicraft_core::{
     FrameTransform, LayoutDocument, LayoutInputs, LayoutNode, LayoutNodeAsset, LayoutNodeKind,
@@ -38,7 +41,9 @@ use crate::layout_flow::load_frozen_binding_document;
 use crate::layout_glyphs::{
     CoreTextAssembler, GlyphAssembleRequest, GlyphRasterRequest, layout_identity,
 };
-use crate::layout_ticket::{FrozenScene, LayoutTicket, LayoutTicketRow, RowState};
+use crate::layout_ticket::{
+    FrozenCaptionGlyph, FrozenCaptionText, FrozenScene, LayoutTicket, LayoutTicketRow, RowState,
+};
 use crate::layout_ticket_flow::{freeze_scene, new_layout_ticket_id};
 use crate::{EditorService, lock};
 
@@ -113,8 +118,12 @@ fn file_sha256(path: &Path) -> Option<String> {
 
 /// 预检并冻结整幅出片规格（只读；不写票、不写文件）。桌面预检与正式确认共用同一份结果。
 ///
+/// 纯文档入口（不含来源读取）：可见题签必须先解析出文字，调用方按
+/// [`plan_layout_export_resolved`] 或服务方法 `layout_export_plan` 传入。
+///
 /// # Errors
-/// 作品不存在、目标目录不可用、格式或长边非法、文档含当前不支持导出的节点类型时返回稳定错误。
+/// 目标目录不可用、格式或长边非法、文档含当前不支持导出的节点类型、
+/// 可见题签尚未解析时返回稳定错误。
 pub fn plan_layout_export(
     document: &LayoutDocument,
     target_dir: &Path,
@@ -122,17 +131,40 @@ pub fn plan_layout_export(
     format: &str,
     base_name: &str,
 ) -> Result<LayoutExportPlan, ServiceError> {
+    plan_layout_export_resolved(
+        document,
+        target_dir,
+        long_edge,
+        format,
+        base_name,
+        &BTreeMap::new(),
+    )
+}
+
+/// 带已解析题签文字的预检：题签字形身份进入冻结引用。
+///
+/// # Errors
+/// 同 [`plan_layout_export`]；可见题签缺解析文字时返回 `layout_export.caption_unverified`。
+pub fn plan_layout_export_resolved(
+    document: &LayoutDocument,
+    target_dir: &Path,
+    long_edge: u32,
+    format: &str,
+    base_name: &str,
+    caption_lines: &BTreeMap<u64, Vec<String>>,
+) -> Result<LayoutExportPlan, ServiceError> {
     if !target_dir.is_dir() {
         return Err(ServiceError::Fault("layout_export.target_dir"));
     }
     let export_format = parse_format(format)?;
     validate_export_support(document)?;
+    ensure_visible_captions_resolved(&document.root.children, caption_lines)?;
     let (width, height) = resolve_target_size(document, long_edge)
         .map_err(|_| ServiceError::Fault("layout_export.target"))?;
     let mut source_refs = Vec::new();
     collect_source_refs(document, &mut source_refs);
     let mut glyph_refs = Vec::new();
-    collect_glyph_refs(document, &mut glyph_refs);
+    collect_glyph_refs(document, caption_lines, &mut glyph_refs);
     let file_name = choose_file_name(target_dir, base_name, export_format.extension())?;
     Ok(LayoutExportPlan {
         width,
@@ -152,9 +184,6 @@ fn validate_export_support(document: &LayoutDocument) -> Result<(), ServiceError
                 continue;
             }
             match &node.kind {
-                LayoutNodeKind::Caption(_) => {
-                    return Err(ServiceError::Fault("layout_export.unsupported_caption"));
-                }
                 LayoutNodeKind::Foreground(_) => {
                     return Err(ServiceError::Fault("layout_export.unsupported_foreground"));
                 }
@@ -165,7 +194,10 @@ fn validate_export_support(document: &LayoutDocument) -> Result<(), ServiceError
                         return Err(ServiceError::Fault("layout_export.mask_unsupported"));
                     }
                 }
-                LayoutNodeKind::Text(_) | LayoutNodeKind::Shape(_) => {}
+                LayoutNodeKind::Text(_)
+                | LayoutNodeKind::Shape(_)
+                | LayoutNodeKind::Caption(_)
+                | LayoutNodeKind::Badge(_) => {}
             }
         }
         Ok(())
@@ -176,7 +208,7 @@ fn validate_export_support(document: &LayoutDocument) -> Result<(), ServiceError
 fn document_has_text(document: &LayoutDocument) -> bool {
     fn walk(nodes: &[LayoutNode]) -> bool {
         nodes.iter().any(|node| match &node.kind {
-            LayoutNodeKind::Text(_) => true,
+            LayoutNodeKind::Text(_) | LayoutNodeKind::Caption(_) => true,
             LayoutNodeKind::Group | LayoutNodeKind::Root => walk(&node.children),
             _ => false,
         })
@@ -212,19 +244,60 @@ fn glyph_ref(node_id: u64, text: &TextContent, transform: &FrameTransform) -> St
     format!("glyph:{node_id}:{}", layout_identity(&req))
 }
 
-fn collect_glyph_refs(document: &LayoutDocument, out: &mut Vec<String>) {
-    fn walk(nodes: &[LayoutNode], out: &mut Vec<String>) {
+fn collect_glyph_refs(
+    document: &LayoutDocument,
+    caption_lines: &BTreeMap<u64, Vec<String>>,
+    out: &mut Vec<String>,
+) {
+    fn walk(
+        nodes: &[LayoutNode],
+        caption_lines: &BTreeMap<u64, Vec<String>>,
+        out: &mut Vec<String>,
+    ) {
         for node in nodes {
             match &node.kind {
                 LayoutNodeKind::Text(text) => {
                     out.push(glyph_ref(node.node_id, text, &node.transform));
                 }
-                LayoutNodeKind::Group | LayoutNodeKind::Root => walk(&node.children, out),
+                LayoutNodeKind::Caption(caption) => {
+                    // V4-20：可见题签按冻结/解析后的文字形成同一字形身份。
+                    if node.visible
+                        && let Some(lines) = caption_lines.get(&node.node_id)
+                    {
+                        let text = caption.style.text_content(lines.clone());
+                        out.push(glyph_ref(node.node_id, &text, &node.transform));
+                    }
+                }
+                LayoutNodeKind::Group | LayoutNodeKind::Root => {
+                    walk(&node.children, caption_lines, out);
+                }
                 _ => {}
             }
         }
     }
-    walk(&document.root.children, out);
+    walk(&document.root.children, caption_lines, out);
+}
+
+/// 可见题签必须已有解析文字；否则预检不得把未核实的题签当作成片内容。
+fn ensure_visible_captions_resolved(
+    nodes: &[LayoutNode],
+    caption_lines: &BTreeMap<u64, Vec<String>>,
+) -> Result<(), ServiceError> {
+    for node in nodes {
+        if !node.visible {
+            continue;
+        }
+        match &node.kind {
+            LayoutNodeKind::Group | LayoutNodeKind::Root => {
+                ensure_visible_captions_resolved(&node.children, caption_lines)?;
+            }
+            LayoutNodeKind::Caption(_) if !caption_lines.contains_key(&node.node_id) => {
+                return Err(ServiceError::Fault("layout_export.caption_unverified"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn sanitize_base_name(base_name: &str) -> String {
@@ -310,7 +383,7 @@ impl EditorService {
         }
     }
 
-    fn coretext_binary(&self) -> Result<PathBuf, ServiceError> {
+    pub(crate) fn coretext_binary(&self) -> Result<PathBuf, ServiceError> {
         if let Some(path) = lock(&self.coretext_bin)?.clone() {
             return Ok(path);
         }
@@ -385,8 +458,18 @@ impl EditorService {
             .load_layout_asset(asset_id)
             .map_err(|_| ServiceError::Fault("layout.open"))?
             .ok_or(ServiceError::Fault("layout.missing"))?;
-        let document = record.document;
-        validate_export_support(&document)?;
+        self.render_layout_document_png(&archive, &record.document, node_id, long_edge)
+    }
+
+    /// V4-20 · 把一份排版文档渲染为 PNG（画布检查、模板清理小图共用同一求值/编码）。
+    fn render_layout_document_png(
+        &self,
+        archive: &Archive,
+        document: &LayoutDocument,
+        node_id: Option<u64>,
+        long_edge: u32,
+    ) -> Result<Vec<u8>, ServiceError> {
+        validate_export_support(document)?;
         if let Some(id) = node_id {
             fn contains_frame(nodes: &[LayoutNode], id: u64) -> bool {
                 nodes.iter().any(|node| {
@@ -398,26 +481,35 @@ impl EditorService {
                 return Err(ServiceError::Fault("layout_inspect.frame_missing"));
             }
         }
-        let (width, height) = resolve_target_size(&document, long_edge)
+        let (width, height) = resolve_target_size(document, long_edge)
             .map_err(|_| ServiceError::Fault("layout_inspect.target"))?;
-        if document_has_text(&document) {
+        if document_has_text(document) {
             self.coretext_binary()?;
         }
+        // V4-20：画布候选与整幅出片共用同一题签解析与冻结字形装配。
+        let (caption_texts, caption_glyphs) =
+            prepare_caption_glyphs(self, document, width, height)?;
+        let caption_lines: BTreeMap<u64, Vec<String>> = caption_texts
+            .iter()
+            .map(|entry| (entry.node_id, entry.lines.clone()))
+            .collect();
         let mut source_refs = Vec::new();
-        collect_source_refs(&document, &mut source_refs);
+        collect_source_refs(document, &mut source_refs);
         let mut glyph_refs = Vec::new();
-        collect_glyph_refs(&document, &mut glyph_refs);
-        let document_json = serde_json::to_string(&document)
+        collect_glyph_refs(document, &caption_lines, &mut glyph_refs);
+        let document_json = serde_json::to_string(document)
             .map_err(|_| ServiceError::Fault("layout_inspect.serialize"))?;
         let document_key = lumicraft_core::plan::digest(std::slice::from_ref(&document_json));
-        let scene = freeze_scene(
+        let mut scene = freeze_scene(
             document_json,
             document_key,
             lumicraft_core::LAYOUT_ENGINE_VERSION,
             source_refs,
             glyph_refs,
         );
-        let inputs = assemble_document_inputs(self, &archive, &scene, &document, width, height)?;
+        scene.caption_texts = caption_texts;
+        scene.caption_glyphs = caption_glyphs;
+        let inputs = assemble_document_inputs(self, archive, &scene, document, width, height)?;
         let spec = LayoutExportSpec {
             width,
             height,
@@ -431,9 +523,92 @@ impl EditorService {
             .saturating_mul(4)
             .saturating_mul(4);
         let lease = self.budget_lease_for_layout_scene(buffer_bytes)?;
-        let bytes = export_layout_bytes(&document, &inputs, &spec);
+        let bytes = export_layout_bytes(document, &inputs, &spec);
         drop(lease);
         bytes
+    }
+
+    /// V4-20 任务4 · 个人模板清理后小图：正常模板按其文档渲染；仍含照片引用的旧模板
+    /// 从清理后的派生场景渲染，不带旧片或未留用内容。
+    ///
+    /// # Errors
+    /// 无存档、模板不存在、派生或成像依赖不可用、预算不足时返回稳定错误。
+    pub fn layout_template_thumbnail(
+        &self,
+        template_id: &str,
+        long_edge: u32,
+    ) -> Result<Vec<u8>, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let record = archive
+            .load_layout_asset(template_id)
+            .map_err(|_| ServiceError::Fault("layout.template_load"))?
+            .ok_or(ServiceError::Fault("layout.template_missing"))?;
+        if record.kind == crate::archive::LayoutAssetKind::Template
+            && lumicraft_core::template_has_photo_refs(&record.document)
+        {
+            let options = lumicraft_core::cleanup_template_options(&record.document);
+            let derivation = lumicraft_core::derive_template(&record.document, &options);
+            derivation
+                .document
+                .validate()
+                .map_err(|_| ServiceError::Fault("layout.template_invalid"))?;
+            return self.render_layout_document_png(
+                &archive,
+                &derivation.document,
+                None,
+                long_edge,
+            );
+        }
+        self.render_layout_document_png(&archive, &record.document, None, long_edge)
+    }
+
+    /// V4-20 任务2 · 整幅出片预检（只读）：核对目标、依赖并解析题签、字形与整幅规格。
+    ///
+    /// 预检按确认规格形成题签字形布局与目标尺度覆盖；等待或读取失败的字段、
+    /// 缺字阻止接纳，界面可从题签解析回执查看逐字段原因。
+    ///
+    /// # Errors
+    /// 无存档、作品不存在、目标目录不可用、格式/长边非法、节点不支持、
+    /// 题签未核实或缺字时返回稳定错误。
+    pub fn layout_export_plan(
+        &self,
+        asset_id: &str,
+        target_dir: &Path,
+        long_edge: u32,
+        format: &str,
+        base_name: &str,
+    ) -> Result<LayoutExportPlan, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let document = record.document;
+        if !target_dir.is_dir() {
+            return Err(ServiceError::Fault("layout_export.target_dir"));
+        }
+        parse_format(format)?;
+        validate_export_support(&document)?;
+        verify_visible_badges(self, &archive, &document.root.children)?;
+        let (width, height) = resolve_target_size(&document, long_edge)
+            .map_err(|_| ServiceError::Fault("layout_export.target"))?;
+        let (caption_texts, _) = prepare_caption_glyphs(self, &document, width, height)?;
+        let caption_lines: BTreeMap<u64, Vec<String>> = caption_texts
+            .iter()
+            .map(|entry| (entry.node_id, entry.lines.clone()))
+            .collect();
+        plan_layout_export_resolved(
+            &document,
+            target_dir,
+            long_edge,
+            format,
+            base_name,
+            &caption_lines,
+        )
     }
 
     /// V3-27：预检并冻结整幅出片；返回已持久化工作票（未写文件）。
@@ -455,7 +630,28 @@ impl EditorService {
             .load_layout_asset(asset_id)
             .map_err(|_| ServiceError::Fault("layout.open"))?
             .ok_or(ServiceError::Fault("layout.missing"))?;
-        let plan = plan_layout_export(&record.document, target_dir, long_edge, format, base_name)?;
+        if !target_dir.is_dir() {
+            return Err(ServiceError::Fault("layout_export.target_dir"));
+        }
+        parse_format(format)?;
+        validate_export_support(&record.document)?;
+        verify_visible_badges(self, &archive, &record.document.root.children)?;
+        let (width, height) = resolve_target_size(&record.document, long_edge)
+            .map_err(|_| ServiceError::Fault("layout_export.target"))?;
+        let (caption_texts, caption_glyphs) =
+            prepare_caption_glyphs(self, &record.document, width, height)?;
+        let caption_lines: BTreeMap<u64, Vec<String>> = caption_texts
+            .iter()
+            .map(|entry| (entry.node_id, entry.lines.clone()))
+            .collect();
+        let plan = plan_layout_export_resolved(
+            &record.document,
+            target_dir,
+            long_edge,
+            format,
+            base_name,
+            &caption_lines,
+        )?;
         if document_has_text(&record.document) {
             self.coretext_binary()?;
         }
@@ -463,13 +659,15 @@ impl EditorService {
             .map_err(|_| ServiceError::Fault("layout_export.serialize"))?;
         let document_key = lumicraft_core::plan::digest(std::slice::from_ref(&document_json));
         let batch_id = new_layout_ticket_id();
-        let scene = freeze_scene(
+        let mut scene = freeze_scene(
             document_json,
             document_key,
             lumicraft_core::LAYOUT_ENGINE_VERSION,
             plan.source_refs.clone(),
             plan.glyph_refs.clone(),
         );
+        scene.caption_texts = caption_texts;
+        scene.caption_glyphs = caption_glyphs;
         let row = LayoutTicketRow {
             row_id: format!("{batch_id}:r1"),
             index: 0,
@@ -726,8 +924,14 @@ fn check_node_dependencies(
                 let _ = service.coretext_binary()?;
             }
             LayoutNodeKind::Shape(_) => {}
-            LayoutNodeKind::Caption(_) => {
-                return Err(ServiceError::Fault("layout_export.unsupported_caption"));
+            LayoutNodeKind::Caption(caption) => {
+                // V4-20：只核对冻结的题签文字与字形（续跑不再读来源 EXIF 或重排）；
+                // 只供题签取字的隐藏框不在遍历内，无需再次读取。
+                verify_frozen_caption(scene, node, caption)?;
+            }
+            LayoutNodeKind::Badge(badge) => {
+                // 已接纳任务固定该对象的受管素材引用：缺失指出节点，同对象恢复后重试。
+                load_badge_asset(service, archive, badge)?;
             }
             LayoutNodeKind::Foreground(_) => {
                 return Err(ServiceError::Fault("layout_export.unsupported_foreground"));
@@ -1018,7 +1222,7 @@ fn assemble_document_inputs(
 }
 
 /// 按 ID 在整棵树内找节点（只读）。
-fn find_document_node(root: &LayoutNode, id: u64) -> Option<&LayoutNode> {
+pub(crate) fn find_document_node(root: &LayoutNode, id: u64) -> Option<&LayoutNode> {
     if root.node_id == id {
         return Some(root);
     }
@@ -1087,8 +1291,26 @@ fn collect_node_inputs(
                     scale_y,
                 ));
             }
-            LayoutNodeKind::Caption(_) => {
-                return Err(ServiceError::Fault("layout_export.unsupported_caption"));
+            LayoutNodeKind::Caption(caption) => {
+                let glyph = verify_frozen_caption(scene, node, caption)?;
+                let lines = scene
+                    .caption_texts
+                    .iter()
+                    .find(|entry| entry.node_id == node.node_id)
+                    .ok_or(ServiceError::Fault("layout_export.caption_frozen_missing"))?;
+                let text = caption.style.text_content(lines.lines.clone());
+                inputs
+                    .assets
+                    .push(caption_asset(node.node_id, &text, glyph)?);
+            }
+            LayoutNodeKind::Badge(badge) => {
+                let raw = load_badge_asset(service, archive, badge)?;
+                inputs.assets.push(LayoutNodeAsset {
+                    node_id: node.node_id,
+                    width: raw.width,
+                    height: raw.height,
+                    samples: raw.rgba.to_vec(),
+                });
             }
             LayoutNodeKind::Foreground(_) => {
                 return Err(ServiceError::Fault("layout_export.unsupported_foreground"));
@@ -1096,6 +1318,252 @@ fn collect_node_inputs(
         }
     }
     Ok(())
+}
+
+/// V4-20 · 按受管素材引用装配本机标识：定位受管对象、解码样点并核对内容身份。
+fn load_badge_asset(
+    service: &EditorService,
+    archive: &Archive,
+    badge: &lumicraft_core::BadgeContent,
+) -> Result<crate::compositing::RawLayerAsset, ServiceError> {
+    use crate::compositing::CompositionAssetProvider as _;
+    let root = service
+        .snapshot_data_root(archive)
+        .ok_or(ServiceError::Fault("layout_export.badge_root"))?;
+    let provider = crate::composition_asset::LocalFileCompositionProvider::new(
+        &root,
+        service.budget().clone(),
+    );
+    let asset = &badge.asset;
+    let raw = provider
+        .load(0, &asset.content_id, &asset.builtin, &asset.locator)
+        .map_err(map_badge_error)?;
+    if raw.width != asset.width
+        || raw.height != asset.height
+        || raw.interpretation != asset.interpretation
+        || raw.operator_version != asset.operator_version
+    {
+        return Err(ServiceError::Fault("layout_export.badge_mismatch"));
+    }
+    Ok(raw)
+}
+
+/// V4-20 · 预检/冻结前核对全部可见本机标识素材在位且内容身份一致。
+fn verify_visible_badges(
+    service: &EditorService,
+    archive: &Archive,
+    nodes: &[LayoutNode],
+) -> Result<(), ServiceError> {
+    for node in nodes {
+        if !node.visible {
+            continue;
+        }
+        match &node.kind {
+            LayoutNodeKind::Group | LayoutNodeKind::Root => {
+                verify_visible_badges(service, archive, &node.children)?;
+            }
+            LayoutNodeKind::Badge(badge) => {
+                load_badge_asset(service, archive, badge)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn map_badge_error(error: ServiceError) -> ServiceError {
+    match error {
+        ServiceError::External(ref code) if code.contains("content_mismatch") => {
+            ServiceError::Fault("layout_export.badge_mismatch")
+        }
+        ServiceError::External(_) => ServiceError::Fault("layout_export.badge_missing"),
+        other => other,
+    }
+}
+
+/// 核对冻结题签的文字与字形身份，返回冻结字形；缺失或身份不符时 fail closed。
+fn verify_frozen_caption<'a>(
+    scene: &'a FrozenScene,
+    node: &LayoutNode,
+    caption: &lumicraft_core::Caption,
+) -> Result<&'a FrozenCaptionGlyph, ServiceError> {
+    let frozen_text = scene
+        .caption_texts
+        .iter()
+        .find(|entry| entry.node_id == node.node_id)
+        .ok_or(ServiceError::Fault("layout_export.caption_frozen_missing"))?;
+    let frozen_glyph = scene
+        .caption_glyphs
+        .iter()
+        .find(|entry| entry.node_id == node.node_id)
+        .ok_or(ServiceError::Fault("layout_export.caption_frozen_missing"))?;
+    let text = caption.style.text_content(frozen_text.lines.clone());
+    let expected = glyph_ref(node.node_id, &text, &node.transform);
+    if expected != frozen_text.glyph_ref
+        || expected != frozen_glyph.glyph_ref
+        || frozen_glyph.missing_glyphs > 0
+    {
+        return Err(ServiceError::Fault("layout_export.glyph_changed"));
+    }
+    Ok(frozen_glyph)
+}
+
+/// 由冻结题签覆盖率形成节点素材（颜色取题签样式，透明度取覆盖率）。
+fn caption_asset(
+    node_id: u64,
+    text: &TextContent,
+    glyph: &FrozenCaptionGlyph,
+) -> Result<LayoutNodeAsset, ServiceError> {
+    let coverage = base64::engine::general_purpose::STANDARD
+        .decode(&glyph.coverage_base64)
+        .map_err(|_| ServiceError::Fault("layout_export.caption_frozen_missing"))?;
+    if glyph.width == 0
+        || glyph.height == 0
+        || coverage.len() != glyph.width as usize * glyph.height as usize
+    {
+        return Err(ServiceError::Fault("layout_export.caption_frozen_missing"));
+    }
+    let inverse = 1.0_f32 / 255.0;
+    let mut samples = Vec::with_capacity(coverage.len() * 4);
+    for value in &coverage {
+        let alpha = f32::from(*value) * inverse;
+        samples.extend_from_slice(&[text.color.r, text.color.g, text.color.b, alpha]);
+    }
+    Ok(LayoutNodeAsset {
+        node_id,
+        width: glyph.width,
+        height: glyph.height,
+        samples,
+    })
+}
+
+/// 可见题签的解析任务：节点、文字样式与字形身份。
+struct CaptionTask {
+    node_id: u64,
+    text: TextContent,
+    transform: FrameTransform,
+    glyph_ref: String,
+}
+
+/// 解析全部可见题签（按来源框绑定读实际 EXIF，应用覆盖/隐藏/缺失策略）。
+fn resolve_visible_captions(
+    service: &EditorService,
+    document: &LayoutDocument,
+) -> Result<Vec<CaptionTask>, ServiceError> {
+    fn walk(
+        service: &EditorService,
+        document: &LayoutDocument,
+        nodes: &[LayoutNode],
+        out: &mut Vec<CaptionTask>,
+    ) -> Result<(), ServiceError> {
+        for node in nodes {
+            if !node.visible {
+                continue;
+            }
+            match &node.kind {
+                LayoutNodeKind::Group | LayoutNodeKind::Root => {
+                    walk(service, document, &node.children, out)?;
+                }
+                LayoutNodeKind::Caption(caption) => {
+                    let binding = find_document_node(&document.root, caption.source_frame_id)
+                        .and_then(|frame| match &frame.kind {
+                            LayoutNodeKind::Frame { binding, .. } => binding.clone(),
+                            _ => None,
+                        });
+                    let (_, states) = service.caption_binding_states(binding.as_ref());
+                    let content_id = binding
+                        .as_ref()
+                        .map_or_else(String::new, |b| b.content_id.clone());
+                    let resolver =
+                        crate::layout_caption::resolver_from_states(&content_id, &states);
+                    let pre = crate::layout_caption::freeze_caption(
+                        caption,
+                        &resolver,
+                        caption.missing.placeholder(),
+                    );
+                    if !pre.can_accept {
+                        return Err(ServiceError::Fault("layout_export.caption_unverified"));
+                    }
+                    let line = crate::layout_caption::render_caption_line(
+                        &pre,
+                        crate::layout_caption::CAPTION_SEPARATOR,
+                    );
+                    let text = caption.style.text_content(vec![line]);
+                    let glyph_ref = glyph_ref(node.node_id, &text, &node.transform);
+                    out.push(CaptionTask {
+                        node_id: node.node_id,
+                        text,
+                        transform: node.transform,
+                        glyph_ref,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(service, document, &document.root.children, &mut out)?;
+    Ok(out)
+}
+
+/// V4-20 · 预检/冻结题签字形：按确认规格装配布局记录并在目标尺度光栅化覆盖。
+fn prepare_caption_glyphs(
+    service: &EditorService,
+    document: &LayoutDocument,
+    target_w: u32,
+    target_h: u32,
+) -> Result<(Vec<FrozenCaptionText>, Vec<FrozenCaptionGlyph>), ServiceError> {
+    let tasks = resolve_visible_captions(service, document)?;
+    if tasks.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let binary = service.coretext_binary()?;
+    let scale = (f64::from(target_w) / f64::from(document.canvas_width.max(1)))
+        .midpoint(f64::from(target_h) / f64::from(document.canvas_height.max(1)));
+    let assembler = CoreTextAssembler::new(binary);
+    let mut texts = Vec::with_capacity(tasks.len());
+    let mut glyphs = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let layout = assembler.assemble_process(&GlyphAssembleRequest::from_text(
+            &task.text,
+            task.transform.width.max(1),
+        ))?;
+        if layout.missing_glyphs > 0 {
+            return Err(ServiceError::Fault("layout_export.caption_glyph_missing"));
+        }
+        let request = GlyphRasterRequest::from_text(
+            &task.text,
+            task.transform.width.max(1),
+            task.transform.height.max(1),
+            scale,
+        );
+        let seq = GLYPH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!(
+            "lc-v420-caption-{}-{seq}.raster",
+            std::process::id()
+        ));
+        let raster = assembler.rasterize(&request, &tmp)?;
+        let _ = std::fs::remove_file(&tmp);
+        let layout_json = serde_json::to_string(&layout)
+            .map_err(|_| ServiceError::Fault("layout_export.serialize"))?;
+        texts.push(FrozenCaptionText {
+            node_id: task.node_id,
+            lines: task.text.lines.clone(),
+            glyph_ref: task.glyph_ref.clone(),
+        });
+        glyphs.push(FrozenCaptionGlyph {
+            node_id: task.node_id,
+            glyph_ref: task.glyph_ref,
+            layout_json,
+            fonts: layout.fonts_used(),
+            missing_glyphs: layout.missing_glyphs,
+            width: raster.width,
+            height: raster.height,
+            coverage_base64: base64::engine::general_purpose::STANDARD.encode(&raster.coverage),
+        });
+    }
+    Ok((texts, glyphs))
 }
 
 // 按冻结照片绑定取回该修订的确认文档：实现移至 crate::layout_flow，

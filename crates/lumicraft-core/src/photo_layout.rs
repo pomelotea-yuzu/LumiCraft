@@ -103,6 +103,8 @@ pub enum LayoutDocumentError {
     FrameOccupied,
     /// 切片设置非法（行列、乘积、留隙、顺序或裁切框越界）。
     Slice,
+    /// 本机标识节点非法（受管素材引用或尺寸非法）。
+    Badge,
 }
 
 impl core::fmt::Display for LayoutDocumentError {
@@ -128,6 +130,7 @@ impl core::fmt::Display for LayoutDocumentError {
             Self::FrameNotFound => f.write_str("layout.frame_not_found"),
             Self::FrameOccupied => f.write_str("layout.frame_occupied"),
             Self::Slice => f.write_str("layout.slice"),
+            Self::Badge => f.write_str("layout.badge"),
         }
     }
 }
@@ -191,10 +194,15 @@ pub enum CanvasBackground {
         angle_millideg: i32,
     },
     /// 将指定照片框的裁后照片按填充方式延展至画布并可柔化。
+    ///
+    /// V4-20：空槽底色随背景一起保存；`None` 为透明（旧文档缺省），`Some` 为实色。
+    /// 空框显示底色，填图后从新片求值。
     Extend {
         frame_id: u64,
         fit: FrameFit,
         soften_permille: u16,
+        #[serde(default)]
+        empty_color: Option<LinearRgb>,
     },
 }
 
@@ -218,10 +226,14 @@ impl CanvasBackground {
             Self::Extend {
                 frame_id,
                 soften_permille,
+                empty_color,
                 ..
             } => {
                 if !frame_ids.contains(frame_id) || *soften_permille > 1000 {
                     return Err(LayoutDocumentError::PhotoBinding);
+                }
+                if let Some(color) = empty_color {
+                    color.validate()?;
                 }
                 Ok(())
             }
@@ -247,12 +259,20 @@ impl CanvasBackground {
                 frame_id,
                 fit,
                 soften_permille,
-            } => vec![format!(
-                "bg:extend/f:{}/fit:{}/soft:{}",
-                frame_id,
-                fit.as_str(),
-                soften_permille
-            )],
+                empty_color,
+            } => {
+                let empty = match empty_color {
+                    Some(color) => color.canonical(),
+                    None => "none".to_string(),
+                };
+                vec![format!(
+                    "bg:extend/f:{}/fit:{}/soft:{}/empty:{}",
+                    frame_id,
+                    fit.as_str(),
+                    soften_permille,
+                    empty
+                )]
+            }
         }
     }
 }
@@ -817,16 +837,162 @@ impl CaptionField {
     }
 }
 
+/// V4-20 · 题签缺失策略：确认缺失的自动字段默认省略该项并跳过相邻多余分隔符；
+/// 也可为缺失字段显示占位文字。旧文档缺省为省略。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum CaptionMissingPolicy {
+    #[default]
+    Omit,
+    Placeholder(String),
+}
+
+impl CaptionMissingPolicy {
+    fn validate(&self) -> Result<(), LayoutDocumentError> {
+        if let Self::Placeholder(text) = self
+            && text.chars().count() > MAX_TEXT_CHARS
+        {
+            return Err(LayoutDocumentError::Caption);
+        }
+        Ok(())
+    }
+
+    /// 确认缺失时排进画面的占位文字；省略策略返回 `None`。
+    #[must_use]
+    pub fn placeholder(&self) -> Option<&str> {
+        match self {
+            Self::Omit => None,
+            Self::Placeholder(text) => Some(text),
+        }
+    }
+
+    #[must_use]
+    pub fn canonical(&self) -> String {
+        match self {
+            Self::Omit => "capmiss:omit".to_string(),
+            Self::Placeholder(text) => format!("capmiss:ph:{text}"),
+        }
+    }
+}
+
+/// V4-20 · 题签文字样式：复用普通文字的字体、字重、字号、颜色、对齐、间距和
+/// 换行参数，内容由字段生成。旧文档缺省用普通文字默认样式。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CaptionStyle {
+    pub font_family: String,
+    pub font_weight: u16,
+    pub font_size: u32,
+    pub letter_spacing_permille: i32,
+    pub line_height_permille: u16,
+    pub color: LinearRgb,
+    pub align: TextAlign,
+    pub wrap: bool,
+}
+
+impl Default for CaptionStyle {
+    fn default() -> Self {
+        let text = TextContent::default();
+        Self {
+            font_family: text.font_family,
+            font_weight: text.font_weight,
+            font_size: text.font_size,
+            letter_spacing_permille: text.letter_spacing_permille,
+            line_height_permille: text.line_height_permille,
+            color: text.color,
+            align: text.align,
+            wrap: text.wrap,
+        }
+    }
+}
+
+impl CaptionStyle {
+    fn validate(&self) -> Result<(), LayoutDocumentError> {
+        if self.font_family.is_empty()
+            || self.font_family.chars().count() > MAX_LABEL_CHARS
+            || !(100..=900).contains(&self.font_weight)
+            || self.font_size == 0
+            || self.font_size > MAX_CANVAS_SIDE
+            || !(-1000..=1000).contains(&self.letter_spacing_permille)
+            || !(500..=3000).contains(&self.line_height_permille)
+        {
+            return Err(LayoutDocumentError::Caption);
+        }
+        self.color
+            .validate()
+            .map_err(|_| LayoutDocumentError::Caption)
+    }
+
+    /// 把题签样式套到由字段生成的文字行上，供画布与成片共用同一段落解释。
+    #[must_use]
+    pub fn text_content(&self, lines: Vec<String>) -> TextContent {
+        TextContent {
+            lines: if lines.is_empty() {
+                vec![String::new()]
+            } else {
+                lines
+            },
+            font_family: self.font_family.clone(),
+            font_weight: self.font_weight,
+            font_size: self.font_size,
+            letter_spacing_permille: self.letter_spacing_permille,
+            line_height_permille: self.line_height_permille,
+            color: self.color,
+            align: self.align,
+            wrap: self.wrap,
+        }
+    }
+
+    #[must_use]
+    pub fn canonical(&self) -> Vec<String> {
+        vec![
+            "cstyle".to_string(),
+            format!("font:{}", self.font_family),
+            format!("weight:{}", self.font_weight),
+            format!("size:{}", self.font_size),
+            format!("ls:{}", self.letter_spacing_permille),
+            format!("lh:{}", self.line_height_permille),
+            self.color.canonical(),
+            format!("align:{}", self.align.as_str()),
+            format!("wrap:{}", u8::from(self.wrap)),
+        ]
+    }
+}
+
 /// 题签：以画框 ID 指定来源，字段逐项可增删、排序、格式、覆盖与隐藏。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Caption {
     /// 来源画框的节点 ID；可以是隐藏框。
     pub source_frame_id: u64,
     pub fields: Vec<CaptionField>,
+    /// V4-20：文字样式与缺失策略；旧文档缺省为普通文字默认样式与省略策略。
+    #[serde(default)]
+    pub style: CaptionStyle,
+    #[serde(default)]
+    pub missing: CaptionMissingPolicy,
 }
 
 impl Caption {
+    /// 新题签的默认字段：机身、焦距、光圈、快门、感光度，可继续增删、排序。
+    #[must_use]
+    pub fn default_fields() -> Vec<CaptionField> {
+        [
+            ExifFieldKind::Camera,
+            ExifFieldKind::FocalLength,
+            ExifFieldKind::Aperture,
+            ExifFieldKind::Shutter,
+            ExifFieldKind::Iso,
+        ]
+        .into_iter()
+        .map(|kind| CaptionField {
+            kind,
+            format: String::new(),
+            value: CaptionFieldValue::Auto,
+        })
+        .collect()
+    }
+
     fn validate(&self, frame_ids: &[u64]) -> Result<(), LayoutDocumentError> {
         if !frame_ids.contains(&self.source_frame_id)
             || self.fields.is_empty()
@@ -837,6 +1003,8 @@ impl Caption {
         for field in &self.fields {
             field.validate()?;
         }
+        self.style.validate()?;
+        self.missing.validate()?;
         Ok(())
     }
 
@@ -844,6 +1012,8 @@ impl Caption {
     pub fn canonical(&self) -> Vec<String> {
         let mut parts = vec![format!("caption:src:{}", self.source_frame_id)];
         parts.extend(self.fields.iter().map(CaptionField::canonical));
+        parts.extend(self.style.canonical());
+        parts.push(self.missing.canonical());
         parts
     }
 }
@@ -909,6 +1079,49 @@ impl ForegroundContent {
     }
 }
 
+/// V4-20 · 本机标识：独立节点，保存受管素材引用与布局变换（层序由节点顺序给出）。
+///
+/// 预览与出片以受管素材的内容身份装配；`locator` 是本机定位（可重绑），不进成像身份。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BadgeContent {
+    pub asset: crate::CompositionAssetRef,
+}
+
+impl BadgeContent {
+    fn validate(&self) -> Result<(), LayoutDocumentError> {
+        let asset = &self.asset;
+        let nonempty = |s: &str, max: usize| !s.is_empty() && s.chars().count() <= max;
+        if asset.width == 0
+            || asset.height == 0
+            || asset.width > MAX_CANVAS_SIDE
+            || asset.height > MAX_CANVAS_SIDE
+            || !nonempty(&asset.content_id, MAX_LABEL_CHARS)
+            || asset.interpretation == 0
+            || asset.operator_version == 0
+            || asset.byte_sha256.chars().count() > MAX_LABEL_CHARS
+            || asset.locator.chars().count() > 1024
+            || asset.builtin.chars().count() > MAX_LABEL_CHARS
+        {
+            return Err(LayoutDocumentError::Badge);
+        }
+        Ok(())
+    }
+
+    /// 成像身份：只含受管素材的内容身份，不含本机定位与原字节摘要。
+    #[must_use]
+    pub fn canonical(&self) -> Vec<String> {
+        vec![
+            "badge".to_string(),
+            format!("content:{}", self.asset.content_id.to_ascii_lowercase()),
+            format!("size:{}x{}", self.asset.width, self.asset.height),
+            format!("interp:{}", self.asset.interpretation),
+            format!("op:{}", self.asset.operator_version),
+            format!("builtin:{}", self.asset.builtin),
+        ]
+    }
+}
+
 /// 一个节点的内容类型。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -933,6 +1146,8 @@ pub enum LayoutNodeKind {
     Shape(ShapeContent),
     /// 题签。
     Caption(Caption),
+    /// 本机标识（受管素材）。
+    Badge(BadgeContent),
 }
 
 impl LayoutNodeKind {
@@ -944,6 +1159,11 @@ impl LayoutNodeKind {
     #[must_use]
     pub fn is_foreground(&self) -> bool {
         matches!(self, Self::Foreground(_))
+    }
+
+    #[must_use]
+    pub fn is_badge(&self) -> bool {
+        matches!(self, Self::Badge(_))
     }
 }
 
@@ -1012,10 +1232,19 @@ impl LayoutNode {
                     return Err(LayoutDocumentError::ChildKind);
                 }
             }
+            LayoutNodeKind::Badge(badge) => {
+                badge.validate()?;
+                if !self.children.is_empty() {
+                    return Err(LayoutDocumentError::ChildKind);
+                }
+            }
         }
         for child in &self.children {
-            // 题签与帧都不能再含子节点（帧可含布局蒙版但不作为子节点）。
-            if matches!(self.kind, LayoutNodeKind::Caption(_)) {
+            // 题签、标识与帧都不能再含子节点（帧可含布局蒙版但不作为子节点）。
+            if matches!(
+                self.kind,
+                LayoutNodeKind::Caption(_) | LayoutNodeKind::Badge(_)
+            ) {
                 return Err(LayoutDocumentError::ChildKind);
             }
             child.validate(ids, frame_ids, count)?;
@@ -1057,6 +1286,7 @@ impl LayoutNode {
             LayoutNodeKind::Text(text) => out.extend(text.canonical()),
             LayoutNodeKind::Shape(shape) => out.extend(shape.canonical()),
             LayoutNodeKind::Caption(caption) => out.extend(caption.canonical()),
+            LayoutNodeKind::Badge(badge) => out.extend(badge.canonical()),
         }
         for child in &self.children {
             child.canonical_parts(out);
@@ -1606,6 +1836,8 @@ mod tests {
                     format: String::new(),
                     value: CaptionFieldValue::Auto,
                 }],
+                style: CaptionStyle::default(),
+                missing: CaptionMissingPolicy::default(),
             }),
             transform: FrameTransform::default(),
             visible: true,
@@ -1618,6 +1850,99 @@ mod tests {
             caption.source_frame_id = 99;
         }
         assert_eq!(doc.validate(), Err(LayoutDocumentError::Caption));
+    }
+
+    #[test]
+    fn old_caption_document_defaults_style_and_missing_policy() {
+        // V4-20 之前的题签 JSON 只有来源框与字段：读取时补普通文字默认样式与省略策略。
+        let json =
+            r#"{"source_frame_id":2,"fields":[{"kind":"Camera","format":"","value":"Auto"}]}"#;
+        let caption: Caption = serde_json::from_str(json).unwrap();
+        assert_eq!(caption.style, CaptionStyle::default());
+        assert_eq!(caption.missing, CaptionMissingPolicy::default());
+        let defaults = TextContent::default();
+        assert_eq!(caption.style.font_family, defaults.font_family);
+        assert_eq!(caption.style.font_size, defaults.font_size);
+        assert_eq!(caption.style.font_weight, defaults.font_weight);
+        assert_eq!(caption.style.align, defaults.align);
+        assert_eq!(caption.style.wrap, defaults.wrap);
+        assert_eq!(caption.style.color, defaults.color);
+        assert!(caption.missing.placeholder().is_none());
+    }
+
+    #[test]
+    fn caption_style_and_missing_policy_roundtrip_and_validate() {
+        let mut doc = LayoutDocument::blank(100, 100);
+        doc.root.children.push(frame(2, Some(binding("abc"))));
+        doc.root.children.push(LayoutNode {
+            node_id: 3,
+            name: "题签".to_string(),
+            kind: LayoutNodeKind::Caption(Caption {
+                source_frame_id: 2,
+                fields: Caption::default_fields(),
+                style: CaptionStyle {
+                    font_family: "PingFang SC".to_string(),
+                    font_weight: 600,
+                    font_size: 32,
+                    letter_spacing_permille: 20,
+                    line_height_permille: 1400,
+                    color: LinearRgb {
+                        r: 0.2,
+                        g: 0.2,
+                        b: 0.2,
+                    },
+                    align: TextAlign::Center,
+                    wrap: false,
+                },
+                missing: CaptionMissingPolicy::Placeholder("—".to_string()),
+            }),
+            transform: FrameTransform::default(),
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+        assert!(doc.validate().is_ok(), "{:?}", doc.validate());
+        let json = serde_json::to_string(&doc).unwrap();
+        let back: LayoutDocument = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, doc, "样式与缺失策略随文档保存并读回");
+        assert_eq!(back.identity(), doc.identity(), "风格与缺失策略进成像身份");
+        // 样式另写一份：身份必须不同。
+        let mut other = doc.clone();
+        if let LayoutNodeKind::Caption(caption) = &mut other.root.children[1].kind {
+            caption.style.font_size = 33;
+        }
+        assert_ne!(other.identity(), doc.identity());
+        // 缺失策略另写一份：身份必须不同。
+        let mut third = doc.clone();
+        if let LayoutNodeKind::Caption(caption) = &mut third.root.children[1].kind {
+            caption.missing = CaptionMissingPolicy::Omit;
+        }
+        assert_ne!(third.identity(), doc.identity());
+        // 非法样式与超长占位文字被拒。
+        let mut bad_style = doc.clone();
+        if let LayoutNodeKind::Caption(caption) = &mut bad_style.root.children[1].kind {
+            caption.style.font_size = 0;
+        }
+        assert_eq!(bad_style.validate(), Err(LayoutDocumentError::Caption));
+        let mut long_placeholder = doc.clone();
+        if let LayoutNodeKind::Caption(caption) = &mut long_placeholder.root.children[1].kind {
+            caption.missing = CaptionMissingPolicy::Placeholder("x".repeat(MAX_TEXT_CHARS + 1));
+        }
+        assert_eq!(
+            long_placeholder.validate(),
+            Err(LayoutDocumentError::Caption)
+        );
+        // 样式套到文字行：段落参数原样保留。
+        let text = match &doc.root.children[1].kind {
+            LayoutNodeKind::Caption(caption) => caption
+                .style
+                .text_content(vec!["a".to_string(), "b".to_string()]),
+            _ => panic!("应为题签"),
+        };
+        assert_eq!(text.lines, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(text.font_weight, 600);
+        assert_eq!(text.align, TextAlign::Center);
+        assert!(!text.wrap);
     }
 
     #[test]
@@ -1735,6 +2060,7 @@ mod tests {
             frame_id: 2,
             fit: FrameFit::Fill,
             soften_permille: 10,
+            empty_color: None,
         };
         assert_eq!(doc.validate(), Err(LayoutDocumentError::PhotoBinding));
         doc.root.children.push(frame(2, Some(binding("abc"))));

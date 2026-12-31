@@ -370,7 +370,7 @@
 
 **范围边界**　模板批处理与切片写出可分别交付。切片只完成预检时保留未完成状态。跨档库分享由 21 负责。
 
-**相关规范与代码**　[个人模板规范](../../openspec/specs/photo-layout-templates/spec.md) · [切片计划](../../crates/lumicraft-service/src/layout_slice_plan.rs) · [排版渲染](../../crates/lumicraft-service/src/layout_render.rs)
+**相关提案、规范与代码**　[活动提案](../../openspec/changes/2026-12-31-reuse-layout-templates-and-export-slices/proposal.md) · [个人模板规范](../../openspec/specs/photo-layout-templates/spec.md) · [切片计划](../../crates/lumicraft-service/src/layout_slice_plan.rs) · [排版渲染](../../crates/lumicraft-service/src/layout_render.rs)
 
 **排版联测。** 将同一组照片先按序独立导出，再放入排版、加文字、做跨格切片。核对照片构图与顺序、整幅作品和切片拼回结果。重开模板换一组图，确认没有带入旧照片及私人文字。
 

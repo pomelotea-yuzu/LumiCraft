@@ -289,16 +289,20 @@ pub use layout_assets::{
     LayoutAssetProvider, assemble_layout_inputs, assemble_layout_inputs_with_masks,
 };
 pub use layout_caption::{
-    AutoFieldState, CaptionFieldReceipt, CaptionPreflight, CaptionResolver, FrozenField,
-    FrozenFieldStatus, field_state_from_meta, freeze_caption, identity_field_text,
-    receipt_from_meta, render_caption_line, verified_cache_entry,
+    AutoFieldState, CAPTION_SEPARATOR, CaptionFieldReceipt, CaptionGlyphInfo, CaptionPreflight,
+    CaptionResolution, CaptionResolver, CaptionScope, FrozenField, FrozenFieldStatus,
+    ResolvedCaptionField, field_state_from_meta, freeze_caption, glyph_info, identity_field_text,
+    receipt_from_meta, render_caption_line, requested_font_missing, resolve_caption,
+    resolver_from_states, verified_cache_entry,
 };
 pub use layout_export::{
     LayoutExportFormat, LayoutExportSpec, compose_scene_linear, export_layout_bytes,
     export_slice_bytes, matches_canvas_aspect,
 };
-pub use layout_export_flow::{LayoutExportPlan, plan_layout_export};
-pub use layout_flow::{LayoutOpen, new_layout_asset_id, pending_from_binding};
+pub use layout_export_flow::{LayoutExportPlan, plan_layout_export, plan_layout_export_resolved};
+pub use layout_flow::{
+    LayoutOpen, TemplateCleanupPreview, TemplatePreview, new_layout_asset_id, pending_from_binding,
+};
 pub use layout_glyphs::{
     CoreTextAssembler, GlyphAssembleRequest, GlyphLayout, GlyphLine, GlyphPlacement, GlyphRaster,
     GlyphRasterRequest, GlyphRasterizer, layout_identity, parse_glyph_raster, rasterize_glyphs,
@@ -307,8 +311,9 @@ pub use layout_glyphs::{
 pub use layout_render::{FrozenLayoutAsset, FrozenLayoutRow, partition_rows, render_frozen_row};
 pub use layout_slice_plan::{SlicePlan, SlicePlanError, SlicePlanRow, build_slice_plan};
 pub use layout_ticket::{
-    FrozenScene, LayoutTicket, LayoutTicketRow, RowState, begin_row, cancel_row, cancel_ticket,
-    fail_row, publish_row, retry_unfinished, scene_objects_verified,
+    FrozenCaptionGlyph, FrozenCaptionText, FrozenScene, LayoutTicket, LayoutTicketRow, RowState,
+    begin_row, cancel_row, cancel_ticket, fail_row, publish_row, retry_unfinished,
+    scene_objects_verified,
 };
 pub use layout_ticket_flow::{
     accept_layout_ticket, advance_row, cancel_all, cancel_one_row, finish_row, freeze_scene,

@@ -97,8 +97,9 @@ pub use layout_grid::{
     GridBuildReport, GridSpec, build_grid, rearrange_frames, restore_empty_frame,
 };
 pub use layout_ops::{
-    FrameBorderEdit, FrameEdit, FrameFramingEdit, FrameTransformEdit, PlaceAutoReport, ShapeEdit,
-    TextEdit, add_shape, adopt_foreground, edit_foreground_transform, edit_frame, edit_shape_node,
+    BadgeEdit, CaptionEdit, FrameBorderEdit, FrameEdit, FrameFramingEdit, FrameTransformEdit,
+    PlaceAutoReport, ShapeEdit, TextEdit, add_badge, add_caption, add_shape, adopt_foreground,
+    edit_badge_node, edit_caption_node, edit_foreground_transform, edit_frame, edit_shape_node,
     edit_text_node, place_pending, place_pending_auto, replace_frame_binding,
     replace_frame_from_pending,
 };
@@ -106,16 +107,17 @@ pub use layout_slice::{
     SliceConflict, SliceRect, order_slice_rects, resolve_slice_rects, resolve_target_size,
 };
 pub use layout_template::{
-    TemplateDerivation, TemplateSaveOptions, apply_template_slot, derive_template,
+    TemplateDerivation, TemplateSaveOptions, apply_template_slot, cleanup_template_options,
+    derive_template, template_has_photo_refs,
 };
 pub use photo_layout::{
-    CanvasBackground, Caption, CaptionField, CaptionFieldValue, ExifFieldKind, ForegroundContent,
-    FrameBorder, FrameFit, FrameFraming, FrameTransform, LAYOUT_DOCUMENT_SCHEMA_V1,
-    LAYOUT_DOCUMENT_SCHEMA_VERSION, LAYOUT_ENGINE_V1, LAYOUT_ENGINE_VERSION,
-    LAYOUT_OPERATOR_VERSION, LAYOUT_TREE_VERSION, LayoutDocument, LayoutDocumentError,
-    LayoutMaskRef, LayoutNode, LayoutNodeKind, LayoutShadow, LinearRgb, MAX_LAYOUT_NODES,
-    MAX_SLICE_AXIS, MAX_SLICE_CELLS, PendingPhoto, PhotoBinding, ShapeContent, ShapeKind,
-    SliceCrop, SliceSettings, TextAlign, TextContent,
+    BadgeContent, CanvasBackground, Caption, CaptionField, CaptionFieldValue, CaptionMissingPolicy,
+    CaptionStyle, ExifFieldKind, ForegroundContent, FrameBorder, FrameFit, FrameFraming,
+    FrameTransform, LAYOUT_DOCUMENT_SCHEMA_V1, LAYOUT_DOCUMENT_SCHEMA_VERSION, LAYOUT_ENGINE_V1,
+    LAYOUT_ENGINE_VERSION, LAYOUT_OPERATOR_VERSION, LAYOUT_TREE_VERSION, LayoutDocument,
+    LayoutDocumentError, LayoutMaskRef, LayoutNode, LayoutNodeKind, LayoutShadow, LinearRgb,
+    MAX_LAYOUT_NODES, MAX_SLICE_AXIS, MAX_SLICE_CELLS, PendingPhoto, PhotoBinding, ShapeContent,
+    ShapeKind, SliceCrop, SliceSettings, TextAlign, TextContent,
 };
 
 pub use analysis::{

@@ -1638,6 +1638,8 @@ mod tests {
                 source_refs: vec!["source:sha-ticket-source:va:4".to_string()],
                 object_refs: vec!["glyph:1:abc".to_string()],
                 document_json: ticket_doc,
+                caption_texts: Vec::new(),
+                caption_glyphs: Vec::new(),
             },
             rows: Vec::new(),
             stopped: false,

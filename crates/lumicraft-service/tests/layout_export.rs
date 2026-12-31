@@ -50,7 +50,7 @@ fn fake_glyphs(dir: &std::path::Path) -> PathBuf {
     let path = dir.join("fake-glyphs.sh");
     std::fs::write(
         &path,
-        "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--raster\" ]; then shift; raster=\"$1\"; fi\n  shift\ndone\n[ -n \"$raster\" ] || exit 3\nprintf 'LCGLYPH1 8 4\\n' > \"$raster\"\nhead -c 32 /dev/zero | LC_ALL=C tr '\\0' '\\377' >> \"$raster\"\n",
+        "#!/bin/sh\nraster=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--raster\" ]; then shift; raster=\"$1\"; fi\n  shift\ndone\nif [ -n \"$raster\" ]; then\n  printf 'LCGLYPH1 8 4\\n' > \"$raster\"\n  head -c 32 /dev/zero | LC_ALL=C tr '\\0' '\\377' >> \"$raster\"\nelse\n  printf '%s' '{\"text\":\"caption\",\"size\":24,\"maxWidth\":360,\"primaryFont\":\"Helvetica\",\"lineCount\":1,\"missingGlyphs\":0,\"lines\":[{\"glyphs\":[{\"index\":1,\"x\":0,\"y\":0,\"font\":\"Helvetica\"}]}]}'\nfi\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -322,16 +322,23 @@ fn freeze_rejects_unsupported_nodes_with_stable_reason() {
         .layout_open(&seeded.asset_id)
         .unwrap()
         .document;
+    // 前景（跨格主体）在 V4-20 任务8-9 之前仍不支持正式整幅输出。
     document.root.children.push(LayoutNode {
         node_id: 99,
-        name: "题签".to_string(),
-        kind: LayoutNodeKind::Caption(lumicraft_core::Caption {
+        name: "跨格主体".to_string(),
+        kind: LayoutNodeKind::Foreground(lumicraft_core::ForegroundContent {
             source_frame_id: seeded.frame_id,
-            fields: vec![lumicraft_core::CaptionField {
-                kind: lumicraft_core::ExifFieldKind::Iso,
-                format: String::new(),
-                value: lumicraft_core::CaptionFieldValue::Manual("400".to_string()),
-            }],
+            binding: None,
+            mask: lumicraft_core::LayoutMaskRef {
+                object_id: String::new(),
+                content_id: String::new(),
+                enabled: true,
+                inset: 0,
+                feather: 0,
+            },
+            framing: lumicraft_core::FrameFraming::default(),
+            inner_pad_permille: 0,
+            shadow: None,
         }),
         transform: FrameTransform::default(),
         visible: true,
@@ -343,7 +350,7 @@ fn freeze_rejects_unsupported_nodes_with_stable_reason() {
     assert!(plan.is_err());
     seeded
         .service
-        .layout_commit_step(&seeded.asset_id, 3, "含题签", &document, "")
+        .layout_commit_step(&seeded.asset_id, 3, "含前景", &document, "")
         .unwrap();
     let error = seeded
         .service
@@ -351,7 +358,7 @@ fn freeze_rejects_unsupported_nodes_with_stable_reason() {
         .err()
         .unwrap();
     assert!(
-        error.stable_code().contains("unsupported_caption"),
+        error.stable_code().contains("unsupported_foreground"),
         "{}",
         error.stable_code()
     );

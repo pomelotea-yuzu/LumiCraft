@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-（无）
+- [V4-20 · 个人模板和切片输出](2026-12-31-reuse-layout-templates-and-export-slices/proposal.md) · 个人模板、逐张套版、跨格前景与有序切片实际输出。
 
 ## 已归档
 

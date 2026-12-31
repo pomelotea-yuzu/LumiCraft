@@ -61,7 +61,7 @@ interface LayoutPanelApi {
   refreshList(kind: "work" | "template"): Promise<unknown[]>;
   createBlank(width: number, height: number, name: string): Promise<unknown>;
   createBuiltin(templateId: string, name: string): Promise<unknown>;
-  createFromTemplate(templateId: string, name: string): Promise<unknown>;
+  createFromTemplate(templateId: string, name: string, expectedRevision?: number): Promise<unknown>;
   open(assetId: string): Promise<unknown>;
   addFrame(): Promise<boolean>;
   editFrame(nodeId: number | null, edit: Record<string, unknown>, name?: string): Promise<boolean>;
@@ -77,6 +77,15 @@ interface LayoutPanelApi {
   addShape(kind: string): Promise<number | null>;
   editText(nodeId: number, edit: Record<string, unknown>): Promise<boolean>;
   editShape(nodeId: number, edit: Record<string, unknown>): Promise<boolean>;
+  addCaption(sourceFrameId: number, transform: Record<string, unknown>): Promise<number | null>;
+  editCaption(nodeId: number, edit: Record<string, unknown>): Promise<boolean>;
+  captionResolve(nodeId: number, generation: number): Promise<Record<string, unknown> | null>;
+  importBadge(sourcePath: string, transform: Record<string, unknown>): Promise<number | null>;
+  editBadge(nodeId: number, edit: Record<string, unknown>): Promise<boolean>;
+  badgeResolution(): Promise<Array<Record<string, unknown>>>;
+  restoreBadge(nodeId: number, candidatePath: string): Promise<boolean>;
+  renameTemplate(templateId: string, expectedRevision: number, name: string): Promise<Record<string, unknown> | null>;
+  templateThumbnail(templateId: string, longEdge: number): Promise<unknown>;
   buildGrid(spec: { rows: number; columns: number; margin: number; gutter: number }, name?: string): Promise<Record<string, unknown> | null>;
   rearrange(nodeIds: number[], slotTransforms: unknown[], name?: string): Promise<boolean>;
   moveLayer(sourceId: number, orderedIds: number[], name?: string): Promise<boolean>;
@@ -152,6 +161,7 @@ function kindLabelOf(node: LayoutNodeLike): { key: string; label: string } {
     if ("Text" in kind) return { key: "text", label: "文字" };
     if ("Shape" in kind) return { key: "shape", label: "形状" };
     if ("Caption" in kind) return { key: "caption", label: "题签" };
+    if ("Badge" in kind) return { key: "badge", label: "标识" };
     if ("Foreground" in kind) return { key: "foreground", label: "前景" };
     if ("Root" in kind) return { key: "root", label: "画布" };
     if ("Group" in kind) return { key: "group", label: "组" };
@@ -251,6 +261,227 @@ export function createLayoutController(deps: LayoutControllerDeps) {
   let inspectUrl: string | null = null;
   let builtinCards: BuiltinCard[] | null = null;
 
+  // V4-20 任务1 · 题签属性草稿：选中题签后在本机编辑，整表一次提交（一步历史）；
+  // 选择其他对象或取消选择即丢弃草稿（取消语义）。
+  const CAPTION_KINDS: ReadonlyArray<readonly [string, string]> = [
+    ["Camera", "机身"],
+    ["Lens", "镜头"],
+    ["FocalLength", "焦距"],
+    ["Aperture", "光圈"],
+    ["Shutter", "快门"],
+    ["Iso", "感光度"],
+    ["Date", "日期"],
+  ];
+  interface CaptionFieldDraft {
+    kind: string;
+    format: string;
+    value: string | Record<string, unknown>;
+  }
+  interface CaptionDraft {
+    nodeId: number;
+    sourceFrameId: number;
+    fields: CaptionFieldDraft[];
+    style: Record<string, unknown>;
+    missing: string | { Placeholder: string };
+    transform: { x: number; y: number; width: number; height: number };
+  }
+  let captionDraft: CaptionDraft | null = null;
+  // V4-20 任务2 · 题签解析回执序号：只接纳最新请求且作用域与当前作品/修订/来源框一致的回执。
+  let captionResolveSeq = 0;
+  // V4-20 任务4 · 个人模板清理后小图缓存：按模板身份+修订键存对象 URL，列表刷新即释放。
+  const templateThumbs = new Map<string, string>();
+  // 进行中的小图请求键：列表多次刷新不重复请求；完成后按缓存重绘卡片。
+  const templateThumbPending = new Set<string>();
+
+  /** 题签节点内容载荷（Core serde 的 `{ Caption: {...} }`）。 */
+  function captionPayload(node: LayoutNodeLike | null): Record<string, unknown> | null {
+    const kind = node?.kind;
+    if (!kind || typeof kind !== "object" || !("Caption" in kind)) return null;
+    const caption = (kind as { Caption?: unknown }).Caption;
+    return caption && typeof caption === "object" ? caption as Record<string, unknown> : null;
+  }
+
+  function defaultCaptionStyle(): Record<string, unknown> {
+    return {
+      font_family: "system",
+      font_weight: 400,
+      font_size: 24,
+      letter_spacing_permille: 0,
+      line_height_permille: 1200,
+      color: { r: 1, g: 1, b: 1 },
+      align: "Left",
+      wrap: true,
+    };
+  }
+
+  /** 当前选中题签的草稿：同节点保留未提交修改，换节点或首次进入按文档重建。 */
+  function ensureCaptionDraft(nodeId: number, node: LayoutNodeLike): CaptionDraft {
+    if (captionDraft && captionDraft.nodeId === nodeId) return captionDraft;
+    const caption = captionPayload(node) ?? {};
+    const rawStyle = caption.style && typeof caption.style === "object"
+      ? caption.style as Record<string, unknown> : {};
+    const rawMissing = caption.missing;
+    const missing: string | { Placeholder: string } =
+      rawMissing && typeof rawMissing === "object" && "Placeholder" in (rawMissing as Record<string, unknown>)
+        ? { Placeholder: String((rawMissing as { Placeholder?: unknown }).Placeholder ?? "") }
+        : "Omit";
+    const fields: CaptionFieldDraft[] = Array.isArray(caption.fields)
+      ? (caption.fields as Array<Record<string, unknown>>).map((field) => ({
+          kind: String(field.kind ?? "Camera"),
+          format: String(field.format ?? ""),
+          value: field.value && typeof field.value === "object"
+            ? { ...(field.value as Record<string, unknown>) }
+            : String(field.value ?? "Auto"),
+        }))
+      : [];
+    const t = node.transform ?? {};
+    captionDraft = {
+      nodeId,
+      sourceFrameId: Number(caption.source_frame_id ?? 0),
+      fields,
+      style: { ...defaultCaptionStyle(), ...rawStyle },
+      missing,
+      transform: {
+        x: Number(t.x ?? 0),
+        y: Number(t.y ?? 0),
+        width: Number(t.width ?? 360),
+        height: Number(t.height ?? 64),
+      },
+    };
+    return captionDraft;
+  }
+
+  /** 树内全部画框（题签来源框下拉）。 */
+  function collectFrameOptions(
+    node: LayoutNodeLike | null,
+    out: Array<{ id: number; name: string }> = [],
+  ): Array<{ id: number; name: string }> {
+    if (!node) return out;
+    if (nodeKindFrame(node)) {
+      const id = nodeIdOf(node);
+      if (id !== null) out.push({ id, name: node.name || `框 ${id}` });
+    }
+    for (const child of node.children ?? []) collectFrameOptions(child, out);
+    return out;
+  }
+
+  function firstFrameNodeId(node: LayoutNodeLike | null): number | null {
+    if (!node) return null;
+    if (nodeKindFrame(node)) {
+      const id = nodeIdOf(node);
+      if (id !== null) return id;
+    }
+    for (const child of node.children ?? []) {
+      const found = firstFrameNodeId(child);
+      if (found !== null) return found;
+    }
+    return null;
+  }
+
+  /** 题签字段取值方式显示文本。 */
+  function captionValueMode(value: string | Record<string, unknown>): "Auto" | "Manual" | "Hidden" {
+    if (typeof value === "string") return value === "Hidden" ? "Hidden" : "Auto";
+    return "Manual" in value ? "Manual" : "Auto";
+  }
+
+  /** V4-20 任务2 · 请求并渲染题签字段状态、缺失与字体回退（迟到/换片/换框回执作废）。 */
+  function scheduleCaptionResolve(
+    props: HTMLElement,
+    nodeId: number,
+    caption: Record<string, unknown>,
+  ): void {
+    const assetId = panel.state.assetId;
+    const revision = panel.state.revision;
+    const sourceFrameId = Number(caption.source_frame_id ?? 0);
+    const seq = ++captionResolveSeq;
+    const host = document.createElement("div");
+    host.className = "layout-caption-status";
+    props.appendChild(host);
+    if (!assetId) return;
+    void panel.captionResolve(nodeId, seq).then((resolution) => {
+      if (seq !== captionResolveSeq) return;
+      if (panel.state.assetId !== assetId || panel.state.revision !== revision) return;
+      if (selectedFrame !== nodeId) return;
+      if (!resolution || typeof resolution !== "object") return;
+      const scope = resolution.scope as Record<string, unknown> | undefined;
+      if (
+        !scope
+        || scope.targetId !== assetId
+        || Number(scope.revision) !== revision
+        || Number(scope.captionNodeId) !== nodeId
+        || Number(scope.sourceFrameId) !== sourceFrameId
+        || Number(scope.requestGeneration) !== seq
+      ) {
+        return; // 换片、换框、切作品或迟到回执：作废
+      }
+      renderCaptionResolution(host, resolution);
+    }).catch(() => {});
+  }
+
+  function renderCaptionResolution(host: HTMLElement, resolution: Record<string, unknown>): void {
+    host.replaceChildren();
+    const kindLabel = new Map(CAPTION_KINDS);
+    const modeText: Record<string, string> = { auto: "自动", manual: "手动", hidden: "隐藏" };
+    const fieldStatusText = (field: Record<string, unknown>): string => {
+      const status = String(field.status ?? "");
+      const text = field.text === null || field.text === undefined ? "" : String(field.text);
+      switch (status) {
+        case "verified": return `已核验「${text}」`;
+        case "confirmedMissing": return "确认缺失";
+        case "manual": return text === "" ? "手动（留空）" : `手动「${text}」`;
+        case "hidden": return "隐藏";
+        case "pending": return "读取中（等待核验）";
+        case "readFailed": return "读取失败";
+        default: return status;
+      }
+    };
+    const row = (text: string, cls = "layout-prop-row", tone = ""): HTMLElement => {
+      const div = document.createElement("div");
+      div.className = cls;
+      if (tone) div.dataset.tone = tone;
+      div.textContent = text;
+      host.appendChild(div);
+      return div;
+    };
+    const sourceState = String(resolution.sourceState ?? "");
+    if (sourceState.startsWith("failed:")) {
+      const code = sourceState.slice("failed:".length).replace(/^service\.fault\./, "");
+      row(`来源读取失败：${reasonText(code)}`, "layout-prop-row layout-caption-warn", "warn");
+    }
+    const fields = Array.isArray(resolution.fields) ? resolution.fields as Array<Record<string, unknown>> : [];
+    for (const field of fields) {
+      const kind = String(field.kind ?? "");
+      const mode = modeText[String(field.mode ?? "auto")] ?? "自动";
+      const status = String(field.status ?? "");
+      const tone = status === "pending" || status === "readFailed" ? "warn" : "";
+      row(`${kindLabel.get(kind) ?? kind}（${mode}）：${fieldStatusText(field)}`, "layout-prop-row layout-caption-field-status", tone);
+    }
+    if (resolution.canAccept !== true) {
+      const reasons = Array.isArray(resolution.reasons) ? (resolution.reasons as string[]).join("、") : "";
+      row(
+        `预检前需处理：${reasons || "字段未核实"}（可手动覆盖或隐藏字段，或重试）`,
+        "layout-prop-row layout-caption-warn",
+        "warn",
+      );
+    }
+    const glyphs = resolution.glyphs as Record<string, unknown> | null | undefined;
+    if (glyphs) {
+      const fonts = Array.isArray(glyphs.fontsUsed) ? (glyphs.fontsUsed as string[]).join("、") : "";
+      const missing = Number(glyphs.missingGlyphs ?? 0);
+      let text = `排版字体：${fonts || "（无）"}${missing > 0 ? ` · 缺字 ${missing} 个` : ""}`;
+      const tone = missing > 0 || glyphs.fontMissing === true ? "warn" : "";
+      if (glyphs.fontMissing === true) {
+        const fallback = Array.isArray(glyphs.fallbackFonts) && glyphs.fallbackFonts.length > 0
+          ? (glyphs.fallbackFonts as string[]).join("、")
+          : String(glyphs.primaryFont ?? "");
+        text += ` · 字体「${glyphs.requestedFont}」不可用，按回退字体 ${fallback} 排版（可在上方填写替代字体后应用）`;
+      }
+      row(text, "layout-prop-row layout-caption-fonts", tone);
+    } else if (resolution.glyphError) {
+      row(`字形信息不可用（${String(resolution.glyphError)}）`);
+    }
+  }
+
   /** 随包内置模板卡（服务下发；示例小图为随包静态资源）。 */
   interface BuiltinCard {
     id: string;
@@ -284,6 +515,7 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     const hasWork = Boolean(panel.state.assetId);
     if (welcome) welcome.hidden = hasWork;
     if (canvasEl) canvasEl.hidden = !hasWork || !panel.state.document;
+    renderPersonalTemplates();
     if (!welcome || hasWork) return;
     const cards = el("layout-welcome-cards");
     if (!cards || cards.childElementCount > 0) return;
@@ -295,6 +527,121 @@ export function createLayoutController(deps: LayoutControllerDeps) {
       }
       cards.appendChild(blankCardElement());
     });
+  }
+
+  /** V4-20 任务4 · 首屏「个人模板」列表：与内置示例并列，卡片清理由模板清理后场景生成。 */
+  function renderPersonalTemplates(): void {
+    const host = el("layout-personal-templates");
+    if (!host) return;
+    const templates = panel.listCache().template as Array<Record<string, unknown>>;
+    const wanted = new Set(
+      templates.map((entry) => `${String(entry.assetId ?? "")}:${Number(entry.revision ?? 0)}`),
+    );
+    for (const [key, url] of templateThumbs) {
+      if (!wanted.has(key)) {
+        if (typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(url);
+        templateThumbs.delete(key);
+      }
+    }
+    host.replaceChildren();
+    if (templates.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "layout-template-empty";
+      empty.textContent = "还没有个人模板：打开作品后点「另存模板」，确认留用清单即可在此新建作品";
+      host.appendChild(empty);
+      return;
+    }
+    const nameCounts = new Map<string, number>();
+    for (const entry of templates) {
+      const key = String(entry.displayName ?? "");
+      nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+    }
+    for (const entry of templates) {
+      host.appendChild(personalTemplateCard(entry, nameCounts));
+    }
+  }
+
+  function personalTemplateCard(
+    entry: Record<string, unknown>,
+    nameCounts: Map<string, number>,
+  ): HTMLElement {
+    const assetId = String(entry.assetId ?? "");
+    const revision = Number(entry.revision ?? 0);
+    const displayName = String(entry.displayName ?? assetId);
+    const key = `${assetId}:${revision}`;
+    const card = document.createElement("div");
+    card.className = "layout-personal-card";
+    card.setAttribute("role", "listitem");
+    card.dataset.assetId = assetId;
+    card.dataset.revision = String(revision);
+    const img = document.createElement("img");
+    img.className = "layout-personal-thumb";
+    img.alt = `${displayName} 清理后小图`;
+    const cached = templateThumbs.get(key);
+    if (cached) img.src = cached;
+    const name = document.createElement("span");
+    name.className = "layout-example-name";
+    name.textContent = displayName;
+    const meta = document.createElement("span");
+    meta.className = "layout-example-size";
+    const size = Number(entry.canvasWidth ?? 0) > 0
+      ? ` · ${entry.canvasWidth} × ${entry.canvasHeight}` : "";
+    const dup = (nameCounts.get(displayName) ?? 0) > 1 ? ` #${assetId.slice(-4)}` : "";
+    meta.textContent = `个人模板 · r${revision}${size}${dup}`;
+    const create = document.createElement("button");
+    create.type = "button";
+    create.className = "layout-personal-create";
+    create.textContent = "新建作品";
+    create.title = `按已确认修订 r${revision} 复制为独立作品`;
+    registry.add(create, "click", () => {
+      const workName = `套用 ${displayName}`;
+      void panel.createFromTemplate(assetId, workName, revision).then((doc: unknown) => {
+        if (doc) {
+          layoutStatus(`已从模板新建「${workName}」`);
+          renderCurrent();
+          void panel.refreshList("work").then(renderLists);
+        } else {
+          layoutStatus("模板已更新或不可用，已刷新模板列表，请重新确认");
+          void panel.refreshList("template").then(renderLists);
+        }
+      });
+    });
+    const rename = document.createElement("button");
+    rename.type = "button";
+    rename.className = "layout-personal-rename";
+    rename.textContent = "重命名";
+    rename.title = "按期望修订重命名模板（身份不变）";
+    registry.add(rename, "click", () => {
+      const next = win.prompt("模板名称", displayName);
+      if (!next || next === displayName) return;
+      void panel.renameTemplate(assetId, revision, next).then((receipt) => {
+        if (!receipt) {
+          layoutStatus("重命名失败：模板已由别处更新，已刷新列表");
+        } else {
+          layoutStatus(`模板已重命名为「${next}」`);
+        }
+        void panel.refreshList("template").then(renderLists);
+      });
+    });
+    card.append(img, name, meta, create, rename);
+    if (!cached && !templateThumbPending.has(key)) {
+      templateThumbPending.add(key);
+      void panel.templateThumbnail(assetId, 320).then((bytes: unknown) => {
+        templateThumbPending.delete(key);
+        if (!bytes) return;
+        if (typeof Blob === "undefined" || typeof URL.createObjectURL !== "function") return;
+        try {
+          const blob = new Blob([bytes as BlobPart], { type: "image/png" });
+          templateThumbs.set(key, URL.createObjectURL(blob));
+          renderPersonalTemplates();
+        } catch {
+          /* 无对象 URL 环境：仅保留文字卡 */
+        }
+      }).catch(() => {
+        templateThumbPending.delete(key);
+      });
+    }
+    return card;
   }
 
   function exampleCardElement(card: BuiltinCard): HTMLElement {
@@ -447,10 +794,13 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     renderWelcome();
     clearInspectImage();
     const stillSameAsset = selectionAsset === s.assetId;
-    const selectedExists = stillSameAsset && (s.document?.root?.children ?? []).some(
-      (node: LayoutNodeLike) => nodeIdOf(node) === selectedFrame && nodeKindFrame(node) !== null,
-    );
-    if (!stillSameAsset || !selectedExists) selectedFrame = null;
+    // 选择可落在任一对象（画框/文字/形状/题签）；题签属性编辑期间保持当前对象。
+    const selectedExists = stillSameAsset && selectedFrame !== null
+      && findNodeById((s.document?.root ?? null) as LayoutNodeLike | null, selectedFrame) !== null;
+    if (!stillSameAsset || !selectedExists) {
+      selectedFrame = null;
+      captionDraft = null;
+    }
     selectionAsset = s.assetId;
     renderHeader();
     renderObjectList();
@@ -470,6 +820,7 @@ export function createLayoutController(deps: LayoutControllerDeps) {
         framingNodeId,
         onSelect: (id: number | null) => {
           selectedFrame = id;
+          if (captionDraft && captionDraft.nodeId !== id) captionDraft = null;
           if (id !== null) syncBorderInputs(id);
           renderObjectList();
           renderObjectProps();
@@ -849,6 +1200,20 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     return Array.isArray(chosen) ? chosen[0] : chosen;
   }
 
+  /** V4-20 任务4：选择一个静态图片作为本机标识（导入为受管素材）。 */
+  async function pickBadgeFile(): Promise<string | null> {
+    const chosen = await invoke("plugin:dialog|open", {
+      options: {
+        title: "选择标识图片",
+        directory: false,
+        multiple: false,
+        filters: [{ name: "图片", extensions: ["png", "jpg", "jpeg", "webp", "tif", "tiff"] }],
+      },
+    }).catch(() => null) as string | string[] | null;
+    if (!chosen) return null;
+    return Array.isArray(chosen) ? chosen[0] : chosen;
+  }
+
   /** 顶栏：作品名与保存状态。 */
   function renderHeader(): void {
     const s = panel.state;
@@ -887,6 +1252,7 @@ export function createLayoutController(deps: LayoutControllerDeps) {
       item.title = `${row.kindLabel} · ${row.id}${row.locked ? " · 已锁定" : ""}${row.visible ? "" : " · 已隐藏"}`;
       registry.add(item, "click", () => {
         selectedFrame = row.id;
+        if (captionDraft && captionDraft.nodeId !== row.id) captionDraft = null;
         if (row.kind === "frame") syncBorderInputs(row.id);
         renderObjectList();
         renderObjectProps();
@@ -991,6 +1357,66 @@ export function createLayoutController(deps: LayoutControllerDeps) {
         propRow("填充", shape.fill ? "有" : "无");
         propRow("描边", shape.stroke ? `${shape.stroke_permille ?? 0}‰` : "无");
       }
+    } else if (kind.key === "badge") {
+      const badge = (node.kind as { Badge?: { asset?: Record<string, unknown> } }).Badge;
+      const asset = badge?.asset;
+      if (asset) {
+        propRow(
+          "受管素材",
+          `${String(asset.content_id ?? "").slice(0, 10)} · ${asset.width ?? 0} × ${asset.height ?? 0}`,
+        );
+      }
+      // 核验受管素材是否在位且内容身份一致；失联可定位节点并从原文件恢复同一对象。
+      const badgeIdAtRender = selectedFrame;
+      void panel.badgeResolution().then((rows) => {
+        if (selectedFrame !== badgeIdAtRender) return;
+        const row = rows.find((r) => Number(r.nodeId) === badgeIdAtRender);
+        if (!row) return;
+        const wrap = document.createElement("div");
+        wrap.className = "layout-prop-row layout-badge-status";
+        const text = document.createElement("span");
+        if (row.resolvable === true) {
+          wrap.dataset.tone = "ok";
+          text.textContent = "标识素材已核验";
+          wrap.appendChild(text);
+        } else {
+          wrap.dataset.tone = "warn";
+          text.textContent = `标识素材失联：${reasonText(String(row.reason ?? "layout.badge_missing"))}`;
+          const restore = document.createElement("button");
+          restore.type = "button";
+          restore.textContent = "从原文件恢复…";
+          restore.title = "选择同一标识文件，内容身份一致才恢复同一对象";
+          registry.add(restore, "click", () => {
+            void pickSourceFile().then((path) => {
+              if (!path) return;
+              void panel.restoreBadge(badgeIdAtRender ?? 0, path).then((ok) => {
+                layoutStatus(ok ? "已恢复同一标识对象" : "恢复失败：文件内容与标识不一致");
+                renderCurrent();
+              });
+            });
+          });
+          wrap.append(text, restore);
+        }
+        props.appendChild(wrap);
+      });
+    } else if (kind.key === "caption") {
+      const caption = captionPayload(node);
+      if (caption) {
+        const fields = Array.isArray(caption.fields) ? caption.fields as Array<Record<string, unknown>> : [];
+        const autoCount = fields.filter((f) => captionValueMode(f.value as string | Record<string, unknown>) === "Auto").length;
+        const manualCount = fields.filter((f) => captionValueMode(f.value as string | Record<string, unknown>) === "Manual").length;
+        const hiddenCount = fields.length - autoCount - manualCount;
+        propRow("来源框", `框 ${caption.source_frame_id ?? "（未选）"}`);
+        propRow("拍摄字段", `${fields.length} 项 · 自动 ${autoCount} / 手动 ${manualCount} / 隐藏 ${hiddenCount}`);
+        const style = (caption.style ?? defaultCaptionStyle()) as Record<string, unknown>;
+        const alignText = style.align === "Center" ? "居中" : style.align === "Right" ? "右对齐" : "左对齐";
+        propRow("文字样式", `${style.font_family ?? "system"} · ${style.font_weight ?? 400} · ${style.font_size ?? 24}px · ${alignText}`);
+        const missing = caption.missing;
+        const placeholder = missing && typeof missing === "object" && "Placeholder" in (missing as Record<string, unknown>)
+          ? String((missing as { Placeholder?: unknown }).Placeholder ?? "") : null;
+        propRow("缺失时", placeholder === null ? "省略该项不留分隔符" : `显示占位「${placeholder}」`);
+        if (selectedFrame !== null) scheduleCaptionResolve(props, selectedFrame, caption);
+      }
     } else {
       propRow(kind.label, "按当前版本解释显示");
     }
@@ -1006,7 +1432,11 @@ export function createLayoutController(deps: LayoutControllerDeps) {
           ? panel.editText(nodeIdOf(node) ?? 0, { visible: nextVisible })
           : kind.key === "shape"
             ? panel.editShape(nodeIdOf(node) ?? 0, { visible: nextVisible })
-            : panel.editFrame(nodeIdOf(node) ?? 0, { visible: nextVisible })
+            : kind.key === "caption"
+              ? panel.editCaption(nodeIdOf(node) ?? 0, { visible: nextVisible })
+              : kind.key === "badge"
+                ? panel.editBadge(nodeIdOf(node) ?? 0, { visible: nextVisible })
+                : panel.editFrame(nodeIdOf(node) ?? 0, { visible: nextVisible })
         ).then((ok: boolean) => {
           layoutStatus(ok ? (nextVisible ? "已显示对象" : "已隐藏对象") : "显隐提交失败");
           if (ok) renderCurrent();
@@ -1123,7 +1553,270 @@ export function createLayoutController(deps: LayoutControllerDeps) {
           if (ok) renderCurrent();
         });
       });
+      return;
     }
+    if (key === "badge") {
+      const t = node.transform ?? {};
+      const tx = field("X", String(t.x ?? 0), "layout-prop-num");
+      const ty = field("Y", String(t.y ?? 0), "layout-prop-num");
+      const tw = field("宽", String(t.width ?? 240), "layout-prop-num");
+      const th = field("高", String(t.height ?? 80), "layout-prop-num");
+      const angle = field("旋转°", String(Number(t.angle_millideg ?? 0) / 1000), "layout-prop-num");
+      const apply = applyButton("应用标识位置");
+      registry.add(apply, "click", () => {
+        const degrees = Number(angle.value);
+        const millideg = Number.isFinite(degrees) ? Math.round(degrees * 1000) : 0;
+        void panel.editBadge(id, {
+          transform: {
+            x: readIntInput(tx, -16_384, 16_384, 0),
+            y: readIntInput(ty, -16_384, 16_384, 0),
+            width: Math.max(1, readIntInput(tw, 1, 16_384, 240)),
+            height: Math.max(1, readIntInput(th, 1, 16_384, 80)),
+            angle_millideg: Math.max(-360_000, Math.min(360_000, millideg)),
+          },
+        }).then((ok: boolean) => {
+          layoutStatus(ok ? "标识位置已应用（一步确认）" : "标识提交失败");
+          if (ok) renderCurrent();
+        });
+      });
+      return;
+    }
+    if (key === "caption") {
+      appendCaptionForm(props, id, node, field, applyButton);
+    }
+  }
+
+  /**
+   * V4-20 任务1 · 题签属性表：来源框、字段增删/排序/格式化与自动/手动（含留空）/隐藏、
+   * 文字样式、缺失策略与位置。"应用题签"整表一次提交（一步历史）；换选或取消丢弃草稿。
+   */
+  function appendCaptionForm(
+    props: HTMLElement,
+    id: number,
+    node: LayoutNodeLike,
+    field: (label: string, value: string, cls: string) => HTMLInputElement,
+    applyButton: (title: string) => HTMLButtonElement,
+  ): void {
+    const draft = ensureCaptionDraft(id, node);
+    const root = (panel.state.document?.root ?? null) as LayoutNodeLike | null;
+    const actionButton = (parent: HTMLElement, label: string, onAct: () => void, cls = "layout-caption-op"): HTMLButtonElement => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = cls;
+      button.textContent = label;
+      registry.add(button, "click", onAct);
+      parent.appendChild(button);
+      return button;
+    };
+    const selectEl = (
+      parent: HTMLElement,
+      labelText: string,
+      options: ReadonlyArray<readonly [string, string]>,
+      value: string,
+      cls: string,
+    ): HTMLSelectElement => {
+      const wrap = document.createElement("label");
+      wrap.className = "layout-prop-field";
+      const span = document.createElement("span");
+      span.textContent = labelText;
+      const sel = document.createElement("select");
+      sel.className = cls;
+      for (const [optValue, optLabel] of options) {
+        const option = document.createElement("option");
+        option.value = optValue;
+        option.textContent = optLabel;
+        sel.appendChild(option);
+      }
+      sel.value = value;
+      wrap.append(span, sel);
+      parent.appendChild(wrap);
+      return sel;
+    };
+    const kindOptions: ReadonlyArray<readonly [string, string]> = CAPTION_KINDS;
+    const modeOptions: ReadonlyArray<readonly [string, string]> = [
+      ["Auto", "自动"],
+      ["Manual", "手动"],
+      ["Hidden", "隐藏"],
+    ];
+    // 来源框：可改选任一画框（含隐藏框）。
+    const frameOptions = collectFrameOptions(root).map(
+      (frame) => [String(frame.id), `${frame.name}（框 ${frame.id}）`] as const,
+    );
+    const sourceSelect = selectEl(
+      props,
+      "来源框",
+      frameOptions.length > 0
+        ? frameOptions
+        : [[String(draft.sourceFrameId), `框 ${draft.sourceFrameId}`] as const],
+      String(draft.sourceFrameId),
+      "layout-caption-source",
+    );
+    registry.add(sourceSelect, "change", () => {
+      draft.sourceFrameId = Number(sourceSelect.value) || draft.sourceFrameId;
+    });
+    // 字段表：每行类别 / 格式 / 取值方式 / 手动输入（可为空）。
+    interface FieldRowControls {
+      kind: HTMLSelectElement;
+      format: HTMLInputElement;
+      mode: HTMLSelectElement;
+      manual: HTMLInputElement;
+    }
+    const rowControls: FieldRowControls[] = [];
+    const readFieldRows = (): void => {
+      rowControls.forEach((controls, index) => {
+        const current = draft.fields[index];
+        if (!current) return;
+        current.kind = controls.kind.value || current.kind;
+        current.format = controls.format.value;
+        const mode = controls.mode.value;
+        if (mode === "Manual") {
+          current.value = { Manual: controls.manual.value };
+        } else if (mode === "Hidden") {
+          current.value = "Hidden";
+        } else {
+          current.value = "Auto";
+        }
+      });
+    };
+    const fieldsTitle = document.createElement("div");
+    fieldsTitle.className = "layout-prop-row";
+    fieldsTitle.textContent = `拍摄字段（${draft.fields.length}）`;
+    props.appendChild(fieldsTitle);
+    draft.fields.forEach((entry, index) => {
+      const row = document.createElement("div");
+      row.className = "layout-caption-field";
+      row.dataset.index = String(index);
+      const kindSel = selectEl(row, "字段", kindOptions, entry.kind, "layout-caption-kind");
+      const formatInput = fieldInto(row, "格式", entry.format, "layout-caption-format");
+      const mode = captionValueMode(entry.value);
+      const modeSel = selectEl(row, "取值", modeOptions, mode, "layout-caption-mode");
+      const manualValue = mode === "Manual" && typeof entry.value === "object"
+        ? String((entry.value as { Manual?: unknown }).Manual ?? "")
+        : "";
+      const manualInput = fieldInto(row, "手动值", manualValue, "layout-caption-manual");
+      manualInput.disabled = mode !== "Manual";
+      registry.add(modeSel, "change", () => {
+        manualInput.disabled = modeSel.value !== "Manual";
+      });
+      rowControls.push({ kind: kindSel, format: formatInput, mode: modeSel, manual: manualInput });
+      if (index > 0) {
+        actionButton(row, "上移", () => {
+          readFieldRows();
+          const [moved] = draft.fields.splice(index, 1);
+          draft.fields.splice(index - 1, 0, moved);
+          renderObjectProps();
+        });
+      }
+      if (index < draft.fields.length - 1) {
+        actionButton(row, "下移", () => {
+          readFieldRows();
+          const [moved] = draft.fields.splice(index, 1);
+          draft.fields.splice(index + 1, 0, moved);
+          renderObjectProps();
+        });
+      }
+      if (draft.fields.length > 1) {
+        actionButton(row, "删除", () => {
+          readFieldRows();
+          draft.fields.splice(index, 1);
+          renderObjectProps();
+        });
+      }
+      props.appendChild(row);
+    });
+    // 行内控件工厂（不经过顶层 field 包装，直接挂到字段行）。
+    function fieldInto(parent: HTMLElement, labelText: string, value: string, cls: string): HTMLInputElement {
+      const wrap = document.createElement("label");
+      wrap.className = "layout-prop-field";
+      const span = document.createElement("span");
+      span.textContent = labelText;
+      const input = document.createElement("input");
+      input.className = cls;
+      input.value = value;
+      wrap.append(span, input);
+      parent.appendChild(wrap);
+      return input;
+    }
+    actionButton(props, "＋ 添加字段", () => {
+      readFieldRows();
+      const used = new Set(draft.fields.map((f) => f.kind));
+      const nextKind = CAPTION_KINDS.find(([kind]) => !used.has(kind))?.[0] ?? "Camera";
+      draft.fields.push({ kind: nextKind, format: "", value: "Auto" });
+      renderObjectProps();
+    }, "layout-prop-apply");
+    // 文字样式：与普通文字同参数（字体/字重/字号/字距/行距/颜色/对齐/换行）。
+    const fontFamily = field("字体", String(draft.style.font_family ?? "system"), "layout-prop-text");
+    const fontWeight = field("字重", String(draft.style.font_weight ?? 400), "layout-prop-num");
+    const fontSize = field("字号", String(draft.style.font_size ?? 24), "layout-prop-num");
+    const letterSpacing = field("字距‰", String(draft.style.letter_spacing_permille ?? 0), "layout-prop-num");
+    const lineHeight = field("行距‰", String(draft.style.line_height_permille ?? 1200), "layout-prop-num");
+    const textColor = field("文字颜色", linearToHex(colorParts(draft.style.color)), "layout-prop-color");
+    const alignSel = selectEl(
+      props,
+      "对齐",
+      [["Left", "左对齐"], ["Center", "居中"], ["Right", "右对齐"]],
+      String(draft.style.align ?? "Left"),
+      "layout-prop-align",
+    );
+    const wrapSel = selectEl(
+      props,
+      "换行",
+      [["true", "自动换行"], ["false", "不换行"]],
+      draft.style.wrap === false ? "false" : "true",
+      "layout-prop-wrap",
+    );
+    // 缺失策略：省略或占位文字。
+    const missingSel = selectEl(
+      props,
+      "缺失时",
+      [["Omit", "省略"], ["Placeholder", "显示占位文字"]],
+      typeof draft.missing === "string" ? "Omit" : "Placeholder",
+      "layout-caption-missing",
+    );
+    const missingValue = typeof draft.missing === "object"
+      ? String(draft.missing.Placeholder ?? "")
+      : "";
+    const missingText = field("占位文字", missingValue, "layout-prop-text");
+    missingText.disabled = typeof draft.missing === "string";
+    registry.add(missingSel, "change", () => {
+      missingText.disabled = missingSel.value !== "Placeholder";
+    });
+    // 位置与尺寸（设计像素，独立于画布缩放）。
+    const tx = field("X", String(draft.transform.x), "layout-prop-num");
+    const ty = field("Y", String(draft.transform.y), "layout-prop-num");
+    const tw = field("宽", String(draft.transform.width), "layout-prop-num");
+    const th = field("高", String(draft.transform.height), "layout-prop-num");
+    const apply = applyButton("应用题签");
+    registry.add(apply, "click", () => {
+      readFieldRows();
+      const [r, g, b] = hexToLinear(textColor.value || "#ffffff");
+      const edit: Record<string, unknown> = {
+        source_frame_id: Number(sourceSelect.value) || draft.sourceFrameId,
+        fields: draft.fields.map((f) => ({ kind: f.kind, format: f.format, value: f.value })),
+        font_family: fontFamily.value || "system",
+        font_weight: readIntInput(fontWeight, 100, 900, 400),
+        font_size: readIntInput(fontSize, 1, 16_384, 24),
+        letter_spacing_permille: readIntInput(letterSpacing, -1000, 1000, 0),
+        line_height_permille: readIntInput(lineHeight, 500, 3000, 1200),
+        color: { r, g, b },
+        align: ["Left", "Center", "Right"].includes(alignSel.value) ? alignSel.value : "Left",
+        wrap: wrapSel.value !== "false",
+        missing: missingSel.value === "Placeholder" ? { Placeholder: missingText.value } : "Omit",
+        transform: {
+          x: readIntInput(tx, -16_384, 16_384, 0),
+          y: readIntInput(ty, -16_384, 16_384, 0),
+          width: Math.max(1, readIntInput(tw, 1, 16_384, 360)),
+          height: Math.max(1, readIntInput(th, 1, 16_384, 64)),
+        },
+      };
+      void panel.editCaption(id, edit).then((ok: boolean) => {
+        layoutStatus(ok ? "题签已应用（一步确认）" : "题签提交失败");
+        if (ok) {
+          captionDraft = null;
+          renderCurrent();
+        }
+      });
+    });
   }
 
   /** 颜色对象 → 十六进制（非法回落黑色）。 */
@@ -1286,10 +1979,14 @@ export function createLayoutController(deps: LayoutControllerDeps) {
         registry.add(btn, "click", () => {
           if (kind === "template") {
             const name = `套用 ${entry.displayName || "模板"}`;
-            void panel.createFromTemplate(entry.assetId as string, name).then((doc: unknown) => {
+            const revision = Number(entry.revision ?? 0);
+            void panel.createFromTemplate(entry.assetId as string, name, revision).then((doc: unknown) => {
               if (doc) {
                 layoutStatus(`已从模板新建「${name}」`);
                 renderCurrent();
+              } else {
+                layoutStatus("模板已更新或不可用，已刷新列表，请重新确认");
+                void panel.refreshList("template").then(renderLists);
               }
             });
           } else {
@@ -1303,6 +2000,7 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     };
     build(el("layout-work-list"), "work");
     build(el("layout-template-list"), "template");
+    renderPersonalTemplates();
   }
 
   function formatTime(seconds: number): string {
@@ -1378,6 +2076,11 @@ export function createLayoutController(deps: LayoutControllerDeps) {
       URL.revokeObjectURL(sceneUrl);
       sceneUrl = null;
     }
+    for (const url of templateThumbs.values()) {
+      if (typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(url);
+    }
+    templateThumbs.clear();
+    templateThumbPending.clear();
     sceneKey = "";
     registry.dispose();
   }
@@ -1517,6 +2220,72 @@ export function createLayoutController(deps: LayoutControllerDeps) {
           note.textContent = fontsUsed?.length ? `使用字体：${fontsUsed.join("、")}` : "文字已加入";
         }
         renderCurrent();
+      });
+    });
+    registry.add(el("layout-add-caption"), "click", () => {
+      const s = panel.state;
+      const doc = s.document;
+      if (!s.assetId || !doc) {
+        layoutStatus("先新建或打开作品，再加入画框");
+        return;
+      }
+      const root = (doc.root ?? null) as LayoutNodeLike | null;
+      const selectedNode = selectedFrame !== null ? findNodeById(root, selectedFrame) : null;
+      const fromSelected = nodeKindFrame(selectedNode) !== null;
+      const frameId = fromSelected ? selectedFrame : firstFrameNodeId(root);
+      if (frameId === null) {
+        layoutStatus("先加入或选中一个画框，再添加题签");
+        return;
+      }
+      const cw = doc.canvasWidth ?? doc.canvas_width ?? 1920;
+      const ch = doc.canvasHeight ?? doc.canvas_height ?? 1080;
+      const width = Math.min(480, Math.max(160, Math.round(cw * 0.4)));
+      const height = 72;
+      const transform = { x: 40, y: Math.max(20, ch - height - 40), width, height };
+      void panel.addCaption(frameId, transform).then((nodeId: number | null) => {
+        if (nodeId !== null) {
+          selectedFrame = nodeId;
+          layoutStatus(`已从框 ${frameId} 添加题签 ${nodeId}（可改字段与样式）`);
+          renderCurrent();
+        } else {
+          layoutStatus("添加题签失败：先选中一个画框");
+        }
+      });
+    });
+    registry.add(el("layout-add-badge"), "click", () => {
+      const s = panel.state;
+      if (!s.assetId || !s.document) {
+        layoutStatus("先新建或打开作品，再导入本机标识");
+        return;
+      }
+      const assetId = s.assetId;
+      const revision = s.revision;
+      void pickBadgeFile().then((path) => {
+        if (!path) return;
+        if (panel.state.assetId !== assetId || panel.state.revision !== revision) {
+          layoutStatus("作品已变化，请重新导入标识");
+          return;
+        }
+        const doc = panel.state.document;
+        const cw = doc?.canvasWidth ?? doc?.canvas_width ?? 1920;
+        const ch = doc?.canvasHeight ?? doc?.canvas_height ?? 1080;
+        const width = 240;
+        const height = 80;
+        const transform = {
+          x: Math.round((cw - width) / 2),
+          y: Math.round((ch - height) / 2),
+          width,
+          height,
+        };
+        void panel.importBadge(path, transform).then((nodeId: number | null) => {
+          if (nodeId !== null) {
+            selectedFrame = nodeId;
+            layoutStatus(`已导入本机标识 ${nodeId}（受管素材，可调整位置与层序）`);
+            renderCurrent();
+          } else {
+            layoutStatus("导入标识失败：文件不可读或不受支持的图片");
+          }
+        });
       });
     });
     registry.add(el("layout-save-template"), "click", () => {

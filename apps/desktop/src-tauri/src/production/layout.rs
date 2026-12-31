@@ -107,13 +107,95 @@ pub fn prod_layout_create_from_template(
     state: State<'_, ProdState>,
     template_id: String,
     name: String,
+    expected_revision: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     state.ensure_archive();
-    state
-        .service
-        .layout_create_from_template(&template_id, &name)
+    let result = match expected_revision {
+        Some(revision) if revision > 0 => {
+            state
+                .service
+                .layout_create_from_template_checked(&template_id, revision, &name)
+        }
+        _ => state
+            .service
+            .layout_create_from_template(&template_id, &name),
+    };
+    result
         .map(|open| layout_open_json(&open))
         .map_err(|e| state.fail(e))
+}
+
+/// V4-20 任务4 · 模板重命名（按期望修订追加，身份不变）。
+#[tauri::command]
+pub fn prod_layout_rename_template(
+    state: State<'_, ProdState>,
+    template_id: String,
+    expected_revision: u64,
+    name: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let revision = state
+        .service
+        .layout_rename_template(&template_id, expected_revision, &name)
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutTemplateThumbReq {
+    pub template_id: String,
+    pub long_edge: u32,
+}
+
+/// V4-20 任务4 · 个人模板清理后小图（PNG 字节；旧模板从清理后的派生场景渲染）。
+#[tauri::command]
+pub async fn prod_layout_template_thumbnail(
+    state: State<'_, ProdState>,
+    req: LayoutTemplateThumbReq,
+) -> Result<tauri::ipc::Response, String> {
+    let service = state.service.clone();
+    let template_id = req.template_id;
+    let long_edge = req.long_edge.max(1);
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        service.layout_template_thumbnail(&template_id, long_edge)
+    })
+    .await
+    .map_err(|e| format!("layout.thumbnail.join:{e}"))?;
+    let bytes = result.map_err(|e| state.fail(e))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutBadgeEditReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub node_id: u64,
+    pub edit: serde_json::Value,
+    pub name: String,
+}
+
+/// V4-20 任务4 · 编辑本机标识节点（位置/尺寸/旋转/翻转/显隐/锁定），一次确认。
+#[tauri::command]
+pub fn prod_layout_edit_badge(
+    state: State<'_, ProdState>,
+    req: LayoutBadgeEditReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let edit: lumicraft_core::BadgeEdit =
+        serde_json::from_value(req.edit).map_err(|_| "layout.document_invalid".to_string())?;
+    let revision = state
+        .service
+        .layout_edit_badge(
+            &req.asset_id,
+            req.expected_revision,
+            req.node_id,
+            &edit,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
 }
 
 /// V4-19 任务2 · 随包内置模板卡（离线可选；示例小图为随包静态资源路径）。
@@ -349,6 +431,28 @@ pub fn prod_layout_caption_receipts(
     serde_json::to_value(receipts).map_err(|_| "layout.caption_serialize".to_string())
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutCaptionResolveReq {
+    pub asset_id: String,
+    pub node_id: u64,
+    pub generation: u64,
+}
+
+/// V4-20 任务2 · 题签解析回执：从来源框绑定读实际 EXIF，绑定作品/修订/来源框/绑定/代次。
+#[tauri::command]
+pub fn prod_layout_caption_resolve(
+    state: State<'_, ProdState>,
+    req: LayoutCaptionResolveReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let resolution = state
+        .service
+        .layout_caption_resolve(&req.asset_id, req.node_id, req.generation)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(resolution).map_err(|_| "layout.caption_serialize".to_string())
+}
+
 /// 当前工作区的「放入排版」候选（内容身份投影，不读像素）。
 #[tauri::command]
 pub fn prod_layout_curation_candidates(
@@ -520,8 +624,14 @@ pub fn prod_layout_place_pending(
 #[serde(rename_all = "camelCase")]
 pub struct LayoutSaveTemplateReq {
     pub work_id: String,
+    /// V4-20：来源作品确认修订；变化时拒绝并要求刷新清单后重新确认。
+    #[serde(default)]
+    pub expected_work_revision: u64,
     #[serde(default)]
     pub template_id: String,
+    /// V4-20：更新已有模板时的期望修订。
+    #[serde(default)]
+    pub expected_template_revision: u64,
     pub name: String,
     #[serde(default)]
     pub keep_badge_nodes: Vec<u64>,
@@ -554,7 +664,14 @@ pub fn prod_layout_save_template(
     };
     let (template_id, derivation) = state
         .service
-        .layout_save_as_template(&req.work_id, &req.template_id, &req.name, &options)
+        .layout_save_as_template(
+            &req.work_id,
+            req.expected_work_revision,
+            &req.template_id,
+            req.expected_template_revision,
+            &req.name,
+            &options,
+        )
         .map_err(|e| state.fail(e))?;
     Ok(serde_json::json!({
         "ok": true,
@@ -563,6 +680,8 @@ pub fn prod_layout_save_template(
         "removedNodes": derivation.removed_nodes,
         "clearedAutoFields": derivation.cleared_auto_fields,
         "clearedPending": derivation.cleared_pending,
+        "clearedForegrounds": derivation.cleared_foregrounds,
+        "clearedExtendSource": derivation.cleared_extend_source,
     }))
 }
 
@@ -587,11 +706,119 @@ pub fn prod_layout_preview_template(
         keep_manual_overrides: req.keep_manual_overrides,
         fallback_background: fallback,
     };
-    let derivation = state
+    let preview = state
         .service
-        .layout_preview_template(&req.work_id, &options)
+        .layout_preview_template(
+            &req.work_id,
+            req.expected_work_revision,
+            &req.template_id,
+            req.expected_template_revision,
+            &options,
+        )
         .map_err(|e| state.fail(e))?;
-    serde_json::to_value(derivation).map_err(|_| "layout.template_preview".to_string())
+    serde_json::to_value(preview).map_err(|_| "layout.template_preview".to_string())
+}
+
+/// V4-20 · 旧模板清理预览：给出清理后的可复用文档与清单（不写盘）。
+#[tauri::command]
+pub fn prod_layout_preview_template_cleanup(
+    state: State<'_, ProdState>,
+    template_id: String,
+    expected_revision: u64,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let preview = state
+        .service
+        .layout_preview_template_cleanup(&template_id, expected_revision)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(preview).map_err(|_| "layout.template_preview".to_string())
+}
+
+/// V4-20 · 清理仍含照片引用的旧模板（期望修订追加一步）。
+#[tauri::command]
+pub fn prod_layout_clean_template(
+    state: State<'_, ProdState>,
+    template_id: String,
+    expected_revision: u64,
+    name: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let revision = state
+        .service
+        .layout_clean_template(&template_id, expected_revision, &name)
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutImportBadgeReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    /// 源图片路径（由桌面文件选择器给出；导入后不留路径）。
+    pub source_path: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub name: String,
+}
+
+/// V4-20 · 导入本机标识为受管素材并加入作品（一次确认）。
+#[tauri::command]
+pub fn prod_layout_import_badge(
+    state: State<'_, ProdState>,
+    req: LayoutImportBadgeReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let transform = lumicraft_core::FrameTransform {
+        x: req.x,
+        y: req.y,
+        width: req.width.max(1),
+        height: req.height.max(1),
+        ..lumicraft_core::FrameTransform::default()
+    };
+    let (revision, node_id) = state
+        .service
+        .layout_import_badge(
+            &req.asset_id,
+            req.expected_revision,
+            Path::new(&req.source_path),
+            transform,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision, "nodeId": node_id }))
+}
+
+/// V4-20 · 逐个核验作品中的本机标识（受管素材在位且内容身份一致）。
+#[tauri::command]
+pub fn prod_layout_badge_resolution(
+    state: State<'_, ProdState>,
+    asset_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let rows = state
+        .service
+        .layout_badge_resolution(&asset_id)
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::Value::Array(rows))
+}
+
+/// V4-20 · 从原文件恢复同一标识对象（内容身份一致才算同一对象）。
+#[tauri::command]
+pub fn prod_layout_restore_badge(
+    state: State<'_, ProdState>,
+    asset_id: String,
+    node_id: u64,
+    candidate_path: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let ok = state
+        .service
+        .layout_restore_badge(&asset_id, node_id, Path::new(&candidate_path))
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": ok }))
 }
 
 #[tauri::command]
@@ -1115,24 +1342,24 @@ pub struct LayoutExportReq {
 }
 
 /// 整幅出片预检（只读）：返回目标尺寸、实际文件名与冻结引用摘要。
+///
+/// V4-20：预检同时按实际来源解析可见题签并形成字形覆盖，等待/失败/缺字会在此拦下。
 #[tauri::command]
 pub fn prod_layout_export_precheck(
     state: State<'_, ProdState>,
     req: LayoutExportReq,
 ) -> Result<serde_json::Value, String> {
     state.ensure_archive();
-    let open = state
+    let plan = state
         .service
-        .layout_open(&req.asset_id)
+        .layout_export_plan(
+            &req.asset_id,
+            Path::new(&req.target_dir),
+            req.long_edge,
+            &req.format,
+            &req.base_name,
+        )
         .map_err(|e| state.fail(e))?;
-    let plan = lumicraft_service::plan_layout_export(
-        &open.document,
-        Path::new(&req.target_dir),
-        req.long_edge,
-        &req.format,
-        &req.base_name,
-    )
-    .map_err(|e| state.fail(e))?;
     Ok(serde_json::json!({
         "width": plan.width,
         "height": plan.height,
@@ -1380,6 +1607,84 @@ pub fn prod_layout_add_shape(
         )
         .map_err(|e| state.fail(e))?;
     Ok(serde_json::json!({ "ok": true, "revision": revision, "nodeId": node_id }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutAddCaptionReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub source_frame_id: u64,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub name: String,
+}
+
+/// V4-20 任务1 · 从指定来源画框加入拍摄信息题签，一次确认。
+#[tauri::command]
+pub fn prod_layout_add_caption(
+    state: State<'_, ProdState>,
+    req: LayoutAddCaptionReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    if let Some(code) = state.archive_attach_error() {
+        return Err(format!("archive.blocked:{code}"));
+    }
+    let transform = lumicraft_core::FrameTransform {
+        x: req.x,
+        y: req.y,
+        width: req.width,
+        height: req.height,
+        ..lumicraft_core::FrameTransform::default()
+    };
+    let (revision, node_id) = state
+        .service
+        .layout_add_caption(
+            &req.asset_id,
+            req.expected_revision,
+            req.source_frame_id,
+            transform,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision, "nodeId": node_id }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutCaptionEditReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub node_id: u64,
+    pub edit: serde_json::Value,
+    pub name: String,
+}
+
+/// V4-20 任务1 · 编辑题签（来源框/字段/样式/缺失策略/位置），一次确认。
+#[tauri::command]
+pub fn prod_layout_edit_caption(
+    state: State<'_, ProdState>,
+    req: LayoutCaptionEditReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    if let Some(code) = state.archive_attach_error() {
+        return Err(format!("archive.blocked:{code}"));
+    }
+    let edit: lumicraft_core::CaptionEdit =
+        serde_json::from_value(req.edit).map_err(|_| "layout.document_invalid".to_string())?;
+    let revision = state
+        .service
+        .layout_edit_caption(
+            &req.asset_id,
+            req.expected_revision,
+            req.node_id,
+            &edit,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
 }
 
 /// 十六进制颜色（#rrggbb）→ 线性 RGB。非法输入回退黑色。

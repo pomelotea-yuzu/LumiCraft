@@ -37,6 +37,56 @@ fn layout_archive_error(error: crate::archive::ArchiveError) -> ServiceError {
     }
 }
 
+fn walk_badge_rows(
+    node: &LayoutNode,
+    provider: &crate::composition_asset::LocalFileCompositionProvider,
+    rows: &mut Vec<serde_json::Value>,
+) {
+    use crate::compositing::CompositionAssetProvider as _;
+    if let LayoutNodeKind::Badge(badge) = &node.kind {
+        let asset = &badge.asset;
+        let reason = match provider.load(0, &asset.content_id, &asset.builtin, &asset.locator) {
+            Ok(raw)
+                if raw.width == asset.width
+                    && raw.height == asset.height
+                    && raw.interpretation == asset.interpretation
+                    && raw.operator_version == asset.operator_version =>
+            {
+                String::new()
+            }
+            Ok(_) => "layout.badge_mismatch".to_string(),
+            Err(error) => match error {
+                ServiceError::External(ref code) if code.contains("content_mismatch") => {
+                    "layout.badge_mismatch".to_string()
+                }
+                _ => "layout.badge_missing".to_string(),
+            },
+        };
+        rows.push(serde_json::json!({
+            "nodeId": node.node_id,
+            "name": node.name,
+            "resolvable": reason.is_empty(),
+            "reason": reason,
+        }));
+    }
+    for child in &node.children {
+        walk_badge_rows(child, provider, rows);
+    }
+}
+
+/// 按节点 ID 在排版树内定位节点（只读）。
+fn find_layout_node(node: &LayoutNode, id: u64) -> Option<&LayoutNode> {
+    if node.node_id == id {
+        return Some(node);
+    }
+    for child in &node.children {
+        if let Some(found) = find_layout_node(child, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// 稳定作品 ID：时间纳秒 + 单调序列，只增不复用。
 pub fn new_layout_asset_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -236,6 +286,30 @@ pub struct LayoutOpen {
     pub history: Option<LayoutHistorySnapshot>,
 }
 
+/// V4-20 · 另存模板预览：派生文档与清单，附作品/目标模板修订供界面核对。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplatePreview {
+    #[serde(flatten)]
+    pub derivation: lumicraft_core::TemplateDerivation,
+    pub work_revision: u64,
+    pub template_id: String,
+    pub template_revision: u64,
+}
+
+/// V4-20 · 旧模板清理预览：清理后的可复用文档与修订身份。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateCleanupPreview {
+    #[serde(flatten)]
+    pub derivation: lumicraft_core::TemplateDerivation,
+    pub template_id: String,
+    pub template_revision: u64,
+    /// 模板是否仍含具体照片引用（需要清理后才可建作/套版）。
+    pub needs_cleanup: bool,
+    pub in_place: bool,
+}
+
 impl EditorService {
     fn layout_archive(&self) -> Result<std::sync::Arc<crate::archive::Archive>, ServiceError> {
         self.archive_handle()
@@ -284,6 +358,28 @@ impl EditorService {
         template_id: &str,
         display_name: &str,
     ) -> Result<LayoutOpen, ServiceError> {
+        self.create_work_from_template(template_id, None, display_name)
+    }
+
+    /// V4-20 · 按已确认模板修订建作：卡片展示的修订在确认前被更新则拒绝，刷新后重新确认。
+    ///
+    /// # Errors
+    /// 模板不存在、类型不符、修订过期、旧模板仍含照片引用或写盘失败时返回稳定错误。
+    pub fn layout_create_from_template_checked(
+        &self,
+        template_id: &str,
+        expected_revision: u64,
+        display_name: &str,
+    ) -> Result<LayoutOpen, ServiceError> {
+        self.create_work_from_template(template_id, Some(expected_revision), display_name)
+    }
+
+    fn create_work_from_template(
+        &self,
+        template_id: &str,
+        expected_revision: Option<u64>,
+        display_name: &str,
+    ) -> Result<LayoutOpen, ServiceError> {
         let archive = self.layout_archive()?;
         let template = archive
             .load_layout_asset(template_id)
@@ -291,6 +387,15 @@ impl EditorService {
             .ok_or(ServiceError::Fault("layout.template_missing"))?;
         if template.kind != LayoutAssetKind::Template {
             return Err(ServiceError::Fault("layout.not_template"));
+        }
+        if let Some(expected) = expected_revision
+            && template.revision != expected
+        {
+            return Err(ServiceError::Stale("layout.template_changed"));
+        }
+        // V4-20：旧模板仍含具体照片引用时先清理，再允许从它建作或套版。
+        if lumicraft_core::template_has_photo_refs(&template.document) {
+            return Err(ServiceError::Fault("layout.template_needs_cleanup"));
         }
         let asset_id = new_layout_asset_id();
         let document = template.document;
@@ -928,6 +1033,69 @@ impl EditorService {
         Ok((revision, node_id))
     }
 
+    /// V4-20 任务1 · 从指定来源框加入拍摄信息题签（默认字段与文字默认样式），一次确认。
+    ///
+    /// # Errors
+    /// 作品不存在、来源不是画框、文档非法或修订过期时返回稳定错误。
+    pub fn layout_add_caption(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        source_frame_id: u64,
+        transform: lumicraft_core::FrameTransform,
+        display_name: &str,
+    ) -> Result<(u64, u64), ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        let node_id = lumicraft_core::add_caption(&mut document, source_frame_id, transform, "")
+            .map_err(|_| ServiceError::Fault("layout.caption_add"))?;
+        let revision = archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(layout_archive_error)?;
+        Ok((revision, node_id))
+    }
+
+    /// V4-20 任务1 · 编辑题签节点（来源框/字段/样式/缺失策略/位置），一次确认。
+    ///
+    /// # Errors
+    /// 作品不存在、节点非题签、文档非法或修订过期时返回稳定错误。
+    pub fn layout_edit_caption(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        node_id: u64,
+        edit: &lumicraft_core::CaptionEdit,
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        lumicraft_core::edit_caption_node(&mut document, node_id, edit)
+            .map_err(|_| ServiceError::Fault("layout.caption_edit"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(layout_archive_error)
+    }
+
     /// 逐条把作品待放栏解析为确切绑定：已验且能取到确认文档的给出 `Some`，
     /// 未验/失联/无确认文档的给出 `None` 与稳定原因。返回与待放栏等长的两列。
     fn resolve_pending_bindings(
@@ -1447,36 +1615,110 @@ impl EditorService {
             .map_err(|_| ServiceError::Fault("layout.delete"))
     }
 
-    /// 从已保存的作品另存一份个人模板：清理照片绑定、待放栏、自动 EXIF 与
-    /// 照片专属蒙版，只留用户确认的版式、样式与留用内容。
-    ///
-    /// `template_id` 为空表示新建，非空表示替换同名模板的新修订（新建一份记录）。
-    ///
-    /// # Errors
-    /// 作品不存在、派生文档非法或存档失败时返回稳定错误。
-    pub fn layout_save_as_template(
-        &self,
+    /// V4-20 · 核对模板保存/预览的来源作品与目标模板修订（变化即拒，保留原模板与选择）。
+    fn check_template_targets(
+        archive: &Archive,
         work_id: &str,
+        expected_work_revision: u64,
         template_id: &str,
-        display_name: &str,
-        options: &lumicraft_core::TemplateSaveOptions,
-    ) -> Result<(String, lumicraft_core::TemplateDerivation), ServiceError> {
-        let archive = self.layout_archive()?;
+        expected_template_revision: u64,
+    ) -> Result<
+        (
+            crate::archive::LayoutAssetRecord,
+            Option<crate::archive::LayoutAssetRecord>,
+        ),
+        ServiceError,
+    > {
         let work = archive
             .load_layout_asset(work_id)
             .map_err(|_| ServiceError::Fault("layout.work_load"))?
-            .ok_or(ServiceError::Fault("layout.missing"))?;
-        let derivation = lumicraft_core::derive_template(&work.document, options);
+            .ok_or(ServiceError::Fault("layout.work_missing"))?;
+        if work.kind != LayoutAssetKind::Work {
+            return Err(ServiceError::Fault("layout.not_work"));
+        }
+        if work.revision != expected_work_revision {
+            return Err(ServiceError::Stale("layout.template_work_changed"));
+        }
+        let template = if template_id.is_empty() {
+            if expected_template_revision != 0 {
+                return Err(ServiceError::Stale("layout.template_changed"));
+            }
+            None
+        } else {
+            let existing = archive
+                .load_layout_asset(template_id)
+                .map_err(|_| ServiceError::Fault("layout.template_load"))?
+                .ok_or(ServiceError::Fault("layout.template_missing"))?;
+            if existing.kind != LayoutAssetKind::Template {
+                return Err(ServiceError::Fault("layout.not_template"));
+            }
+            if existing.revision != expected_template_revision {
+                return Err(ServiceError::Stale("layout.template_changed"));
+            }
+            Some(existing)
+        };
+        Ok((work, template))
+    }
+
+    /// 同一服务端派生入口：派生并校验（预览与确认共用）。
+    fn derive_checked_template(
+        source: &LayoutDocument,
+        options: &lumicraft_core::TemplateSaveOptions,
+    ) -> Result<lumicraft_core::TemplateDerivation, ServiceError> {
+        let derivation = lumicraft_core::derive_template(source, options);
         derivation
             .document
             .validate()
             .map_err(|_| ServiceError::Fault("layout.template_invalid"))?;
+        Ok(derivation)
+    }
+
+    /// 另存个人模板（新增或按期望修订更新）：预览与确认共用同一派生入口。
+    ///
+    /// 更新以目标模板的期望修订追加一步，名称可重命名；来源作品或目标模板在保存前
+    /// 变化时按修订拒绝，刷新清单后重新确认；写入失败保留上一份模板。
+    ///
+    /// # Errors
+    /// 作品/模板不存在、类型不符、修订过期、派生非法或写盘失败时返回稳定错误。
+    pub fn layout_save_as_template(
+        &self,
+        work_id: &str,
+        expected_work_revision: u64,
+        template_id: &str,
+        expected_template_revision: u64,
+        display_name: &str,
+        options: &lumicraft_core::TemplateSaveOptions,
+    ) -> Result<(String, lumicraft_core::TemplateDerivation), ServiceError> {
+        let archive = self.layout_archive()?;
+        let (work, template) = Self::check_template_targets(
+            &archive,
+            work_id,
+            expected_work_revision,
+            template_id,
+            expected_template_revision,
+        )?;
+        let derivation = Self::derive_checked_template(&work.document, options)?;
         let id = if template_id.is_empty() {
             new_layout_asset_id()
         } else {
             template_id.to_string()
         };
-        if template_id.is_empty() {
+        if let Some(existing) = template {
+            let name = if display_name.trim().is_empty() {
+                existing.display_name.as_str()
+            } else {
+                display_name
+            };
+            archive
+                .commit_layout_step(
+                    &id,
+                    existing.revision,
+                    name,
+                    &derivation.document,
+                    &existing.view_state,
+                )
+                .map_err(layout_archive_error)?;
+        } else {
             archive
                 .create_layout_asset(
                     &id,
@@ -1486,47 +1728,292 @@ impl EditorService {
                     "",
                 )
                 .map_err(|_| ServiceError::Fault("layout.template_create"))?;
-        } else {
-            // 替换已有模板：按当前修订追加一步，产生新修订而不覆盖历史。
-            let existing = archive
-                .load_layout_asset(&id)
-                .map_err(|_| ServiceError::Fault("layout.template_load"))?
-                .ok_or(ServiceError::Fault("layout.template_missing"))?;
-            archive
-                .commit_layout_step(
-                    &id,
-                    existing.revision,
-                    display_name,
-                    &derivation.document,
-                    &existing.view_state,
-                )
-                .map_err(|_| ServiceError::Fault("layout.template_replace"))?;
         }
         Ok((id, derivation))
     }
 
-    /// 预览另存模板的清理结果：不写盘，只返回派生文档与逐项清理清单。
+    /// 预览另存模板的清理结果：与确认共用同一派生入口，不写盘。
     ///
-    /// 供确认界面展示哪些照片/前景被清除、哪些布局与切片设置保留。
+    /// 核对来源作品修订、目标模板修订与是否更新；变化时返回过期错误请界面刷新清单。
     ///
     /// # Errors
-    /// 作品不存在或派生文档非法时返回稳定错误。
+    /// 作品/模板不存在、类型不符、修订过期或派生文档非法时返回稳定错误。
     pub fn layout_preview_template(
         &self,
         work_id: &str,
+        expected_work_revision: u64,
+        template_id: &str,
+        expected_template_revision: u64,
         options: &lumicraft_core::TemplateSaveOptions,
-    ) -> Result<lumicraft_core::TemplateDerivation, ServiceError> {
+    ) -> Result<TemplatePreview, ServiceError> {
         let archive = self.layout_archive()?;
-        let work = archive
-            .load_layout_asset(work_id)
-            .map_err(|_| ServiceError::Fault("layout.work_load"))?
+        let (work, template) = Self::check_template_targets(
+            &archive,
+            work_id,
+            expected_work_revision,
+            template_id,
+            expected_template_revision,
+        )?;
+        let derivation = Self::derive_checked_template(&work.document, options)?;
+        Ok(TemplatePreview {
+            derivation,
+            work_revision: work.revision,
+            template_id: template_id.to_string(),
+            template_revision: template.as_ref().map_or(0, |item| item.revision),
+        })
+    }
+
+    /// 读取模板并核对期望修订（旧模板清理入口）。
+    fn load_template_checked(
+        archive: &Archive,
+        template_id: &str,
+        expected_revision: u64,
+    ) -> Result<crate::archive::LayoutAssetRecord, ServiceError> {
+        let template = archive
+            .load_layout_asset(template_id)
+            .map_err(|_| ServiceError::Fault("layout.template_load"))?
+            .ok_or(ServiceError::Fault("layout.template_missing"))?;
+        if template.kind != LayoutAssetKind::Template {
+            return Err(ServiceError::Fault("layout.not_template"));
+        }
+        if template.revision != expected_revision {
+            return Err(ServiceError::Stale("layout.template_changed"));
+        }
+        Ok(template)
+    }
+
+    /// V4-20 · 预览旧模板的清理结果：仍含照片引用时给出清理后的可复用文档与清单。
+    ///
+    /// # Errors
+    /// 模板不存在、类型不符、修订过期或派生文档非法时返回稳定错误。
+    pub fn layout_preview_template_cleanup(
+        &self,
+        template_id: &str,
+        expected_revision: u64,
+    ) -> Result<TemplateCleanupPreview, ServiceError> {
+        let archive = self.layout_archive()?;
+        let template = Self::load_template_checked(&archive, template_id, expected_revision)?;
+        let options = lumicraft_core::cleanup_template_options(&template.document);
+        let derivation = Self::derive_checked_template(&template.document, &options)?;
+        Ok(TemplateCleanupPreview {
+            in_place: false,
+            needs_cleanup: lumicraft_core::template_has_photo_refs(&template.document),
+            derivation,
+            template_id: template_id.to_string(),
+            template_revision: template.revision,
+        })
+    }
+
+    /// V4-20 · 把含照片引用的旧模板清理为可复用修订（期望修订追加一步）。
+    ///
+    /// # Errors
+    /// 模板不存在、类型不符、修订过期、派生非法或写盘失败时返回稳定错误。
+    pub fn layout_clean_template(
+        &self,
+        template_id: &str,
+        expected_revision: u64,
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let template = Self::load_template_checked(&archive, template_id, expected_revision)?;
+        let options = lumicraft_core::cleanup_template_options(&template.document);
+        let derivation = Self::derive_checked_template(&template.document, &options)?;
+        let name = if display_name.trim().is_empty() {
+            template.display_name.as_str()
+        } else {
+            display_name
+        };
+        archive
+            .commit_layout_step(
+                template_id,
+                template.revision,
+                name,
+                &derivation.document,
+                &template.view_state,
+            )
+            .map_err(layout_archive_error)
+    }
+
+    /// V4-20 · 模板重命名：以期望修订追加，身份不变（同名模板仍按 ID 区分）。
+    ///
+    /// # Errors
+    /// 模板不存在、类型不符、修订过期、名称为空或写盘失败时返回稳定错误。
+    pub fn layout_rename_template(
+        &self,
+        template_id: &str,
+        expected_revision: u64,
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        if display_name.trim().is_empty() {
+            return Err(ServiceError::Fault("layout.template_name"));
+        }
+        let archive = self.layout_archive()?;
+        let template = Self::load_template_checked(&archive, template_id, expected_revision)?;
+        archive
+            .commit_layout_step(
+                template_id,
+                template.revision,
+                display_name,
+                &template.document,
+                &template.view_state,
+            )
+            .map_err(layout_archive_error)
+    }
+
+    /// V4-20 · 编辑本机标识节点（位置/尺寸/旋转/翻转/显隐/锁定），一次确认。
+    ///
+    /// # Errors
+    /// 作品不存在、节点非标识、文档非法或修订过期时返回稳定错误。
+    pub fn layout_edit_badge(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        node_id: u64,
+        edit: &lumicraft_core::BadgeEdit,
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
             .ok_or(ServiceError::Fault("layout.missing"))?;
-        let derivation = lumicraft_core::derive_template(&work.document, options);
-        derivation
-            .document
-            .validate()
-            .map_err(|_| ServiceError::Fault("layout.template_invalid"))?;
-        Ok(derivation)
+        let mut document = record.document;
+        lumicraft_core::edit_badge_node(&mut document, node_id, edit)
+            .map_err(|_| ServiceError::Fault("layout.badge_edit"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(layout_archive_error)
+    }
+
+    /// V4-20 · 导入本机标识为受管素材并加入作品（一次确认）。
+    ///
+    /// 复用合成素材的受管导入与核验；节点保存受管素材引用、布局变换与层序。
+    ///
+    /// # Errors
+    /// 作品不存在、源文件不可读/解码失败/超预算、文档非法、修订过期或写盘失败时返回稳定错误。
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_import_badge(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        source: &std::path::Path,
+        transform: FrameTransform,
+        display_name: &str,
+    ) -> Result<(u64, u64), ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let root = self
+            .snapshot_data_root(&archive)
+            .ok_or(ServiceError::Fault("layout.badge_root"))?;
+        let provider = crate::composition_asset::LocalFileCompositionProvider::new(
+            &root,
+            self.budget().clone(),
+        );
+        let imported = provider
+            .import_asset(
+                source,
+                if display_name.trim().is_empty() {
+                    "本机标识"
+                } else {
+                    display_name
+                },
+            )
+            .map_err(|_| ServiceError::Fault("layout.badge_import"))?;
+        let mut document = record.document;
+        let node_id = lumicraft_core::add_badge(&mut document, imported, transform, "")
+            .map_err(|_| ServiceError::Fault("layout.badge_add"))?;
+        let revision = archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(layout_archive_error)?;
+        Ok((revision, node_id))
+    }
+
+    /// V4-20 · 逐个核验作品中的本机标识：受管素材是否在位且内容身份一致。
+    ///
+    /// # Errors
+    /// 作品不存在或存档失败时返回稳定错误；缺失项体现在返回行里。
+    pub fn layout_badge_resolution(
+        &self,
+        asset_id: &str,
+    ) -> Result<Vec<serde_json::Value>, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let root = self
+            .snapshot_data_root(&archive)
+            .ok_or(ServiceError::Fault("layout.badge_root"))?;
+        let provider = crate::composition_asset::LocalFileCompositionProvider::new(
+            &root,
+            self.budget().clone(),
+        );
+        let mut rows = Vec::new();
+        walk_badge_rows(&record.document.root, &provider, &mut rows);
+        Ok(rows)
+    }
+
+    /// V4-20 · 从原文件恢复同一标识对象：重新导入受管素材，内容身份一致才算同一对象。
+    ///
+    /// # Errors
+    /// 作品/标识节点不存在、源文件不可读、内容身份不符或受管发布失败时返回稳定错误。
+    pub fn layout_restore_badge(
+        &self,
+        asset_id: &str,
+        node_id: u64,
+        candidate: &std::path::Path,
+    ) -> Result<bool, ServiceError> {
+        use crate::compositing::CompositionAssetProvider as _;
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let node = find_layout_node(&record.document.root, node_id)
+            .ok_or(ServiceError::Fault("layout.badge_missing"))?;
+        let LayoutNodeKind::Badge(badge) = &node.kind else {
+            return Err(ServiceError::Fault("layout.badge_missing"));
+        };
+        let root = self
+            .snapshot_data_root(&archive)
+            .ok_or(ServiceError::Fault("layout.badge_root"))?;
+        let provider = crate::composition_asset::LocalFileCompositionProvider::new(
+            &root,
+            self.budget().clone(),
+        );
+        let imported = provider
+            .import_asset(candidate, "本机标识")
+            .map_err(|_| ServiceError::Fault("layout.badge_restore"))?;
+        if !imported
+            .content_id
+            .eq_ignore_ascii_case(&badge.asset.content_id)
+        {
+            return Err(ServiceError::Fault("layout.badge_mismatch"));
+        }
+        provider
+            .load(
+                0,
+                &badge.asset.content_id,
+                &badge.asset.builtin,
+                &badge.asset.locator,
+            )
+            .map_err(|_| ServiceError::Fault("layout.badge_restore"))?;
+        Ok(true)
     }
 
     /// 从当前已确认修法冻结一份照片来源，供「放入排版」使用。
@@ -1930,6 +2417,173 @@ impl EditorService {
                 }
             })
             .collect())
+    }
+
+    /// V4-20 任务2 · 按画框绑定到文件读取实际拍摄字段状态（核验来源后读有界文件头）。
+    ///
+    /// 返回来源状态码（`verified` / `empty` / `failed:<稳定码>`）与七类字段状态。
+    /// 空绑定视为无来源（确认缺失）；来源失联、同名错件或读取失败记 `ReadFailed`。
+    #[must_use]
+    pub(crate) fn caption_binding_states(
+        &self,
+        binding: Option<&PhotoBinding>,
+    ) -> (
+        String,
+        Vec<(lumicraft_core::ExifFieldKind, crate::AutoFieldState)>,
+    ) {
+        use crate::{AutoFieldState, field_state_from_meta, identity_field_text};
+        use lumicraft_core::ExifFieldKind;
+        const HEAD: usize = 256 * 1024;
+        const KINDS: [ExifFieldKind; 7] = [
+            ExifFieldKind::Camera,
+            ExifFieldKind::Lens,
+            ExifFieldKind::FocalLength,
+            ExifFieldKind::Aperture,
+            ExifFieldKind::Shutter,
+            ExifFieldKind::Iso,
+            ExifFieldKind::Date,
+        ];
+        let Some(binding) = binding else {
+            return (
+                "empty".to_string(),
+                KINDS
+                    .into_iter()
+                    .map(|kind| (kind, AutoFieldState::ConfirmedMissing))
+                    .collect(),
+            );
+        };
+        let failed = |code: String| {
+            (
+                format!("failed:{code}"),
+                KINDS
+                    .into_iter()
+                    .map(|kind| (kind, AutoFieldState::ReadFailed(code.clone())))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // 复用 V4-19 多候选解析：活动工作区 → 档库版本/摘要，逐候选字节核验；
+        // 重开作品时原工作区未打开也能按档库定位。
+        let source = match self.resolve_source_multi(&binding.content_id, &binding.variant_id) {
+            Ok(source) => source,
+            Err(error) => return failed(error.stable_code()),
+        };
+        let head = std::fs::File::open(&source.canonical_path)
+            .ok()
+            .and_then(|mut file| {
+                let mut buf = vec![0u8; HEAD];
+                let n = file.read(&mut buf).unwrap_or(0);
+                buf.truncate(n);
+                (!buf.is_empty()).then_some(buf)
+            });
+        let Some(head) = head else {
+            return failed("layout.caption_read_failed".to_string());
+        };
+        let probe = lumicraft_io::probe(&head);
+        let tiff = probe.meta.as_ref();
+        let shooting = lumicraft_io::exif::shooting_meta(&head);
+        let states = KINDS
+            .into_iter()
+            .map(|kind| {
+                let state = if let Some(text) = identity_field_text(tiff, kind) {
+                    AutoFieldState::Verified(text)
+                } else {
+                    field_state_from_meta(shooting.as_ref(), kind, None)
+                };
+                (kind, state)
+            })
+            .collect();
+        ("verified".to_string(), states)
+    }
+
+    /// V4-20 任务2 · 题签解析回执：绑定作品、修订、来源框、绑定与请求代次。
+    ///
+    /// 从来源框的确切照片绑定读取实际 EXIF（重开/原工作区未打开也可读），
+    /// 应用手动覆盖、隐藏与缺失策略，并给出实际字体/回退/缺字信息。
+    ///
+    /// # Errors
+    /// 作品或题签节点不存在、存档失败时返回稳定错误；来源读取失败体现在字段状态里。
+    pub fn layout_caption_resolve(
+        &self,
+        asset_id: &str,
+        caption_node_id: u64,
+        generation: u64,
+    ) -> Result<crate::layout_caption::CaptionResolution, ServiceError> {
+        use crate::layout_caption::{
+            CaptionScope, glyph_info, resolve_caption, resolver_from_states,
+        };
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let document = record.document;
+        let node = find_layout_node(&document.root, caption_node_id)
+            .ok_or(ServiceError::Fault("layout.caption_missing"))?;
+        let LayoutNodeKind::Caption(caption) = &node.kind else {
+            return Err(ServiceError::Fault("layout.caption_missing"));
+        };
+        let binding =
+            find_layout_node(&document.root, caption.source_frame_id).and_then(
+                |frame| match &frame.kind {
+                    LayoutNodeKind::Frame { binding, .. } => binding.clone(),
+                    _ => None,
+                },
+            );
+        let (source_state, states) = self.caption_binding_states(binding.as_ref());
+        let content_id = binding
+            .as_ref()
+            .map_or_else(String::new, |b| b.content_id.clone());
+        let variant_id = binding
+            .as_ref()
+            .map_or_else(String::new, |b| b.variant_id.clone());
+        let binding_revision = binding.as_ref().map_or(0, |b| b.revision);
+        let resolver = resolver_from_states(&content_id, &states);
+        let (pre, line, fields) = resolve_caption(caption, &resolver, &source_state);
+        let (glyphs, glyph_error) = if line.is_empty() {
+            (None, None)
+        } else {
+            match self.caption_glyph_layout(caption, &line, node.transform.width) {
+                Ok(layout) => (Some(glyph_info(&caption.style.font_family, &layout)), None),
+                Err(error) => (None, Some(error.stable_code())),
+            }
+        };
+        Ok(crate::layout_caption::CaptionResolution {
+            scope: CaptionScope {
+                target_kind: "work".to_string(),
+                target_id: asset_id.to_string(),
+                revision: record.revision,
+                caption_node_id,
+                source_frame_id: caption.source_frame_id,
+                content_id,
+                variant_id,
+                binding_revision,
+                request_generation: generation,
+            },
+            source_state,
+            fields,
+            can_accept: pre.can_accept,
+            reasons: pre.reasons,
+            line,
+            glyphs,
+            glyph_error,
+        })
+    }
+
+    /// V4-20 任务2 · 装配一段题签文字的 Core Text 布局记录（与普通文字共用请求口径）。
+    ///
+    /// # Errors
+    /// 字形装配器不可用、退出码非 0 或输出非法时返回稳定错误。
+    pub(crate) fn caption_glyph_layout(
+        &self,
+        caption: &lumicraft_core::Caption,
+        line: &str,
+        max_width: u32,
+    ) -> Result<crate::layout_glyphs::GlyphLayout, ServiceError> {
+        let binary = self.coretext_binary()?;
+        let text = caption.style.text_content(vec![line.to_string()]);
+        let request =
+            crate::layout_glyphs::GlyphAssembleRequest::from_text(&text, max_width.max(1));
+        crate::layout_glyphs::CoreTextAssembler::new(binary).assemble_process(&request)
     }
 
     /// 当前工作区的「放入排版」候选：按确认顺序，带内容身份与可用性。
@@ -2492,7 +3146,9 @@ mod tests {
         let (template_id, derivation) = service
             .layout_save_as_template(
                 &work.asset_id,
+                rev,
                 "",
+                0,
                 "我的边框",
                 &lumicraft_core::TemplateSaveOptions::default(),
             )
@@ -2518,6 +3174,55 @@ mod tests {
             _ => panic!(),
         }
         assert_eq!(tpl.document.pending.len(), 0);
+    }
+
+    #[test]
+    fn template_save_write_failure_keeps_previous_template() {
+        let (_dir, service) = service_with_archive("template-write-fail");
+        let work = service.layout_create_blank(400, 300, "作品").unwrap();
+        let (template_id, _) = service
+            .layout_save_as_template(
+                &work.asset_id,
+                1,
+                "",
+                0,
+                "第一版",
+                &lumicraft_core::TemplateSaveOptions::default(),
+            )
+            .unwrap();
+        let before = service.layout_open(&template_id).unwrap();
+        let archive = service.archive().unwrap();
+        archive
+            .test_connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_layout_update BEFORE UPDATE ON layout_asset \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        let error = service
+            .layout_save_as_template(
+                &work.asset_id,
+                1,
+                &template_id,
+                1,
+                "第二版",
+                &lumicraft_core::TemplateSaveOptions::default(),
+            )
+            .err()
+            .unwrap();
+        assert!(
+            error.stable_code().contains("archive") || error.stable_code().contains("layout."),
+            "{}",
+            error.stable_code()
+        );
+        archive
+            .test_connection()
+            .execute_batch("DROP TRIGGER fail_layout_update;")
+            .unwrap();
+        let after = service.layout_open(&template_id).unwrap();
+        assert_eq!(after.revision, before.revision, "写入失败保留上一份模板");
+        assert_eq!(after.display_name, "第一版");
+        assert_eq!(after.document, before.document);
     }
 
     #[test]

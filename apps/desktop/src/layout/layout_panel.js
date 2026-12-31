@@ -50,12 +50,14 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     }
   }
 
-  async function createFromTemplate(templateId, name) {
+  async function createFromTemplate(templateId, name, expectedRevision) {
     const intent = nextIntent(state);
     try {
       const receipt = await invoke("prod_layout_create_from_template", {
         templateId,
         name,
+        // V4-20 任务4：卡片展示的已确认修订用于建作；模板已更新时由服务拒绝并刷新。
+        expectedRevision: expectedRevision ?? null,
       });
       adoptReceipt(intent, receipt);
       status(`已从模板新建「${name}」`);
@@ -391,19 +393,26 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     }
   }
 
-  // 另存模板前预览清理结果（不写盘）：返回派生清单供确认面板展示。
+  // V4-20 任务3：模板留用选项的请求体（预览与确认共用同一服务端派生入口）。
+  function templateReq(name, options, workId) {
+    return {
+      workId: workId || state.assetId,
+      expectedWorkRevision: options?.expectedWorkRevision ?? state.revision,
+      templateId: options?.templateId || "",
+      expectedTemplateRevision: options?.expectedTemplateRevision ?? 0,
+      name,
+      keepBadgeNodes: options?.keepBadgeNodes || [],
+      keepNodes: options?.keepNodes || [],
+      keepManualOverrides: options?.keepManualOverrides || [],
+      fallbackBackground: options?.fallbackBackground ?? null,
+    };
+  }
+
+  // 另存模板前预览清理结果（不写盘）：返回派生清单与作品/目标模板修订供确认面板核对。
   async function previewTemplate(options, workId) {
     try {
       return await invoke("prod_layout_preview_template", {
-        req: {
-          workId: workId || state.assetId,
-          templateId: "",
-          name: state.displayName || "模板预览",
-          keepBadgeNodes: options?.keepBadgeNodes || [],
-          keepNodes: options?.keepNodes || [],
-          keepManualOverrides: options?.keepManualOverrides || [],
-          fallbackBackground: options?.fallbackBackground ?? null,
-        },
+        req: templateReq(state.displayName || "模板预览", options, workId),
       });
     } catch (error) {
       failWithRecord(error);
@@ -414,15 +423,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
   async function saveTemplate(name, options, workId) {
     try {
       const receipt = await invoke("prod_layout_save_template", {
-        req: {
-          workId: workId || state.assetId,
-          templateId: "",
-          name,
-          keepBadgeNodes: options?.keepBadgeNodes || [],
-          keepNodes: options?.keepNodes || [],
-          keepManualOverrides: options?.keepManualOverrides || [],
-          fallbackBackground: options?.fallbackBackground ?? null,
-        },
+        req: templateReq(name, options, workId),
       });
       status(`已另存模板「${name}」`);
       await refreshList("template");
@@ -430,6 +431,138 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     } catch (error) {
       failWithRecord(error);
       return null;
+    }
+  }
+
+  // V4-20 任务4：编辑本机标识节点（位置/尺寸/旋转/显隐/锁定），一步确认。
+  async function editBadge(nodeId, edit) {
+    if (!state.document || !state.assetId) return false;
+    const assetId = state.assetId;
+    const expected = state.revision;
+    try {
+      const receipt = await invoke("prod_layout_edit_badge", {
+        req: { assetId, expectedRevision: expected, nodeId, edit, name: state.displayName },
+      });
+      if (receipt?.ok !== true || state.assetId !== assetId) return false;
+      await open(assetId);
+      return true;
+    } catch (error) {
+      failWithRecord(error);
+      if (state.assetId === assetId) await open(assetId).catch(() => {});
+      return false;
+    }
+  }
+
+  // V4-20 任务4：模板重命名（按期望修订追加，身份不变）。
+  async function renameTemplate(templateId, expectedRevision, name) {
+    try {
+      const receipt = await invoke("prod_layout_rename_template", {
+        templateId,
+        expectedRevision,
+        name,
+      });
+      if (receipt?.ok !== true) return null;
+      await refreshList("template");
+      return receipt;
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务4：个人模板清理后小图（PNG 字节；旧模板从清理后派生场景渲染）。
+  async function templateThumbnail(templateId, longEdge) {
+    try {
+      return await invoke("prod_layout_template_thumbnail", {
+        req: { templateId, longEdge: longEdge || 320 },
+      });
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务3：旧模板清理预览（只读）——仍含照片引用时给出清理后可复用文档与清单。
+  async function previewTemplateCleanup(templateId, expectedRevision) {
+    try {
+      return await invoke("prod_layout_preview_template_cleanup", {
+        templateId,
+        expectedRevision,
+      });
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务3：确认清理旧模板（按期望修订追加一步）。
+  async function cleanTemplate(templateId, expectedRevision, name) {
+    try {
+      const receipt = await invoke("prod_layout_clean_template", {
+        templateId,
+        expectedRevision,
+        name: name || "",
+      });
+      await refreshList("template");
+      return receipt;
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务3：导入本机标识（受管素材）并加入作品，一步确认。
+  async function importBadge(sourcePath, transform) {
+    if (!state.document || !state.assetId) return null;
+    const assetId = state.assetId;
+    const expected = state.revision;
+    try {
+      const receipt = await invoke("prod_layout_import_badge", {
+        req: {
+          assetId,
+          expectedRevision: expected,
+          sourcePath,
+          x: Math.round(Number(transform?.x ?? 0)),
+          y: Math.round(Number(transform?.y ?? 0)),
+          width: Math.max(1, Math.round(Number(transform?.width ?? 240))),
+          height: Math.max(1, Math.round(Number(transform?.height ?? 80))),
+          name: state.displayName,
+        },
+      });
+      if (receipt?.ok !== true || state.assetId !== assetId) return null;
+      await open(assetId);
+      return receipt.nodeId ?? null;
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务3：本机标识逐个核验（只读）——受管素材是否在位且内容身份一致。
+  async function badgeResolution() {
+    if (!state.assetId) return [];
+    try {
+      const rows = await invoke("prod_layout_badge_resolution", { assetId: state.assetId });
+      return Array.isArray(rows) ? rows : [];
+    } catch (error) {
+      failWithRecord(error);
+      return [];
+    }
+  }
+
+  // V4-20 任务3：从原文件恢复同一标识对象（内容身份一致才接回）。
+  async function restoreBadge(nodeId, candidatePath) {
+    if (!state.assetId) return false;
+    try {
+      const receipt = await invoke("prod_layout_restore_badge", {
+        assetId: state.assetId,
+        nodeId,
+        candidatePath,
+      });
+      return receipt?.ok === true;
+    } catch (error) {
+      failWithRecord(error);
+      return false;
     }
   }
 
@@ -1032,6 +1165,66 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     }
   }
 
+  // V4-20 任务2：题签字段解析回执（只读）：从来源框绑定读实际 EXIF，
+  // 回执绑定作品/修订/来源框/绑定/请求代次，供界面丢弃迟到或换片后的过期结果。
+  async function captionResolve(nodeId, generation) {
+    if (!state.assetId) return null;
+    try {
+      return await invoke("prod_layout_caption_resolve", {
+        req: { assetId: state.assetId, nodeId, generation },
+      });
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务1：从指定来源画框添加拍摄信息题签（默认字段与默认文字样式），一步确认。
+  async function addCaption(sourceFrameId, transform) {
+    if (!state.document || !state.assetId) return null;
+    const assetId = state.assetId;
+    const expected = state.revision;
+    try {
+      const receipt = await invoke("prod_layout_add_caption", {
+        req: {
+          assetId,
+          expectedRevision: expected,
+          sourceFrameId,
+          x: Math.round(Number(transform?.x ?? 0)),
+          y: Math.round(Number(transform?.y ?? 0)),
+          width: Math.max(1, Math.round(Number(transform?.width ?? 360))),
+          height: Math.max(1, Math.round(Number(transform?.height ?? 64))),
+          name: state.displayName,
+        },
+      });
+      if (receipt?.ok !== true || state.assetId !== assetId) return null;
+      await open(assetId);
+      return receipt.nodeId ?? null;
+    } catch (error) {
+      failWithRecord(error);
+      return null;
+    }
+  }
+
+  // V4-20 任务1：编辑题签节点（来源框/字段/样式/缺失策略/位置），一步确认。
+  async function editCaption(nodeId, edit) {
+    if (!state.document || !state.assetId) return false;
+    const assetId = state.assetId;
+    const expected = state.revision;
+    try {
+      const receipt = await invoke("prod_layout_edit_caption", {
+        req: { assetId, expectedRevision: expected, nodeId, edit, name: state.displayName },
+      });
+      if (receipt?.ok !== true || state.assetId !== assetId) return false;
+      await open(assetId);
+      return true;
+    } catch (error) {
+      failWithRecord(error);
+      if (state.assetId === assetId) await open(assetId).catch(() => {});
+      return false;
+    }
+  }
+
   return {
     state,
     lastFail: () => lastFailMessage,
@@ -1051,6 +1244,14 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     bringFromCuration,
     saveTemplate,
     previewTemplate,
+    previewTemplateCleanup,
+    cleanTemplate,
+    importBadge,
+    badgeResolution,
+    restoreBadge,
+    editBadge,
+    renameTemplate,
+    templateThumbnail,
     acceptTicket,
     tickets,
     advanceTicket,
@@ -1080,5 +1281,8 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     addShape,
     editText,
     editShape,
+    addCaption,
+    editCaption,
+    captionResolve,
   };
 }

@@ -15,20 +15,19 @@
 #![allow(clippy::too_many_lines)]
 
 use crate::photo_layout::{
-    CanvasBackground, CaptionField, CaptionFieldValue, LayoutDocument, LayoutNode, LayoutNodeKind,
-    PendingPhoto,
+    CanvasBackground, CaptionFieldValue, LayoutDocument, LayoutNode, LayoutNodeKind, PendingPhoto,
 };
 
 /// 另存模板时用户的逐项取舍。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TemplateSaveOptions {
-    /// 节点 ID → 是否作为标识留用（仅对含受管图像引用的节点有意义）。
+    /// 明确留用的本机标识节点 ID（默认关闭）。
     pub keep_badge_nodes: Vec<u64>,
-    /// 节点 ID → 是否保留该节点（普通文字/形状可从清单排除）。
+    /// 明确留用的普通文字节点 ID（默认关闭）。
     pub keep_nodes: Vec<u64>,
-    /// 题签中保留的手动覆盖字段（按节点 ID + 字段序号）。
+    /// 题签中保留的手动覆盖字段（按题签节点 ID + 字段序号；同源框的两个题签分别识别）。
     pub keep_manual_overrides: Vec<(u64, usize)>,
-    /// 无照片时延展背景显示的底色；保留延展设置但重映到占位。
+    /// 延展背景来源槽被清除时只保留的底色（透明或实色）。
     pub fallback_background: CanvasBackground,
 }
 
@@ -50,18 +49,26 @@ pub struct TemplateDerivation {
     pub document: LayoutDocument,
     /// 被清空照片绑定的框节点 ID。
     pub emptied_frames: Vec<u64>,
-    /// 被移除的节点 ID（用户排除的内容）。
+    /// 被移除的节点 ID（未留用的文字/标识与被清理的前景）。
     pub removed_nodes: Vec<u64>,
-    /// 被清掉的自动 EXIF 字段数。
+    /// 被清掉的自动 EXIF 字段数（含未留用的手动覆盖）。
     pub cleared_auto_fields: usize,
     /// 被清掉的待放照片数。
     pub cleared_pending: usize,
+    /// 被清理的跨格前景节点数。
+    pub cleared_foregrounds: usize,
+    /// 延展背景来源槽被清除（只保留底色）时为真。
+    pub cleared_extend_source: bool,
 }
 
 /// 从作品派生模板文档。
 ///
-/// 全程只构造新的 `LayoutDocument`，不修改入参；所有私人引用按口径清理。
-/// 调用方（service）负责把确认留用的标识资源引用接入返回文档的节点。
+/// 口径（设计 §3）：
+/// - 默认留用画布、画框占位、几何、装饰形状、边框风格、取景规则、题签来源槽和格式、
+///   切片设置与手动顺序；普通文字、本机标识与题签手动覆盖逐项选择留用，默认关闭。
+/// - 一律清理：原片绑定与路径、待放栏、照片快照、读出的自动值、照片专属蒙版对象本体、
+///   跨格前景节点。框形状等通用样式保留。
+/// - 延展背景保留来源槽、填充方式、柔化与空槽底色；来源槽被清除时只保留底色。
 #[must_use]
 pub fn derive_template(
     source: &LayoutDocument,
@@ -73,6 +80,7 @@ pub fn derive_template(
     let mut emptied_frames = Vec::new();
     let mut removed_nodes = Vec::new();
     let mut cleared_auto_fields = 0;
+    let mut cleared_foregrounds = 0;
 
     let kept_badges: std::collections::BTreeSet<u64> =
         options.keep_badge_nodes.iter().copied().collect();
@@ -80,27 +88,24 @@ pub fn derive_template(
     let kept_overrides: std::collections::BTreeSet<(u64, usize)> =
         options.keep_manual_overrides.iter().copied().collect();
 
-    // 保留集若非空，则只保留列出的节点；空集表示全部保留（默认不自作主张删除）。
-    let keep_all = kept_nodes.is_empty() && kept_badges.is_empty();
     clean_children(
         &mut result.root,
         &kept_badges,
         &kept_nodes,
         &kept_overrides,
-        keep_all,
         &mut emptied_frames,
         &mut removed_nodes,
         &mut cleared_auto_fields,
+        &mut cleared_foregrounds,
     );
 
-    // 前景来源框若被清理掉，前景也不保留，避免模板出现悬空引用。
-    let frame_ids = result.frame_ids();
-    prune_orphan_foregrounds(&mut result.root, &frame_ids, &mut removed_nodes);
-
-    // 延展背景重映到占位：设置保持，但无照片时用底色；这里记录原意图由服务
-    // 在套用时按新框照片重新求值。模板内不保留任何具体照片内容身份。
-    if matches!(result.background, CanvasBackground::Extend { .. }) {
+    // 延展背景：来源槽仍在则连空槽底色原样保留；槽被清除时只保留底色并在清单说明。
+    let mut cleared_extend_source = false;
+    if let CanvasBackground::Extend { frame_id, .. } = &result.background
+        && !result.frame_ids().contains(frame_id)
+    {
         result.background = options.fallback_background.clone();
+        cleared_extend_source = true;
     }
 
     TemplateDerivation {
@@ -109,22 +114,8 @@ pub fn derive_template(
         removed_nodes,
         cleared_auto_fields,
         cleared_pending,
-    }
-}
-
-/// 移除来源框已不存在的前景节点。
-fn prune_orphan_foregrounds(node: &mut LayoutNode, frame_ids: &[u64], removed: &mut Vec<u64>) {
-    node.children.retain(|child| {
-        if let LayoutNodeKind::Foreground(fg) = &child.kind
-            && !frame_ids.contains(&fg.source_frame_id)
-        {
-            removed.push(child.node_id);
-            return false;
-        }
-        true
-    });
-    for child in &mut node.children {
-        prune_orphan_foregrounds(child, frame_ids, removed);
+        cleared_foregrounds,
+        cleared_extend_source,
     }
 }
 
@@ -134,21 +125,32 @@ fn clean_children(
     kept_badges: &std::collections::BTreeSet<u64>,
     kept_nodes: &std::collections::BTreeSet<u64>,
     kept_overrides: &std::collections::BTreeSet<(u64, usize)>,
-    keep_all: bool,
     emptied: &mut Vec<u64>,
     removed: &mut Vec<u64>,
     cleared_auto: &mut usize,
+    cleared_foregrounds: &mut usize,
 ) {
     let mut kept = Vec::with_capacity(node.children.len());
-    for child in std::mem::take(&mut node.children) {
-        let badge_kept = kept_badges.contains(&child.node_id);
-        let node_kept = kept_nodes.contains(&child.node_id);
-        if !keep_all && !badge_kept && !node_kept {
-            removed.push(child.node_id);
-            continue;
-        }
-        let mut child = child;
+    for mut child in std::mem::take(&mut node.children) {
         match &mut child.kind {
+            LayoutNodeKind::Foreground(_) => {
+                // 照片专属前景（含覆盖引用）不进模板：整个节点清理。
+                removed.push(child.node_id);
+                *cleared_foregrounds += 1;
+                continue;
+            }
+            LayoutNodeKind::Text(_) => {
+                if !kept_nodes.contains(&child.node_id) {
+                    removed.push(child.node_id);
+                    continue;
+                }
+            }
+            LayoutNodeKind::Badge(_) => {
+                if !kept_badges.contains(&child.node_id) {
+                    removed.push(child.node_id);
+                    continue;
+                }
+            }
             LayoutNodeKind::Frame { binding, mask, .. } => {
                 if binding.is_some() {
                     emptied.push(child.node_id);
@@ -161,14 +163,14 @@ fn clean_children(
                 }
             }
             LayoutNodeKind::Caption(caption) => {
-                let src = caption.source_frame_id;
+                let caption_id = child.node_id;
                 for (i, field) in caption.fields.iter_mut().enumerate() {
                     match field.value {
                         CaptionFieldValue::Auto => {
                             *cleared_auto += 1;
                         }
                         CaptionFieldValue::Manual(_) => {
-                            if !kept_overrides.contains(&(src, i)) {
+                            if !kept_overrides.contains(&(caption_id, i)) {
                                 field.value = CaptionFieldValue::Auto;
                                 *cleared_auto += 1;
                             }
@@ -177,32 +179,81 @@ fn clean_children(
                     }
                 }
             }
-            LayoutNodeKind::Foreground(fg) => {
-                // 前景是私人照片引用：模板一律清除绑定与覆盖对象本体，只保留
-                // 采用时的取景/内边距/投影参数作为可复用意图。
-                emptied.push(child.node_id);
-                fg.binding = None;
-                fg.mask.content_id.clear();
-                fg.mask.object_id.clear();
-            }
-            LayoutNodeKind::Text(_)
-            | LayoutNodeKind::Shape(_)
-            | LayoutNodeKind::Group
-            | LayoutNodeKind::Root => {}
+            LayoutNodeKind::Shape(_) | LayoutNodeKind::Group | LayoutNodeKind::Root => {}
         }
         clean_children(
             &mut child,
             kept_badges,
             kept_nodes,
             kept_overrides,
-            keep_all,
             emptied,
             removed,
             cleared_auto,
+            cleared_foregrounds,
         );
         kept.push(child);
     }
     node.children = kept;
+}
+
+/// V4-20 · 旧模板是否仍含具体照片引用（原片绑定、待放栏、已绑定蒙版或前景）。
+#[must_use]
+pub fn template_has_photo_refs(document: &LayoutDocument) -> bool {
+    fn walk(node: &LayoutNode) -> bool {
+        match &node.kind {
+            LayoutNodeKind::Frame { binding, mask, .. } => {
+                binding.is_some()
+                    || mask.as_ref().is_some_and(|mask| {
+                        !mask.object_id.is_empty() || !mask.content_id.is_empty()
+                    })
+            }
+            LayoutNodeKind::Foreground(_) => true,
+            _ => node.children.iter().any(walk),
+        }
+    }
+    !document.pending.is_empty() || walk(&document.root)
+}
+
+/// V4-20 · 清理旧模板时的留用选项：保留全部版式/文字/标识与手动覆盖，只清照片引用。
+#[must_use]
+pub fn cleanup_template_options(document: &LayoutDocument) -> TemplateSaveOptions {
+    fn walk(
+        node: &LayoutNode,
+        nodes: &mut Vec<u64>,
+        badges: &mut Vec<u64>,
+        overrides: &mut Vec<(u64, usize)>,
+    ) {
+        match &node.kind {
+            LayoutNodeKind::Text(_) => nodes.push(node.node_id),
+            LayoutNodeKind::Badge(_) => badges.push(node.node_id),
+            LayoutNodeKind::Caption(caption) => {
+                for (index, field) in caption.fields.iter().enumerate() {
+                    if matches!(field.value, CaptionFieldValue::Manual(_)) {
+                        overrides.push((node.node_id, index));
+                    }
+                }
+            }
+            _ => {}
+        }
+        for child in &node.children {
+            walk(child, nodes, badges, overrides);
+        }
+    }
+    let mut keep_nodes = Vec::new();
+    let mut keep_badge_nodes = Vec::new();
+    let mut keep_manual_overrides = Vec::new();
+    walk(
+        &document.root,
+        &mut keep_nodes,
+        &mut keep_badge_nodes,
+        &mut keep_manual_overrides,
+    );
+    TemplateSaveOptions {
+        keep_badge_nodes,
+        keep_nodes,
+        keep_manual_overrides,
+        fallback_background: CanvasBackground::Transparent,
+    }
 }
 
 /// 套用模板：把一条照片绑定按槽填入空框（第 `slot` 个空框，按节点 ID 升序）。
@@ -258,8 +309,8 @@ pub fn pending_from_candidate(cid: &str, variant: &str, revision: u64, name: &st
 
 /// 题签字段的模板槽：只保留来源框 ID、类别与格式，不保留任何读出值。
 #[must_use]
-pub fn caption_slot(field: &CaptionField) -> CaptionField {
-    CaptionField {
+pub fn caption_slot(field: &crate::CaptionField) -> crate::CaptionField {
+    crate::CaptionField {
         kind: field.kind,
         format: field.format.clone(),
         value: CaptionFieldValue::Auto,
@@ -270,7 +321,8 @@ pub fn caption_slot(field: &CaptionField) -> CaptionField {
 mod tests {
     use super::*;
     use crate::photo_layout::{
-        Caption, ExifFieldKind, FrameBorder, FrameFraming, FrameTransform, PhotoBinding,
+        Caption, CaptionField, ExifFieldKind, FrameBorder, FrameFraming, FrameTransform,
+        PhotoBinding,
     };
 
     fn frame(node_id: u64, with_binding: bool, with_mask: bool) -> LayoutNode {
@@ -330,6 +382,8 @@ mod tests {
                         value: CaptionFieldValue::Manual("我的镜头".to_string()),
                     },
                 ],
+                style: crate::CaptionStyle::default(),
+                missing: crate::CaptionMissingPolicy::default(),
             }),
             transform: FrameTransform::default(),
             visible: true,
@@ -394,7 +448,7 @@ mod tests {
         let derived = derive_template(
             &src,
             &TemplateSaveOptions {
-                keep_manual_overrides: vec![(2, 1)],
+                keep_manual_overrides: vec![(3, 1)],
                 ..TemplateSaveOptions::default()
             },
         );
@@ -408,27 +462,217 @@ mod tests {
         }
     }
 
-    #[test]
-    fn excluded_nodes_are_removed() {
-        let src = work();
-        let derived = derive_template(
-            &src,
-            &TemplateSaveOptions {
-                keep_nodes: vec![2],
-                ..TemplateSaveOptions::default()
-            },
-        );
-        assert_eq!(derived.removed_nodes, vec![3]);
-        assert_eq!(derived.document.root.children.len(), 1);
+    fn badge_asset() -> crate::CompositionAssetRef {
+        crate::CompositionAssetRef {
+            content_id: "badgecontent".to_string(),
+            width: 120,
+            height: 40,
+            interpretation: 1,
+            operator_version: 1,
+            byte_sha256: "sha".to_string(),
+            locator: "composition-assets/badgecontent.png".to_string(),
+            builtin: String::new(),
+        }
+    }
+
+    fn rich_work() -> LayoutDocument {
+        let mut doc = work();
+        doc.root.children.push(LayoutNode {
+            node_id: 4,
+            name: "署名文字".to_string(),
+            kind: LayoutNodeKind::Text(crate::TextContent {
+                lines: vec!["© LumiCraft".to_string()],
+                ..crate::TextContent::default()
+            }),
+            transform: FrameTransform::default(),
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+        doc.root.children.push(LayoutNode {
+            node_id: 5,
+            name: "本机标识".to_string(),
+            kind: LayoutNodeKind::Badge(crate::BadgeContent {
+                asset: badge_asset(),
+            }),
+            transform: FrameTransform::default(),
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+        doc.root.children.push(LayoutNode {
+            node_id: 6,
+            name: "跨格主体".to_string(),
+            kind: LayoutNodeKind::Foreground(crate::ForegroundContent {
+                source_frame_id: 2,
+                binding: None,
+                mask: crate::LayoutMaskRef {
+                    object_id: "obj".to_string(),
+                    content_id: "secret".to_string(),
+                    enabled: true,
+                    inset: 0,
+                    feather: 0,
+                },
+                framing: FrameFraming::default(),
+                inner_pad_permille: 0,
+                shadow: None,
+            }),
+            transform: FrameTransform::default(),
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+        doc.root.children.push(LayoutNode {
+            node_id: 7,
+            name: "装饰".to_string(),
+            kind: LayoutNodeKind::Shape(crate::ShapeContent::default()),
+            transform: FrameTransform::default(),
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+        doc
     }
 
     #[test]
-    fn extend_background_replaced_with_fallback() {
+    fn all_unchecked_keeps_layout_and_strips_optional_and_photo_content() {
+        let src = rich_work();
+        let derived = derive_template(&src, &TemplateSaveOptions::default());
+        // 前景清理、文字与标识未勾选即移除。
+        assert_eq!(derived.cleared_foregrounds, 1);
+        assert_eq!(derived.removed_nodes, vec![4, 5, 6]);
+        let ids: Vec<u64> = derived
+            .document
+            .root
+            .children
+            .iter()
+            .map(|n| n.node_id)
+            .collect();
+        assert_eq!(ids, vec![2, 3, 7], "框/题签槽/装饰形状默认留用");
+        assert!(matches!(
+            derived.document.root.children[1].kind,
+            LayoutNodeKind::Caption(_)
+        ));
+        // 手动覆盖默认关闭 → 回落自动并计数。
+        assert_eq!(derived.cleared_auto_fields, 2);
+        // 原作品未被修改。
+        assert_eq!(src.root.children.len(), 6);
+    }
+
+    #[test]
+    fn explicitly_kept_text_badge_and_manual_overrides_survive() {
+        let src = rich_work();
+        let derived = derive_template(
+            &src,
+            &TemplateSaveOptions {
+                keep_nodes: vec![4],
+                keep_badge_nodes: vec![5],
+                keep_manual_overrides: vec![(3, 1)],
+                ..TemplateSaveOptions::default()
+            },
+        );
+        assert_eq!(derived.cleared_foregrounds, 1);
+        assert_eq!(derived.removed_nodes, vec![6], "只清理前景");
+        let ids: Vec<u64> = derived
+            .document
+            .root
+            .children
+            .iter()
+            .map(|n| n.node_id)
+            .collect();
+        assert_eq!(ids, vec![2, 3, 4, 5, 7]);
+        // 留用的标识保留受管素材引用。
+        let badge = derived
+            .document
+            .root
+            .children
+            .iter()
+            .find(|n| n.node_id == 5)
+            .unwrap();
+        match &badge.kind {
+            LayoutNodeKind::Badge(content) => {
+                assert_eq!(content.asset, badge_asset(), "标识引用原样保留");
+            }
+            _ => panic!("应为标识"),
+        }
+        // 手动覆盖按题签节点 ID 与字段序号留用。
+        assert_eq!(derived.cleared_auto_fields, 1);
+        assert!(derived.document.validate().is_ok());
+    }
+
+    #[test]
+    fn same_source_two_captions_keep_manual_overrides_independently() {
+        let mut src = work();
+        // 第二个题签来自同一来源框，也有一个手动覆盖字段。
+        src.root.children.push(LayoutNode {
+            node_id: 8,
+            name: "题签二".to_string(),
+            kind: LayoutNodeKind::Caption(Caption {
+                source_frame_id: 2,
+                fields: vec![crate::CaptionField {
+                    kind: ExifFieldKind::Iso,
+                    format: String::new(),
+                    value: CaptionFieldValue::Manual("ISO 400 二".to_string()),
+                }],
+                style: crate::CaptionStyle::default(),
+                missing: crate::CaptionMissingPolicy::default(),
+            }),
+            transform: FrameTransform::default(),
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+        let derived = derive_template(
+            &src,
+            &TemplateSaveOptions {
+                keep_manual_overrides: vec![(8, 0)],
+                ..TemplateSaveOptions::default()
+            },
+        );
+        // 题签 3 的手动覆盖被清，题签 8 的保留：同源框也不互相牵连。
+        let caption3 = derived
+            .document
+            .root
+            .children
+            .iter()
+            .find(|n| n.node_id == 3)
+            .unwrap();
+        match &caption3.kind {
+            LayoutNodeKind::Caption(caption) => {
+                assert!(matches!(caption.fields[1].value, CaptionFieldValue::Auto));
+            }
+            _ => panic!(),
+        }
+        let caption8 = derived
+            .document
+            .root
+            .children
+            .iter()
+            .find(|n| n.node_id == 8)
+            .unwrap();
+        match &caption8.kind {
+            LayoutNodeKind::Caption(caption) => {
+                assert_eq!(
+                    caption.fields[0].value,
+                    CaptionFieldValue::Manual("ISO 400 二".to_string())
+                );
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn extend_background_keeps_slot_and_empty_color_or_falls_back_to_color_only() {
         let mut src = work();
         src.background = CanvasBackground::Extend {
             frame_id: 2,
             fit: crate::FrameFit::Fill,
             soften_permille: 5,
+            empty_color: Some(crate::LinearRgb {
+                r: 0.9,
+                g: 0.8,
+                b: 0.7,
+            }),
         };
         let derived = derive_template(
             &src,
@@ -441,10 +685,107 @@ mod tests {
                 ..TemplateSaveOptions::default()
             },
         );
+        assert!(!derived.cleared_extend_source);
+        match &derived.document.background {
+            CanvasBackground::Extend {
+                frame_id,
+                fit,
+                soften_permille,
+                empty_color,
+            } => {
+                assert_eq!(*frame_id, 2, "来源槽随模板保留");
+                assert_eq!(*fit, crate::FrameFit::Fill);
+                assert_eq!(*soften_permille, 5);
+                assert_eq!(*empty_color, src_background_color(&src));
+            }
+            other => panic!("期望保留延展背景: {other:?}"),
+        }
+        // 保存重开（序列化往返）后槽与空槽底色仍可读。
+        let json = serde_json::to_string(&derived.document).unwrap();
+        let back: LayoutDocument = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.background, derived.document.background);
+        assert!(back.validate().is_ok());
+        // 来源槽被清除（文档里的来源框不存在）→ 只保留底色并记录在清单。
+        let mut orphan = src.clone();
+        orphan.background = CanvasBackground::Extend {
+            frame_id: 99,
+            fit: crate::FrameFit::Adapt,
+            soften_permille: 0,
+            empty_color: None,
+        };
+        let derived = derive_template(
+            &orphan,
+            &TemplateSaveOptions {
+                fallback_background: CanvasBackground::Solid(crate::LinearRgb {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                }),
+                ..TemplateSaveOptions::default()
+            },
+        );
+        assert!(derived.cleared_extend_source);
         assert!(matches!(
             derived.document.background,
             CanvasBackground::Solid(_)
         ));
+    }
+
+    fn src_background_color(src: &LayoutDocument) -> Option<crate::LinearRgb> {
+        match &src.background {
+            CanvasBackground::Extend { empty_color, .. } => *empty_color,
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn old_template_photo_refs_are_detected_and_cleaned() {
+        let old = rich_work();
+        assert!(template_has_photo_refs(&old), "旧模板含照片绑定/前景/蒙版");
+        let options = cleanup_template_options(&old);
+        let derived = derive_template(&old, &options);
+        assert!(!template_has_photo_refs(&derived.document));
+        assert!(derived.emptied_frames.contains(&2));
+        assert_eq!(derived.cleared_foregrounds, 1);
+        assert_eq!(derived.cleared_pending, 1);
+        // 文本/标识/手动覆盖全部保留。
+        let ids: Vec<u64> = derived
+            .document
+            .root
+            .children
+            .iter()
+            .map(|n| n.node_id)
+            .collect();
+        assert_eq!(ids, vec![2, 3, 4, 5, 7]);
+        assert_eq!(derived.cleared_auto_fields, 1, "只清自动字段，手动覆盖保留");
+        assert!(derived.document.validate().is_ok());
+        let clean = derive_template(&old, &TemplateSaveOptions::default());
+        assert!(
+            !template_has_photo_refs(&clean.document),
+            "普通派生同样清理照片引用"
+        );
+    }
+
+    #[test]
+    fn badge_asset_ref_enters_identity_without_locator_or_byte_hash() {
+        let mut a = rich_work();
+        let mut b = rich_work();
+        if let LayoutNodeKind::Badge(content) = &mut b.root.children[3].kind {
+            content.asset.locator = "composition-assets/moved.png".to_string();
+            content.asset.byte_sha256 = "other-sha".to_string();
+        }
+        assert_eq!(a.identity(), b.identity(), "定位与原字节摘要不进成像身份");
+        if let LayoutNodeKind::Badge(content) = &mut b.root.children[3].kind {
+            content.asset.content_id = "different".to_string();
+        }
+        assert_ne!(a.identity(), b.identity());
+        // 非法尺寸被拒。
+        let mut bad = rich_work();
+        if let LayoutNodeKind::Badge(content) = &mut bad.root.children[3].kind {
+            content.asset.width = 0;
+        }
+        assert_eq!(bad.validate(), Err(crate::LayoutDocumentError::Badge));
+        let _ = &mut a;
     }
 
     #[test]
