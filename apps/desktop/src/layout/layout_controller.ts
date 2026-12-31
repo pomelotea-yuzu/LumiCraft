@@ -24,6 +24,7 @@ import { reorderFrames as reorderLayoutFrames } from "./layout_canvas_gesture.js
 import { renderCanvas as renderCanvasUntyped } from "./layout_canvas_view.js";
 import { createLayoutPanel } from "./layout_panel.js";
 import { hexToLinear, linearToHex } from "../develop/portrait_features_controller.js";
+import { photoDialogFilter } from "../shared/open_formats.js";
 
 /** 画布渲染返回的释放函数（layout_canvas_view 的 disposer）。 */
 type CanvasDisposer = () => void;
@@ -62,6 +63,12 @@ interface LayoutPanelApi {
   replaceBinding(nodeId: number | null, binding: unknown, name?: string): Promise<boolean>;
   placePendingByContent(pendingIndex: number, nodeId: number | null, name?: string): Promise<boolean>;
   bringFromCuration(name?: string): Promise<boolean>;
+  pendingResolution(): Promise<Array<Record<string, unknown>>>;
+  frameResolution(): Promise<Array<Record<string, unknown>>>;
+  relinkSource(pendingIndex: number | null, nodeId: number | null, candidatePath: string): Promise<boolean>;
+  replacePending(pendingIndex: number, binding: unknown): Promise<boolean>;
+  placeAuto(pendingIndex: number | null, preferredNodeId: number | null): Promise<{ frameId: number; createdFrame: boolean } | null>;
+  replaceFrameFromPending(pendingIndex: number, nodeId: number): Promise<boolean>;
   buildGrid(spec: { rows: number; columns: number; margin: number; gutter: number }, name?: string): Promise<Record<string, unknown> | null>;
   rearrange(nodeIds: number[], slotTransforms: unknown[], name?: string): Promise<boolean>;
   moveLayer(sourceId: number, orderedIds: number[], name?: string): Promise<boolean>;
@@ -468,21 +475,142 @@ export function createLayoutController(deps: LayoutControllerDeps) {
       list.appendChild(empty);
       return;
     }
-    pending.forEach((p: Record<string, unknown>, idx: number) => {
-      const row = document.createElement("button");
-      row.type = "button";
-      row.setAttribute("role", "listitem");
-      const name = (p.display_name as string | undefined) ?? (p.content_id as string | undefined)?.slice(0, 8) ?? "未命名";
-      row.textContent = `${idx + 1}. ${name} · r${p.revision ?? 0}`;
-      row.title = "按内容身份解析确切确认文档后放入画框";
-      registry.add(row, "click", () => {
-        void panel.placePendingByContent(idx, null).then((ok: boolean) => {
-          layoutStatus(ok ? `已放入第 ${idx + 1} 条` : "放入失败：来源未验或无确认文档");
+    // 待放栏逐条显示解析状态与失联原因；未解析项可重连原片或显式换片，
+    // 其余项继续可放入（任务5：单项失联不阻塞其他条目）。
+    void panel.pendingResolution().then((resolution) => {
+      if (!list.isConnected || (s.assetId !== panel.state.assetId) || resolution.length !== pending.length) return;
+      pending.forEach((p: Record<string, unknown>, idx: number) => {
+        const row = document.createElement("div");
+        row.className = "layout-pending-row";
+        row.setAttribute("role", "listitem");
+        const name = (p.display_name as string | undefined) ?? (p.content_id as string | undefined)?.slice(0, 8) ?? "未命名";
+        const entry = resolution[idx] ?? {};
+        const resolvable = entry.resolvable === true;
+        const head = document.createElement("button");
+        head.type = "button";
+        head.className = "layout-pending-place";
+        head.textContent = `${idx + 1}. ${name} · r${p.revision ?? 0}`;
+        head.title = "按内容身份解析确切确认文档后放入画框";
+        registry.add(head, "click", () => {
+          void placeNext(idx);
+        });
+        row.appendChild(head);
+        if (!resolvable) {
+          const note = document.createElement("div");
+          note.className = "layout-pending-reason";
+          note.textContent = reasonText(String(entry.reason ?? "pending.unverified"));
+          row.appendChild(note);
+          const ops = document.createElement("div");
+          ops.className = "layout-pending-ops";
+          const relink = document.createElement("button");
+          relink.type = "button";
+          relink.textContent = "重连原片…";
+          relink.title = "选择移位后的同一份文件，字节一致才接回";
+          registry.add(relink, "click", () => {
+            void pickSourceFile().then((path) => {
+              if (!path) return;
+              void panel.relinkSource(idx, null, path).then((ok) => {
+                layoutStatus(ok ? "已重连原片（修法不变）" : "重连失败：字节身份不符或档案拒绝");
+                renderCurrent();
+              });
+            });
+          });
+          const swap = document.createElement("button");
+          swap.type = "button";
+          swap.textContent = "换片…";
+          swap.title = "改绑当前修图确认的照片（显式动作，一步确认）";
+          registry.add(swap, "click", () => {
+            void invoke("prod_layout_freeze_current").then((binding) => {
+              if (!binding) {
+                layoutStatus("先在修图页确认一张照片再换片");
+                return;
+              }
+              void panel.replacePending(idx, binding).then((ok) => {
+                layoutStatus(ok ? `第 ${idx + 1} 条已换片` : "换片未成功");
+                if (ok) renderCurrent();
+              });
+            });
+          });
+          ops.append(relink, swap);
+          row.appendChild(ops);
+        }
+        list.appendChild(row);
+      });
+    });
+  }
+
+  /** 失联原因稳定码 → 界面文案。 */
+  function reasonText(code: string): string {
+    const table: Record<string, string> = {
+      "layout.source_missing": "原片失联：文件不存在或不可读",
+      "layout.source_replaced": "原片已被同名文件替换",
+      "layout.source_changed": "原片尺寸或解释已变化",
+      "layout.source_unverified": "来源未核验",
+      "layout.source_unavailable": "档案缺少该来源记录",
+      "layout.no_confirmed_document": "没有带入时的确认修法",
+      "layout.revision_missing": "带入时的修订已不可读",
+      "layout.freeze_failed": "带入时未能冻结确认修法",
+      "source.missing": "组图成员文件失联",
+      "source.mismatch": "组图成员文件已变化",
+      "source.temporary": "来源暂时不可读，可稍后重试",
+      "pending.unverified": "来源未核验：放入前需重连或换片",
+    };
+    return table[code] ?? `来源不可用（${code}）`;
+  }
+
+  /**
+   * 任务6 · 放入一条待放照片：优先当前选中的空框，其次对象顺序第一个空框；
+   * 无空框时错开新建框。指定的框已有内容 → 预览确认后换片
+   * （保留外框、样式与层序），取消保持原画面。
+   */
+  function placeNext(pendingIndex: number): Promise<boolean> {
+    const preferred = selectedFrame;
+    return panel
+      .placeAuto(pendingIndex, preferred)
+      .then((report) => {
+        if (report) {
+          const where = report.createdFrame ? "错开新框" : `框 ${report.frameId}`;
+          layoutStatus(`已放入${where}`);
+          if (report.createdFrame) selectedFrame = report.frameId;
+          renderCurrent();
+          return true;
+        }
+        return false;
+      })
+      .catch((error: unknown) => {
+        const code = typeof error === "string" ? error : (error instanceof Error ? error.message : "");
+        if (!code.includes("layout.frame_occupied") || preferred === null) {
+          layoutStatus("放入失败：来源未验或无确认文档");
+          return false;
+        }
+        // 指定已占框：预览换片——说明保留内容并确认。
+        const confirmed = win.confirm(
+          `框 ${preferred} 已有照片。替换后保留该框的位置、外框、样式与层序，只换照片。确认换片？`,
+        );
+        if (!confirmed) {
+          layoutStatus("已取消换片，原画面保持");
+          return false;
+        }
+        return panel.replaceFrameFromPending(pendingIndex, preferred).then((ok) => {
+          layoutStatus(ok ? `框 ${preferred} 已换片（保留外框与样式）` : "换片未成功");
           if (ok) renderCurrent();
+          return ok;
         });
       });
-      list.appendChild(row);
-    });
+  }
+
+  /** 选择一个照片文件（重连原片用）。 */
+  async function pickSourceFile(): Promise<string | null> {
+    const chosen = await invoke("plugin:dialog|open", {
+      options: {
+        title: "选择移位后的原片",
+        directory: false,
+        multiple: false,
+        filters: photoDialogFilter(),
+      },
+    }).catch(() => null) as string | string[] | null;
+    if (!chosen) return null;
+    return Array.isArray(chosen) ? chosen[0] : chosen;
   }
 
   /** 顶栏：作品名与保存状态。 */
@@ -577,6 +705,38 @@ export function createLayoutController(deps: LayoutControllerDeps) {
         propRow("来源", binding
           ? `${(binding.content_id as string ?? "").slice(0, 10)} · r${binding.revision ?? 0}`
           : "未绑定（空框）");
+        // 已绑定框的来源核验状态：缺件时给出原因与重连入口（任务5）。
+        if (binding) {
+          const frameIdAtRender = selectedFrame;
+          void panel.frameResolution().then((rows) => {
+            if (selectedFrame !== frameIdAtRender) return;
+            const row = rows.find((r) => r.nodeId === frameIdAtRender);
+            if (!row) return;
+            const missing = document.createElement("div");
+            missing.className = "layout-prop-row layout-frame-missing";
+            if (row.resolvable === true) {
+              missing.dataset.tone = "ok";
+              missing.textContent = "来源已核验";
+            } else {
+              missing.dataset.tone = "warn";
+              missing.textContent = reasonText(String(row.reason ?? ""));
+              const relink = document.createElement("button");
+              relink.type = "button";
+              relink.textContent = "重连原片…";
+              registry.add(relink, "click", () => {
+                void pickSourceFile().then((path) => {
+                  if (!path) return;
+                  void panel.relinkSource(null, frameIdAtRender, path).then((ok) => {
+                    layoutStatus(ok ? "已重连原片（修法不变）" : "重连失败：字节身份不符或档案拒绝");
+                    renderCurrent();
+                  });
+                });
+              });
+              missing.appendChild(relink);
+            }
+            props.appendChild(missing);
+          });
+        }
       }
     } else if (kind.key === "text") {
       const text = node.kind as { Text?: Record<string, unknown> };

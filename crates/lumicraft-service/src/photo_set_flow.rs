@@ -1235,7 +1235,7 @@ impl EditorService {
                 return Err(ServiceError::Stale("photo_set.member_version_changed"));
             }
             let usable = row["usable"] == true;
-            photos.push(lumicraft_core::PendingPhoto {
+            let mut photo = lumicraft_core::PendingPhoto {
                 content_id: content_id.to_string(),
                 variant_id: current_variant.to_string(),
                 revision: current_revision,
@@ -1255,7 +1255,26 @@ impl EditorService {
                         .unwrap_or("source.unavailable")
                         .to_string()
                 },
-            });
+            };
+            // V4-19 任务4 · 带入阶段持久保存可重查来源：登记来源路径并冻结确切
+            // 确认文档（或原片基线）。单项失败保留条目但标为未验（原因随条目
+            // 展示），其余成员继续带入。
+            if usable {
+                match self.freeze_set_member_source(
+                    &archive,
+                    member,
+                    content_id,
+                    current_variant,
+                    current_revision,
+                ) {
+                    Ok(()) => {}
+                    Err(reason) => {
+                        photo.verified = false;
+                        photo.unavailable_reason = reason;
+                    }
+                }
+            }
+            photos.push(photo);
         }
         if photos.len() != chosen.len() {
             return Err(ServiceError::Stale("photo_set.member_missing"));
@@ -1274,6 +1293,67 @@ impl EditorService {
             "setId": set_id,
             "setRevision": set.revision,
         }))
+    }
+
+    /// V4-19 任务4 · 组图带入时冻结成员来源：登记路径 + 持久保存确切确认文档
+    /// 或原片基线，重开与来源工作区关闭后仍可解析。失败返回稳定原因。
+    fn freeze_set_member_source(
+        &self,
+        archive: &std::sync::Arc<crate::archive::Archive>,
+        member: &crate::archive::PhotoSetMemberRecord,
+        content_id: &str,
+        variant_id: &str,
+        revision: u64,
+    ) -> Result<(), String> {
+        let Some(expected) = member.expected_binding() else {
+            return Err("photo_set.member_unverified".to_string());
+        };
+        if expected.sha256 != content_id {
+            return Err("photo_set.member_unverified".to_string());
+        }
+        let prepared = self
+            .prepare_source_expected(&member.path, Some(&expected))
+            .map_err(|e| match &e {
+                ServiceError::Io(io) if io.code() == lumicraft_io::IoErrorCode::NotFound => {
+                    "source.missing".to_string()
+                }
+                ServiceError::Fault("source.identity_mismatch") => "source.mismatch".to_string(),
+                other => other.stable_code(),
+            })?;
+        let extent = prepared.info.effective_size;
+        let kind = prepared.info.source_kind;
+        archive
+            .ensure_source_binding(&expected)
+            .map_err(|_| "layout.freeze_failed".to_string())?;
+        let document = if variant_id.is_empty() {
+            // 原片基线：按确认的原片解释冻结（HDR 源带初始分支）。
+            match &prepared.session.source().hdr {
+                Some(info) if info.expandable => {
+                    lumicraft_core::EditDocument::baseline_for_hdr(info.branch, info.sdr_base)
+                }
+                _ => lumicraft_core::EditDocument::baseline(),
+            }
+        } else {
+            let probe = lumicraft_core::PhotoBinding {
+                content_id: content_id.to_string(),
+                variant_id: variant_id.to_string(),
+                revision,
+                crop_width: 1,
+                crop_height: 1,
+                input_interpretation: String::new(),
+                imaging_deps: String::new(),
+            };
+            crate::layout_flow::load_frozen_binding_document(
+                archive, &expected, &probe, kind, extent,
+            )
+            .map_err(|e| e.stable_code())?
+        };
+        document
+            .validate(extent, kind)
+            .map_err(|_| "layout.freeze_failed".to_string())?;
+        archive
+            .store_layout_confirmed_document(content_id, variant_id, revision, &document)
+            .map_err(|_| "layout.freeze_failed".to_string())
     }
 }
 

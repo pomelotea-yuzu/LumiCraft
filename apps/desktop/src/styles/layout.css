@@ -78,6 +78,27 @@
   cursor: pointer; font-weight: 600; font-size: 0.85em; color: var(--muted, #b9a06a);
 }
 #layout-pending-fold > div, #layout-ticket-fold > div { max-height: 200px; overflow: auto; }
+/* V4-19 任务5 · 待放栏逐条状态：失联原因与重连/换片操作；单项失联不阻塞其他条目。 */
+.layout-pending-row { display: flex; flex-direction: column; gap: 2px; padding: 4px 0; border-bottom: 1px solid var(--line); }
+.layout-pending-place {
+  text-align: left; padding: 2px 4px; background: transparent; border: none;
+  color: inherit; cursor: pointer; font: inherit;
+}
+.layout-pending-place:hover { background: var(--hover, rgba(255,255,255,0.06)); }
+.layout-pending-reason { font-size: 0.8em; color: #e8a06a; padding-left: 4px; }
+.layout-pending-ops { display: flex; gap: 6px; padding-left: 4px; }
+.layout-pending-ops button {
+  font: inherit; font-size: 0.8em; padding: 2px 8px; border-radius: 4px;
+  border: 1px solid var(--line); background: var(--surface-2, #2a2a2a); color: inherit; cursor: pointer;
+}
+.layout-pending-ops button:hover { border-color: var(--accent, #e8c877); color: var(--gold-text, #e8c877); }
+.layout-frame-missing[data-tone="ok"] { color: var(--muted, #b9a06a); }
+.layout-frame-missing[data-tone="warn"] { color: #e8a06a; }
+.layout-frame-missing button {
+  font: inherit; font-size: 0.8em; padding: 2px 8px; margin-left: 6px; border-radius: 4px;
+  border: 1px solid var(--line); background: var(--surface-2, #2a2a2a); color: inherit; cursor: pointer;
+}
+.layout-frame-missing button:hover { border-color: var(--accent, #e8c877); color: var(--gold-text, #e8c877); }
 #layout-inspect-image { display: block; max-width: 100%; height: auto; background: #1f1f1f; margin-bottom: 6px; }
 #layout-inspect-image[hidden] { display: none !important; }
 @media (max-width: 900px) {

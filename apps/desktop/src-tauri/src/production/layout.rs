@@ -140,6 +140,103 @@ pub fn prod_layout_create_builtin(
         .map_err(|e| state.fail(e))
 }
 
+/// V4-19 任务4/5 · 待放栏逐条解析诊断（只读）：可否解析与稳定失联原因。
+#[tauri::command]
+pub fn prod_layout_pending_resolution(
+    state: State<'_, ProdState>,
+    asset_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let rows = state
+        .service
+        .layout_pending_resolution(&asset_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(rows).map_err(|_| "layout.serialize".to_string())
+}
+
+/// V4-19 任务5 · 已放框逐个核验（只读）：可否解析与稳定失联原因。
+#[tauri::command]
+pub fn prod_layout_frame_resolution(
+    state: State<'_, ProdState>,
+    asset_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let rows = state
+        .service
+        .layout_frame_resolution(&asset_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(rows).map_err(|_| "layout.serialize".to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutRelinkReq {
+    pub asset_id: String,
+    /// 待放条目索引与已放框节点二选一。
+    #[serde(default)]
+    pub pending_index: Option<usize>,
+    #[serde(default)]
+    pub node_id: Option<u64>,
+    pub candidate_path: String,
+}
+
+/// V4-19 任务5 · 核验重连：把同一内容身份的来源迁到候选路径（修法不变）。
+#[tauri::command]
+pub fn prod_layout_relink_source(
+    state: State<'_, ProdState>,
+    req: LayoutRelinkReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    if let Some(code) = state.archive_attach_error() {
+        return Err(format!("archive.blocked:{code}"));
+    }
+    let revision = state
+        .service
+        .layout_relink_source(
+            &req.asset_id,
+            req.pending_index,
+            req.node_id,
+            std::path::Path::new(&req.candidate_path),
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutReplacePendingReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub pending_index: usize,
+    pub binding: serde_json::Value,
+    pub name: String,
+}
+
+/// V4-19 任务5 · 显式换片：把待放条目改绑另一张已确认照片（一步确认）。
+#[tauri::command]
+pub fn prod_layout_replace_pending(
+    state: State<'_, ProdState>,
+    req: LayoutReplacePendingReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    if let Some(code) = state.archive_attach_error() {
+        return Err(format!("archive.blocked:{code}"));
+    }
+    let binding: lumicraft_core::PhotoBinding =
+        serde_json::from_value(req.binding).map_err(|_| "layout.document_invalid".to_string())?;
+    let revision = state
+        .service
+        .layout_replace_pending(
+            &req.asset_id,
+            req.expected_revision,
+            req.pending_index,
+            &binding,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
+}
+
 #[tauri::command]
 pub fn prod_layout_list(
     state: State<'_, ProdState>,
@@ -1049,4 +1146,78 @@ pub fn prod_layout_export_continue(
         .layout_export_run(&batch_id)
         .map_err(|e| state.fail(e))?;
     serde_json::to_value(&ticket).map_err(|_| "layout_export.serialize".to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutPlaceAutoReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    /// 缺省取第一条可解析的待放项。
+    #[serde(default)]
+    pub pending_index: Option<usize>,
+    /// 当前选中的框（空框优先；已占用由界面走预览换片）。
+    #[serde(default)]
+    pub preferred_node_id: Option<u64>,
+    pub name: String,
+}
+
+/// V4-19 任务6 · 「放入照片」自动落位：优先空框 → 第一个空框 → 错开新建框。
+#[tauri::command]
+pub fn prod_layout_place_auto(
+    state: State<'_, ProdState>,
+    req: LayoutPlaceAutoReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    if let Some(code) = state.archive_attach_error() {
+        return Err(format!("archive.blocked:{code}"));
+    }
+    let report = state
+        .service
+        .layout_place_auto(
+            &req.asset_id,
+            req.expected_revision,
+            req.pending_index,
+            req.preferred_node_id,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "frameId": report.frame_id,
+        "createdFrame": report.created_frame,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutReplaceFromPendingReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub pending_index: usize,
+    pub node_id: u64,
+    pub name: String,
+}
+
+/// V4-19 任务6 · 指定框预览换片（预览确认后调用）：保留外框、样式与蒙版。
+#[tauri::command]
+pub fn prod_layout_replace_frame_from_pending(
+    state: State<'_, ProdState>,
+    req: LayoutReplaceFromPendingReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    if let Some(code) = state.archive_attach_error() {
+        return Err(format!("archive.blocked:{code}"));
+    }
+    let revision = state
+        .service
+        .layout_replace_frame_from_pending(
+            &req.asset_id,
+            req.expected_revision,
+            req.pending_index,
+            req.node_id,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
 }

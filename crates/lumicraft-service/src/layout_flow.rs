@@ -14,12 +14,13 @@ use std::io::Read as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lumicraft_core::{
-    FrameFraming, FrameTransform, LayoutDocument, LayoutNode, LayoutNodeKind, PendingPhoto,
-    PhotoBinding, ROOT_NODE_ID,
+    EditDocument, FrameFraming, FrameTransform, LayoutDocument, LayoutNode, LayoutNodeKind,
+    PendingPhoto, PhotoBinding, ROOT_NODE_ID,
 };
 
 use crate::archive::{
-    LayoutAssetEntry, LayoutAssetKind, LayoutHistorySnapshot, LayoutNavigate, SourceBinding,
+    Archive, LayoutAssetEntry, LayoutAssetKind, LayoutHistorySnapshot, LayoutNavigate,
+    SourceBinding,
 };
 use crate::error::ServiceError;
 
@@ -43,6 +44,171 @@ pub fn new_layout_asset_id() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
     format!("la{nanos:016x}{:08x}", SEQ.fetch_add(1, Ordering::SeqCst))
+}
+
+/// V4-19 任务4 · 原片基线文档：HDR 源带初始分支，其余用普通基线。
+fn baseline_document_for(prepared: &crate::PreparedSource) -> EditDocument {
+    match &prepared.session.source().hdr {
+        Some(info) if info.expandable => EditDocument::baseline_for_hdr(info.branch, info.sdr_base),
+        _ => EditDocument::baseline(),
+    }
+}
+
+/// 收集整棵树内已绑定画框的诊断行（nodeId、名称与绑定 JSON）。
+fn collect_frame_bindings(node: &LayoutNode, out: &mut Vec<serde_json::Value>) {
+    if let LayoutNodeKind::Frame {
+        binding: Some(binding),
+        ..
+    } = &node.kind
+    {
+        out.push(serde_json::json!({
+            "nodeId": node.node_id,
+            "name": node.name,
+            "binding": {
+                "contentId": binding.content_id,
+                "variantId": binding.variant_id,
+                "revision": binding.revision,
+                "cropWidth": binding.crop_width,
+                "cropHeight": binding.crop_height,
+                "inputInterpretation": binding.input_interpretation,
+                "imagingDeps": binding.imaging_deps,
+            },
+        }));
+    }
+    for child in &node.children {
+        collect_frame_bindings(child, out);
+    }
+}
+
+/// 按 nodeId 找节点（只读）。
+fn find_node_ref(root: &LayoutNode, id: u64) -> Option<&LayoutNode> {
+    if root.node_id == id {
+        return Some(root);
+    }
+    for child in &root.children {
+        if let Some(found) = find_node_ref(child, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// V4-19 任务5 · 与整幅预检同口径的来源定位：版本身份优先，摘要唯一路径回退。
+pub(crate) fn resolve_source_for_binding(
+    archive: &Archive,
+    binding: &PhotoBinding,
+) -> Result<SourceBinding, ServiceError> {
+    if !binding.variant_id.is_empty()
+        && let Some(source) = archive
+            .binding_for_variant(&binding.variant_id, &binding.content_id)
+            .map_err(|_| ServiceError::Fault("layout.archive"))?
+    {
+        return Ok(source);
+    }
+    archive
+        .binding_by_sha(&binding.content_id)
+        .map_err(|_| ServiceError::Fault("layout.archive"))?
+        .ok_or(ServiceError::Fault("layout.source_unverified"))
+}
+
+/// 候选路径字节核验：与目标内容身份一致才接受重连。
+fn verify_relink_candidate(
+    service: &EditorService,
+    candidate_path: &std::path::Path,
+    content_id: &str,
+) -> Result<SourceBinding, ServiceError> {
+    let max_bytes = service.budget.config().max_source_bytes;
+    if !candidate_path.is_file() {
+        return Err(ServiceError::Fault("layout.source_missing"));
+    }
+    if let Some(size) = std::fs::metadata(candidate_path).ok().map(|m| m.len())
+        && size > max_bytes
+    {
+        return Err(ServiceError::Stale("layout.relink_mismatch"));
+    }
+    // 直接按字节摘要核对候选身份：同一份字节才允许接回（同名错件拒绝）。
+    let sha = crate::backup::file_sha256(candidate_path)
+        .map_err(|_| ServiceError::Fault("layout.source_missing"))?;
+    if !sha.eq_ignore_ascii_case(content_id) {
+        return Err(ServiceError::Stale("layout.relink_mismatch"));
+    }
+    let canonical = candidate_path
+        .canonicalize()
+        .map_err(|_| ServiceError::Fault("layout.source_missing"))?;
+    Ok(SourceBinding::new(canonical, sha))
+}
+
+/// 已放框绑定核验：来源定位 + 字节核验，返回确认的来源路径。
+fn verify_frame_binding(
+    service: &EditorService,
+    archive: &Archive,
+    binding: &PhotoBinding,
+) -> Result<SourceBinding, ServiceError> {
+    let source = resolve_source_for_binding(archive, binding)?;
+    let prepared = match service.prepare_source_expected(&source.canonical_path, Some(&source)) {
+        Ok(prepared) => prepared,
+        Err(ServiceError::Io(ref e)) if e.code() == lumicraft_io::IoErrorCode::NotFound => {
+            return Err(ServiceError::Fault("layout.source_missing"));
+        }
+        Err(ServiceError::Fault("source.identity_mismatch")) => {
+            return Err(ServiceError::Fault("layout.source_replaced"));
+        }
+        Err(e) => return Err(e),
+    };
+    let extent = prepared.info.effective_size;
+    if !binding.input_interpretation.is_empty()
+        && binding.input_interpretation != format!("{}:{}", extent.0, extent.1)
+    {
+        return Err(ServiceError::Fault("layout.source_changed"));
+    }
+    Ok(source)
+}
+
+/// 按冻结照片绑定取回该修订的确认文档（当前头或该方案持久历史步骤）。
+///
+/// 优先读取入版时保存的共享确认文档（含未编辑基线，且不随来源改版/删版变化）；
+/// 否则按冻结行与持久历史精确取回带入时的修订。单放、网格填格与整幅装配共用。
+///
+/// # Errors
+/// 修订缺失、来源不兼容或已改版时返回稳定诊断码。
+pub(crate) fn load_frozen_binding_document(
+    archive: &Archive,
+    source: &SourceBinding,
+    binding: &PhotoBinding,
+    kind: lumicraft_core::SourceKind,
+    extent: (u32, u32),
+) -> Result<EditDocument, ServiceError> {
+    use crate::archive::Lookup;
+    if let Some(document) = archive
+        .load_layout_confirmed_document(&binding.content_id, &binding.variant_id, binding.revision)
+        .map_err(|_| ServiceError::Fault("layout.archive"))?
+    {
+        return Ok(document);
+    }
+    let rows = archive
+        .frozen_rows(std::slice::from_ref(&source.canonical_path))
+        .map_err(|_| ServiceError::Fault("layout.archive"))?;
+    let variant = (!binding.variant_id.is_empty()).then_some(binding.variant_id.as_str());
+    match Archive::lookup_frozen_variant(&rows, source, variant, kind, extent) {
+        Lookup::Matched(record) => {
+            if record.revision == binding.revision {
+                return Ok(record.document);
+            }
+            if let Ok(Some(history)) = archive.load_history(source, &record.variant_id) {
+                let found = std::iter::once(&history.current)
+                    .chain(history.undo.iter())
+                    .chain(history.redo.iter())
+                    .find(|step| step.revision == binding.revision);
+                if let Some(step) = found {
+                    return Ok(step.document.clone());
+                }
+            }
+            Err(ServiceError::Fault("layout.revision_missing"))
+        }
+        Lookup::Incompatible(_) => Err(ServiceError::Fault("layout.binding_incompatible")),
+        Lookup::SourceChanged { .. } => Err(ServiceError::Fault("layout.source_changed")),
+        Lookup::Clean => Err(ServiceError::Fault("layout.source_unavailable")),
+    }
 }
 
 /// 一棵树里下一个可用的稳定节点 ID：现有最大 ID + 1。
@@ -282,9 +448,9 @@ impl EditorService {
         Ok(report)
     }
 
-    /// 从工作区解析待放栏每条的确切绑定并首建网格（一次确认）。
+    /// 从档库解析待放栏每条的确切绑定并首建网格（一次确认）。
     ///
-    /// 逐条按内容身份在工作区定位已验条目、取冻结确认文档，未验/失联的项记为
+    /// 逐条按稳定身份从档库定位来源、取冻结确认文档，未验/失联的项记为
     /// 留空并给出稳定原因；随后走 [`Self::layout_build_grid`] 的分格逻辑。
     ///
     /// # Errors
@@ -307,14 +473,357 @@ impl EditorService {
         )
     }
 
+    /// V4-19 任务4/5 · 待放栏逐条解析诊断（只读，不写盘）。
+    ///
+    /// 返回与待放栏等长的列表：每项给出可否解析、确切绑定（可解析时）与稳定原因
+    /// （失联 `layout.source_missing`、同名错件 `layout.source_replaced`、
+    /// 未验 `pending.unverified` 等）。待放栏逐项状态与已放框核验共用此口径。
+    ///
+    /// # Errors
+    /// 作品不存在时返回稳定错误。
+    pub fn layout_pending_resolution(
+        &self,
+        asset_id: &str,
+    ) -> Result<Vec<serde_json::Value>, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let pending = record.document.pending.clone();
+        let mut rows = Vec::with_capacity(pending.len());
+        for photo in &pending {
+            if !photo.verified {
+                rows.push(serde_json::json!({
+                    "itemId": photo.item_id,
+                    "contentId": photo.content_id,
+                    "resolvable": false,
+                    "reason": if photo.unavailable_reason.is_empty() {
+                        "pending.unverified".to_string()
+                    } else {
+                        photo.unavailable_reason.clone()
+                    },
+                }));
+                continue;
+            }
+            match self.resolve_pending_entry(&archive, photo) {
+                Ok(binding) => rows.push(serde_json::json!({
+                    "itemId": photo.item_id,
+                    "contentId": photo.content_id,
+                    "resolvable": true,
+                    "reason": "",
+                    "binding": {
+                        "contentId": binding.content_id,
+                        "variantId": binding.variant_id,
+                        "revision": binding.revision,
+                        "cropWidth": binding.crop_width,
+                        "cropHeight": binding.crop_height,
+                    },
+                })),
+                Err(e) => rows.push(serde_json::json!({
+                    "itemId": photo.item_id,
+                    "contentId": photo.content_id,
+                    "resolvable": false,
+                    "reason": e.stable_code(),
+                })),
+            }
+        }
+        Ok(rows)
+    }
+
+    /// V4-19 任务5 · 已放框逐个核验（只读）：可否解析、来源路径与稳定失联原因。
+    ///
+    /// 与整幅预检共用同一解析口径（版本身份优先，摘要唯一路径回退）；字节核验
+    /// 失败区分失联与同名错件。待放栏诊断见 [`Self::layout_pending_resolution`]。
+    ///
+    /// # Errors
+    /// 作品不存在时返回稳定错误。
+    pub fn layout_frame_resolution(
+        &self,
+        asset_id: &str,
+    ) -> Result<Vec<serde_json::Value>, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut rows = Vec::new();
+        collect_frame_bindings(&record.document.root, &mut rows);
+        for row in &mut rows {
+            let binding = row["binding"].as_object().cloned().unwrap_or_default();
+            let probe = PhotoBinding {
+                content_id: binding
+                    .get("contentId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                variant_id: binding
+                    .get("variantId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                revision: binding
+                    .get("revision")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                crop_width: u32::try_from(
+                    binding
+                        .get("cropWidth")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(1),
+                )
+                .unwrap_or(1),
+                crop_height: u32::try_from(
+                    binding
+                        .get("cropHeight")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(1),
+                )
+                .unwrap_or(1),
+                input_interpretation: binding
+                    .get("inputInterpretation")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                imaging_deps: binding
+                    .get("imagingDeps")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            };
+            match verify_frame_binding(self, &archive, &probe) {
+                Ok(source) => {
+                    row["resolvable"] = serde_json::Value::Bool(true);
+                    row["source"] =
+                        serde_json::Value::String(source.canonical_path.display().to_string());
+                }
+                Err(e) => {
+                    row["resolvable"] = serde_json::Value::Bool(false);
+                    row["reason"] = serde_json::Value::String(e.stable_code());
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// V4-19 任务5 · 核验重连：把同一内容身份的来源迁到候选路径（修法不变）。
+    ///
+    /// 候选字节先按绑定内容身份核验；通过后把档案里旧路径的来源行迁到新路径。
+    /// 待放条目（`node_id` 为 `None` 时按 `pending_index`）与已放框（`node_id`）
+    /// 共用本入口。文档无变化，不产生修订。
+    ///
+    /// # Errors
+    /// 作品不存在、目标条目/框不存在、候选缺失或字节身份不符、档案拒绝迁移时
+    /// 返回稳定错误。
+    pub fn layout_relink_source(
+        &self,
+        asset_id: &str,
+        pending_index: Option<usize>,
+        node_id: Option<u64>,
+        candidate_path: &std::path::Path,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        // 目标内容身份与旧档案路径：待放条目或已放框绑定。
+        let (content_id, variant_id) = if let Some(index) = pending_index {
+            let photo = record
+                .document
+                .pending
+                .get(index)
+                .ok_or(ServiceError::Fault("layout.pending_index"))?;
+            (photo.content_id.clone(), photo.variant_id.clone())
+        } else {
+            let node_id = node_id.ok_or(ServiceError::Fault("layout.relink_target"))?;
+            find_node_ref(&record.document.root, node_id)
+                .and_then(|n| match &n.kind {
+                    LayoutNodeKind::Frame {
+                        binding: Some(b), ..
+                    } => Some((b.content_id.clone(), b.variant_id.clone())),
+                    _ => None,
+                })
+                .ok_or(ServiceError::Fault("layout.relink_target"))?
+        };
+        // 旧路径来自档案记录（文件可以已不在）；候选字节按内容身份核验。
+        let old_source = resolve_source_for_binding(
+            &archive,
+            &PhotoBinding {
+                content_id: content_id.clone(),
+                variant_id,
+                revision: 0,
+                crop_width: 1,
+                crop_height: 1,
+                input_interpretation: String::new(),
+                imaging_deps: String::new(),
+            },
+        )?;
+        let candidate = verify_relink_candidate(self, candidate_path, &content_id)?;
+        archive
+            .rebind_source_path(&old_source, &candidate)
+            .map_err(|_| ServiceError::Fault("layout.relink_rejected"))?;
+        Ok(record.revision)
+    }
+
+    /// V4-19 任务5 · 显式换片：把待放条目改绑另一张已确认照片（一步确认）。
+    ///
+    /// 只有这个显式动作能另绑内容；其余解析路径都保持带入时的条目身份。
+    /// `binding` 来自当前修图会话的冻结绑定（`prod_layout_freeze_current`）。
+    ///
+    /// # Errors
+    /// 作品不存在、待放栏越界、绑定非法或修订过期时返回稳定错误。
+    pub fn layout_replace_pending(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        pending_index: usize,
+        binding: &PhotoBinding,
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        let photo = document
+            .pending
+            .get_mut(pending_index)
+            .ok_or(ServiceError::Fault("layout.pending_index"))?;
+        photo.content_id.clone_from(&binding.content_id);
+        photo.variant_id.clone_from(&binding.variant_id);
+        photo.revision = binding.revision;
+        photo.source_revision = binding.revision;
+        photo.verified = true;
+        photo.unavailable_reason = String::new();
+        document
+            .validate()
+            .map_err(|_| ServiceError::Fault("layout.pending_invalid"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(layout_archive_error)
+    }
+
+    /// V4-19 任务6 · 「放入照片」自动落位（一次确认）：优先填指定空框，
+    /// 其次对象顺序第一个空框，无空框时错开新建框。指定的框已有内容时返回
+    /// `layout.frame_occupied`，由界面走预览换片（[`Self::layout_replace_frame_from_pending`]）。
+    ///
+    /// `pending_index` 缺省取第一条可解析的待放项；单项失联不阻塞（返回该项的
+    /// 稳定原因供界面提示，其余项可继续）。
+    ///
+    /// # Errors
+    /// 作品不存在、无可用待放项、指定的框已占用、来源失联或修订过期时返回稳定错误。
+    pub fn layout_place_auto(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        pending_index: Option<usize>,
+        preferred: Option<u64>,
+        display_name: &str,
+    ) -> Result<lumicraft_core::PlaceAutoReport, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let index = if let Some(index) = pending_index {
+            index
+        } else {
+            let pending = record.document.pending.clone();
+            let mut chosen = None;
+            for (index, photo) in pending.iter().enumerate() {
+                if photo.verified && self.resolve_pending_entry(&archive, photo).is_ok() {
+                    chosen = Some(index);
+                    break;
+                }
+            }
+            chosen.ok_or(ServiceError::Fault("layout.pending_unresolvable"))?
+        };
+        let photo = record
+            .document
+            .pending
+            .get(index)
+            .ok_or(ServiceError::Fault("layout.pending_index"))?
+            .clone();
+        if !photo.verified {
+            return Err(ServiceError::Fault("pending.unverified"));
+        }
+        let binding = self.resolve_pending_entry(&archive, &photo)?;
+        let mut document = record.document;
+        let report = lumicraft_core::place_pending_auto(&mut document, index, preferred, binding)
+            .map_err(|e| match e {
+            lumicraft_core::LayoutDocumentError::FrameOccupied => {
+                ServiceError::Fault("layout.frame_occupied")
+            }
+            _ => ServiceError::Fault("layout.place_auto"),
+        })?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(layout_archive_error)?;
+        Ok(report)
+    }
+
+    /// V4-19 任务6 · 指定框预览换片（一步确认）：把待放栏条目放入指定框，
+    /// 保留外框变换、边框样式与布局蒙版，只换内容绑定。空框直接放入。
+    ///
+    /// # Errors
+    /// 作品不存在、待放栏越界、节点不存在、来源失联或修订过期时返回稳定错误。
+    pub fn layout_replace_frame_from_pending(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        pending_index: usize,
+        node_id: u64,
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let photo = record
+            .document
+            .pending
+            .get(pending_index)
+            .ok_or(ServiceError::Fault("layout.pending_index"))?
+            .clone();
+        if !photo.verified {
+            return Err(ServiceError::Fault("pending.unverified"));
+        }
+        let binding = self.resolve_pending_entry(&archive, &photo)?;
+        let mut document = record.document;
+        lumicraft_core::replace_frame_from_pending(&mut document, pending_index, node_id, binding)
+            .map_err(|_| ServiceError::Fault("layout.replace_pending"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(layout_archive_error)
+    }
+
     /// 逐条把作品待放栏解析为确切绑定：已验且能取到确认文档的给出 `Some`，
     /// 未验/失联/无确认文档的给出 `None` 与稳定原因。返回与待放栏等长的两列。
     fn resolve_pending_bindings(
         &self,
         asset_id: &str,
     ) -> Result<(Vec<Option<PhotoBinding>>, Vec<String>), ServiceError> {
-        use crate::archive::Lookup;
-
         let archive = self.layout_archive()?;
         let record = archive
             .load_layout_asset(asset_id)
@@ -333,60 +842,7 @@ impl EditorService {
                 });
                 continue;
             }
-            let resolved = (|| -> Result<PhotoBinding, ServiceError> {
-                let (path, binding) = {
-                    let state = crate::lock(&self.state)?;
-                    let ws = state
-                        .workspace
-                        .as_ref()
-                        .ok_or(ServiceError::Fault("workspace.none"))?;
-                    let entry = ws
-                        .entries
-                        .iter()
-                        .find(|e| {
-                            e.verified_binding
-                                .as_ref()
-                                .is_some_and(|b| b.sha256 == photo.content_id)
-                        })
-                        .ok_or(ServiceError::Fault("layout.source_unverified"))?;
-                    let verified = entry
-                        .verified_binding
-                        .as_ref()
-                        .ok_or(ServiceError::Fault("layout.source_unverified"))?;
-                    (entry.path.clone(), verified.clone())
-                };
-                let prepared = self.prepare_source_expected(&path, Some(&binding))?;
-                let extent = prepared.info.effective_size;
-                let kind = prepared.info.source_kind;
-                let frozen = archive
-                    .frozen_rows(std::slice::from_ref(&binding.canonical_path))
-                    .map_err(|_| ServiceError::Fault("layout.archive"))?;
-                let Lookup::Matched(confirmed) =
-                    crate::archive::Archive::lookup_frozen(&frozen, &binding, kind, extent)
-                else {
-                    return Err(ServiceError::Fault("layout.no_confirmed_document"));
-                };
-                let document = confirmed.document;
-                document
-                    .validate(extent, kind)
-                    .map_err(|_| ServiceError::Fault("layout.confirmed_invalid"))?;
-                let (crop_width, crop_height) = effective_crop_size(&document, extent);
-                let imaging_deps = lumicraft_core::plan::digest(&document.canonical_parts());
-                let revision = archive
-                    .stored_revision(&binding)
-                    .map_err(|_| ServiceError::Fault("layout.revision"))?
-                    .unwrap_or(confirmed.revision);
-                Ok(PhotoBinding {
-                    content_id: binding.sha256.clone(),
-                    variant_id: confirmed.variant_id,
-                    revision,
-                    crop_width,
-                    crop_height,
-                    input_interpretation: format!("{}:{}", extent.0, extent.1),
-                    imaging_deps,
-                })
-            })();
-            match resolved {
+            match self.resolve_pending_entry(&archive, photo) {
                 Ok(binding) => {
                     bindings.push(Some(binding));
                     reasons.push(String::new());
@@ -398,6 +854,94 @@ impl EditorService {
             }
         }
         Ok((bindings, reasons))
+    }
+
+    /// V4-19 任务4 · 按待放项稳定身份从档库解析来源与确切修法（单放与网格共用）。
+    ///
+    /// 口径（设计 §2、审阅修正 1）：
+    /// - 版本身份（`variant_id` + 内容摘要）优先定位来源文件——两处同字节文件
+    ///   仍各自定位；无版本身份的旧条目回退按摘要唯一路径。
+    /// - 来源路径后核验实际字节：失联与同名错件分别给出稳定原因。
+    /// - 修法按带入时冻结的 `source_revision` 精确取回（共享确认文档或持久历史）；
+    ///   0 表示旧档未记录或原片基线，回退当前确认或基线解释。
+    /// - 结果连同确认文档一并持久保存，后续重开与来源改版都可重查。
+    fn resolve_pending_entry(
+        &self,
+        archive: &std::sync::Arc<Archive>,
+        photo: &PendingPhoto,
+    ) -> Result<PhotoBinding, ServiceError> {
+        let source = if photo.variant_id.is_empty() {
+            archive
+                .binding_by_sha(&photo.content_id)
+                .map_err(|_| ServiceError::Fault("layout.archive"))?
+        } else {
+            archive
+                .binding_for_variant(&photo.variant_id, &photo.content_id)
+                .map_err(|_| ServiceError::Fault("layout.archive"))?
+                .or_else(|| archive.binding_by_sha(&photo.content_id).ok().flatten())
+        }
+        .ok_or(ServiceError::Fault("layout.source_unverified"))?;
+        let prepared = match self.prepare_source_expected(&source.canonical_path, Some(&source)) {
+            Ok(prepared) => prepared,
+            Err(ServiceError::Io(ref e)) if e.code() == lumicraft_io::IoErrorCode::NotFound => {
+                return Err(ServiceError::Fault("layout.source_missing"));
+            }
+            // 同名错件：字节身份与带入时不符，明确区分于失联。
+            Err(ServiceError::Fault("source.identity_mismatch")) => {
+                return Err(ServiceError::Fault("layout.source_replaced"));
+            }
+            Err(e) => return Err(e),
+        };
+        let extent = prepared.info.effective_size;
+        let kind = prepared.info.source_kind;
+        // 修法修订：V4-09 起的条目按带入时冻结的确切修订；旧档未记录（0）按存档
+        // 当前确认解释，无编辑行时为原片基线（修订保持 0，重开仍可按 0 取回基线）。
+        let revision = if photo.source_revision > 0 {
+            photo.source_revision
+        } else {
+            archive
+                .stored_revision(&source)
+                .map_err(|_| ServiceError::Fault("layout.revision"))?
+                .unwrap_or(0)
+        };
+        let probe = PhotoBinding {
+            content_id: photo.content_id.clone(),
+            variant_id: photo.variant_id.clone(),
+            revision,
+            crop_width: 1,
+            crop_height: 1,
+            input_interpretation: String::new(),
+            imaging_deps: String::new(),
+        };
+        let document = match load_frozen_binding_document(archive, &source, &probe, kind, extent) {
+            Ok(document) => document,
+            Err(_) if photo.source_revision == 0 || revision == 0 => {
+                // 原片基线：原片最初没有编辑档，按确认的原片解释冻结（HDR 源带初始分支）。
+                baseline_document_for(&prepared)
+            }
+            Err(_) => return Err(ServiceError::Fault("layout.no_confirmed_document")),
+        };
+        document
+            .validate(extent, kind)
+            .map_err(|_| ServiceError::Fault("layout.confirmed_invalid"))?;
+        let (crop_width, crop_height) = effective_crop_size(&document, extent);
+        let binding = PhotoBinding {
+            content_id: photo.content_id.clone(),
+            variant_id: photo.variant_id.clone(),
+            revision,
+            crop_width,
+            crop_height,
+            input_interpretation: format!("{}:{}", extent.0, extent.1),
+            imaging_deps: lumicraft_core::plan::digest(&document.canonical_parts()),
+        };
+        // 持久保存共享确认文档：重开与来源改版后仍可按冻结修订取回。
+        let _ = archive.store_layout_confirmed_document(
+            &binding.content_id,
+            &binding.variant_id,
+            binding.revision,
+            &document,
+        );
+        Ok(binding)
     }
 
     /// 重排选中画框：按中心纵坐标、横坐标、稳定层序依次落到给定槽位。
@@ -1081,13 +1625,14 @@ impl EditorService {
             .map_err(layout_archive_error)
     }
 
-    /// 按内容身份从工作区解析一条待放照片的确切绑定，放入画框（一步确认）。
+    /// 按待放项稳定身份解析确切绑定，放入画框（一步确认；单放与网格共用解析）。
     ///
-    /// 走已验证的「按摘要反解来源 → 核验字节 → 冻结确认文档」路径：来源改版、删版、
-    /// 同名异图都不改变这份绑定。没有确认文档或来源失联时 fail closed，不编造绑定。
+    /// V4-19 任务4：来源定位改从档库按版本身份/摘要解析（重开与关闭原工作区后
+    /// 仍可放入），字节核验与冻结确认文档取回走同一入口；带入时冻结的确切修订
+    /// 原样使用。没有确认文档且非原片基线时 fail closed，不编造绑定。
     ///
     /// # Errors
-    /// 作品不存在、待放栏越界、内容身份在工作区未验、来源失联、无确认文档、
+    /// 作品不存在、待放栏越界、来源未验/失联/同名错件、无确认文档、
     /// 框已占用、修订过期或写盘失败时返回稳定错误。
     pub fn layout_place_pending_by_content(
         &self,
@@ -1097,83 +1642,22 @@ impl EditorService {
         node_id: u64,
         display_name: &str,
     ) -> Result<u64, ServiceError> {
-        use crate::archive::Lookup;
-
         let archive = self.layout_archive()?;
         let record = archive
             .load_layout_asset(asset_id)
             .map_err(|_| ServiceError::Fault("layout.open"))?
             .ok_or(ServiceError::Fault("layout.missing"))?;
-        let content_id = record
+        let photo = record
             .document
             .pending
             .get(pending_index)
             .ok_or(ServiceError::Fault("layout.pending_index"))?
-            .content_id
             .clone();
-
-        // 按内容身份在工作区定位条目（只认已验摘要，不凭文件名/路径猜）。
-        let (path, binding) = {
-            let state = crate::lock(&self.state)?;
-            let ws = state
-                .workspace
-                .as_ref()
-                .ok_or(ServiceError::Fault("workspace.none"))?;
-            let entry = ws
-                .entries
-                .iter()
-                .find(|e| {
-                    e.verified_binding
-                        .as_ref()
-                        .is_some_and(|b| b.sha256 == content_id)
-                })
-                .ok_or(ServiceError::Fault("layout.source_unverified"))?;
-            let verified = entry
-                .verified_binding
-                .as_ref()
-                .ok_or(ServiceError::Fault("layout.source_unverified"))?;
-            (entry.path.clone(), verified.clone())
-        };
-        let prepared = self.prepare_source_expected(&path, Some(&binding))?;
-        let extent = prepared.info.effective_size;
-        let kind = prepared.info.source_kind;
-
-        // 按冻结摘要取该来源的确切确认文档；无确认记录则不编造绑定。
-        let frozen = archive
-            .frozen_rows(std::slice::from_ref(&binding.canonical_path))
-            .map_err(|_| ServiceError::Fault("layout.archive"))?;
-        let Lookup::Matched(confirmed) =
-            crate::archive::Archive::lookup_frozen(&frozen, &binding, kind, extent)
-        else {
-            return Err(ServiceError::Fault("layout.no_confirmed_document"));
-        };
-        let document = confirmed.document;
-        document
-            .validate(extent, kind)
-            .map_err(|_| ServiceError::Fault("layout.confirmed_invalid"))?;
-        let (crop_width, crop_height) = effective_crop_size(&document, extent);
-        let imaging_deps = lumicraft_core::plan::digest(&document.canonical_parts());
-        let revision = archive
-            .stored_revision(&binding)
-            .map_err(|_| ServiceError::Fault("layout.revision"))?
-            .unwrap_or(confirmed.revision);
-        let photo_binding = PhotoBinding {
-            content_id: binding.sha256.clone(),
-            variant_id: confirmed.variant_id,
-            revision,
-            crop_width,
-            crop_height,
-            input_interpretation: format!("{}:{}", extent.0, extent.1),
-            imaging_deps,
-        };
-        // V3-27：放入画框时同样保存共享确认文档，后续来源改版也能按冻结修订取回。
-        let _ = archive.store_layout_confirmed_document(
-            &binding.sha256,
-            &photo_binding.variant_id,
-            photo_binding.revision,
-            &document,
-        );
-
+        if !photo.verified {
+            // 未验条目不解析；具体失联原因由待放栏逐项显示（unavailable_reason）。
+            return Err(ServiceError::Fault("pending.unverified"));
+        }
+        let photo_binding = self.resolve_pending_entry(&archive, &photo)?;
         let mut doc = record.document;
         lumicraft_core::place_pending(&mut doc, pending_index, node_id, photo_binding)
             .map_err(|_| ServiceError::Fault("layout.place_pending"))?;

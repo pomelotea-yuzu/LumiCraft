@@ -824,6 +824,127 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     return { ok: true, nodeId, layout };
   }
 
+  // V4-19 任务4/5：待放栏逐条解析诊断（只读）——可否解析与稳定失联原因。
+  async function pendingResolution() {
+    if (!state.assetId) return [];
+    try {
+      const rows = await invoke("prod_layout_pending_resolution", { assetId: state.assetId });
+      return Array.isArray(rows) ? rows : [];
+    } catch (error) {
+      fail(error);
+      return [];
+    }
+  }
+
+  // V4-19 任务5：已放框逐个核验（只读）——缺件原因与来源路径。
+  async function frameResolution() {
+    if (!state.assetId) return [];
+    try {
+      const rows = await invoke("prod_layout_frame_resolution", { assetId: state.assetId });
+      return Array.isArray(rows) ? rows : [];
+    } catch (error) {
+      fail(error);
+      return [];
+    }
+  }
+
+  // V4-19 任务5：核验重连——候选路径字节与内容身份一致才接回（修法不变）。
+  async function relinkSource(pendingIndex, nodeId, candidatePath) {
+    if (!state.assetId) return false;
+    const assetId = state.assetId;
+    try {
+      const receipt = await invoke("prod_layout_relink_source", {
+        req: {
+          assetId,
+          pendingIndex: pendingIndex ?? null,
+          nodeId: nodeId ?? null,
+          candidatePath,
+        },
+      });
+      return receipt?.ok === true && state.assetId === assetId;
+    } catch (error) {
+      fail(error);
+      return false;
+    }
+  }
+
+  // V4-19 任务5：显式换片——把待放条目改绑另一张已确认照片（一步确认）。
+  async function replacePending(pendingIndex, binding) {
+    if (!state.document || !state.assetId) return false;
+    const assetId = state.assetId;
+    const expected = state.revision;
+    try {
+      const receipt = await invoke("prod_layout_replace_pending", {
+        req: {
+          assetId,
+          expectedRevision: expected,
+          pendingIndex,
+          binding,
+          name: state.displayName,
+        },
+      });
+      if (receipt?.ok !== true || state.assetId !== assetId) return false;
+      await open(assetId);
+      return true;
+    } catch (error) {
+      fail(error);
+      return false;
+    }
+  }
+
+  // V4-19 任务6：「放入照片」自动落位（一次确认）——优先指定空框，
+  // 其次对象顺序第一个空框，无空框时错开新建框。指定的框已有内容时
+  // 返回 layout.frame_occupied，由界面走预览换片。
+  async function placeAuto(pendingIndex, preferredNodeId) {
+    if (!state.document || !state.assetId) return null;
+    const assetId = state.assetId;
+    const expected = state.revision;
+    try {
+      const report = await invoke("prod_layout_place_auto", {
+        req: {
+          assetId,
+          expectedRevision: expected,
+          pendingIndex: pendingIndex ?? null,
+          preferredNodeId: preferredNodeId ?? null,
+          name: state.displayName,
+        },
+      });
+      if (state.assetId !== assetId || state.revision !== expected) return null;
+      await open(assetId);
+      return report;
+    } catch (error) {
+      // 框已占用原样抛给调用方（走预览换片），其余按失败提示。
+      const code = typeof error === "string" ? error : (error?.message ?? "");
+      if (code.includes("layout.frame_occupied")) throw error;
+      fail(error);
+      return null;
+    }
+  }
+
+  // V4-19 任务6：指定框预览换片（确认后调用）——保留外框、样式与蒙版。
+  async function replaceFrameFromPending(pendingIndex, nodeId) {
+    if (!state.document || !state.assetId) return false;
+    const assetId = state.assetId;
+    const expected = state.revision;
+    try {
+      const receipt = await invoke("prod_layout_replace_frame_from_pending", {
+        req: {
+          assetId,
+          expectedRevision: expected,
+          pendingIndex,
+          nodeId,
+          name: state.displayName,
+        },
+      });
+      if (receipt?.ok !== true || state.assetId !== assetId) return false;
+      await open(assetId);
+      return true;
+    } catch (error) {
+      fail(error);
+      return false;
+    }
+  }
+
   return {
     state,
     listCache: () => listCache,
@@ -862,5 +983,11 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     touchView,
     assembleGlyphs,
     addTextLayer,
+    pendingResolution,
+    frameResolution,
+    relinkSource,
+    replacePending,
+    placeAuto,
+    replaceFrameFromPending,
   };
 }

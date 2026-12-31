@@ -7,8 +7,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ForegroundContent, FrameFit, LayoutDocument, LayoutDocumentError, LayoutMaskRef, LayoutNode,
-    LayoutNodeKind, LayoutShadow, PhotoBinding,
+    ForegroundContent, FrameBorder, FrameFit, FrameFraming, LayoutDocument, LayoutDocumentError,
+    LayoutMaskRef, LayoutNode, LayoutNodeKind, LayoutShadow, PhotoBinding,
 };
 
 /// 框内取景的部分更新：只改显式给出的字段。
@@ -315,10 +315,355 @@ fn find_frame_mut(node: &mut LayoutNode, target: u64) -> Option<&mut LayoutNode>
     None
 }
 
+/// 自动落位结果：落在哪个框，是否新建了错开放置的框。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceAutoReport {
+    pub frame_id: u64,
+    pub created_frame: bool,
+}
+
+/// V4-19 任务6 · 「放入照片」的自动落位（一次确认）：
+///
+/// 1. `preferred` 指向可用空框时优先填入；
+/// 2. 否则填对象顺序里的第一个可用空框；
+/// 3. 无可用空框时新建错开放置的框：尺寸按画布与既有框相称取值，依次试用
+///    错开的合法落点（允许局部重叠），新框在画布可辨认、可选中。
+///
+/// 用户明确指定的框已有内容时返回 `FrameOccupied`——换片是显式的预览确认
+/// 动作（[`replace_frame_from_pending`]），不在此静默覆盖。
+///
+/// # Errors
+/// 待放栏越界、指定的框已占用或文档非法时返回稳定诊断码。
+pub fn place_pending_auto(
+    document: &mut LayoutDocument,
+    pending_index: usize,
+    preferred: Option<u64>,
+    binding: PhotoBinding,
+) -> Result<PlaceAutoReport, LayoutDocumentError> {
+    if pending_index >= document.pending.len() {
+        return Err(LayoutDocumentError::Pending);
+    }
+    // 1) 指定的框：存在且已占用 → 换片须显式确认；空框 → 直接放入。
+    if let Some(id) = preferred
+        && let Some(node) = find_frame_mut(&mut document.root, id)
+    {
+        let occupied = match &node.kind {
+            LayoutNodeKind::Frame { binding: slot, .. } => slot.is_some(),
+            _ => false,
+        };
+        if occupied {
+            return Err(LayoutDocumentError::FrameOccupied);
+        }
+        place_pending(document, pending_index, id, binding)?;
+        return Ok(PlaceAutoReport {
+            frame_id: id,
+            created_frame: false,
+        });
+    }
+    // 2) 对象顺序里的第一个可用空框。
+    if let Some(id) = first_empty_frame_id(document) {
+        place_pending(document, pending_index, id, binding)?;
+        return Ok(PlaceAutoReport {
+            frame_id: id,
+            created_frame: false,
+        });
+    }
+    // 3) 无可用空框：新建错开放置的框并放入。
+    let transform = staggered_frame_transform(document);
+    let mut max_id = crate::ROOT_NODE_ID;
+    walk_max_id(&document.root, &mut max_id);
+    let node_id = max_id + 1;
+    document.root.children.push(LayoutNode {
+        node_id,
+        name: format!("照片框 {node_id}"),
+        kind: LayoutNodeKind::Frame {
+            framing: FrameFraming::default(),
+            border: FrameBorder::default(),
+            binding: Some(binding),
+            mask: None,
+        },
+        transform,
+        visible: true,
+        locked: false,
+        children: Vec::new(),
+    });
+    document.pending.remove(pending_index);
+    document.validate()?;
+    Ok(PlaceAutoReport {
+        frame_id: node_id,
+        created_frame: true,
+    })
+}
+
+/// 对象顺序里的第一个空框 ID（层序遍历）。
+fn first_empty_frame_id(document: &LayoutDocument) -> Option<u64> {
+    fn walk(node: &LayoutNode, found: &mut Option<u64>) {
+        if found.is_some() {
+            return;
+        }
+        if let LayoutNodeKind::Frame { binding: None, .. } = &node.kind {
+            *found = Some(node.node_id);
+            return;
+        }
+        for child in &node.children {
+            walk(child, found);
+        }
+    }
+    let mut found = None;
+    walk(&document.root, &mut found);
+    found
+}
+
+/// 错开放置的框变换：尺寸与既有框相称（无框时按画布 1/3、4:3），落点从画布
+/// 内容区依次按对角步进试错，允许局部重叠但整体不出画布。
+fn staggered_frame_transform(document: &LayoutDocument) -> crate::FrameTransform {
+    const STEP: i32 = 48;
+    const MARGIN: i32 = 40;
+    let canvas_w = i32::try_from(document.canvas_width).unwrap_or(0);
+    let canvas_h = i32::try_from(document.canvas_height).unwrap_or(0);
+    let (frames_w, frames_h, count) = frame_size_summary(&document.root);
+    let (width, height) = if count > 0 {
+        let w =
+            (frames_w / i64::try_from(count).unwrap_or(1)).clamp(120, i64::from(canvas_w.max(120)));
+        let h =
+            (frames_h / i64::try_from(count).unwrap_or(1)).clamp(90, i64::from(canvas_h.max(90)));
+        (
+            u32::try_from(w).unwrap_or(120),
+            u32::try_from(h).unwrap_or(90),
+        )
+    } else {
+        let w = (canvas_w / 3).clamp(120, canvas_w.max(120));
+        let h = ((w * 3) / 4).clamp(90, canvas_h.max(90));
+        (
+            u32::try_from(w).unwrap_or(120),
+            u32::try_from(h).unwrap_or(90),
+        )
+    };
+    // 错开落点：从内容区原点起按步进对角试错；允许重叠，只要求不出画布。
+    for step in 0..64_i32 {
+        let x = MARGIN + (step % 8) * STEP;
+        let y = MARGIN + (step / 8) * STEP;
+        if x + i32::try_from(width).unwrap_or(0) <= canvas_w
+            && y + i32::try_from(height).unwrap_or(0) <= canvas_h
+            && canvas_w > 0
+        {
+            return crate::FrameTransform {
+                x,
+                y,
+                width,
+                height,
+                ..crate::FrameTransform::default()
+            };
+        }
+    }
+    crate::FrameTransform {
+        x: MARGIN.max(0),
+        y: MARGIN.max(0),
+        width: width.clamp(1, u32::try_from(canvas_w.max(1)).unwrap_or(1)),
+        height: height.clamp(1, u32::try_from(canvas_h.max(1)).unwrap_or(1)),
+        ..crate::FrameTransform::default()
+    }
+}
+
+/// 汇总既有画框的尺寸（求平均用）。
+fn frame_size_summary(node: &LayoutNode) -> (i64, i64, u64) {
+    let mut sum_w = 0_i64;
+    let mut sum_h = 0_i64;
+    let mut count = 0_u64;
+    if node.kind.is_frame() {
+        sum_w += i64::from(node.transform.width);
+        sum_h += i64::from(node.transform.height);
+        count += 1;
+    }
+    for child in &node.children {
+        let (w, h, c) = frame_size_summary(child);
+        sum_w += w;
+        sum_h += h;
+        count += c;
+    }
+    (sum_w, sum_h, count)
+}
+
+/// V4-19 任务6 · 指定框换片（一步确认）：把待放栏条目放入指定框，替换原内容。
+///
+/// 用户在预览确认后调用：保留该框的外框变换、边框样式与布局蒙版，只换内容
+/// 绑定（空框即直接放入）；待放栏该条随之消费。取消则不调用，原样保留。
+///
+/// # Errors
+/// 待放栏越界、节点不存在、非画框或文档非法时返回稳定诊断码。
+pub fn replace_frame_from_pending(
+    document: &mut LayoutDocument,
+    pending_index: usize,
+    node_id: u64,
+    binding: PhotoBinding,
+) -> Result<(), LayoutDocumentError> {
+    if pending_index >= document.pending.len() {
+        return Err(LayoutDocumentError::Pending);
+    }
+    let node =
+        find_frame_mut(&mut document.root, node_id).ok_or(LayoutDocumentError::FrameNotFound)?;
+    match &mut node.kind {
+        LayoutNodeKind::Frame { binding: slot, .. } => {
+            *slot = Some(binding);
+        }
+        _ => return Err(LayoutDocumentError::FrameNotFound),
+    }
+    document.pending.remove(pending_index);
+    document.validate()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{FrameFraming, PendingPhoto};
+
+    fn auto_binding(cid: &str) -> PhotoBinding {
+        PhotoBinding {
+            content_id: cid.to_string(),
+            variant_id: String::new(),
+            revision: 1,
+            crop_width: 64,
+            crop_height: 48,
+            input_interpretation: "64:48".to_string(),
+            imaging_deps: "dep".to_string(),
+        }
+    }
+
+    fn doc_with_pending(count: usize) -> LayoutDocument {
+        let mut doc = LayoutDocument::blank(1200, 900);
+        doc.pending = (0..count)
+            .map(|i| PendingPhoto {
+                content_id: format!("p{i}"),
+                variant_id: String::new(),
+                revision: 1,
+                display_name: format!("照片{i}"),
+                item_id: String::new(),
+                source_photo_id: String::new(),
+                source_revision: 1,
+                verified: true,
+                unavailable_reason: String::new(),
+            })
+            .collect();
+        doc
+    }
+
+    fn empty_frame(doc: &mut LayoutDocument, id: u64) {
+        doc.root.children.push(LayoutNode {
+            node_id: id,
+            name: format!("框{id}"),
+            kind: LayoutNodeKind::Frame {
+                framing: FrameFraming::default(),
+                border: FrameBorder::default(),
+                binding: None,
+                mask: None,
+            },
+            transform: crate::FrameTransform {
+                x: 40,
+                y: 40,
+                width: 320,
+                height: 240,
+                ..crate::FrameTransform::default()
+            },
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+    }
+
+    #[test]
+    fn auto_place_prefers_selected_then_first_empty_then_creates() {
+        // 有空框且未指定：填第一个空框。
+        let mut doc = doc_with_pending(2);
+        empty_frame(&mut doc, 2);
+        empty_frame(&mut doc, 3);
+        let report = place_pending_auto(&mut doc, 0, None, auto_binding("x")).unwrap();
+        assert_eq!(report.frame_id, 2, "未指定时填对象顺序第一个空框");
+        assert!(!report.created_frame);
+        // 指定第二个空框：优先填指定框。
+        let report = place_pending_auto(&mut doc, 0, Some(3), auto_binding("y")).unwrap();
+        assert_eq!(report.frame_id, 3);
+        assert!(!report.created_frame);
+        // 无空框：错开新建框并放入，新框可选中且超出旧框位置。
+        let mut doc = doc_with_pending(1);
+        let report = place_pending_auto(&mut doc, 0, None, auto_binding("z")).unwrap();
+        assert!(report.created_frame);
+        let frame = doc
+            .root
+            .children
+            .iter()
+            .find(|n| n.node_id == report.frame_id)
+            .unwrap();
+        assert!(frame.kind.is_frame());
+        assert!(
+            frame.transform.x >= 40 && frame.transform.y >= 40,
+            "落点错开且在画布内"
+        );
+        assert!(doc.pending.is_empty(), "放入后消费待放项");
+        assert!(doc.validate().is_ok());
+    }
+
+    #[test]
+    fn auto_place_rejects_occupied_preferred() {
+        let mut doc = doc_with_pending(2);
+        empty_frame(&mut doc, 2);
+        let report = place_pending_auto(&mut doc, 0, Some(2), auto_binding("a")).unwrap();
+        assert_eq!(report.frame_id, 2);
+        // 框已有内容：指定它须显式换片，不静默覆盖。
+        let error = place_pending_auto(&mut doc, 0, Some(2), auto_binding("b")).unwrap_err();
+        assert_eq!(error, LayoutDocumentError::FrameOccupied);
+        assert_eq!(doc.pending.len(), 1, "拒绝时待放项保留");
+    }
+
+    #[test]
+    fn replace_from_pending_keeps_frame_props_and_consumes_pending() {
+        let mut doc = doc_with_pending(1);
+        empty_frame(&mut doc, 2);
+        // 先放入一张。
+        place_pending_auto(&mut doc, 0, Some(2), auto_binding("first")).unwrap();
+        doc.pending = vec![PendingPhoto {
+            content_id: "second".to_string(),
+            variant_id: String::new(),
+            revision: 1,
+            display_name: "second".to_string(),
+            item_id: String::new(),
+            source_photo_id: String::new(),
+            source_revision: 1,
+            verified: true,
+            unavailable_reason: String::new(),
+        }];
+        let before = doc.root.children.iter().find(|n| n.node_id == 2).unwrap();
+        let (x, y, w, h, border_before) = (
+            before.transform.x,
+            before.transform.y,
+            before.transform.width,
+            before.transform.height,
+            matches!(
+                &before.kind,
+                LayoutNodeKind::Frame { border, .. } if *border == FrameBorder::default()
+            ),
+        );
+        // 指定已占框换片：保留外框与样式，内容换绑。
+        replace_frame_from_pending(&mut doc, 0, 2, auto_binding("second")).unwrap();
+        let after = doc.root.children.iter().find(|n| n.node_id == 2).unwrap();
+        assert_eq!(after.transform.x, x);
+        assert_eq!(after.transform.y, y);
+        assert_eq!(after.transform.width, w);
+        assert_eq!(after.transform.height, h);
+        assert!(border_before);
+        assert_eq!(
+            doc.root
+                .children
+                .iter()
+                .find(|n| n.node_id == 2)
+                .unwrap()
+                .children
+                .len(),
+            0
+        );
+        assert!(doc.pending.is_empty(), "换片消费待放项");
+        assert!(doc.validate().is_ok());
+    }
 
     fn frame_doc() -> LayoutDocument {
         let mut doc = LayoutDocument::blank(1000, 800);

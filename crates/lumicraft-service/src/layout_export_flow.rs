@@ -29,10 +29,12 @@ use lumicraft_core::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::archive::{Archive, ArchiveError, Lookup, SourceBinding};
+use crate::archive::{Archive, ArchiveError, SourceBinding};
 use crate::backup::bundle::migration::{self, MigrationAccess};
 use crate::error::ServiceError;
 use crate::layout_export::{LayoutExportFormat, LayoutExportSpec, export_layout_bytes};
+// V4-19 任务4：冻结确认文档装载移至 layout_flow，单放/网格/整幅共用。
+use crate::layout_flow::load_frozen_binding_document;
 use crate::layout_glyphs::{
     CoreTextAssembler, GlyphAssembleRequest, GlyphRasterRequest, layout_identity,
 };
@@ -1010,47 +1012,8 @@ fn collect_node_inputs(
     Ok(())
 }
 
-/// 按冻结照片绑定取回该修订的确认文档（当前头或该方案持久历史步骤）。
-fn load_frozen_binding_document(
-    archive: &Archive,
-    source: &SourceBinding,
-    binding: &lumicraft_core::PhotoBinding,
-    kind: lumicraft_core::SourceKind,
-    extent: (u32, u32),
-) -> Result<lumicraft_core::EditDocument, ServiceError> {
-    // 优先读取入版时保存的共享确认文档（含未编辑基线，且不随来源改版/删版变化）。
-    if let Some(document) = archive
-        .load_layout_confirmed_document(&binding.content_id, &binding.variant_id, binding.revision)
-        .map_err(|_| ServiceError::Fault("layout_export.archive"))?
-    {
-        return Ok(document);
-    }
-    let rows = archive
-        .frozen_rows(std::slice::from_ref(&source.canonical_path))
-        .map_err(|_| ServiceError::Fault("layout_export.archive"))?;
-    let variant = (!binding.variant_id.is_empty()).then_some(binding.variant_id.as_str());
-    match Archive::lookup_frozen_variant(&rows, source, variant, kind, extent) {
-        Lookup::Matched(record) => {
-            if record.revision == binding.revision {
-                return Ok(record.document);
-            }
-            if let Ok(Some(history)) = archive.load_history(source, &record.variant_id) {
-                let found = std::iter::once(&history.current)
-                    .chain(history.undo.iter())
-                    .chain(history.redo.iter())
-                    .find(|step| step.revision == binding.revision);
-                if let Some(step) = found {
-                    return Ok(step.document.clone());
-                }
-            }
-            Err(ServiceError::Fault("layout_export.revision_missing"))
-        }
-        Lookup::Incompatible(_) => Err(ServiceError::Fault("layout_export.binding_incompatible")),
-        Lookup::SourceChanged { .. } => Err(ServiceError::Fault("layout_export.source_changed")),
-        Lookup::Clean => Err(ServiceError::Fault("layout_export.source_unavailable")),
-    }
-}
-
+// 按冻结照片绑定取回该修订的确认文档：实现移至 crate::layout_flow，
+// 单放、网格填格与整幅装配共用同一解析口径（本文件经顶部 use 引入）。
 fn pack_working_rgba(image: &lumicraft_core::WorkingImage) -> Vec<f32> {
     let width = image.width() as usize;
     let height = image.height() as usize;

@@ -817,6 +817,58 @@ impl Archive {
             .map_err(|_| ArchiveError::Write("source_binding_commit"))
     }
 
+    /// V4-19 任务5 · 排版重连映射：同一内容身份的来源路径整体迁移到新位置。
+    ///
+    /// 调用方先核验候选字节与内容身份一致（同摘要），本方法只把档案里旧路径
+    /// 的来源行迁到新路径；照片编辑、来源登记与项目成员引用随行迁移。
+    /// 排版待放项与已放框随后的档库解析即按新路径定位，修法不变。
+    ///
+    /// # Errors
+    /// 目标路径已被不同摘要占用或 SQL 失败时返回稳定错误。
+    pub fn rebind_source_path(
+        &self,
+        from: &crate::archive::SourceBinding,
+        to: &crate::archive::SourceBinding,
+    ) -> Result<(), ArchiveError> {
+        if from.sha256 != to.sha256 {
+            return Err(ArchiveError::Rejected);
+        }
+        if from.path_bytes() == to.path_bytes() {
+            return Ok(());
+        }
+        let mut guard = self.connection()?;
+        let conn: &mut rusqlite::Connection = &mut guard;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ArchiveError::Write("rebind_begin"))?;
+        // 目标路径不得被另一条不同摘要的绑定占用（同摘要复用是幂等的）。
+        let occupied: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM photo_source
+                  WHERE source_path = ?1 AND source_sha256 != ?2)",
+                rusqlite::params![to.path_bytes(), to.sha256],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("rebind_probe"))?;
+        if occupied {
+            return Err(ArchiveError::Rejected);
+        }
+        tx.execute(
+            "UPDATE photo_source SET source_path = ?1
+              WHERE source_path = ?2 AND source_sha256 = ?3",
+            rusqlite::params![to.path_bytes(), from.path_bytes(), from.sha256],
+        )
+        .map_err(|_| ArchiveError::Write("rebind_source"))?;
+        tx.execute(
+            "UPDATE photo_edit SET source_path = ?1
+              WHERE source_path = ?2 AND source_sha256 = ?3",
+            rusqlite::params![to.path_bytes(), from.path_bytes(), from.sha256],
+        )
+        .map_err(|_| ArchiveError::Write("rebind_edit"))?;
+        tx.commit()
+            .map_err(|_| ArchiveError::Write("rebind_commit"))
+    }
+
     /// 删除一份作品／模板及其历史；已发布的库外对象由上层保留，不在此清理。
     pub fn delete_layout_asset(&self, asset_id: &str) -> Result<(), ArchiveError> {
         let mut conn = self.connection()?;

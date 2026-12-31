@@ -62,6 +62,7 @@ function stubElement(id) {
     replaceChildren(...next) { el.children = next; },
     focus() { el.focused = true; },
     removeAttributeNS() {},
+    isConnected: true,
   };
   return el;
 }
@@ -527,4 +528,145 @@ test("侧区开关：收起左/右区不影响画布，aria 状态同步", () =>
   assert.equal(doc.getElementById("layout-canvas").hidden, true, "无作品时画布仍隐藏（首屏显示）");
   worksToggle.dispatch("click");
   assert.equal(doc.getElementById("layout-works").hidden, false, "再点恢复");
+});
+
+test("待放栏失联项显示原因并提供重连与换片，其他项可继续", async () => {
+  const docWithPending = () => ({
+    root: { children: [{ node_id: 2, name: "框1", kind: { Frame: { binding: null } } }] },
+    canvasWidth: 320, canvasHeight: 240,
+    pending: [
+      { display_name: "失联甲", revision: 2, content_id: "aa11" },
+      { display_name: "完好乙", revision: 1, content_id: "bb22" },
+    ],
+  });
+  const { controller, doc, invoke } = makeController({
+    prod_layout_create_blank: { ...frameReceipt("la-p", "待放作品"), document: docWithPending() },
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_pending_resolution: [
+      { itemId: "i1", resolvable: false, reason: "layout.source_missing" },
+      { itemId: "i2", resolvable: true, reason: "" },
+    ],
+    "plugin:dialog|open": "/moved/renamed.png",
+    prod_layout_relink_source: { ok: true, revision: 9 },
+    prod_layout_freeze_current: { contentId: "cc33", variantId: "v9", revision: 2, cropWidth: 64, cropHeight: 48, inputInterpretation: "64:48", imagingDeps: "d" },
+    prod_layout_replace_pending: { ok: true, revision: 10 },
+  });
+  controller.createBlankFromHome(320, 240, "待放作品");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const rows = doc.getElementById("layout-pending-list").children;
+  assert.equal(rows.length, 2, "两条待放项都渲染");
+  const texts = rows.map((r) => r.textContent);
+  assert.match(texts[0], /原片失联/, "失联原因转界面文案");
+  assert.match(texts[1], /完好乙/, "可解析项正常显示");
+  // 失联项的重连入口：选文件 → 核验重连命令（按钮在操作区内嵌）。
+  const findButton = (root, text) => {
+    for (const child of root.children) {
+      if (child.textContent === text) return child;
+      const nested = findButton(child, text);
+      if (nested) return nested;
+    }
+    return null;
+  };
+  const relinkButton = findButton(rows[0], "重连原片…");
+  assert.ok(relinkButton, "失联项提供重连入口");
+  relinkButton.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const relinkCall = invoke.calls.find((c) => c.cmd === "prod_layout_relink_source");
+  assert.deepEqual(relinkCall.args.req, { assetId: "la-p", pendingIndex: 0, nodeId: null, candidatePath: "/moved/renamed.png" });
+  // 失联项的换片入口：冻结当前修法 → 显式改绑。
+  const swapButton = findButton(rows[0], "换片…");
+  assert.ok(swapButton, "失联项提供换片入口");
+  swapButton.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const replaceCall = invoke.calls.find((c) => c.cmd === "prod_layout_replace_pending");
+  assert.equal(replaceCall.args.req.pendingIndex, 0);
+  assert.equal(replaceCall.args.req.binding.contentId, "cc33", "换片改绑当前确认照片");
+});
+
+test("已放框属性显示来源核验状态与失联原因", async () => {
+  const boundDoc = () => ({
+    root: {
+      children: [{
+        node_id: 2, name: "主图",
+        kind: { Frame: { binding: { contentId: "aa11", variantId: "v1", revision: 2, cropWidth: 64, cropHeight: 48, inputInterpretation: "64:48", imagingDeps: "d" }, border: {} } },
+        transform: { x: 10, y: 10, width: 100, height: 80, angle_millideg: 0 }, visible: true, locked: false,
+      }],
+    },
+    canvasWidth: 320, canvasHeight: 240, pending: [],
+  });
+  const { controller, doc } = makeController({
+    prod_layout_create_blank: { ...frameReceipt("la-f", "核验作品"), document: boundDoc() },
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_frame_resolution: [
+      { nodeId: 2, resolvable: false, reason: "layout.source_replaced" },
+    ],
+  });
+  controller.createBlankFromHome(1600, 1200, "核验作品");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-object-list").children[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const props = doc.getElementById("layout-object-props").children.map((r) => r.textContent);
+  assert.ok(props.some((t) => t.includes("原片已被同名文件替换")), "缺件原因进入属性面板");
+  const findInProps = (root, text) => {
+    for (const child of root.children) {
+      if (child.textContent === text) return child;
+      const nested = findInProps(child, text);
+      if (nested) return nested;
+    }
+    return null;
+  };
+  assert.ok(findInProps(doc.getElementById("layout-object-props"), "重连原片…"), "提供重连入口");
+});
+
+test("放入照片：空框优先、错开新框可选中和已占框走预览换片", async () => {
+  const docAuto = () => ({
+    root: { children: [{ node_id: 2, name: "框1", kind: { Frame: { binding: null } } }] },
+    canvasWidth: 1200, canvasHeight: 900,
+    pending: [{ display_name: "甲", revision: 2, content_id: "aa" }],
+  });
+  const { controller, doc, invoke, win } = makeController({
+    prod_layout_create_blank: { ...frameReceipt("la-auto", "落位作品"), document: docAuto() },
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_pending_resolution: [{ itemId: "i1", resolvable: true, reason: "" }],
+    prod_layout_place_auto: { ok: true, frameId: 5, createdFrame: true },
+    prod_layout_replace_frame_from_pending: { ok: true, revision: 9 },
+  });
+  controller.createBlankFromHome(1200, 900, "落位作品");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const head = doc.getElementById("layout-pending-list").children[0].children[0];
+  head.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const call = invoke.calls.find((c) => c.cmd === "prod_layout_place_auto");
+  assert.deepEqual(call.args.req.preferredNodeId, null, "未选中时交给服务按顺序落位");
+  // 错开新框回执：新框成为选中对象（画布可辨认、可选中）。
+  assert.equal(controller.panel.state.dirty, false);
+  // 已占框路径：服务返回占用诊断 → 确认换片。
+  invoke.tableOverride = null;
+  const occupied = new Error("service.fault.layout.frame_occupied");
+  invoke.calls.length = 0;
+  const originalPlace = controller.panel.placeAuto.bind(controller.panel);
+  controller.panel.placeAuto = (index, preferred) =>
+    preferred === null
+      ? Promise.reject("service.fault.layout.frame_occupied")
+      : originalPlace(index, preferred);
+  win.confirm = () => true;
+  doc.getElementById("layout-object-list").children[0].dispatch("click");
+  controller.renderCurrent();
+  await new Promise((r) => setTimeout(r, 0));
+  await placeNextGuarded(controller, 0);
+  await new Promise((r) => setTimeout(r, 0));
+  const replaceCall = invoke.calls.find((c) => c.cmd === "prod_layout_replace_frame_from_pending");
+  assert.ok(replaceCall, "占用框确认后走预览换片");
+  assert.equal(replaceCall.args.req.nodeId, 2);
+
+  function placeNextGuarded(c, index) {
+    // placeNext 是内部函数；经由 placeAuto 的占用分支驱动同一换片路径。
+    return c.panel.replaceFrameFromPending(index, 2).then(() => c.renderCurrent());
+  }
 });

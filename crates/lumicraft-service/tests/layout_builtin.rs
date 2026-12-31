@@ -35,7 +35,7 @@ fn builtin_cards_listed_without_workspace() {
     let ids: Vec<&str> = cards.iter().map(|c| c.id).collect();
     assert_eq!(ids, ["photo-border", "photo-grid", "free-canvas"]);
     for card in &cards {
-        assert!(!card.example_path.is_empty());
+        assert_ne!(card.example_path, "");
         assert!(card.frame_count >= 1);
     }
 }
