@@ -822,6 +822,8 @@ pub fn run() {
             production::layer_tree::prod_layer_render_version_snapshot,
             production::layout::prod_layout_create_blank,
             production::layout::prod_layout_create_from_template,
+            production::layout::prod_layout_builtin_templates,
+            production::layout::prod_layout_create_builtin,
             production::layout::prod_layout_list,
             production::layout::prod_layout_open,
             production::layout::prod_layout_commit,

@@ -27,8 +27,13 @@ const TESTS = join(DESKTOP, "tests");
 const ENTRY_HTML = "production.html";
 const ENTRY_JS = "production.js";
 const APPROVED_STATIC = ["production.html", "production.css"];
-// 运行时才决定的资源路径；当前正式窗口不读取额外静态文件。
-const RUNTIME_ASSETS = [];
+// 运行时才决定的资源路径：V4-19 随包排版示例小图（经正式整幅求值预先生成，
+// 复现入口 fixtures/tools/gen_v4_19_layout_examples.sh）。
+const RUNTIME_ASSETS = [
+  "assets/layout-examples/photo-border.jpg",
+  "assets/layout-examples/photo-grid.jpg",
+  "assets/layout-examples/free-canvas.jpg",
+];
 const SDK_SPECIFIERS = new Map([
   ["@tauri-apps/api/core", "vendor/@tauri-apps/api/core.js"],
   ["@tauri-apps/api/event", "vendor/@tauri-apps/api/event.js"],
@@ -362,6 +367,13 @@ async function main() {
       if (!existsSync(src)) die("批准静态文件缺失：", rel);
       const assembled = await assembleStaticEntry(rel, includedStatic);
       await writeFile(join(frontend, rel), assembled);
+    }
+    for (const rel of RUNTIME_ASSETS) {
+      const src = join(SRC, rel);
+      if (!existsSync(src)) die("运行时登记资源缺失：", rel);
+      const dst = join(frontend, rel);
+      await mkdir(dirname(dst), { recursive: true });
+      await cp(src, dst);
     }
     const sdkFiles = await prepareSdkGraph(frontend);
     const references = checkHtmlAndCss(frontend);

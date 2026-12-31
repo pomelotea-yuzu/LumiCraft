@@ -356,7 +356,7 @@
 
 **范围边界**　本项交付普通文字与多画框作品的整幅输出。题签、跨格前景、批量套版和实际切片归 20。已排好的独立照片仍可从 11 直接输出。
 
-**相关规范与代码**　[排版工作区规范](../../openspec/specs/photo-layout-workspace/spec.md) · [画框显示](../../apps/desktop/src/layout_canvas_view.js) · [画布交互](../../apps/desktop/src/layout_canvas_gesture.js) · [整幅输出](../../crates/lumicraft-service/src/layout_export_flow.rs)
+**相关提案、规范与代码**　[活动提案](../../openspec/changes/2026-12-31-preview-and-export-photo-layouts/proposal.md) · [排版工作区规范](../../openspec/specs/photo-layout-workspace/spec.md) · [画框显示](../../apps/desktop/src/layout/layout_canvas_view.js) · [画布交互](../../apps/desktop/src/layout/layout_canvas_gesture.js) · [整幅输出](../../crates/lumicraft-service/src/layout_export_flow.rs)
 
 ### V4-20 个人模板和切片输出
 

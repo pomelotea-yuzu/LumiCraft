@@ -25,6 +25,13 @@ pub struct LayoutBlankReq {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LayoutBuiltinReq {
+    pub template_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LayoutCommitReq {
     pub asset_id: String,
     pub expected_revision: u64,
@@ -105,6 +112,30 @@ pub fn prod_layout_create_from_template(
     state
         .service
         .layout_create_from_template(&template_id, &name)
+        .map(|open| layout_open_json(&open))
+        .map_err(|e| state.fail(e))
+}
+
+/// V4-19 任务2 · 随包内置模板卡（离线可选；示例小图为随包静态资源路径）。
+#[tauri::command]
+pub fn prod_layout_builtin_templates() -> Result<serde_json::Value, String> {
+    let cards = lumicraft_service::layout_builtin::builtin_template_cards();
+    serde_json::to_value(cards).map_err(|_| "layout.serialize".to_string())
+}
+
+/// V4-19 任务2 · 从随包内置模板新建独立作品（空框版式，示例素材不进新作）。
+#[tauri::command]
+pub fn prod_layout_create_builtin(
+    state: State<'_, ProdState>,
+    req: LayoutBuiltinReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    if let Some(code) = state.archive_attach_error() {
+        return Err(format!("archive.blocked:{code}"));
+    }
+    state
+        .service
+        .layout_create_from_builtin(&req.template_id, &req.name)
         .map(|open| layout_open_json(&open))
         .map_err(|e| state.fail(e))
 }

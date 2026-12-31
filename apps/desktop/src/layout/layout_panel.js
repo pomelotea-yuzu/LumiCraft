@@ -60,6 +60,22 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     }
   }
 
+  // V4-19 任务2：从随包内置模板新建独立作品（空框版式；示例素材不进新作）。
+  async function createBuiltin(templateId, name) {
+    const intent = nextIntent(state);
+    try {
+      const receipt = await invoke("prod_layout_create_builtin", {
+        req: { templateId, name },
+      });
+      adoptReceipt(intent, receipt);
+      status(`已从「${receipt?.displayName || name}」开始`);
+      return state.document;
+    } catch (error) {
+      fail(error);
+      return null;
+    }
+  }
+
   async function open(assetId) {
     const intent = nextIntent(state);
     try {
@@ -813,6 +829,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     listCache: () => listCache,
     refreshList,
     createBlank,
+    createBuiltin,
     createFromTemplate,
     open,
     commit,

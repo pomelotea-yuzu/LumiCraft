@@ -116,7 +116,7 @@ impl LayoutAssetKind {
     }
 }
 
-/// 列表项：只暴露身份与标题，不读文档正文。
+/// 列表项：身份、标题与画布尺寸（尺寸由文档 JSON 摘出，不整树解析）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LayoutAssetEntry {
@@ -125,6 +125,9 @@ pub struct LayoutAssetEntry {
     pub display_name: String,
     pub revision: u64,
     pub updated_at: u64,
+    /// 画布设计像素宽；旧档解析失败为 0（界面按不可用时显示可区分标识）。
+    pub canvas_width: u32,
+    pub canvas_height: u32,
 }
 
 /// 一份作品／模板的完整记录。
@@ -200,7 +203,9 @@ impl Archive {
         let conn = self.connection()?;
         let mut statement = conn
             .prepare(
-                "SELECT asset_id, kind, display_name, revision, updated_at
+                "SELECT asset_id, kind, display_name, revision, updated_at,
+                        COALESCE(json_extract(document, '$.canvas_width'), 0),
+                        COALESCE(json_extract(document, '$.canvas_height'), 0)
                    FROM layout_asset WHERE kind = ?1 ORDER BY updated_at DESC",
             )
             .map_err(|_| ArchiveError::Write("layout_list_prepare"))?;
@@ -213,6 +218,8 @@ impl Archive {
                     display_name: row.get(2)?,
                     revision: row.get::<_, i64>(3)? as u64,
                     updated_at: row.get::<_, i64>(4)? as u64,
+                    canvas_width: row.get::<_, i64>(5)? as u32,
+                    canvas_height: row.get::<_, i64>(6)? as u32,
                 })
             })
             .map_err(|_| ArchiveError::Write("layout_list_query"))?;

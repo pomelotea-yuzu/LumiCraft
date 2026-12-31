@@ -2,7 +2,11 @@
   <section id="layout-panel" hidden aria-label="排版工作区">
     <header>
       <strong>排版</strong>
+      <span id="layout-title" aria-label="当前作品名"></span>
+      <span id="layout-save-state" role="status" aria-label="保存状态"></span>
       <span id="layout-status" role="status" aria-live="polite"></span>
+      <button id="layout-works-toggle" type="button" aria-pressed="true" title="显示或收起左侧作品区">作品</button>
+      <button id="layout-props-toggle" type="button" aria-pressed="true" title="显示或收起右侧对象与属性区">对象</button>
       <button id="layout-close" aria-label="关闭排版工作区">关闭</button>
     </header>
     <div class="layout-toolbar">
@@ -75,16 +79,33 @@
         <div class="layout-list-title">个人模板</div>
         <div id="layout-template-list" role="list"></div>
       </aside>
-      <div id="layout-canvas" aria-label="排版画布" tabindex="0"></div>
-      <aside id="layout-props" aria-label="排版属性">
+      <div id="layout-stage">
+        <!-- V4-19 任务2 · 首屏：三类实际成片示例（随包小图）+ 空白画布；选中即建独立作品。 -->
+        <section id="layout-welcome" aria-label="排版示例">
+          <div class="layout-welcome-title">从实际成片示例开始</div>
+          <div id="layout-welcome-cards" role="list"></div>
+        </section>
+        <div id="layout-canvas" aria-label="排版画布" tabindex="0" hidden></div>
+      </div>
+      <aside id="layout-props" aria-label="对象与属性">
         <div class="layout-list-title">当前作品</div>
         <div id="layout-current">尚未新建或打开作品</div>
-        <div class="layout-list-title">只读检查画面</div>
-        <img id="layout-inspect-image" alt="排版检查画面" hidden />
-        <div class="layout-list-title">待放栏（按确认顺序）</div>
-        <div id="layout-pending-list" role="list"></div>
-        <div class="layout-list-title">排版出片任务</div>
-        <div id="layout-ticket-list" role="list"></div>
+        <div class="layout-list-title">对象列表</div>
+        <div id="layout-object-list" role="list"></div>
+        <div class="layout-list-title">所选对象属性</div>
+        <div id="layout-object-props" role="list" aria-live="polite"></div>
+        <details id="layout-pending-fold">
+          <summary>待放栏（按确认顺序）</summary>
+          <div id="layout-pending-list" role="list"></div>
+        </details>
+        <details id="layout-inspect-fold">
+          <summary>只读检查画面</summary>
+          <img id="layout-inspect-image" alt="排版检查画面" hidden />
+        </details>
+        <details id="layout-ticket-fold">
+          <summary>排版出片任务</summary>
+          <div id="layout-ticket-list" role="list"></div>
+        </details>
       </aside>
     </div>
   </section>

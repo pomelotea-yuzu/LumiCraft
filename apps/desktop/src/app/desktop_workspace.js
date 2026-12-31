@@ -213,10 +213,7 @@ import { createNavigationQueue } from "../culling/navigation_queue.js";
 import { createCurationWorkspace } from "../culling/curation_workspace.js";
 import { createBrowseSession } from "../culling/browse_session.js";
 import { createCompareSession } from "../culling/compare_session.js";
-import { createLayoutPanel } from "../layout/layout_panel.js";
-import { serializeView } from "../layout/layout_workspace.js";
-import { reorderFrames as reorderLayoutFrames } from "../layout/layout_canvas_gesture.js";
-import { renderCanvas } from "../layout/layout_canvas_view.js";
+import { createLayoutController } from "../layout/layout_controller.js";
 import { createModelDialogController } from "../develop/model_dialog_controller.js";
 import { createGenerativePrefsController } from "../develop/generative_prefs_controller.js";
 import { createGenerativeConfirmController } from "../develop/generative_confirm_controller.js";
@@ -3596,9 +3593,14 @@ function setArchiveNote(text) {
   }
 }
 
-// V3-23 · 排版面板。命令只收发版式意图与稳定 ID，迟到回执由状态机丢弃。
-const layoutPanel = createLayoutPanel({
-  invoke, status, fail,
+// V4-19 任务1 · 排版接线已抽入严格 TS 控制器：状态、画布渲染、待放栏、
+// 交接与键盘作用域由 layout_controller 持有；监听与订阅随实例释放。
+const layout = createLayoutController({
+  document,
+  window,
+  invoke,
+  status,
+  fail,
   // 从当前工作区生成带内容身份的「放入排版」候选；无工作区时返回空。
   readCuration: async () => {
     try {
@@ -3608,656 +3610,8 @@ const layoutPanel = createLayoutPanel({
       return { entries: [] };
     }
   },
+  dialogActive: () => Boolean(dialogs.active || state.gridOpen),
 });
-const layoutPanelEl = document.getElementById("layout-panel");
-const layoutStatusEl = document.getElementById("layout-status");
-const layoutCurrentEl = document.getElementById("layout-current");
-let layoutSetHandoff = null;
-function syncLayoutBringSet() {
-  const btn = document.getElementById("layout-bring-set");
-  if (!btn) return;
-  btn.hidden = !layoutSetHandoff;
-  btn.disabled = !layoutSetHandoff;
-}
-let layoutSelectedFrame = null;
-let layoutSelectionAsset = null;
-let layoutCanvasDisposer = null;
-let layoutInspectUrl = null;
-function clearLayoutInspectImage() {
-  if (layoutInspectUrl) {
-    try { URL.revokeObjectURL(layoutInspectUrl); } catch { /* 无 URL 环境忽略 */ }
-    layoutInspectUrl = null;
-  }
-  const img = document.getElementById("layout-inspect-image");
-  if (img) {
-    img.hidden = true;
-    img.removeAttribute("src");
-  }
-}
-function findLayoutFrame(node, nodeId) {
-  if (!node) return null;
-  if ((node.node_id ?? node.nodeId) === nodeId) return node;
-  for (const child of node.children || []) {
-    const found = findLayoutFrame(child, nodeId);
-    if (found) return found;
-  }
-  return null;
-}
-function syncLayoutBorderInputs(nodeId) {
-  const frame = findLayoutFrame(layoutPanel.state.document?.root, nodeId);
-  const border = frame?.kind && typeof frame.kind === "object" && frame.kind.Frame ? frame.kind.Frame.border : null;
-  if (!border) return;
-  const radius = document.getElementById("layout-radius");
-  const stroke = document.getElementById("layout-stroke");
-  const color = document.getElementById("layout-stroke-color");
-  if (radius) radius.value = String(border.radius_permille ?? 0);
-  if (stroke) stroke.value = String(border.stroke_permille ?? 0);
-  if (color && border.stroke_color) {
-    color.value = linearToHex([border.stroke_color.r ?? 0, border.stroke_color.g ?? 0, border.stroke_color.b ?? 0]);
-  }
-}
-function layoutStatus(text) {
-  layoutStatusEl.textContent = text;
-  status(text);
-}
-function layoutRenderCurrent() {
-  const s = layoutPanel.state;
-  clearLayoutInspectImage();
-  if (layoutSelectionAsset !== s.assetId
-      || !s.document?.root?.children?.some((node) => node.node_id === layoutSelectedFrame && node.kind?.Frame)) {
-    layoutSelectedFrame = null;
-  }
-  layoutSelectionAsset = s.assetId;
-  layoutRenderTickets();
-  layoutCurrentEl.textContent = s.assetId
-    ? `${s.displayName || "未命名"} · 修订 ${s.revision}${s.dirty ? " · 有未提交改动" : ""}`
-    : "尚未新建或打开作品";
-  // V3-24 · 画布：渲染画框并接拖动/缩放手势；一次手势一步历史。
-  const canvasEl = document.getElementById("layout-canvas");
-  if (canvasEl) {
-    layoutCanvasDisposer?.();
-    layoutCanvasDisposer = renderCanvas(canvasEl, s.document, {
-      selectedId: layoutSelectedFrame,
-      onSelect: (nodeId) => {
-        layoutSelectedFrame = nodeId;
-        syncLayoutBorderInputs(nodeId);
-        const note = document.getElementById("layout-frame-note");
-        if (note) note.textContent = `已选画框 ${nodeId}`;
-      },
-      onCommit: (nodeId, transform) => {
-        return layoutPanel.editFrame(nodeId, { transform }).then((ok) => {
-          layoutStatus(ok ? `画框 ${nodeId} 已更新` : "变换提交失败");
-          if (ok) layoutRenderCurrent();
-          return ok;
-        });
-      },
-    });
-  }
-  // 待放栏逐行显示身份修订；点击按内容身份从工作区解析确切绑定后放入画框。
-  const list = document.getElementById("layout-pending-list");
-  if (!list) return;
-  list.replaceChildren();
-  const pending = s.document?.pending ?? [];
-  if (!pending.length) {
-    const empty = document.createElement("div");
-    empty.textContent = "（空）从选片带入照片后显示";
-    list.appendChild(empty);
-    return;
-  }
-  pending.forEach((p, idx) => {
-    const row = document.createElement("button");
-    row.type = "button";
-    row.setAttribute("role", "listitem");
-    row.textContent = `${idx + 1}. ${p.display_name || p.content_id?.slice(0, 8) || "未命名"} · r${p.revision ?? 0}`;
-    row.title = "按内容身份解析确切确认文档后放入画框";
-    row.addEventListener("click", () => {
-      void layoutPanel.placePendingByContent(idx, null).then((ok) => {
-        layoutStatus(ok ? `已放入第 ${idx + 1} 条` : "放入失败：来源未验或无确认文档");
-        if (ok) layoutRenderCurrent();
-      });
-    });
-    list.appendChild(row);
-  });
-}
-// 展示切片预检计划：逐行显示序号、网格位置、像素尺寸与文件名。
-function showSlicePlan(plan) {
-  let panel = document.getElementById("layout-slice-plan-list");
-  if (!panel) {
-    panel = document.createElement("div");
-    panel.id = "layout-slice-plan-list";
-    panel.setAttribute("role", "list");
-    document.getElementById("layout-slice-tools")?.after(panel);
-  }
-  if (!panel) return;
-  panel.replaceChildren();
-  const title = document.createElement("div");
-  title.textContent = `整幅 ${plan.targetWidth}×${plan.targetHeight} · 固定 JPEG 质量 ${plan.jpegQuality}`;
-  panel.appendChild(title);
-  const order = (plan.lines || []).map((l) => l.index);
-  const move = (pos, delta) => {
-    const to = pos + delta;
-    if (to < 0 || to >= order.length) return;
-    [order[pos], order[to]] = [order[to], order[pos]];
-    void layoutPanel.setSliceOrder(order.slice()).then((ok) => {
-      if (ok) {
-        layoutStatus("出片顺序已更新");
-        const edge = Math.max(1, Number(document.getElementById("layout-slice-edge").value) || 1600);
-        void layoutPanel.slicePlan(edge, "拼图").then(showSlicePlan);
-      }
-    });
-  };
-  (plan.lines || []).forEach((line, pos) => {
-    const row = document.createElement("div");
-    row.setAttribute("role", "listitem");
-    const up = document.createElement("button");
-    up.type = "button";
-    up.textContent = "↑";
-    up.title = "上移出片顺序";
-    up.addEventListener("click", () => move(pos, -1));
-    const down = document.createElement("button");
-    down.type = "button";
-    down.textContent = "↓";
-    down.title = "下移出片顺序";
-    down.addEventListener("click", () => move(pos, 1));
-    row.append(up, down, document.createTextNode(
-      ` ${line.ordinal}. [${line.row},${line.column}] ${line.width}×${line.height}px · ${line.fileName}`
-    ));
-    panel.appendChild(row);
-  });
-}
-
-// 展示未结算排版工作票：逐行状态与取消/续跑入口。
-function layoutRenderTickets() {
-  const list = document.getElementById("layout-ticket-list");
-  if (!list) return;
-  void layoutPanel.tickets().then((tickets) => {
-    list.replaceChildren();
-    if (!tickets.length) {
-      const empty = document.createElement("div");
-      empty.textContent = "（无未结算任务）";
-      list.appendChild(empty);
-      return;
-    }
-    for (const t of tickets) {
-      const box = document.createElement("div");
-      box.setAttribute("role", "listitem");
-      const head = document.createElement("div");
-      head.textContent = `${t.batchId} · 修订 ${t.frozenRevision}${t.stopped ? " · 已停止" : ""}`;
-      box.appendChild(head);
-      for (const row of t.rows || []) {
-        const line = document.createElement("div");
-        line.textContent = `  ${row.ordinal}. ${row.fileName} · ${row.state}${row.reason ? ` (${row.reason})` : ""}`;
-        box.appendChild(line);
-      }
-      const ops = document.createElement("div");
-      const resume = document.createElement("button");
-      resume.type = "button";
-      resume.textContent = "核对并续跑";
-      resume.title = "核对已写出文件（已发布行只补结算），其余按冻结行继续";
-      resume.addEventListener("click", () => {
-        // V3-27：正式续跑入口——先按冻结摘要核对文件再执行未完成行。
-        void layoutPanel.exportContinue(t.batchId).then((latest) => {
-          layoutRenderTickets();
-          const note = document.getElementById("layout-export-note");
-          const row = latest?.rows?.[0];
-          if (note && row) {
-            note.textContent = row.state === "published"
-              ? `整幅成片已写出：${latest.targetDir}/${row.fileName}（${row.bytes ?? 0} 字节）`
-              : `续跑未完成：${row.state}${row.reason ? `（${row.reason}）` : ""}`;
-          }
-        });
-      });
-      const cancel = document.createElement("button");
-      cancel.type = "button";
-      cancel.textContent = "取消";
-      cancel.title = "取消未发布行，已发布文件不动";
-      cancel.addEventListener("click", () => {
-        void layoutPanel.advanceTicket(t.batchId, "cancel").then(() => layoutRenderTickets());
-      });
-      ops.append(resume, cancel);
-      box.appendChild(ops);
-      list.appendChild(box);
-    }
-  });
-}
-
-function layoutRenderLists() {
-  const build = (list, kind) => {
-    list.replaceChildren();
-    for (const entry of layoutPanel.listCache()[kind]) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.setAttribute("role", "listitem");
-      btn.textContent = entry.displayName || entry.assetId;
-      btn.addEventListener("click", () => {
-        if (kind === "template") {
-          // 模板不直接编辑：从模板新建独立作品，再带入照片。
-          const name = `套用 ${entry.displayName || "模板"}`;
-          void layoutPanel.createFromTemplate(entry.assetId, name).then((doc) => {
-            if (doc) {
-              layoutStatus(`已从模板新建「${name}」`);
-              layoutRenderCurrent();
-            }
-          });
-        } else {
-          void layoutPanel.open(entry.assetId).then((doc) => {
-            if (doc) layoutRenderCurrent();
-          });
-        }
-      });
-      list.appendChild(btn);
-    }
-  };
-  build(document.getElementById("layout-work-list"), "work");
-  build(document.getElementById("layout-template-list"), "template");
-}
-
-function openLayoutPanel() {
-  layoutPanelEl.hidden = false;
-  document.body.dataset.layout = "1";
-  document.getElementById("ws-layout").setAttribute("aria-pressed", "true");
-  layoutRenderCurrent();
-  syncLayoutBringSet();
-  void layoutPanel.refreshList("work").then(layoutRenderLists);
-  void layoutPanel.refreshList("template").then(layoutRenderLists);
-}
-function closeLayoutPanel() {
-  const pending = layoutSetHandoff;
-  layoutSetHandoff = null;
-  clearLayoutInspectImage();
-  syncLayoutBringSet();
-  layoutPanelEl.hidden = true;
-  delete document.body.dataset.layout;
-  document.getElementById("ws-layout").setAttribute("aria-pressed", "false");
-  document.getElementById("ws-edit").focus();
-  if (pending?.onCancel) pending.onCancel();
-}
-
-function wireLayoutPanel() {
-  document.getElementById("layout-close").addEventListener("click", closeLayoutPanel);
-  document.getElementById("layout-new").addEventListener("click", () => {
-    const width = Math.max(1, Number(document.getElementById("layout-width").value) || 1920);
-    const height = Math.max(1, Number(document.getElementById("layout-height").value) || 1080);
-    void layoutPanel.createBlank(width, height, `排版 ${new Date().toLocaleDateString()}`).then((doc) => {
-      if (doc) {
-        layoutRenderCurrent();
-        layoutStatus(`已新建 ${width}×${height} 画布`);
-        void layoutPanel.refreshList("work").then(layoutRenderLists);
-      }
-    });
-  });
-  document.getElementById("layout-open").addEventListener("click", () => {
-    const first = layoutPanel.listCache().work[0];
-    if (first) void layoutPanel.open(first.assetId).then((doc) => { if (doc) layoutRenderCurrent(); });
-    else layoutStatus("还没有排版作品，请先新建空白");
-  });
-  document.getElementById("layout-add-frame").addEventListener("click", () => {
-    void layoutPanel.addFrame().then((ok) => {
-      if (ok) {
-        const nodes = layoutPanel.state.document?.root?.children ?? [];
-        layoutSelectionAsset = layoutPanel.state.assetId;
-        layoutSelectedFrame = nodes.at(-1)?.node_id ?? null;
-        layoutRenderCurrent();
-      }
-      else layoutStatus("先新建或打开一件作品");
-    });
-  });
-  document.getElementById("layout-bring").addEventListener("click", () => {
-    void layoutPanel.bringFromCuration().then((ok) => {
-      if (ok) layoutRenderCurrent();
-      else layoutStatus("带入失败：确认已打开选片范围且照片已验源");
-    });
-  });
-  document.getElementById("layout-bring-set")?.addEventListener("click", () => {
-    const pending = layoutSetHandoff;
-    if (!pending) return;
-    const target = {
-      assetId: layoutPanel.state.assetId,
-      revision: layoutPanel.state.revision,
-      name: layoutPanel.state.displayName,
-    };
-    if (!target.assetId || !target.revision) {
-      layoutStatus("先在排版中新建或打开一件作品，再带入组图");
-      return;
-    }
-    layoutSetHandoff = null;
-    syncLayoutBringSet();
-    // 核对清单在组图对话框内完成：先收起排版工作区，避免双层模态遮挡与焦点竞争。
-    closeLayoutPanel();
-    pending.onReady?.(target);
-  });
-  document.getElementById("layout-add-text").addEventListener("click", () => {
-    const text = document.getElementById("layout-text-input").value || "文字";
-    const fontFamily = document.getElementById("layout-text-font").value || "system";
-    const fontSize = Math.max(1, Number(document.getElementById("layout-text-size").value) || 24);
-    const note = document.getElementById("layout-font-note");
-    void layoutPanel.addTextLayer({
-      text,
-      fontFamily,
-      fontSize,
-      x: 40,
-      y: 40,
-      width: 640,
-      height: 80,
-    }).then((result) => {
-      if (!result) {
-        note.textContent = "字形装配器未就绪：请先运行 npm run glyphs";
-        return;
-      }
-      if (result.ok === false) {
-        note.textContent = `缺字 ${result.layout.missingGlyphs} 个，请更换字体或检查回退`;
-        return;
-      }
-      note.textContent = result.layout.fontsUsed?.length
-        ? `使用字体：${result.layout.fontsUsed.join("、")}`
-        : "文字已加入";
-      layoutRenderCurrent();
-    });
-  });
-  document.getElementById("layout-save-template").addEventListener("click", () => {
-    const name = window.prompt("模板名称", "我的摄影边框");
-    if (!name) return;
-    // 先预览清理结果：展示被清除的私人引用与保留的布局/切片，用户确认后再写盘。
-    void layoutPanel.previewTemplate().then((preview) => {
-      if (!preview) { layoutStatus("模板清理预览失败"); return; }
-      const clearedFrames = preview.emptiedFrames?.length ?? 0;
-      const clearedPending = preview.clearedPending ?? 0;
-      const keptSlices = preview.document?.slices ? "保留切片几何与出片顺序" : "无切片设置";
-      const summary = `将清除 ${clearedFrames} 个照片绑定、${clearedPending} 条待放项；${keptSlices}。确认另存？`;
-      if (!window.confirm(summary)) return;
-      void layoutPanel.saveTemplate(name).then(() => layoutRenderCurrent());
-    });
-  });
-  document.getElementById("layout-build-grid").addEventListener("click", () => {
-    const note = document.getElementById("layout-grid-note");
-    const rows = Math.max(1, Number(document.getElementById("layout-grid-rows").value) || 3);
-    const columns = Math.max(1, Number(document.getElementById("layout-grid-cols").value) || 3);
-    const margin = Math.max(0, Number(document.getElementById("layout-grid-margin").value) || 0);
-    const gutter = Math.max(0, Number(document.getElementById("layout-grid-gutter").value) || 0);
-    void layoutPanel.buildGrid({ rows, columns, margin, gutter }).then((report) => {
-      if (!report) {
-        note.textContent = "先新建作品并从选片带入待放照片";
-        return;
-      }
-      const empty = Array.isArray(report.emptySlots) ? report.emptySlots.length : 0;
-      note.textContent = `已生成网格${empty ? `，${empty} 格留空待补` : ""}`;
-      layoutRenderCurrent();
-    });
-  });
-  document.getElementById("layout-rearrange").addEventListener("click", () => {
-    const note = document.getElementById("layout-grid-note");
-    const doc = layoutPanel.state.document;
-    if (!doc) { note.textContent = "先打开作品"; return; }
-    const rows = Math.max(1, Number(document.getElementById("layout-grid-rows").value) || 3);
-    const columns = Math.max(1, Number(document.getElementById("layout-grid-cols").value) || 3);
-    const margin = Math.max(0, Number(document.getElementById("layout-grid-margin").value) || 0);
-    const gutter = Math.max(0, Number(document.getElementById("layout-grid-gutter").value) || 0);
-    // 收集未锁定的照片框（按层序），按当前网格几何生成槽位。
-    const frames = [];
-    const walk = (node) => {
-      if (!node) return;
-      if (node.kind && typeof node.kind === "object" && "Frame" in node.kind && !node.locked) {
-        frames.push(node.node_id ?? node.nodeId);
-      }
-      for (const child of node.children || []) walk(child);
-    };
-    walk(doc.root);
-    if (frames.length === 0) { note.textContent = "没有可重排的画框"; return; }
-    const iw = Math.max(0, (doc.canvasWidth ?? doc.canvas_width ?? 1920) - 2 * margin);
-    const ih = Math.max(0, (doc.canvasHeight ?? doc.canvas_height ?? 1080) - 2 * margin);
-    const aw = Math.max(0, iw - gutter * (columns - 1));
-    const ah = Math.max(0, ih - gutter * (rows - 1));
-    const cw = Math.floor(aw / columns);
-    const ch = Math.floor(ah / rows);
-    const slots = frames.map((_, i) => ({
-      x: margin + (i % columns) * (cw + gutter),
-      y: margin + Math.floor(i / columns) * (ch + gutter),
-      width: cw,
-      height: ch,
-      angle_millideg: 0,
-      flip_h: false,
-      flip_v: false,
-    }));
-    void layoutPanel.rearrange(frames, slots).then((ok) => {
-      note.textContent = ok ? `已重排 ${frames.length} 个画框` : "重排未成功";
-      if (ok) layoutRenderCurrent();
-    });
-  });
-  const moveLayer = (targetOffset) => {
-    const note = document.getElementById("layout-grid-note");
-    if (!layoutSelectedFrame) { note.textContent = "先在画布上选中一个画框"; return; }
-    const doc = layoutPanel.state.document;
-    const ids = (doc?.root?.children || []).map((n) => n.node_id ?? n.nodeId);
-    const from = ids.indexOf(layoutSelectedFrame);
-    const to = from + targetOffset;
-    if (from < 0 || to < 0 || to >= ids.length) { note.textContent = "已到边界"; return; }
-    const reordered = reorderLayoutFrames(doc, layoutSelectedFrame, ids[to], targetOffset > 0 ? "after" : "before");
-    if (!reordered) { note.textContent = "锁定框不能移动"; return; }
-    void layoutPanel.moveLayer(layoutSelectedFrame, reordered).then((ok) => {
-      note.textContent = ok ? "层序已更新" : "层序提交失败";
-      if (ok) layoutRenderCurrent();
-    });
-  };
-  document.getElementById("layout-layer-up").addEventListener("click", () => moveLayer(1));
-  document.getElementById("layout-layer-down").addEventListener("click", () => moveLayer(-1));
-  document.getElementById("layout-add-foreground").addEventListener("click", () => {
-    const note = document.getElementById("layout-grid-note");
-    if (!layoutSelectedFrame) { note.textContent = "先在画布选中一个已绑定照片的画框"; return; }
-    const assetBefore = layoutPanel.state.assetId;
-    const revisionBefore = layoutPanel.state.revision;
-    const frameBefore = layoutSelectedFrame;
-    const doc = layoutPanel.state.document;
-    const frame = (doc?.root?.children || []).find((n) => (n.node_id ?? n.nodeId) === frameBefore);
-    const kindObj = frame?.kind;
-    const binding = kindObj && typeof kindObj === "object" && kindObj.Frame ? kindObj.Frame.binding : null;
-    if (!binding) { note.textContent = "选中画框还没有绑定照片"; return; }
-    const bindingKey = JSON.stringify(binding);
-    const stillCurrent = () => {
-      if (layoutSelectedFrame !== frameBefore) return false;
-      if (layoutPanel.state.assetId !== assetBefore || layoutPanel.state.revision !== revisionBefore) return false;
-      const currentDoc = layoutPanel.state.document;
-      const currentFrame = (currentDoc?.root?.children || []).find((n) => (n.node_id ?? n.nodeId) === frameBefore);
-      const currentBinding = currentFrame?.kind && typeof currentFrame.kind === "object" && currentFrame.kind.Frame
-        ? currentFrame.kind.Frame.binding : null;
-      return JSON.stringify(currentBinding) === bindingKey;
-    };
-    void layoutPanel.foregroundCandidates(frameBefore).then((candidates) => {
-      if (!stillCurrent()) { note.textContent = "画框或作品已变化，请重新选择蒙版"; return; }
-      if (!Array.isArray(candidates) || candidates.length === 0) {
-        note.textContent = "来源照片暂无可用命名蒙版：请回「局部」画选区后再添加";
-        return;
-      }
-      const names = candidates.map((c, i) => `${i + 1}. ${c.name || c.id}`).join("\n");
-      const pick = window.prompt(`选择要采用的蒙版（输入序号）：\n${names}`, "1");
-      if (pick === null) { note.textContent = "已取消选择蒙版"; return; }
-      const trimmed = String(pick).trim();
-      if (!/^\d+$/.test(trimmed)) { note.textContent = "未选择有效蒙版"; return; }
-      const idx = Number(trimmed) - 1;
-      const chosen = candidates[idx];
-      if (!Number.isInteger(idx) || !chosen) { note.textContent = "未选择有效蒙版"; return; }
-      if (!stillCurrent()) { note.textContent = "画框或作品已变化，请重新选择蒙版"; return; }
-      // 覆盖对象引用用档库已核验的真实对象身份（objectId/contentId），不自行拼造。
-      const mask = {
-        object_id: chosen.objectId,
-        content_id: chosen.contentId,
-        enabled: true,
-        inset: 0,
-        feather: 0,
-      };
-      void layoutPanel.adoptForeground(frameBefore, binding, mask, null).then((receipt) => {
-        note.textContent = receipt ? "已添加跨格主体" : "添加失败：来源或覆盖未核验";
-        if (receipt) layoutRenderCurrent();
-      });
-    });
-  });
-  document.getElementById("layout-slice-apply").addEventListener("click", () => {
-    const note = document.getElementById("layout-slice-note");
-    const rows = Math.max(1, Number(document.getElementById("layout-slice-rows").value) || 3);
-    const columns = Math.max(1, Number(document.getElementById("layout-slice-cols").value) || 3);
-    const gutter = Math.max(0, Number(document.getElementById("layout-slice-gutter").value) || 0);
-    void layoutPanel.setSlices(rows, columns, gutter).then((ok) => {
-      note.textContent = ok ? `已设置 ${rows}×${columns} 切片` : "设置失败：先打开作品";
-      if (ok) layoutRenderCurrent();
-    });
-  });
-  document.getElementById("layout-slice-plan").addEventListener("click", () => {
-    const note = document.getElementById("layout-slice-note");
-    const edge = Math.max(1, Number(document.getElementById("layout-slice-edge").value) || 1600);
-    void layoutPanel.slicePlan(edge, "拼图").then((plan) => {
-      if (!plan) { note.textContent = "预检失败：先设置切片"; return; }
-      const first = plan.lines?.[0];
-      note.textContent = `整幅 ${plan.targetWidth}×${plan.targetHeight}，${plan.lines?.length ?? 0} 片；首片 ${first?.width}×${first?.height} → ${first?.fileName}`;
-      showSlicePlan(plan);
-    });
-  });
-  // V3-27：整幅出片：先选输出目录，再冻结当前作品并逐行发布（无覆盖、可核对续跑）。
-  async function pickLayoutExportDir() {
-    const hint = await invoke("prod_boot_hint").catch(() => ({}));
-    if (hint?.layoutExportDir) return hint.layoutExportDir;
-    const remembered = await invoke("prod_export_directory_default").catch(() => null);
-    let defaultPath;
-    if (remembered?.path) {
-      defaultPath = remembered.path;
-      if (!remembered.available) {
-        const note = document.getElementById("layout-export-note") || document.getElementById("layout-slice-note");
-        if (note) note.textContent = "上次确认的输出目录当前不可用，请重新选择";
-      }
-    }
-    const chosen = await invoke("plugin:dialog|open", {
-      options: { title: "选择整幅成片输出目录", directory: true, multiple: false, defaultPath },
-    }).catch(() => null);
-    if (!chosen) return null;
-    return Array.isArray(chosen) ? chosen[0] : chosen;
-  }
-  document.getElementById("layout-export-whole")?.addEventListener("click", async () => {
-    const note = document.getElementById("layout-export-note") || document.getElementById("layout-slice-note");
-    const dir = await pickLayoutExportDir();
-    if (!dir) {
-      note.textContent = "已取消：未选择输出目录";
-      return;
-    }
-    const edge = Math.max(1, Number(document.getElementById("layout-slice-edge").value) || 1600);
-    const format = document.getElementById("layout-export-format")?.value || "png";
-    const baseName = layoutPanel.state.displayName || "作品";
-    note.textContent = "正在冻结作品、素材与字形并出片…";
-    const ticket = await layoutPanel.exportWhole(dir, edge, format, baseName);
-    const row = ticket?.rows?.[0];
-    if (!ticket || !row) {
-      note.textContent = "整幅出片失败：先打开作品并确认素材与字形可用";
-    } else if (row.state === "published") {
-      note.textContent = `整幅成片已写出：${ticket.targetDir}/${row.fileName}（${row.width}×${row.height}，${row.bytes ?? 0} 字节）`;
-    } else {
-      note.textContent = `整幅出片未完成：${row.state}${row.reason ? `（${row.reason}）` : ""}；可在“排版出片任务”中核对并续跑`;
-    }
-    layoutRenderTickets();
-  });
-  document.getElementById("layout-undo").addEventListener("click", () => {
-    void layoutPanel.navigate("undo").then((ok) => {
-      layoutStatus(ok ? "已撤销一步" : "没有可撤销的历史");
-      if (ok) layoutRenderCurrent();
-    });
-  });
-  document.getElementById("layout-redo").addEventListener("click", () => {
-    void layoutPanel.navigate("redo").then((ok) => {
-      layoutStatus(ok ? "已重做一步" : "没有可重做的历史");
-      if (ok) layoutRenderCurrent();
-    });
-  });
-  // 取景与换片：框内取景（fit/中心）、框外位置分开的部分更新；换片用当前确认修法冻结。
-  document.getElementById("layout-apply-framing").addEventListener("click", () => {
-    const fit = document.getElementById("layout-fit").value || "Fill";
-    // 取景端点零是有效输入：仅空白或非数字回落默认，不把 0 改成 500。
-    const centerEndpoint = (id) => {
-      const raw = String(document.getElementById(id).value ?? "").trim();
-      if (raw === "") return 500;
-      const value = Number(raw);
-      if (!Number.isFinite(value)) return 500;
-      return Math.max(0, Math.min(1000, Math.round(value)));
-    };
-    const cx = centerEndpoint("layout-center-x");
-    const cy = centerEndpoint("layout-center-y");
-    const note = document.getElementById("layout-frame-note");
-    void layoutPanel.editFrame(layoutSelectedFrame, {
-      framing: { fit, center_x_permille: cx, center_y_permille: cy },
-    }).then((ok) => {
-      note.textContent = ok ? "取景已应用" : "先新建或打开作品并加入画框";
-      if (ok) layoutRenderCurrent();
-    });
-  });
-  document.getElementById("layout-apply-border")?.addEventListener("click", () => {
-    const note = document.getElementById("layout-frame-note");
-    const readInt = (id, min, max, fallback) => {
-      const raw = String(document.getElementById(id)?.value ?? "").trim();
-      if (raw === "") return fallback;
-      const value = Number(raw);
-      if (!Number.isFinite(value)) return fallback;
-      return Math.max(min, Math.min(max, Math.round(value)));
-    };
-    const radius = readInt("layout-radius", 0, 500, 0);
-    const stroke = readInt("layout-stroke", 0, 200, 0);
-    const [r, g, b] = hexToLinear(document.getElementById("layout-stroke-color")?.value || "#000000");
-    void layoutPanel.editFrame(layoutSelectedFrame, {
-      border: { radius_permille: radius, stroke_permille: stroke, stroke_color: { r, g, b } },
-    }).then((ok) => {
-      note.textContent = ok ? "边框已应用" : "边框未应用：先选中画框并确认修订";
-      if (ok) layoutRenderCurrent();
-    });
-  });
-  document.getElementById("layout-inspect-frame")?.addEventListener("click", () => {
-    const note = document.getElementById("layout-frame-note");
-    if (!layoutPanel.state.assetId) { note.textContent = "先新建或打开作品"; return; }
-    const assetId = layoutPanel.state.assetId;
-    const revision = layoutPanel.state.revision;
-    const edge = Math.max(1, Math.min(1600, Number(document.getElementById("layout-slice-edge")?.value) || 800));
-    void layoutPanel.inspectFrame(layoutSelectedFrame, edge).then((bytes) => {
-      if (assetId !== layoutPanel.state.assetId || revision !== layoutPanel.state.revision) return;
-      if (!bytes) { note.textContent = "检查画面失败：来源、字形或作品不可用"; return; }
-      const blob = new Blob([bytes], { type: "image/png" });
-      const url = URL.createObjectURL(blob);
-      const img = document.getElementById("layout-inspect-image");
-      if (!img) { URL.revokeObjectURL(url); return; }
-      if (layoutInspectUrl) URL.revokeObjectURL(layoutInspectUrl);
-      layoutInspectUrl = url;
-      img.src = url;
-      img.hidden = false;
-      note.textContent = "已生成只读检查画面（不写作品、不改历史）";
-    });
-  });
-  document.getElementById("layout-bind-current").addEventListener("click", () => {    const note = document.getElementById("layout-frame-note");
-    const { assetId, revision } = layoutPanel.state;
-    const frame = layoutSelectedFrame;
-    // 从当前修图确认修法冻结确切来源；无会话时给出可处理提示。
-    void invoke("prod_layout_freeze_current").then((binding) => {
-      if (!binding) {
-        note.textContent = "当前没有已确认的照片可换片";
-        return;
-      }
-      if (assetId !== layoutPanel.state.assetId || revision !== layoutPanel.state.revision) return;
-      if (layoutSelectedFrame !== frame) {
-        note.textContent = "选中画框已变化，请重新换片";
-        return;
-      }
-      return layoutPanel.replaceBinding(frame, binding).then((ok) => {
-        note.textContent = ok ? "已换片" : "换片未成功";
-        if (ok) layoutRenderCurrent();
-      });
-    }).catch((error) => {
-      note.textContent = "换片失败：请先在修图页确认一张照片";
-      fail(error);
-    });
-  });
-  document.getElementById("layout-clear-binding").addEventListener("click", () => {
-    const note = document.getElementById("layout-frame-note");
-    void layoutPanel.replaceBinding(layoutSelectedFrame, null).then((ok) => {
-      note.textContent = ok ? "已清空绑定（可撤销）" : "清空未成功";
-      if (ok) layoutRenderCurrent();
-    });
-  });
-  document.getElementById("layout-canvas").addEventListener("wheel", (event) => {
-    if (!layoutPanel.state.assetId) return;
-    void layoutPanel.touchView(serializeView(layoutPanel.state, { zoom: event.deltaY > 0 ? 1 : 2 }));
-  }, { passive: true });
-}
 
 const current = () => state.draft ?? state.doc;
 /** 当前文档的取样修复项（纯函数模块的无参调用不会自动取当前文档）。 */
@@ -11154,15 +10508,9 @@ window.addEventListener("keydown", (event) => {
     return;
   }
   if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "z") return;
-  // V3-24：排版工作区激活时，⌘Z/⇧⌘Z 走排版持久历史，不穿透到修图。
-  if (document.body.dataset.layout === "1") {
-    event.preventDefault();
-    void layoutPanel.navigate(event.shiftKey ? "redo" : "undo").then((ok) => {
-      layoutStatus(ok ? (event.shiftKey ? "已重做一步" : "已撤销一步") : "没有可" + (event.shiftKey ? "重做" : "撤销") + "的历史");
-      if (ok) layoutRenderCurrent();
-    });
-    return;
-  }
+  // V4-19 任务1：排版激活时 ⌘Z/⇧⌘Z 由排版控制器自己的监听接走（preventDefault），
+  // 这里只在修图上下文处理。 Ctrl 修饰等作用域由 layout_scope 统一判定。
+  if (document.body.dataset.layout === "1") return;
   const enabled = state.historyOn ?? { undo: false, redo: false };
   if (event.shiftKey) {
     if (enabled.redo && !redoBtn.disabled) {
@@ -11835,7 +11183,7 @@ function setGridOpen(on) {
 
 /** FIX11：从修图、选片或排版回到启动页；有活动照片会话时先走既有离页守门。 */
 async function goHome() {
-  const active = Boolean(state.sourceId) || state.gridOpen || !layoutPanelEl.hidden;
+  const active = Boolean(state.sourceId) || state.gridOpen || layout.isActive();
   if (!active) return;
   if (state.sourceId) {
     const resume = () => {
@@ -11850,7 +11198,7 @@ async function goHome() {
 /** FIX11：清空当前会话、浏览与排版状态并回到空白启动页（已通过离页守门后调用）。 */
 function resetToStartPage() {
   if (state.browseMode && state.gridOpen) void saveBrowseState();
-  if (!layoutPanelEl.hidden) closeLayoutPanel();
+  if (layout.isActive()) layout.close();
   if (nativeEdrActive || hdrProbing) void hideNativeHdr(false);
   if (state.nativePhoto) {
     void invoke("prod_photo_hide", {
@@ -12172,13 +11520,7 @@ document.getElementById("open-folder").addEventListener("click", () => pickGroup
 document.getElementById("blank-open-folder").addEventListener("click", () => pickGroup(true));
 // V3-23/1.2：启动页新建排版——从空白画布直接进排版工作区，不依赖先打开照片。
 document.getElementById("blank-new-layout").addEventListener("click", () => {
-  openLayoutPanel();
-  void layoutPanel.createBlank(1920, 1080, `排版 ${new Date().toLocaleDateString()}`).then((doc) => {
-    if (doc) {
-      layoutRenderCurrent();
-      void layoutPanel.refreshList("work").then(layoutRenderLists);
-    }
-  });
+  layout.createBlankFromHome(1920, 1080, `排版 ${new Date().toLocaleDateString()}`);
 });
 
 exportController.bindButtons();
@@ -12439,7 +11781,7 @@ const chrome = createDesktopChrome({
     else document.getElementById("open-folder").click();
   },
   onSelectEditor: () => { if (state.gridOpen) returnToEditor(); },
-  onSelectLayout: () => openLayoutPanel(),
+  onSelectLayout: () => layout.open(),
   onDirectJpeg: () => comparison.viewDirectJpeg(),
   onGoHome: () => { void goHome(); },
 });
@@ -12458,13 +11800,7 @@ recentSession = createRecentSession({
   openBrowse: (paths, source, opts) => openBrowse(paths, source, opts),
   openPath: (path, opts) => openPath(path, opts),
   openNamedSet: (setId) => curation.openNamedSetById(setId),
-  openLayoutWork: async (assetId) => {
-    const opened = await invoke("prod_layout_open", { assetId });
-    openLayoutPanel();
-    layoutRenderCurrent();
-    void layoutPanel.refreshList("work").then(layoutRenderLists);
-    return opened;
-  },
+  openLayoutWork: (assetId) => layout.openWork(assetId),
   readVariant: () => state.variant,
 });
 lifecycle?.add(() => recentSession?.dispose?.());
@@ -12484,7 +11820,7 @@ setActiveToolAction("view");
 const { theme } = chrome.bindAppearance();
 
 toolNavigation.bind();
-wireLayoutPanel();
+layout.wire();
 createToolFinder({
   document, locateTool, status, fail,
   readPanelModel: () => state.panelModel,
@@ -12516,23 +11852,17 @@ const curation = createCurationWorkspace({
   openNamedSetSync,
   layoutBridge: {
     openForSet(context) {
-      layoutSetHandoff = { ...context };
-      openLayoutPanel();
-      layoutStatus("新建或打开目标作品后，点击「带入组图…」核对全组清单");
+      layout.openForSet(context);
     },
     currentTarget() {
-      const panelState = layoutPanel.state;
-      return panelState.assetId
-        ? { assetId: panelState.assetId, revision: panelState.revision, name: panelState.displayName }
-        : null;
+      return layout.currentTarget();
     },
     refresh(assetId) {
       if (!assetId) return;
-      void layoutPanel.open(assetId).then(() => layoutRenderCurrent()).catch(() => {});
+      void layout.panel.open(assetId).then(() => layout.renderCurrent()).catch(() => {});
     },
     clearPending() {
-      layoutSetHandoff = null;
-      syncLayoutBringSet();
+      layout.dropHandoff();
     },
   },
   mayLeave: (resume) => mayLeaveWithSettle("switch", resume),

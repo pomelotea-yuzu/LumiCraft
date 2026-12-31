@@ -146,6 +146,44 @@ impl EditorService {
         })
     }
 
+    /// 从随包内置模板新建独立作品：空框版式原样带入，示例素材不进新作。
+    ///
+    /// # Errors
+    /// 模板 ID 未知、存档未接入或写盘失败时返回稳定错误。
+    pub fn layout_create_from_builtin(
+        &self,
+        template_id: &str,
+        display_name: &str,
+    ) -> Result<LayoutOpen, ServiceError> {
+        let document = crate::layout_builtin::builtin_template_document(template_id)
+            .ok_or(ServiceError::Fault("layout.builtin_template_missing"))?;
+        let archive = self.layout_archive()?;
+        let asset_id = new_layout_asset_id();
+        archive
+            .create_layout_asset(
+                &asset_id,
+                LayoutAssetKind::Work,
+                display_name,
+                &document,
+                "",
+            )
+            .map_err(|_| ServiceError::Fault("layout.create_from_builtin"))?;
+        Ok(LayoutOpen {
+            asset_id,
+            display_name: display_name.to_string(),
+            revision: 1,
+            document,
+            view_state: String::new(),
+            history: None,
+        })
+    }
+
+    /// 随包内置模板卡（离线可选；示例小图路径相对正式前端）。
+    #[must_use]
+    pub fn layout_builtin_cards() -> Vec<crate::layout_builtin::BuiltinTemplateCard> {
+        crate::layout_builtin::builtin_template_cards()
+    }
+
     /// 列出作品或模板（不读文档正文）。
     ///
     /// # Errors

@@ -17,6 +17,29 @@
 .layout-body > aside {
   overflow: auto; padding: 8px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px;
 }
+/* V4-19 任务2 · 首屏示例：画布独占中央，无作品时显示三类成片示例。 */
+#layout-stage { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+#layout-stage > * { flex: 1; min-height: 0; }
+#layout-stage > [hidden] { display: none !important; }
+#layout-welcome {
+  overflow: auto; padding: 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px;
+}
+.layout-welcome-title { font-weight: 600; margin-bottom: 10px; color: var(--muted, #b9a06a); }
+#layout-welcome-cards {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px;
+}
+.layout-example-card {
+  display: flex; flex-direction: column; gap: 4px; padding: 8px; text-align: left;
+  background: var(--surface-2, #2a2a2a); border: 1px solid var(--line); border-radius: 8px;
+  color: inherit; cursor: pointer; font: inherit;
+}
+.layout-example-card:hover, .layout-example-card:focus-visible { border-color: var(--accent, #e8c877); }
+.layout-example-card img {
+  width: 100%; aspect-ratio: 4 / 3; object-fit: contain; border-radius: 4px; background: #1f1f1f;
+}
+.layout-example-card .layout-example-name { font-weight: 600; }
+.layout-example-card .layout-example-desc { font-size: 0.85em; color: var(--muted, #b9a06a); }
+.layout-example-card .layout-example-size { font-size: 0.8em; color: var(--muted, #b9a06a); }
 .layout-list-title { font-weight: 600; font-size: 0.85em; margin: 6px 0; color: var(--muted, #b9a06a); }
 #layout-work-list, #layout-template-list { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
 #layout-work-list button, #layout-template-list button {
@@ -33,6 +56,28 @@
 .layout-canvas-surface .layout-frame.selected { border-color: #e8c877 !important; box-shadow: 0 0 0 2px rgba(232,200,119,0.35); }
 .layout-canvas-surface .layout-frame:focus-visible { outline: 2px solid #e8c877; outline-offset: 1px; }
 #layout-current { font-size: 0.9em; line-height: 1.5; }
+/* V4-19 任务3 · 对象列表与属性：与画布选中同步；属性只读展示。 */
+#layout-object-list, #layout-object-props { display: flex; flex-direction: column; gap: 2px; margin-bottom: 10px; }
+.layout-object-row {
+  text-align: left; padding: 4px 6px; background: transparent;
+  border: 1px solid transparent; border-radius: 4px; color: inherit; cursor: pointer; font: inherit;
+}
+.layout-object-row:hover { background: var(--hover, rgba(255,255,255,0.06)); }
+.layout-object-row.selected { border-color: var(--accent, #e8c877); background: var(--accent-soft, rgba(232,200,119,0.12)); }
+.layout-prop-row { font-size: 0.85em; line-height: 1.5; overflow-wrap: anywhere; color: var(--text-2, inherit); }
+/* 最近作品行：名称 + 尺寸/时间元信息；同名同时间补可区分尾号。 */
+.layout-work-row { display: flex; flex-direction: column; gap: 1px; }
+.layout-work-row .layout-work-name { font-size: 0.92em; }
+.layout-work-row .layout-work-meta { font-size: 0.75em; color: var(--muted, #b9a06a); overflow-wrap: anywhere; }
+#layout-save-state { font-size: 0.85em; color: var(--muted, #b9a06a); }
+#layout-save-state[data-tone="warn"] { color: #e8a06a; }
+#layout-title { font-weight: 600; }
+#layout-works[hidden], #layout-props[hidden] { display: none !important; }
+#layout-pending-fold, #layout-inspect-fold, #layout-ticket-fold { margin: 6px 0; }
+#layout-pending-fold summary, #layout-inspect-fold summary, #layout-ticket-fold summary {
+  cursor: pointer; font-weight: 600; font-size: 0.85em; color: var(--muted, #b9a06a);
+}
+#layout-pending-fold > div, #layout-ticket-fold > div { max-height: 200px; overflow: auto; }
 #layout-inspect-image { display: block; max-width: 100%; height: auto; background: #1f1f1f; margin-bottom: 6px; }
 #layout-inspect-image[hidden] { display: none !important; }
 @media (max-width: 900px) {

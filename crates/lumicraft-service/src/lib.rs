@@ -97,6 +97,7 @@ pub mod layer_diagnostics;
 pub mod layer_thumbnails;
 pub mod layer_tree;
 pub mod layout_assets;
+pub mod layout_builtin;
 pub mod layout_caption;
 pub mod layout_export;
 pub mod layout_export_flow;

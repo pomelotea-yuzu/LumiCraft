@@ -147,7 +147,16 @@ test("正式入口与发行资源不携带样例，1–3 节迁移调用链在�
   const manifest = JSON.parse(readFileSync(new URL("../../manifest.json", import.meta.url), "utf8"));
   assert.ok(manifest.inputs.some((item) => item.path === "src/app/start_desktop.js"), "正式 ESM 图包含启动装配模块");
   assert.ok(manifest.inputs.some((item) => item.path === "src/app/desktop_workspace.js"), "正式 ESM 图包含工作区模块");
-  assert.deepEqual(manifest.runtimeAssets, [], "发行资源无样例数据或演示入口");
+  // V4-19 任务2：随包资源仅排版示例小图（经正式整幅求值预生成，无样例数据或演示入口）。
+  assert.deepEqual(
+    manifest.runtimeAssets,
+    [
+      "assets/layout-examples/photo-border.jpg",
+      "assets/layout-examples/photo-grid.jpg",
+      "assets/layout-examples/free-canvas.jpg",
+    ],
+    "发行资源仅随包排版示例小图",
+  );
   assert.equal(manifest.inputs.some((item) => item.path.includes("culling/sample_app")), false, "正式输入不含样例模块");
   assert.equal(manifest.outputs.some((item) => item.path.includes("culling/sample_app")), false, "正式输出不含样例数据");
   assert.equal(manifest.entry.html, "production.html");

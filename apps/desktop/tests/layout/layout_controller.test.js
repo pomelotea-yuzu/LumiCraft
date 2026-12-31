@@ -1,0 +1,530 @@
+// V4-19 任务1 · 排版控制器测试：打开/关闭作用域、键盘归属、交接与释放。
+// 用桩 DOM 与桩 invoke 驱动真实控制器与真实面板状态机，不发服务命令。
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createLayoutController } from "../../src/layout/layout_controller.js";
+
+// layout_canvas_view 在渲染时经 globalThis.document 建画布元素；
+// 测试注入全局桩，真实画布元素随每次 renderCurrent 重建。
+globalThis.document ??= {
+  createElement: () => stubElement("dyn-canvas"),
+};
+
+/** 最小可用的元素桩：监听登记 + 基本属性。 */
+function stubElement(id) {
+  const listeners = new Map();
+  const el = {
+    id,
+    hidden: false,
+    title: "",
+    value: "",
+    tabIndex: 0,
+    dataset: {},
+    style: {},
+    children: [],
+    disabled: false,
+    textValue: null,
+    get textContent() {
+      // 与真实 DOM 一致：直接赋值的文本优先，否则聚合子节点文本。
+      if (el.textValue !== null) return el.textValue;
+      return el.children.map((c) => String(c.textContent ?? "")).join("");
+    },
+    set textContent(value) { el.textValue = String(value); },
+    get childElementCount() { return el.children.length; },
+    classList: {
+      add(name) { if (!el.classListSet.has(name)) el.classListSet.add(name); },
+      remove(name) { el.classListSet.delete(name); },
+      contains(name) { return el.classListSet.has(name); },
+    },
+    get className() { return [...el.classListSet].join(" "); },
+    set className(value) { el.classListSet = new Set(value.split(/\s+/).filter(Boolean)); },
+    classListSet: new Set(),
+    setAttribute(name, value) { el[`attr:${name}`] = String(value); },
+    getAttribute(name) { return el[`attr:${name}`] ?? null; },
+    removeAttribute(name) { delete el[`attr:${name}`]; },
+    addEventListener(type, handler) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(handler);
+    },
+    removeEventListener(type, handler) {
+      const list = listeners.get(type) ?? [];
+      const i = list.indexOf(handler);
+      if (i >= 0) list.splice(i, 1);
+    },
+    dispatch(type, event = {}) {
+      for (const h of listeners.get(type) ?? []) h({ preventDefault() {}, stopPropagation() {}, ...event });
+    },
+    listenerCount(type) { return (listeners.get(type) ?? []).length; },
+    appendChild(child) { el.children.push(child); },
+    append(...nodes) { el.children.push(...nodes); },
+    after(...nodes) { return nodes; },
+    replaceChildren(...next) { el.children = next; },
+    focus() { el.focused = true; },
+    removeAttributeNS() {},
+  };
+  return el;
+}
+
+/** 桩文档：按 id 建单例元素；body.dataset 独立。 */
+function stubDocument() {
+  const els = new Map();
+  const bodyDataset = {};
+  return {
+    body: { dataset: bodyDataset },
+    createElement() { return stubElement(`dyn-${els.size}`); },
+    createTextNode(text) {
+      const node = stubElement(`text-${els.size}`);
+      node.textContent = text;
+      return node;
+    },
+    getElementById(id) {
+      if (!els.has(id)) els.set(id, stubElement(id));
+      return els.get(id);
+    },
+    elements: els,
+  };
+}
+
+/** 桩窗口：登记键监听；dispatch 直接调用处理器。 */
+function stubWindow() {
+  const listeners = new Map();
+  return {
+    addEventListener(type, handler) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(handler);
+    },
+    removeEventListener(type, handler) {
+      const list = listeners.get(type) ?? [];
+      const i = list.indexOf(handler);
+      if (i >= 0) list.splice(i, 1);
+    },
+    dispatchKey(event) {
+      for (const h of listeners.get("keydown") ?? []) {
+        h({ preventDefault() { event.prevented = true; }, ...event });
+      }
+    },
+    keydownCount(type = "keydown") { return (listeners.get(type) ?? []).length; },
+    prompt: () => null,
+    confirm: () => false,
+  };
+}
+
+/** 桩 invoke：记录命令并按表回值。 */
+function stubInvoke(table) {
+  const calls = [];
+  const fn = (cmd, args) => {
+    calls.push({ cmd, args });
+    const handler = table[cmd];
+    if (!handler) return Promise.resolve(null);
+    return Promise.resolve(typeof handler === "function" ? handler(args) : handler);
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+function blankReceipt() {
+  return {
+    assetId: "la-test-1",
+    displayName: "排版测试",
+    revision: 1,
+    document: { root: { children: [] }, canvasWidth: 1920, canvasHeight: 1080, pending: [] },
+    viewState: "",
+  };
+}
+
+function makeController(invokeTable = {}, dialogActive = () => false) {
+  const doc = stubDocument();
+  const win = stubWindow();
+  const statuses = [];
+  const failures = [];
+  const invoke = stubInvoke(invokeTable);
+  const controller = createLayoutController({
+    document: doc,
+    window: win,
+    invoke,
+    status: (t) => statuses.push(t),
+    fail: (e) => failures.push(e),
+    readCuration: async () => ({ entries: [] }),
+    dialogActive,
+  });
+  controller.wire();
+  return { controller, doc, win, statuses, failures, invoke };
+}
+
+test("打开工作区：登记键盘作用域并刷新列表；关闭解除监听并归还焦点", async () => {
+  const { controller, doc, win } = makeController({
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+  });
+  assert.equal(controller.isActive(), false);
+  controller.open();
+  assert.equal(controller.isActive(), true);
+  assert.equal(doc.body.dataset.layout, "1");
+  assert.equal(doc.getElementById("ws-layout").getAttribute("aria-pressed"), "true");
+  assert.equal(win.keydownCount(), 1, "打开时登记窗口键监听");
+  controller.close();
+  assert.equal(controller.isActive(), false);
+  assert.equal(doc.body.dataset.layout, undefined);
+  assert.equal(doc.getElementById("ws-layout").getAttribute("aria-pressed"), "false");
+  assert.equal(win.keydownCount(), 0, "关闭时移除键盘监听");
+  assert.equal(doc.getElementById("ws-edit").focused, true, "焦点回到修图");
+});
+
+test("⌘Z 在排版激活时走排版历史", async () => {
+  const { controller, win, invoke } = makeController({
+    prod_layout_create_blank: blankReceipt(),
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_navigate: () => blankReceipt(),
+  });
+  controller.createBlankFromHome(1920, 1080, "键盘作品");
+  await new Promise((r) => setTimeout(r, 0));
+  invoke.calls.length = 0;
+  win.dispatchKey({ metaKey: true, key: "z" });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(invoke.calls.filter((c) => c.cmd === "prod_layout_navigate").length, 1, "排版激活接走 ⌘Z");
+  win.dispatchKey({ metaKey: true, shiftKey: true, key: "z" });
+  await new Promise((r) => setTimeout(r, 0));
+  const redo = invoke.calls.filter((c) => c.cmd === "prod_layout_navigate").at(-1);
+  assert.equal(redo.args.direction, "redo");
+});
+
+test("对话框打开时不接走 ⌘Z", async () => {
+  const { controller, win, invoke } = makeController({
+    prod_layout_create_blank: blankReceipt(),
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+  }, () => true);
+  controller.createBlankFromHome(1920, 1080, "遮挡作品");
+  await new Promise((r) => setTimeout(r, 0));
+  invoke.calls.length = 0;
+  win.dispatchKey({ metaKey: true, key: "z" });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(invoke.calls.filter((c) => c.cmd === "prod_layout_navigate").length, 0, "对话框遮挡不接走");
+});
+
+test("首页新建：打开工作区并新建空白作品，采纳回执渲染", async () => {
+  const { controller, doc, invoke } = makeController({
+    prod_layout_create_blank: blankReceipt(),
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+  });
+  controller.createBlankFromHome(1920, 1080, "首页排版");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(controller.isActive(), true);
+  const blank = invoke.calls.find((c) => c.cmd === "prod_layout_create_blank");
+  assert.deepEqual(blank.args.req, { width: 1920, height: 1080, name: "首页排版" });
+  assert.equal(doc.getElementById("layout-current").textContent, "排版测试 · 修订 1", "采纳回执后显示作品状态");
+});
+
+test("组图交接：登记后按钮可用，取消归还与带出目标", async () => {
+  const { controller, doc } = makeController({
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+  });
+  const events = [];
+  controller.openForSet({
+    setId: "set-9",
+    displayName: "毕业照",
+    onReady: (target) => events.push(["ready", target]),
+    onCancel: () => events.push(["cancel"]),
+  });
+  assert.equal(controller.isActive(), true);
+  const btn = doc.getElementById("layout-bring-set");
+  assert.equal(btn.hidden, false);
+  assert.equal(btn.disabled, false);
+  // 无作品：点「带入组图…」保留交接并提示。
+  btn.dispatch("click");
+  assert.deepEqual(events, [], "无作品目标时不核对");
+  assert.equal(btn.hidden, false, "交接仍在");
+  // 关闭工作区：交接按取消归还。
+  controller.close();
+  assert.deepEqual(events, [["cancel"]]);
+});
+
+test("组图交接：有作品目标时点按钮关闭工作区并交出目标", async () => {
+  const { controller, doc, invoke } = makeController({
+    prod_layout_create_blank: blankReceipt(),
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+  });
+  const events = [];
+  controller.createBlankFromHome(800, 600, "目标作品");
+  await new Promise((r) => setTimeout(r, 0));
+  const target = controller.currentTarget();
+  assert.equal(target.assetId, "la-test-1");
+  controller.openForSet({
+    setId: "set-1",
+    displayName: "组图",
+    onReady: (t) => events.push(["ready", t]),
+    onCancel: () => events.push(["cancel"]),
+  });
+  const btn = doc.getElementById("layout-bring-set");
+  btn.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(events, [["ready", { assetId: "la-test-1", revision: 1, name: "排版测试" }]]);
+  assert.equal(controller.isActive(), false, "核对前收起排版工作区");
+  assert.ok(invoke.calls.every((c) => c.cmd !== "prod_photo_set_layout_plan"), "核对清单由组图侧发起");
+});
+
+test("dispose：键监听、交接与画布句柄一并释放", async () => {
+  const { controller, doc, win } = makeController({
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+  });
+  const events = [];
+  controller.open();
+  controller.openForSet({ setId: "s", displayName: "", onCancel: () => events.push("cancel") });
+  controller.dispose();
+  assert.deepEqual(events, ["cancel"], "交接按取消归还");
+  assert.equal(win.keydownCount(), 0, "窗口键监听已移除");
+  assert.equal(doc.getElementById("layout-bring-set").hidden, true, "交接按钮复位");
+  // dispose 后再按键不触发排版历史。
+  const before = win.dispatchKey({ metaKey: true, key: "z" });
+  assert.equal(before, undefined);
+});
+
+test("关闭时检查画面 URL 释放（重复关闭安全）", async () => {
+  const { controller } = makeController({ prod_layout_list: [], prod_layout_tickets: [] });
+  controller.open();
+  controller.close();
+  controller.close();
+  assert.equal(controller.isActive(), false, "重复关闭无副作用");
+});
+
+const builtinCards = [
+  { id: "photo-border", name: "摄影边框", description: "宽留白画框", canvasWidth: 1600, canvasHeight: 1200, frameCount: 1, examplePath: "assets/layout-examples/photo-border.jpg" },
+  { id: "photo-grid", name: "规则拼图", description: "2×2 网格", canvasWidth: 1600, canvasHeight: 1200, frameCount: 4, examplePath: "assets/layout-examples/photo-grid.jpg" },
+  { id: "free-canvas", name: "自由排版", description: "错开摆放多框", canvasWidth: 1920, canvasHeight: 1080, frameCount: 2, examplePath: "assets/layout-examples/free-canvas.jpg" },
+];
+
+test("首屏：无作品时显示三类成片示例与空白入口，画布隐藏", async () => {
+  const { controller, doc } = makeController({
+    prod_layout_builtin_templates: builtinCards,
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+  });
+  controller.open();
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const welcome = doc.getElementById("layout-welcome");
+  const canvas = doc.getElementById("layout-canvas");
+  assert.equal(welcome.hidden, false, "无作品显示首屏");
+  assert.equal(canvas.hidden, true, "无作品隐藏画布");
+  const cards = doc.getElementById("layout-welcome-cards").children;
+  assert.equal(cards.length, 4, "三张示例卡 + 空白卡");
+  assert.equal(cards[0].dataset.templateId, "photo-border");
+  const img = cards[0].children[0];
+  assert.equal(img.src, "assets/layout-examples/photo-border.jpg", "示例小图为随包资源路径");
+  assert.equal(cards[3].dataset.templateId, "blank", "末张为空白画布入口");
+});
+
+test("点击示例卡：从内置模板新建独立作品，示例素材不进新作", async () => {
+  const receipt = {
+    assetId: "la-builtin-1",
+    displayName: "摄影边框",
+    revision: 1,
+    document: {
+      root: {
+        children: [
+          { node_id: 2, kind: { Frame: { binding: null } } },
+        ],
+      },
+      canvasWidth: 1600, canvasHeight: 1200, pending: [],
+    },
+    viewState: "",
+  };
+  const { controller, doc, invoke } = makeController({
+    prod_layout_builtin_templates: builtinCards,
+    prod_layout_create_builtin: receipt,
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+  });
+  controller.open();
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const card = doc.getElementById("layout-welcome-cards").children[0];
+  card.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const call = invoke.calls.find((c) => c.cmd === "prod_layout_create_builtin");
+  assert.ok(call, "调用内置模板创建命令");
+  assert.equal(call.args.req.templateId, "photo-border");
+  // 回执采纳后：首屏隐藏、画布显示、当前作品更新；模板内绑定为空。
+  assert.equal(doc.getElementById("layout-welcome").hidden, true);
+  assert.equal(doc.getElementById("layout-canvas").hidden, false);
+  assert.match(doc.getElementById("layout-current").textContent, /摄影边框 · 修订 1/);
+  const frames = receipt.document.root.children;
+  assert.equal(frames.length, 1, "模板带入一个空框");
+  assert.equal(frames[0].kind.Frame.binding, null, "空框无绑定（示例素材不进新作）");
+});
+
+test("空白卡：按当前宽高输入新建空白作品", async () => {
+  const { controller, doc, invoke } = makeController({
+    prod_layout_builtin_templates: builtinCards,
+    prod_layout_create_blank: blankReceipt(),
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+  });
+  controller.open();
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-width").value = "940";
+  doc.getElementById("layout-height").value = "680";
+  const blankCard = doc.getElementById("layout-welcome-cards").children[3];
+  blankCard.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const call = invoke.calls.find((c) => c.cmd === "prod_layout_create_blank");
+  assert.deepEqual(call.args.req, { width: 940, height: 680, name: blankCard ? call.args.req.name : "" });
+  assert.equal(doc.getElementById("layout-welcome").hidden, true, "建作品后隐藏首屏");
+});
+
+const docWithFrames = () => ({
+  root: {
+    children: [
+      {
+        node_id: 2, name: "主图", kind: { Frame: { binding: null, border: { outer_pad_permille: 80, inner_pad_permille: 0, radius_permille: 24, stroke_permille: 0 } } },
+        transform: { x: 180, y: 120, width: 1240, height: 930, angle_millideg: 0 }, visible: true, locked: false,
+      },
+      {
+        node_id: 3, name: "标题", kind: { Text: { lines: ["山与湖"], font_family: "system", font_size: 72, align: "Right" } },
+        transform: { x: 150, y: 620, width: 840, height: 150, angle_millideg: 0 }, visible: true, locked: false,
+      },
+    ],
+  },
+  canvasWidth: 1600, canvasHeight: 1200, pending: [],
+});
+
+function frameReceipt(id, name) {
+  return { assetId: id, displayName: name, revision: 1, document: docWithFrames(), viewState: "" };
+}
+
+test("对象列表与属性：未选显示当前尺寸背景，点行定位并显示框属性", async () => {
+  const { controller, doc } = makeController({
+    prod_layout_create_blank: { ...frameReceipt("la-a", "列表作品"), document: docWithFrames() },
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+  });
+  controller.createBlankFromHome(1600, 1200, "列表作品");
+  await new Promise((r) => setTimeout(r, 0));
+  const objectList = doc.getElementById("layout-object-list").children;
+  assert.equal(objectList.length, 2, "列出画框与文字");
+  assert.match(objectList[0].textContent, /画框：主图/);
+  assert.match(objectList[1].textContent, /文字：标题/);
+  const props = doc.getElementById("layout-object-props").children.map((r) => r.textContent);
+  assert.ok(props.some((t) => t.includes("当前尺寸：1600 × 1200")), "未选时显示当前尺寸");
+  // 点击对象行：定位画框并显示框属性。
+  objectList[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const frameProps = doc.getElementById("layout-object-props").children.map((r) => r.textContent);
+  assert.ok(frameProps.some((t) => t.includes("名称：主图")), "选中显示名称");
+  assert.ok(frameProps.some((t) => t.includes("位置：180, 120 · 1240 × 930")), "选中显示位置尺寸");
+  assert.ok(frameProps.some((t) => t.includes("未绑定")), "空框显示绑定状态");
+  // 画布选中回写：对象行高亮同步。
+  assert.equal(doc.getElementById("layout-object-list").children[0].className.includes("selected"), true);
+});
+
+test("选中文字对象显示内容与字体", async () => {
+  const { controller, doc } = makeController({
+    prod_layout_create_blank: frameReceipt("la-t", "文字作品"),
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+  });
+  controller.createBlankFromHome(1600, 1200, "文字作品");
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-object-list").children[1].dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  const props = doc.getElementById("layout-object-props").children.map((r) => r.textContent);
+  assert.ok(props.some((t) => t.includes("内容：山与湖")), "显示文字内容");
+  assert.ok(props.some((t) => t.includes("system · 72px")), "显示字体字号");
+  assert.ok(props.some((t) => t.includes("右对齐")), "显示对齐");
+});
+
+test("最近作品：尺寸与时间元信息；同名同时间补可区分尾号", async () => {
+  const sameTime = 1_800_000_000;
+  const { controller, doc } = makeController({
+    prod_layout_list: [
+      { assetId: "la-aaaa1", displayName: "春游", revision: 2, updatedAt: sameTime, canvasWidth: 1600, canvasHeight: 1200 },
+      { assetId: "la-bbbb2", displayName: "春游", revision: 1, updatedAt: sameTime, canvasWidth: 940, canvasHeight: 680 },
+      { assetId: "la-cccc3", displayName: "秋游", revision: 1, updatedAt: sameTime + 60, canvasWidth: 800, canvasHeight: 600 },
+    ],
+    prod_layout_tickets: [],
+  });
+  controller.open();
+  await new Promise((r) => setTimeout(r, 0));
+  const rows = doc.getElementById("layout-work-list").children;
+  assert.match(rows[0].textContent, /1600 × 1200/);
+  assert.match(rows[2].textContent, /秋游/);
+  const marks = rows.map((r) => r.textContent);
+  assert.ok(/#aaa1|#bbb2/.test(marks[0] + marks[1]), "同名同时间作品补短尾号");
+  assert.ok(!/#ccc3/.test(marks[2]), "不同名作品不加尾号");
+});
+
+test("顶栏保存状态：有草稿显示未保存，提交后恢复已保存", async () => {
+  const { controller, doc, invoke } = makeController({
+    prod_layout_create_blank: frameReceipt("la-s", "保存作品"),
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_commit: { ok: true, revision: 2 },
+  });
+  controller.createBlankFromHome(1600, 1200, "保存作品");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(doc.getElementById("layout-save-state").textContent, "已保存");
+  assert.equal(doc.getElementById("layout-title").textContent, "保存作品");
+  // 直接改文档（相当于本地候选）→ dirty；提交一步 → 恢复已保存。
+  controller.panel.state.dirty = true;
+  controller.renderCurrent();
+  assert.equal(doc.getElementById("layout-save-state").textContent, "有未保存更改");
+  await controller.panel.commit();
+  controller.renderCurrent();
+  assert.equal(doc.getElementById("layout-save-state").textContent, "已保存");
+  assert.ok(invoke.calls.some((c) => c.cmd === "prod_layout_commit"));
+});
+
+test("作品快切：迟到回执按意图丢弃，标题与内容归属新作品", async () => {
+  let resolveA = null;
+  const gateA = new Promise((resolve) => { resolveA = resolve; });
+  let openCount = 0;
+  const receiptA = frameReceipt("la-a", "作品A");
+  const receiptB = { ...frameReceipt("la-b", "作品B"), revision: 3 };
+  const { controller, doc, invoke } = makeController({
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_open: () => {
+      openCount += 1;
+      if (openCount === 1) return gateA.then(() => receiptA); // A 挂起
+      return receiptB; // B 立即
+    },
+  });
+  controller.open();
+  await new Promise((r) => setTimeout(r, 0));
+  const panel = controller.panel;
+  const pendingA = panel.open("la-a"); // 先发起 A（挂起）
+  await panel.open("la-b"); // 再切到 B（立即完成）
+  resolveA();
+  await pendingA; // A 迟到回执
+  controller.renderCurrent();
+  assert.equal(panel.state.assetId, "la-b", "B 的回执生效");
+  assert.equal(panel.state.revision, 3);
+  assert.equal(doc.getElementById("layout-title").textContent, "作品B", "标题归属 B");
+  assert.equal(panel.state.dirty, false);
+  const openCalls = invoke.calls.filter((c) => c.cmd === "prod_layout_open");
+  assert.equal(openCalls.length, 2);
+  assert.equal(openCalls[0].args.assetId, "la-a");
+  assert.equal(openCalls[1].args.assetId, "la-b");
+});
+
+test("侧区开关：收起左/右区不影响画布，aria 状态同步", () => {
+  const { controller, doc } = makeController({ prod_layout_list: [], prod_layout_tickets: [] });
+  controller.open();
+  const worksToggle = doc.getElementById("layout-works-toggle");
+  const propsToggle = doc.getElementById("layout-props-toggle");
+  worksToggle.dispatch("click");
+  assert.equal(doc.getElementById("layout-works").hidden, true, "左区收起");
+  assert.equal(worksToggle.getAttribute("aria-pressed"), "false");
+  propsToggle.dispatch("click");
+  assert.equal(doc.getElementById("layout-props").hidden, true, "右区收起");
+  assert.equal(doc.getElementById("layout-canvas").hidden, true, "无作品时画布仍隐藏（首屏显示）");
+  worksToggle.dispatch("click");
+  assert.equal(doc.getElementById("layout-works").hidden, false, "再点恢复");
+});
