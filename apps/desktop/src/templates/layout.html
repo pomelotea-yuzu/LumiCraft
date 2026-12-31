@@ -162,6 +162,19 @@
           <div id="layout-fg-note" class="layout-prop-row" role="status" aria-live="polite"></div>
           <div id="layout-fg-candidates" role="list"></div>
         </section>
+        <!-- V4-20 任务15 · 另存模板隐私清单（应用内确认，不依赖原生弹窗） -->
+        <section id="layout-tpl-dialog" aria-label="另存模板隐私清单" hidden>
+          <div class="layout-fg-picker-head">
+            <strong>另存模板 · 隐私清单</strong>
+            <button id="layout-tpl-cancel" type="button" title="取消另存模板，不修改作品">取消</button>
+          </div>
+          <div class="layout-prop-row">确认下列清理与留用项后写入个人模板；原作品不变。</div>
+          <label class="layout-prop-field"><span>模板名称</span><input id="layout-tpl-name" type="text" aria-label="模板名称" /></label>
+          <div id="layout-tpl-summary" aria-live="polite"></div>
+          <div id="layout-tpl-optional" aria-live="polite"></div>
+          <div id="layout-tpl-note" class="layout-prop-row" role="status" aria-live="polite"></div>
+          <button id="layout-tpl-confirm" type="button" title="按当前清单另存个人模板">确认另存模板</button>
+        </section>
         <details id="layout-pending-fold">
           <summary>待放栏（按确认顺序）</summary>
           <div id="layout-pending-list" role="list"></div>

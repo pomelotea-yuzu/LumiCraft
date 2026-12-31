@@ -56,10 +56,11 @@ function stubElement(id) {
       for (const h of listeners.get(type) ?? []) h({ preventDefault() {}, stopPropagation() {}, ...event });
     },
     listenerCount(type) { return (listeners.get(type) ?? []).length; },
-    appendChild(child) { el.children.push(child); },
-    append(...nodes) { el.children.push(...nodes); },
+    appendChild(child) { child.parentNode = el; el.children.push(child); },
+    append(...nodes) { for (const n of nodes) { if (n && typeof n === "object") n.parentNode = el; el.children.push(n); } },
     after(...nodes) { return nodes; },
     replaceChildren(...next) { el.children = next; },
+    remove() { if (el.parentNode) el.parentNode.children = el.parentNode.children.filter((c) => c !== el); },
     focus() { el.focused = true; },
     removeAttributeNS() {},
     isConnected: true,
@@ -1248,14 +1249,19 @@ test("首屏个人模板：清理后小图缓存、同名区分、按修订建�
     assert.equal(createCall.args.templateId, "tpl-a1234");
     assert.equal(createCall.args.expectedRevision, 2, "按卡片展示的已确认修订建作");
     // 重命名：按期望修订追加。
-    win.prompt = () => "新名字边框";
     controller.close();
     controller.open();
     await new Promise((r) => setTimeout(r, 0));
     await new Promise((r) => setTimeout(r, 0));
-    const renameBtn = doc.getElementById("layout-personal-templates").children[0]
-      .children.find((c) => c.textContent === "重命名");
+    const card = doc.getElementById("layout-personal-templates").children[0];
+    const renameBtn = card.children.find((c) => c.textContent === "重命名");
     renameBtn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    const inlineWrap = card.children.find((c) => c.children?.some((x) => x.textContent === "保存名称"));
+    assert.ok(inlineWrap, "应用内重命名输入（不依赖原生 prompt）");
+    const newNameInput = inlineWrap.children.find((c) => c.type === "text");
+    newNameInput.value = "新名字边框";
+    inlineWrap.children.find((c) => c.textContent === "保存名称").dispatch("click");
     await new Promise((r) => setTimeout(r, 0));
     await new Promise((r) => setTimeout(r, 0));
     const renameCall = invoke.calls.find((c) => c.cmd === "prod_layout_rename_template");
@@ -2673,4 +2679,88 @@ test("任务面板：已发布行与编号保持、可续停止、核对补结�
   assert.equal(box().children[3].dataset.state, "published");
   assert.match(texts(), /已发布 3\/3/);
   assert.ok(statuses.some((s) => s.includes("任务已完成：3/3")));
+});
+
+test("另存模板隐私清单：应用内确认、清除项与可选留用、字符串 Root 变体不抛错（V4-20 任务15）", async () => {
+  const docWith = (rootChildren) => ({
+    canvasWidth: 1600, canvasHeight: 1200, pending: [],
+    root: { children: rootChildren },
+  });
+  const frame = {
+    node_id: 2, name: "主图",
+    kind: { Frame: { framing: { fit: "Fill", scale_percent: 100, center_x_permille: 500, center_y_permille: 500 }, border: { outer_pad_permille: 0, inner_pad_permille: 0, radius_permille: 0, stroke_permille: 0, stroke_color: { r: 0, g: 0, b: 0 }, shadow: null }, binding: { content_id: "cid", variant_id: "", revision: 1 }, mask: null } },
+    transform: { x: 10, y: 10, width: 400, height: 300, angle_millideg: 0, flip_h: false, flip_v: false },
+    visible: true, locked: false, children: [],
+  };
+  const text = {
+    node_id: 4, name: "私人文字",
+    kind: { Text: { lines: ["私人签名"], font_family: "system", font_size: 24, font_weight: 400, letter_spacing_permille: 0, line_height_permille: 1200, color: { r: 1, g: 1, b: 1 }, align: "Left", wrap: true } },
+    transform: { x: 40, y: 340, width: 200, height: 40, angle_millideg: 0, flip_h: false, flip_v: false },
+    visible: true, locked: false, children: [],
+  };
+  const caption = {
+    node_id: 5, name: "题签 5",
+    kind: { Caption: { source_frame_id: 2, fields: [{ kind: "Iso", format: "", value: { Manual: "私人 ISO" } }], style: { font_family: "system", font_weight: 400, font_size: 24, letter_spacing_permille: 0, line_height_permille: 1200, color: { r: 1, g: 1, b: 1 }, align: "Left", wrap: true }, missing: "Omit" } },
+    transform: { x: 40, y: 400, width: 200, height: 40, angle_millideg: 0, flip_h: false, flip_v: false },
+    visible: true, locked: false, children: [],
+  };
+  let saveCall = null;
+  const { controller, doc, invoke, statuses } = makeController({
+    prod_layout_create_blank: { assetId: "la-tpl", displayName: "带内容作品", revision: 1, document: docWith([frame, text, caption]), viewState: "" },
+    prod_layout_list: [],
+    prod_layout_tickets: [],
+    prod_layout_preview_template: {
+      emptiedFrames: [2], clearedPending: 0, clearedAutoFields: 0, clearedForegrounds: 0, removedNodes: [4],
+      document: docWith([frame, caption]), workRevision: 1, templateId: "", templateRevision: 0,
+    },
+    prod_layout_save_template: (args) => {
+      saveCall = args.req;
+      return { ok: true, templateId: "tpl-1", emptiedFrames: [2], removedNodes: [4], clearedAutoFields: 0, clearedPending: 0 };
+    },
+  });
+  controller.createBlankFromHome(1600, 1200, "带内容作品");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-save-template").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  const dialog = doc.getElementById("layout-tpl-dialog");
+  assert.equal(dialog.hidden, false, "应用内隐私清单展开（不依赖原生弹窗）");
+  const all = (el) => [String(el.textContent ?? ""), ...(el.children ?? []).flatMap(all)];
+  const dialogText = [
+    doc.getElementById("layout-tpl-summary"),
+    doc.getElementById("layout-tpl-optional"),
+  ].flatMap(all).join("\n");
+  assert.match(dialogText, /将清除 1 个照片绑定/);
+  assert.match(dialogText, /默认保留：画布尺寸/);
+  assert.match(dialogText, /留用文字节点 4/);
+  assert.match(dialogText, /留用题签 5 的手动字段「感光度」/);
+  // 默认全部不勾选；勾选文字与题签手动覆盖后确认另存。
+  const findAll = (root, pred, out = []) => {
+    if (pred(root)) out.push(root);
+    for (const child of root.children ?? []) findAll(child, pred, out);
+    return out;
+  };
+  const checks = findAll(doc.getElementById("layout-tpl-optional"), (el) => el.type === "checkbox");
+  assert.equal(checks.length, 2, "两项可选私人内容");
+  checks[0].checked = true;
+  checks[0].dispatch("change");
+  checks[1].checked = true;
+  checks[1].dispatch("change");
+  doc.getElementById("layout-tpl-confirm").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(saveCall, "确认后提交另存模板");
+  assert.deepEqual(saveCall.keepNodes, [4], "按勾选留用文字");
+  assert.deepEqual(saveCall.keepManualOverrides, [[5, 0]], "按勾选留用题签手动字段");
+  assert.equal(dialog.hidden, true, "确认后收起清单");
+  assert.ok(statuses.some((s) => s.includes("原片与私人内容已按清单清理")));
+  // 取消不发保存命令
+  doc.getElementById("layout-save-template").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  doc.getElementById("layout-tpl-cancel").dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(saveCall.keepNodes.length, 1, "取消后无新增保存");
+  assert.equal(doc.getElementById("layout-tpl-dialog").hidden, true);
 });

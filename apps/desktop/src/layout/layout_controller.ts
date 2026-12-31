@@ -287,6 +287,10 @@ export function createLayoutController(deps: LayoutControllerDeps) {
 
   // V4-20 任务1 · 题签属性草稿：选中题签后在本机编辑，整表一次提交（一步历史）；
   // 选择其他对象或取消选择即丢弃草稿（取消语义）。
+  const CAPTION_KIND_LABELS = new Map<string, string>([
+    ["Camera", "机身"], ["Lens", "镜头"], ["FocalLength", "焦距"], ["Aperture", "光圈"],
+    ["Shutter", "快门"], ["Iso", "感光度"], ["Date", "日期"],
+  ]);
   const CAPTION_KINDS: ReadonlyArray<readonly [string, string]> = [
     ["Camera", "机身"],
     ["Lens", "镜头"],
@@ -340,6 +344,18 @@ export function createLayoutController(deps: LayoutControllerDeps) {
   let sliceForegrounds: Array<Record<string, unknown>> = [];
   let sliceSyncKey = "";
   let sliceInputsKey = "";
+  // V4-20 任务15 · 另存模板隐私清单（应用内确认，替代原生 window.prompt/confirm）。
+  let templateDialog: {
+    assetId: string;
+    revision: number;
+    preview: Record<string, unknown>;
+    textNodes: number[];
+    badgeNodes: number[];
+    captionOverrides: Array<{ nodeId: number; index: number; label: string }>;
+    keepNodes: Set<number>;
+    keepBadgeNodes: Set<number>;
+    keepOverrides: Set<string>;
+  } | null = null;
   // V4-20 任务12 · 套版逐行导出待接纳的预检上下文。
   let batchExportPending: {
     draftId: string;
@@ -678,17 +694,48 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     rename.className = "layout-personal-rename";
     rename.textContent = "重命名";
     rename.title = "按期望修订重命名模板（身份不变）";
+    let renameOpen = false;
     registry.add(rename, "click", () => {
-      const next = win.prompt("模板名称", displayName);
-      if (!next || next === displayName) return;
-      void panel.renameTemplate(assetId, revision, next).then((receipt) => {
-        if (!receipt) {
-          layoutStatus("重命名失败：模板已由别处更新，已刷新列表");
-        } else {
-          layoutStatus(`模板已重命名为「${next}」`);
-        }
-        void panel.refreshList("template").then(renderLists);
+      if (renameOpen) return;
+      renameOpen = true;
+      const wrap = document.createElement("div");
+      wrap.className = "layout-prop-field";
+      const label = document.createElement("span");
+      label.textContent = "新名称";
+      const input = document.createElement("input");
+      input.type = "text";
+      input.value = displayName;
+      input.setAttribute("aria-label", "新模板名称");
+      const ok = document.createElement("button");
+      ok.type = "button";
+      ok.textContent = "保存名称";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.textContent = "取消";
+      registry.add(cancel, "click", () => {
+        renameOpen = false;
+        wrap.remove();
       });
+      registry.add(ok, "click", () => {
+        const next = input.value.trim();
+        if (!next || next === displayName) {
+          renameOpen = false;
+          wrap.remove();
+          return;
+        }
+        void panel.renameTemplate(assetId, revision, next).then((receipt) => {
+          renameOpen = false;
+          wrap.remove();
+          if (!receipt) {
+            layoutStatus("重命名失败：模板已由别处更新，已刷新列表");
+          } else {
+            layoutStatus(`模板已重命名为「${next}」`);
+            renderLists();
+          }
+        });
+      });
+      wrap.append(label, input, ok, cancel);
+      card.appendChild(wrap);
     });
     card.append(img, name, meta, create, rename);
     if (!cached && !templateThumbPending.has(key)) {
@@ -2136,6 +2183,82 @@ export function createLayoutController(deps: LayoutControllerDeps) {
     return walk(root);
   }
 
+  function closeTemplateDialog(): void {
+    templateDialog = null;
+    const box = el("layout-tpl-dialog");
+    if (box) box.hidden = true;
+  }
+
+  /** 渲染隐私清单：明确列出清除项、默认留用项与可逐项勾选的私人内容。 */
+  function renderTemplateDialog(): void {
+    const box = el("layout-tpl-dialog");
+    const summary = el("layout-tpl-summary");
+    const optional = el("layout-tpl-optional");
+    const nameInput = el("layout-tpl-name") as HTMLInputElement | null;
+    const note = el("layout-tpl-note");
+    if (!box || !summary || !optional) return;
+    const state = templateDialog;
+    if (!state) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    if (nameInput && !nameInput.value) nameInput.value = `${panel.state.displayName || "作品"} 模板`;
+    if (note) note.textContent = "默认不携带原片、路径、自动拍摄值与私人文字/标识；确认后写入个人模板。";
+    const preview = state.preview;
+    const lines = [
+      `将清除 ${(preview.emptiedFrames as unknown[] | undefined)?.length ?? 0} 个照片绑定、${Number(preview.clearedPending ?? 0)} 条待放项、${Number(preview.clearedAutoFields ?? 0)} 项自动字段、${Number(preview.clearedForegrounds ?? 0)} 个照片专属前景`,
+      "默认保留：画布尺寸、画框几何/边框/取景规则、题签槽与格式、切片几何与手动顺序、装饰形状",
+    ];
+    const doc = preview.document as Record<string, unknown> | undefined;
+    if (doc?.slices) lines.push("切片设置：保留行数、列数、裁切、切线、留隙与出片顺序");
+    summary.replaceChildren();
+    for (const line of lines) {
+      const row = document.createElement("div");
+      row.className = "layout-prop-row";
+      row.textContent = line;
+      summary.appendChild(row);
+    }
+    optional.replaceChildren();
+    const addCheck = (label: string, checked: boolean, onChange: (value: boolean) => void): void => {
+      const wrap = document.createElement("label");
+      wrap.className = "layout-prop-field";
+      const span = document.createElement("span");
+      span.textContent = label;
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = checked;
+      registry.add(input, "change", () => onChange(input.checked === true));
+      wrap.append(span, input);
+      optional.appendChild(wrap);
+    };
+    for (const nodeId of state.textNodes) {
+      addCheck(`留用文字节点 ${nodeId}`, false, (checked) => {
+        if (checked) state.keepNodes.add(nodeId);
+        else state.keepNodes.delete(nodeId);
+      });
+    }
+    for (const nodeId of state.badgeNodes) {
+      addCheck(`留用本机标识 ${nodeId}`, false, (checked) => {
+        if (checked) state.keepBadgeNodes.add(nodeId);
+        else state.keepBadgeNodes.delete(nodeId);
+      });
+    }
+    for (const item of state.captionOverrides) {
+      addCheck(`留用题签 ${item.nodeId} 的手动字段「${item.label}」`, false, (checked) => {
+        const key = `${item.nodeId}:${item.index}`;
+        if (checked) state.keepOverrides.add(key);
+        else state.keepOverrides.delete(key);
+      });
+    }
+    if (state.textNodes.length === 0 && state.badgeNodes.length === 0 && state.captionOverrides.length === 0) {
+      const row = document.createElement("div");
+      row.className = "layout-prop-row";
+      row.textContent = "当前作品没有可选留用的文字、标识或题签手动覆盖";
+      optional.appendChild(row);
+    }
+  }
+
   // V4-20 任务10 · 切片设置、切线与裁切/留隙编辑、清单与画布叠加。
   function currentSlices(): Record<string, unknown> | null {
     const doc = panel.state.document as Record<string, unknown> | null;
@@ -3054,6 +3177,7 @@ export function createLayoutController(deps: LayoutControllerDeps) {
           if (opened) {
             selectedBatchRowId = null;
             clearBatchMedia();
+    closeTemplateDialog();
             renderCurrent();
             layoutStatus("已打开该行生成的独立作品");
           }
@@ -3808,17 +3932,86 @@ export function createLayoutController(deps: LayoutControllerDeps) {
       });
     });
     registry.add(el("layout-save-template"), "click", () => {
-      const name = win.prompt("模板名称", "我的摄影边框");
-      if (!name) return;
+      const s = panel.state;
+      if (!s.assetId || !s.document) {
+        layoutStatus("先打开作品再另存模板");
+        return;
+      }
+      const assetId = s.assetId;
+      const revision = s.revision;
+      const doc = s.document as Record<string, unknown>;
+      const textNodes: number[] = [];
+      const badgeNodes: number[] = [];
+      const captionOverrides: Array<{ nodeId: number; index: number; label: string }> = [];
+      const walk = (node: LayoutNodeLike): void => {
+        // serde 单元变体（如 "Root"）反序列化为字符串，判别前先排除非对象；
+        // 根节点无 kind，仍须继续遍历子节点。
+        const rawKind = node.kind;
+        if (rawKind && typeof rawKind === "object") {
+          const kind = rawKind as Record<string, unknown>;
+          const nodeId = nodeIdOf(node);
+          if ("Text" in kind && nodeId !== null) textNodes.push(nodeId);
+          if ("Badge" in kind && nodeId !== null) badgeNodes.push(nodeId);
+          if ("Caption" in kind && nodeId !== null) {
+            const caption = (kind.Caption ?? {}) as Record<string, unknown>;
+            (caption.fields as Array<Record<string, unknown>> | undefined)?.forEach((field, index) => {
+              if (typeof field.value === "object" && field.value !== null && "Manual" in (field.value as Record<string, unknown>)) {
+                captionOverrides.push({ nodeId, index, label: String(CAPTION_KIND_LABELS.get(String(field.kind ?? "")) ?? field.kind ?? "字段") });
+              }
+            });
+          }
+        }
+        for (const child of node.children ?? []) walk(child);
+      };
+      walk(doc.root as LayoutNodeLike);
       void panel.previewTemplate().then((preview: Record<string, unknown> | null) => {
-        if (!preview) { layoutStatus("模板清理预览失败"); return; }
-        const clearedFrames = (preview.emptiedFrames as unknown[] | undefined)?.length ?? 0;
-        const clearedPending = (preview.clearedPending as number | undefined) ?? 0;
-        const keptSlices = preview.document && (preview.document as Record<string, unknown>).slices
-          ? "保留切片几何与出片顺序" : "无切片设置";
-        const summary = `将清除 ${clearedFrames} 个照片绑定、${clearedPending} 条待放项；${keptSlices}。确认另存？`;
-        if (!win.confirm(summary)) return;
-        void panel.saveTemplate(name).then(() => renderCurrent());
+        if (panel.state.assetId !== assetId || panel.state.revision !== revision) return;
+        if (!preview) {
+          layoutStatus("模板清理预览失败：作品或目标模板已变化，请重试");
+          return;
+        }
+        templateDialog = {
+          assetId,
+          revision,
+          preview,
+          textNodes,
+          badgeNodes,
+          captionOverrides,
+          keepNodes: new Set<number>(),
+          keepBadgeNodes: new Set<number>(),
+          keepOverrides: new Set<string>(),
+        };
+        renderTemplateDialog();
+      });
+    });
+    registry.add(el("layout-tpl-cancel"), "click", () => {
+      closeTemplateDialog();
+      layoutStatus("已取消另存模板：作品未改动");
+    });
+    registry.add(el("layout-tpl-confirm"), "click", () => {
+      const state = templateDialog;
+      if (!state) return;
+      const nameInput = el("layout-tpl-name") as HTMLInputElement | null;
+      const name = (nameInput?.value ?? "").trim();
+      if (!name) {
+        const note = el("layout-tpl-note");
+        if (note) note.textContent = "请填写模板名称";
+        return;
+      }
+      const keepManualOverrides: Array<[number, number]> = [];
+      for (const key of state.keepOverrides) {
+        const [node, index] = key.split(":").map(Number);
+        if (Number.isInteger(node) && Number.isInteger(index)) keepManualOverrides.push([node, index]);
+      }
+      void panel.saveTemplate(name, {
+        expectedWorkRevision: state.revision,
+        keepNodes: [...state.keepNodes],
+        keepBadgeNodes: [...state.keepBadgeNodes],
+        keepManualOverrides,
+      }).then(() => {
+        closeTemplateDialog();
+        layoutStatus(`已另存个人模板「${name}」：原片与私人内容已按清单清理`);
+        renderCurrent();
       });
     });
     registry.add(el("layout-build-grid"), "click", () => {
