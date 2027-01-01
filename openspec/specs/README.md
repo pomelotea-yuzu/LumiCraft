@@ -2,6 +2,9 @@
 
 ## 活动规范
 
+- [CLI 回归命令](cli-regression-command/spec.md) · FIX10 交付，V4-23 增补：顶层与子命令帮助、应用与引擎版本字段兼容、公共 JSON 信封与 0/1/2/3 退出编码、非法请求先于成像检查、`plan` 与 `regress` 结构化结果，以及发布后回读/对照失败仍保留本次实际发布路径与字节数（并合并 FIX10 重复诊断条款）。
+- [CLI 照片导出](cli-photo-export/spec.md) · V4-23。只读档库照片/版本/预设查询与确切修订读取；文件、选择器与首版 JSON 配置归一化；复用桌面预设投影、参数有效合并、LUT 文件解析与只读绑定；共用预检行计划、冻结执行与共享目录句柄发布保护，逐项结果、可重试选择器与部分完成退出码；与桌面共享成像配方和不覆盖语义。验证范围与限制见[归档交接](../changes/archive/2027-01-01-export-photos-from-cli/HANDOFF.md)。
+
 - [桌面构建与验证](desktop-build-verification/spec.md) · V4-01。开发、检查、无 bundle Release 与候选共用锁定依赖与同一正式前端构建入口；官方 Tauri SDK 与许可声明进入构建输出，Node 自动发现正式测试并由本机与 macOS CI 共用，应用冒烟先核对其实际解析的数据根。诊断运行显式启用时分别记录目标面板可操作与正确照片 Canvas 绘制端点。具体验证边界见[归档交接](../changes/archive/2026-12-23-unify-desktop-build-and-tests/HANDOFF.md)。
 
 - [macOS 本机交付](local-macos-delivery/spec.md) · V3-27。已在当前 Apple Silicon Mac 核对离线启动、旧库升级、选片／修图／整幅排版出片与恢复。最终包和验证边界见[任务](../changes/archive/2026-12-22-qualify-local-macos-delivery/tasks.md)。
