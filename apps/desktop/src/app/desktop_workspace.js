@@ -11712,7 +11712,7 @@ window.addEventListener("keydown", (event) => {
 }
 
 // FIX10 · 任务25：备份与完整备份对话框由 shell/backup_session.js 装配并随生命周期释放。
-const { bundleDialogs, backupDialogs } = createBackupSession({
+const { bundleDialogs, backupDialogs, selectiveDialogs } = createBackupSession({
   document,
   invoke,
   openTopLayer,
@@ -11785,6 +11785,8 @@ const chrome = createDesktopChrome({
   onSelectLayout: () => layout.open(),
   onDirectJpeg: () => comparison.viewDirectJpeg(),
   onGoHome: () => { void goHome(); },
+  // V4-22/任务1：设置 → 备份与恢复 → 选择性恢复独立入口。
+  onSelectiveRestore: () => selectiveDialogs.open(),
 });
 const { startPage } = chrome;
 // FIX10 · 任务25：最近工作刷新、打开、重定位与记录由 shell/recent_session.js 持有。

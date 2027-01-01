@@ -80,6 +80,8 @@ pub(crate) mod refine;
 pub(crate) mod repair;
 /// V4-21 · 个人资源目录：投影、元数据操作与具名水印。
 pub(crate) mod resources;
+/// V4-22 · 选择性恢复命令。
+pub(crate) mod selective;
 /// V3-26 · 资源分享包命令。
 pub(crate) mod share;
 pub(crate) mod skin;

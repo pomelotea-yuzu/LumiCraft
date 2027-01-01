@@ -16,6 +16,8 @@ pub mod inspect;
 /// V3-02 · 自动轮换的本机近期备份。
 pub mod rotation;
 pub mod schema;
+/// V4-22 · 选择性恢复：候选读取、依赖预检与结果查询。
+pub mod selective;
 pub mod stage;
 pub mod switch;
 /// V3-02 · 升级前保护与副本迁移。

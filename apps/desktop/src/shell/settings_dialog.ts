@@ -74,6 +74,8 @@ export interface SettingsDeps {
   onOpenLayout?: () => void;
   /** 导出页「打开修图」：关闭设置并进入修图（导出面板所在）工作区。 */
   onOpenEditor?: () => void;
+  /** V4-22/任务1：独立的选择性恢复入口（保留整库恢复入口不变）。 */
+  onSelectiveRestore?: () => void;
 }
 
 export interface SettingsDialog {
@@ -101,6 +103,7 @@ export function createSettingsDialog({
   onOpenStyle,
   onOpenLayout,
   onOpenEditor,
+  onSelectiveRestore,
 }: SettingsDeps): SettingsDialog {
   // V4-21/任务1：设置页异步状态统一挂请求代次；重开（sync）或离页（dispose）作废在途结果，
   // 晚到的预览、用量与状态只补记已执行的写操作，不覆盖新上下文。
@@ -573,6 +576,8 @@ export function createSettingsDialog({
   on(get("settings-open-style"), "click", () => onOpenStyle?.());
   on(get("settings-open-layout"), "click", () => onOpenLayout?.());
   on(get("settings-open-editor"), "click", () => onOpenEditor?.());
+  // V4-22/任务1：选择性恢复独立入口；整库「打开备份与恢复…」入口保持原样。
+  on(get("settings-selective-restore"), "click", () => onSelectiveRestore?.());
 
   function dispose() {
     // 离页释放：页面监听随 AbortController 释放，在途异步结果一并作废。

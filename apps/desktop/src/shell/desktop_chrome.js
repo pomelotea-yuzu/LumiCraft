@@ -26,6 +26,7 @@ export function createDesktopChrome({
   onSelectLayout,
   onDirectJpeg,
   onGoHome,
+  onSelectiveRestore,
 }) {
   let settingsDialog = null;
   let theme = null;
@@ -128,6 +129,8 @@ export function createDesktopChrome({
       onOpenStyle: () => { startPage.closeSettings(); onSelectEditor?.(); },
       onOpenLayout: () => { startPage.closeSettings(); onSelectLayout?.(); },
       onOpenEditor: () => { startPage.closeSettings(); onSelectEditor?.(); },
+      // V4-22/任务1：选择性恢复独立入口；先收起设置再打开顶层对话框。
+      onSelectiveRestore: () => { startPage.closeSettings(); onSelectiveRestore?.(); },
     });
     lifecycle?.add(() => settingsDialog?.dispose?.());
     shell = bindDesktopShell(document, {

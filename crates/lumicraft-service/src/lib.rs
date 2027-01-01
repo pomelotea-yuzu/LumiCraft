@@ -946,6 +946,8 @@ pub struct EditorService {
     backup_ticket: Mutex<Option<backup::flow::RestoreTicket>>,
     /// V3-26 · 当前完整备份目录包恢复票；与单文件备份票分开仲裁。
     bundle_ticket: Mutex<Option<backup::bundle::restore::BundleTicket>>,
+    /// V4-22 · 当前选择性恢复候选（已核对身份并落在私有暂存）；换选或关闭即释放暂存。
+    selective_candidate: Mutex<Option<backup::selective::OpenedCandidate>>,
     /// V4-03：日常自动副本的最近成功、最近失败与在途状态。
     auto_backup_status: Mutex<backup::rotation::AutoBackupStatus>,
     auto_backup_busy: AtomicBool,
@@ -1246,6 +1248,7 @@ impl EditorService {
             backup_gate: backup::gate::WriteGate::new(),
             backup_ticket: Mutex::new(None),
             bundle_ticket: Mutex::new(None),
+            selective_candidate: Mutex::new(None),
             auto_backup_status: Mutex::new(backup::rotation::AutoBackupStatus::default()),
             auto_backup_busy: AtomicBool::new(false),
             boot_block: Mutex::new(None),
@@ -7232,6 +7235,142 @@ impl EditorService {
         {
             let _ = std::fs::remove_dir_all(parent);
         }
+    }
+
+    // ---- V4-22 · 选择性恢复 ----------------------------------------------------
+
+    /// 打开一份选择性恢复候选并核对身份：现行目录包或受支持的旧 `.lcbackup` 单文件。
+    ///
+    /// 旧快照只在私有暂存副本上升级后复核；清单声明缺失的载荷不拒绝候选。成功后换下的
+    /// 旧候选立即释放其暂存。
+    ///
+    /// # Errors
+    ///
+    /// 无数据目录、活动恢复记录受阻、候选损坏／不兼容／含链接或特殊文件、私有暂存不可写。
+    pub fn selective_restore_open(
+        &self,
+        path: &Path,
+        kind: &str,
+    ) -> Result<backup::selective::CandidateView, ServiceError> {
+        let workspace = self.backup_workspace_dir()?;
+        self.adjudicate_active_restore(&workspace)?;
+        let opened = backup::selective::open_candidate(&workspace, path, kind)
+            .map_err(ServiceError::Backup)?;
+        let view = opened.view.clone();
+        let mut slot = self
+            .selective_candidate
+            .lock()
+            .map_err(|_| ServiceError::Fault("selective.candidate_slot"))?;
+        let previous = slot.take();
+        *slot = Some(opened);
+        drop(slot);
+        drop(previous);
+        Ok(view)
+    }
+
+    /// 关闭当前选择性恢复候选并清理其私有暂存。带候选标识时只关闭仍为当前的那个，
+    /// 避免迟到释放影响已换上的新候选。
+    pub fn selective_restore_close(&self, candidate_id: Option<&str>) {
+        if let Ok(mut slot) = self.selective_candidate.lock() {
+            let should_close = match (slot.as_ref(), candidate_id) {
+                (Some(current), Some(id)) => current.view.candidate_id == id,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if should_close {
+                let old = slot.take();
+                drop(slot);
+                drop(old);
+            }
+        }
+    }
+
+    /// 当前选择性恢复候选标识（诊断与后续步骤绑定用）。
+    #[must_use]
+    pub fn selective_restore_candidate_id(&self) -> Option<String> {
+        self.selective_candidate
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|c| c.view.candidate_id.clone()))
+    }
+
+    /// 列出当前候选的已保存照片方案与排版作品（含备份时间、照片总数），支持按名称查找。
+    ///
+    /// 分页返回，单页上限 200；每条带确切修订与修订令牌。
+    ///
+    /// # Errors
+    ///
+    /// 无当前候选、候选标识已过期或候选快照索引不可读。
+    pub fn selective_restore_catalog(
+        &self,
+        candidate_id: Option<&str>,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<backup::selective::CatalogPage, ServiceError> {
+        let slot = self
+            .selective_candidate
+            .lock()
+            .map_err(|_| ServiceError::Fault("selective.candidate_slot"))?;
+        let candidate = slot
+            .as_ref()
+            .ok_or(ServiceError::Stale("selective.no_candidate"))?;
+        if let Some(id) = candidate_id.filter(|id| !id.is_empty())
+            && candidate.view.candidate_id != id
+        {
+            return Err(ServiceError::Stale("selective.candidate_stale"));
+        }
+        let (offset, limit) = backup::selective::catalog::normalize_page(offset, limit);
+        let (matched, items) =
+            backup::selective::catalog::catalog(&candidate.staged_snapshot, query, offset, limit)
+                .map_err(ServiceError::Backup)?;
+        let total_items = backup::selective::catalog::count_items(&candidate.staged_snapshot)
+            .map_err(ServiceError::Backup)?;
+        let view = &candidate.view;
+        Ok(backup::selective::CatalogPage {
+            candidate_id: view.candidate_id.clone(),
+            kind: view.kind.clone(),
+            created_at: view.created_at,
+            photo_count: view.photo_count,
+            work_count: view.work_count,
+            variant_count: view.variant_count,
+            total_items,
+            matched_items: matched,
+            offset,
+            limit,
+            has_more: offset.saturating_add(items.len()) < matched,
+            query: query.trim().to_string(),
+            items,
+        })
+    }
+
+    /// 用备份内选中修订生成按需预览小图；不改当前档库、会话与候选状态。
+    ///
+    /// 返回回执元数据与 PNG 字节；过期修订、缺件或渲染失败返回稳定错误，目录仍可用。
+    ///
+    /// # Errors
+    ///
+    /// 无当前候选、候选或修订已过期、条目不存在、预览资源缺失、渲染失败或预算不足。
+    pub fn selective_restore_preview(
+        &self,
+        req: &backup::selective::SelectivePreviewReq,
+    ) -> Result<(backup::selective::SelectivePreviewMeta, Vec<u8>), ServiceError> {
+        let candidate = {
+            let slot = self
+                .selective_candidate
+                .lock()
+                .map_err(|_| ServiceError::Fault("selective.candidate_slot"))?;
+            let current = slot
+                .as_ref()
+                .ok_or(ServiceError::Stale("selective.no_candidate"))?;
+            if let Some(id) = req.candidate_id.as_deref().filter(|id| !id.is_empty())
+                && current.view.candidate_id != id
+            {
+                return Err(ServiceError::Stale("selective.candidate_stale"));
+            }
+            current.preview_candidate()
+        };
+        backup::selective::render_preview(self, &candidate, req)
     }
 
     /// 手动创建备份：一致快照 → 封装 v1 → 无覆盖发布。成功仅在文件已发布时回报。
