@@ -23,6 +23,9 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     confirmDependencies: document.getElementById("bundle-confirm-dependencies"),
     confirmChecks: document.getElementById("bundle-confirm-checks"),
     confirmNote: document.getElementById("bundle-confirm-note"),
+    confirmPrefs: document.getElementById("bundle-confirm-prefs"),
+    confirmPrefsGroups: document.getElementById("bundle-confirm-prefs-groups"),
+    confirmPrefsApply: document.getElementById("bundle-confirm-prefs-apply"),
     confirmCancel: document.getElementById("bundle-confirm-cancel"),
     confirmApply: document.getElementById("bundle-confirm-apply"),
     migrationCheck: document.getElementById("bundle-migration-check"),
@@ -73,8 +76,13 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     },
     preflightCreate: (path, includeOriginals) =>
       invoke("prod_bundle_create_preflight", { path, includeOriginals }),
-    publish: (path, includeOriginals, preferences) =>
-      invoke("prod_bundle_publish", { path, includeOriginals, preferences }),
+    publish: (path, includeOriginals, preferences) => {
+      const groups = Array.isArray(preferences?.__groups) ? preferences.__groups : [];
+      if (groups.length > 0) {
+        return invoke("prod_bundle_publish_with_groups", { path, includeOriginals, groups });
+      }
+      return invoke("prod_bundle_publish", { path, includeOriginals, preferences });
+    },
     pickBundleDir: async () => {
       const hint = await invoke("prod_boot_hint").catch(() => ({}));
       if (hint?.v326BundleOpen) return hint.v326BundleOpen;
@@ -85,6 +93,9 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
       return Array.isArray(chosen) ? chosen[0] : chosen;
     },
     precheck: (path) => invoke("prod_bundle_precheck", { path }),
+    applyPreferences: (ticket, prefsDigest, groups) =>
+      invoke("prod_bundle_preferences_apply", { ticket, prefsDigest, groups }),
+    cancelPreferences: (ticket) => invoke("prod_bundle_preferences_cancel", { ticket }),
     pickOriginalsDir: async () => {
       const hint = await invoke("prod_boot_hint").catch(() => ({}));
       if (hint?.v326OriginalsDir) return hint.v326OriginalsDir;
@@ -176,7 +187,10 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
     els.createPreflightApply.disabled = true;
     if (els.createPreflightNote) els.createPreflightNote.textContent = "正在写入并校验…";
     try {
-      const r = await controller.confirmCreate({});
+      const selectedGroups = Array.from(
+        document.querySelectorAll("#bundle-pref-groups input[data-pref-group]:checked") || [],
+      ).map((input) => input.getAttribute("data-pref-group")).filter(Boolean);
+      const r = await controller.confirmCreate({ __groups: selectedGroups });
       closeCreatePreflight();
       if (!r.ok) {
         els.note.textContent = r.reason === "cancelled" ? "已取消" : `创建失败：${r.reason}；可换位置或重试`;
@@ -218,9 +232,58 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
       ? `需留意 ${attention.length} 项缺件或损坏，恢复后仍可按身份重连。`
       : "依赖核验通过，缺件可在恢复后重连。";
     els.confirmNote.textContent = "";
+    renderRestorePreferences(r.summary);
     els.confirm.hidden = false;
     openTopLayer(els.confirm, els.confirmCancel, () => els.confirmCancel.click());
   }
+  function renderRestorePreferences(summary) {
+    const prefs = summary.preferencesStatus;
+    if (!els.confirmPrefs || !prefs) return;
+    const labels = {
+      unavailable: "此备份未携带可迁移偏好",
+      ready: "偏好可独立应用",
+      empty: "偏好文件为空集合（显式空值）",
+      damaged: "偏好字节受损，整库仍可按档库结果恢复",
+      unsupported_version: "偏好版本暂不支持，整库仍可按档库结果恢复",
+    };
+    const lines = [labels[prefs.status] || prefs.status];
+    if (prefs.digest) lines.push(`摘要 ${prefs.digest.slice(0, 16)}…`);
+    if (prefs.groups?.length) lines.push(`可应用组：${prefs.groups.join("、")}`);
+    if (prefs.targetReset?.length) lines.push(`目标机待重设：${prefs.targetReset.join("、")}`);
+    els.confirmPrefs.textContent = lines.join(" · ");
+    if (els.confirmPrefsGroups) {
+      els.confirmPrefsGroups.replaceChildren();
+      for (const group of prefs.groups || []) {
+        const label = document.createElement("label");
+        label.className = "settings-check";
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.dataset.prefGroup = group;
+        input.checked = true;
+        label.append(input, document.createTextNode(group));
+        els.confirmPrefsGroups.append(label);
+      }
+    }
+    if (els.confirmPrefsApply) {
+      els.confirmPrefsApply.disabled = prefs.status !== "ready";
+    }
+  }
+  on(els.confirmPrefsApply, "click", async () => {
+    const prefs = controller.lastSummary?.preferencesStatus;
+    if (!prefs || !els.confirmPrefsApply) return;
+    const groups = Array.from(
+      els.confirmPrefsGroups?.querySelectorAll("input[data-pref-group]:checked") || [],
+    ).map((input) => input.dataset.prefGroup).filter(Boolean);
+    els.confirmPrefsApply.disabled = true;
+    try {
+      await controller.applyPreferences(prefs.digest, groups);
+      if (els.confirmNote) els.confirmNote.textContent = "已应用所选偏好；原有编辑、队列与外部服务开关保持不变。";
+    } catch (error) {
+      if (els.confirmNote) els.confirmNote.textContent = `偏好应用失败，可重试：${error?.message || String(error)}`;
+    } finally {
+      els.confirmPrefsApply.disabled = false;
+    }
+  });
   on(els.restore, "click", () => void openRestore());
 
   on(els.confirmCancel, "click", () => {

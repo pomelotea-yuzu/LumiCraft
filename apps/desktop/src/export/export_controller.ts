@@ -2442,6 +2442,25 @@ export function createExportController({
     openExportDialog(named, returnToSet);
   }
 
+  /** 把持久偏好默认格式与尺寸写到新表单的单选控件（不影响已打开草稿）。 */
+  function applyExportDefaults(): void {
+    let defaults: { format?: unknown; size?: unknown } | null = null;
+    try {
+      const raw = doc.defaultView?.localStorage?.getItem("lumicraft.export.defaults.v1");
+      if (raw) defaults = JSON.parse(raw) as { format?: unknown; size?: unknown };
+    } catch {
+      defaults = null;
+    }
+    const format = defaults?.format === "jpeg" || defaults?.format === "tiff" ? defaults.format : "png";
+    const size = defaults?.size === "fit2048" ? "fit2048" : "original";
+    for (const input of Array.from(doc.querySelectorAll<HTMLInputElement>(`input[name="export-format"][value="${format}"]`) ?? [])) {
+      input.checked = true;
+    }
+    for (const input of Array.from(doc.querySelectorAll<HTMLInputElement>(`input[name="export-size"][value="${size}"]`) ?? [])) {
+      input.checked = true;
+    }
+  }
+
   function openExportDialog(named: NamedSetArg | null = null, returnToSet: ((batch?: unknown) => void) | null = null): void {
     if (!guardPendingConfirmation()) return;
     if (named?.setId) {
@@ -2459,6 +2478,9 @@ export function createExportController({
       if (!context.sessionToken) throw new Error("service.session.none");
       const captured = openExportContext(context);
       if (fresh) {
+        // V4-21/任务12：新建导出表单采用持久偏好中的格式/尺寸默认值；
+        // 已打开的草稿、命名预设与冻结队列不受影响。
+        applyExportDefaults();
         previewMemory.clear();
         minimapCache.clear();
         panelHandoff = normalizeHandoff(context.observation);
@@ -3287,7 +3309,7 @@ export function createExportController({
         value("export-watermark-size", "7"),
         value("export-watermark-opacity", "70"),
       );
-      await invoke("prod_resource_save_watermark", { ...req });
+      await invoke("prod_resource_save_watermark", { req });
       namedWatermarkNote(`已另存「${name}」`);
       setValue("export-watermark-name", "");
       await refreshNamedWatermarks();

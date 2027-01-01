@@ -399,6 +399,7 @@
           <button type="button" class="settings-nav-item" data-settings-page="culling">选片</button>
           <button type="button" class="settings-nav-item" data-settings-page="shortcuts">快捷键</button>
           <button type="button" class="settings-nav-item" data-settings-page="workspace">工作区</button>
+          <button type="button" class="settings-nav-item" data-settings-page="prefs">偏好快照</button>
           <button type="button" class="settings-nav-item" data-settings-page="export">导出</button>
         </div>
         <div class="settings-nav-group">
@@ -552,6 +553,31 @@
           </div>
         </section>
         <!-- V4-21/任务2：个人资源目录（真实投影：搜索、分类、收藏、改名、找回隐藏项） -->
+        <!-- V4-21/任务12：持久偏好快照（迁入、提交、按组恢复默认值、导出默认值） -->
+        <section class="settings-page-panel" data-settings-panel="prefs" aria-label="偏好快照" hidden>
+          <div class="settings-card">
+            <div class="settings-item settings-item-stack">
+              <div class="settings-item-info">
+                <span class="settings-item-title">新建导出默认值</span>
+                <p class="settings-help">仅作用于之后新建的导出表单；已打开的草稿、命名预设与冻结队列继续按原规格解释。</p>
+              </div>
+              <div class="settings-row">
+                <label>格式 <select id="settings-prefs-export-format"><option value="png">PNG</option><option value="jpeg">JPEG</option><option value="tiff">TIFF</option></select></label>
+                <label>尺寸 <select id="settings-prefs-export-size"><option value="original">原尺寸</option><option value="fit2048">长边 2048</option></select></label>
+                <button id="settings-prefs-submit" type="button">保存偏好</button>
+              </div>
+            </div>
+            <div class="settings-item settings-item-stack">
+              <div class="settings-item-info">
+                <span class="settings-item-title">按组恢复默认值</span>
+                <p class="settings-help">只重置勾选组内的可迁移字段；作品、已打开草稿、队列与外部服务开关保持不变。</p>
+              </div>
+              <div id="settings-prefs-groups" class="settings-row"></div>
+              <button id="settings-prefs-reset" type="button">恢复所选组默认值</button>
+              <p class="settings-help" id="settings-prefs-note" role="status" aria-live="polite"></p>
+            </div>
+          </div>
+        </section>
         <section class="settings-page-panel" data-settings-panel="resources" aria-label="个人资源" hidden>
           <div class="settings-card">
             <div class="settings-item settings-item-stack">
@@ -940,6 +966,16 @@
       <p class="dlg-title">创建完整备份 · 最后确认</p>
       <p class="dlg-note" id="bundle-create-preflight-meta"></p>
       <p class="dlg-note" id="bundle-create-preflight-note"></p>
+      <fieldset class="dlg-formats" aria-label="携带的偏好组">
+        <legend>随包携带的个人偏好（按组选择）</legend>
+        <div id="bundle-pref-groups" class="settings-row">
+          <label class="settings-check"><input type="checkbox" data-pref-group="appearance"> 外观</label>
+          <label class="settings-check"><input type="checkbox" data-pref-group="tools"> 工具与快捷键</label>
+          <label class="settings-check"><input type="checkbox" data-pref-group="culling"> 选片与打标键</label>
+          <label class="settings-check"><input type="checkbox" data-pref-group="workspace"> 工作区布局</label>
+          <label class="settings-check"><input type="checkbox" data-pref-group="export"> 导出默认值</label>
+        </div>
+      </fieldset>
       <div class="dlg-actions">
         <button id="bundle-create-preflight-back" type="button">取消／换位置</button>
         <button id="bundle-create-preflight-apply" type="button">确认创建</button>
@@ -955,7 +991,10 @@
       <p class="dlg-note" id="bundle-confirm-diff"></p>
       <p class="dlg-note" id="bundle-confirm-dependencies"></p>
       <p class="dlg-note" id="bundle-confirm-checks"></p>
+      <p class="dlg-note" id="bundle-confirm-prefs"></p>
+      <div id="bundle-confirm-prefs-groups" class="settings-row"></div>
       <div class="dlg-actions">
+        <button id="bundle-confirm-prefs-apply" type="button">仅应用所选偏好</button>
         <button id="bundle-confirm-cancel">取消</button>
         <button id="bundle-confirm-apply">替换本机编辑档库并恢复</button>
       </div>

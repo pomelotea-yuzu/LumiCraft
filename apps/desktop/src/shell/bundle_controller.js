@@ -95,6 +95,13 @@ export function createBundleController(deps) {
   let candidate = null;
   let inventory = null;
   let createPreflight = null;
+  let lastSummary = null;
+
+  /** 独立应用恢复预检中可用的偏好组（不触碰档库与队列）。 */
+  async function applyPreferences(prefsDigest, groups) {
+    if (!candidate?.ticket) throw new Error("no_ticket");
+    return deps.applyPreferences(candidate.ticket, prefsDigest, groups);
+  }
 
   function state() {
     return {
@@ -206,7 +213,9 @@ export function createBundleController(deps) {
       impact: summary.impact ?? { backupOnly: [], currentOnly: [], changed: [], sameCount: 0, incomparable: [] },
       dependencies: Array.isArray(summary.dependencies) ? summary.dependencies : [],
       notice: summary.impactNotice,
+      preferencesStatus: summary.preferencesStatus ?? null,
     };
+    lastSummary = candidate;
     phase = "restore-summary";
     return { ok: true, summary: candidate };
   }
@@ -272,6 +281,8 @@ export function createBundleController(deps) {
     prepareCreate,
     confirmCreate,
     cancelCreate,
+    applyPreferences,
+    get lastSummary() { return lastSummary; },
     beginRestore,
     confirmRestore,
     restorePreferences,

@@ -120,7 +120,7 @@ export function createResourceImportDialog({
           ? "不是受支持的分享包（缺少可验证的模板文档与载荷）"
           : code.includes("share.payload")
             ? "分享包载荷缺失或已损坏，无法导入"
-            : "预检失败，请重试",
+            : `预检失败，请重试（${code}）`,
       );
     } finally {
       busy = false;

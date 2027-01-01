@@ -1004,6 +1004,8 @@ fn bundle_precheck_binds_saved_position_and_requires_recheck_after_save() {
             external: Vec::new(),
             missing: Vec::new(),
             has_preferences: false,
+            preferences_bytes: 0,
+            preferences_digest: String::new(),
         },
         current_state: CurrentLibraryState::Absent,
         source_path: root.join("none"),

@@ -152,6 +152,8 @@ pub mod share_package;
 pub mod storage_inventory;
 /// V3-26 · 选片缩略图可重建磁盘缓存。
 pub mod thumbnail_cache;
+/// V4-21 · 本机持久偏好快照、白名单校验与按组恢复默认值。
+pub mod user_preferences;
 pub mod version_snapshot;
 pub mod version_snapshot_flow;
 /// V3-13/R4 · 资源生效代次与候选身份绑定。
@@ -6548,7 +6550,39 @@ impl EditorService {
         include_originals: bool,
         preferences: &std::collections::BTreeMap<String, String>,
     ) -> Result<backup::bundle::package::PublishedBundle, ServiceError> {
-        use backup::bundle::{collect, creation, package, preferences as prefs};
+        self.bundle_publish_projected(
+            dest,
+            include_originals,
+            &backup::bundle::preferences::from_source(preferences),
+        )
+    }
+
+    /// V4-21/任务13：按选定偏好组从持久快照投影并发布完整备份（可选携带原片）。
+    ///
+    /// # Errors
+    ///
+    /// 无档库、归集规划／发布失败或目标被占。
+    pub fn bundle_publish_with_groups(
+        &self,
+        dest: &Path,
+        include_originals: bool,
+        groups: &[String],
+    ) -> Result<backup::bundle::package::PublishedBundle, ServiceError> {
+        let projected = self.portable_preferences_for_groups(groups);
+        self.bundle_publish_projected(
+            dest,
+            include_originals,
+            &backup::bundle::preferences::from_source(&projected),
+        )
+    }
+
+    fn bundle_publish_projected(
+        &self,
+        dest: &Path,
+        include_originals: bool,
+        carried: &backup::bundle::preferences::MigratablePreferences,
+    ) -> Result<backup::bundle::package::PublishedBundle, ServiceError> {
+        use backup::bundle::{collect, creation, package};
         let (stage, inventory) = self.bundle_inventory_owned()?;
         let workspace = self.backup_workspace_dir()?;
         let data_root = workspace.parent().unwrap_or(&workspace);
@@ -6576,14 +6610,13 @@ impl EditorService {
         let parent = dest
             .parent()
             .ok_or(backup::BackupError::Io("target_no_parent"))?;
-        let carried = prefs::from_source(preferences);
         let has_prefs = !carried.favorite_tools.is_empty()
             || !carried.shortcuts.is_empty()
             || carried.preferred_format.is_some()
             || carried.theme.is_some()
             || carried.export_format.is_some()
             || carried.export_size.is_some();
-        let prefs_ref = has_prefs.then_some(&carried);
+        let prefs_ref = (has_prefs || !carried.values.is_empty()).then_some(carried);
         let created_at = backup::flow::now_secs();
         let expected_manifest = package::build_manifest(
             &inventory,
@@ -6665,6 +6698,81 @@ impl EditorService {
         let preflight = creation::preflight(&inventory, &plan, dest, include_originals)?;
         drop(stage);
         Ok(preflight)
+    }
+
+    /// V4-21/任务14：从已预检的完整备份独立应用选定组的偏好（不触碰档库与队列）。
+    ///
+    /// # Errors
+    ///
+    /// 预检票不存在、偏好摘要不符、损坏/版本未知或持久化写失败（候选保留可重试）。
+    pub fn bundle_preferences_apply(
+        &self,
+        ticket_id: &str,
+        prefs_digest: &str,
+        groups: &[String],
+    ) -> Result<crate::user_preferences::UserPreferencesView, ServiceError> {
+        let ticket = lock(&self.bundle_ticket)?
+            .as_ref()
+            .filter(|ticket| ticket.id == ticket_id)
+            .cloned()
+            .ok_or(ServiceError::Fault("prefs.ticket_missing"))?;
+        let path = ticket
+            .staged_preferences
+            .as_ref()
+            .ok_or(ServiceError::Fault("prefs.unavailable"))?;
+        let bytes = std::fs::read(path).map_err(|_| ServiceError::Fault("prefs.unreadable"))?;
+        let digest = backup::file_sha256_from_bytes(&bytes);
+        if !digest.eq_ignore_ascii_case(prefs_digest) {
+            return Err(ServiceError::Fault("prefs.digest_mismatch"));
+        }
+        let text = std::string::String::from_utf8(bytes)
+            .map_err(|_| ServiceError::Fault("prefs.invalid"))?;
+        let prefs = backup::bundle::preferences::MigratablePreferences::from_json(&text)
+            .map_err(|_| ServiceError::Fault("prefs.invalid"))?;
+        let mut values = prefs.values.clone();
+        if let Some(theme) = prefs.theme.as_deref() {
+            values.insert("lumicraft.theme".into(), theme.into());
+        }
+        if let Some(format) = prefs.export_format.as_deref() {
+            let mut defaults = serde_json::Map::new();
+            defaults.insert("format".into(), serde_json::Value::String(format.into()));
+            if let Some(size) = prefs.export_size.as_deref() {
+                defaults.insert("size".into(), serde_json::Value::String(size.into()));
+            }
+            values.insert(
+                "lumicraft.export.defaults.v1".into(),
+                serde_json::Value::Object(defaults).to_string(),
+            );
+        }
+        if !prefs.favorite_tools.is_empty() {
+            values.insert(
+                "lumicraft.toolPrefs.v1".into(),
+                format!(
+                    "{{\"favorites\":{},\"recent\":[],\"shortcuts\":{{}}}}",
+                    serde_json::to_string(&prefs.favorite_tools).unwrap_or_default()
+                ),
+            );
+        }
+        let archive_id = ticket.snapshot_digest.clone();
+        self.user_prefs_stage_candidate(&archive_id, prefs_digest, &values)?;
+        self.user_prefs_apply_candidate(&archive_id, prefs_digest, groups)
+    }
+
+    /// V4-21/任务14：取消或回退恢复候选（使待应用偏好失效）。
+    ///
+    /// # Errors
+    ///
+    /// 预检票不存在或持久化写失败。
+    pub fn bundle_preferences_cancel(
+        &self,
+        ticket_id: &str,
+    ) -> Result<crate::user_preferences::UserPreferencesView, ServiceError> {
+        let ticket = lock(&self.bundle_ticket)?
+            .as_ref()
+            .filter(|ticket| ticket.id == ticket_id)
+            .cloned()
+            .ok_or(ServiceError::Fault("prefs.ticket_missing"))?;
+        self.user_prefs_cancel_candidate(&ticket.snapshot_digest)
     }
 
     /// V4-03：重开后核对本档库完整包发布的待补回执记录。

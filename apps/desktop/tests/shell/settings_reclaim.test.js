@@ -172,7 +172,7 @@ test("核清无引用后按条目提交回收并显示实际释放量", async ()
   assert.match(ctx.registry.get("resource-reclaim-sources").textContent, /备份已自带载荷/);
   confirm.dispatch("click");
   assert.equal(ctx.calls[1].cmd, "prod_resource_reclaim");
-  assert.deepEqual(ctx.calls[1].args.entryIds, [ENTRY.id]);
+  assert.deepEqual(ctx.calls[1].args.req.entryIds, [ENTRY.id]);
   ctx.release({ opId: "op-1", reclaimed: [[ENTRY.id, 4096]], skipped: [], freedBytes: 4096, status: "reclaimed" });
   await tick();
   assert.equal(ctx.registry.get("resource-reclaim-dialog").hidden, true);

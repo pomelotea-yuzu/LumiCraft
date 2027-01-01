@@ -446,6 +446,9 @@ pub fn prod_boot_hint(state: State<'_, ProdState>) -> serde_json::Value {
         "v402MigrationDir": std::env::var("LUMICRAFT_V402_MIGRATION_DIR").unwrap_or_default(),
         // V4-02 真 GUI：预置重连入口的新原片路径（绕过原生面板，仍走 prod_project_reconnect 验真重连）。
         "v402ReconnectFile": std::env::var("LUMICRAFT_V402_RECONNECT_FILE").unwrap_or_default(),
+        // V4-21 真 GUI：预置分享包发布父目录与导入预检目录（仅注入路径，派生/校验/发布仍走同一命令）。
+        "v421ShareDir": std::env::var("LUMICRAFT_V421_SHARE_DIR").unwrap_or_default(),
+        "v421ImportDir": std::env::var("LUMICRAFT_V421_IMPORT_DIR").unwrap_or_default(),
         // FIX08/D2：真 GUI 主串预置本机素材路径与意图，绕过自动化不可达的原生文件面板；
         // 只注入路径字符串，验真／受管发布／重连条件写仍走同一 prod_composition_import／relink。
         "fix08Asset": std::env::var("LUMICRAFT_FIX08_ASSET").unwrap_or_default(),

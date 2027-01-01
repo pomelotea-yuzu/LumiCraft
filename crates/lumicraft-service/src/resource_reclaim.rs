@@ -360,8 +360,9 @@ impl EditorService {
             if !matches!(
                 category,
                 "lut" | "material" | "badge" | "template" | "preset" | "watermark"
-            ) {
-                // 外部文件与字体只提供隐藏，拒绝回收。
+            ) || (category == "preset" && resource_id.parse::<i64>().is_err())
+            {
+                // 外部文件、系统字体与随应用附带的内置风格只提供隐藏，拒绝回收。
                 skipped.push((entry_id.clone(), "resource.hide_only".to_string()));
                 continue;
             }

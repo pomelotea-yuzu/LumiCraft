@@ -367,6 +367,8 @@ mod tests {
             external: vec![],
             missing: vec![],
             has_preferences: false,
+            preferences_bytes: 0,
+            preferences_digest: String::new(),
         };
         std::fs::write(path.join("manifest.json"), manifest.to_json().unwrap()).unwrap();
         if damaged {

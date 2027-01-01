@@ -52,6 +52,7 @@ pub struct ImportRowV2 {
 
 /// 导入预检结果（确认阶段按 `key` 复用）。
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportPrecheckV2 {
     /// 预检身份（确认请求上送；绑定包、清单与目标状态）。
     pub key: String,

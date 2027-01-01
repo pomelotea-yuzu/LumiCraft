@@ -60,6 +60,8 @@ export function createDesktopChrome({
       openTopLayer,
       closeTopLayer,
       pickDirectory: async () => {
+        const hint = await invoke("prod_boot_hint").catch(() => ({}));
+        if (hint?.v421ShareDir) return hint.v421ShareDir;
         const chosen = await invoke("plugin:dialog|open", {
           options: { title: "选择发布位置", directory: true, multiple: false },
         }).catch(() => null);
@@ -73,6 +75,8 @@ export function createDesktopChrome({
       openTopLayer,
       closeTopLayer,
       pickDirectory: async () => {
+        const hint = await invoke("prod_boot_hint").catch(() => ({}));
+        if (hint?.v421ImportDir) return hint.v421ImportDir;
         const chosen = await invoke("plugin:dialog|open", {
           options: { title: "选择分享包目录", directory: true, multiple: false },
         }).catch(() => null);
@@ -109,6 +113,10 @@ export function createDesktopChrome({
       onReclaimEntry: (entry) => {
         startPage.closeSettings();
         reclaimDialog.open(entry);
+      },
+      preferenceStorage: document.defaultView?.localStorage ?? null,
+      onPreferencesApplied: () => {
+        theme.refresh();
       },
       pickCacheDirectory: async () => {
         const chosen = await invoke("plugin:dialog|open", {

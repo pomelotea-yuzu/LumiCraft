@@ -30,6 +30,9 @@ pub struct MigratablePreferences {
     /// 导出默认值：格式与尺寸标识。
     pub export_format: Option<String>,
     pub export_size: Option<String>,
+    /// V4-21：按组携带的本机便携偏好键值（键为 `lumicraft.*` 白名单键），
+    /// 保留显式空集合与未选择的区分。
+    pub values: std::collections::BTreeMap<String, String>,
 }
 
 /// 从源偏好投影中筛选可迁移字段。
@@ -65,6 +68,11 @@ pub fn from_source(source: &std::collections::BTreeMap<String, String>) -> Migra
     out.theme = sanitized(source.get("theme"), &["light", "dark", "system"]);
     out.export_format = sanitized(source.get("exportFormat"), &["png", "jpeg", "tiff"]);
     out.export_size = sanitized(source.get("exportSize"), &["original", "fit", "large"]);
+    for (key, _) in crate::user_preferences::PORTABLE_KEYS {
+        if let Some(value) = source.get(*key) {
+            out.values.insert(key.to_string(), value.clone());
+        }
+    }
     out
 }
 
@@ -93,6 +101,7 @@ pub fn defaults() -> MigratablePreferences {
         theme: Some("system".to_string()),
         export_format: Some("png".to_string()),
         export_size: Some("original".to_string()),
+        values: std::collections::BTreeMap::new(),
     }
 }
 
@@ -137,6 +146,14 @@ impl MigratablePreferences {
                 }
             }
         }
+        out.push_str(",\"values\":{");
+        for (i, (key, value)) in self.values.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "\"{}\":\"{}\"", escape_json(key), escape_json(value));
+        }
+        out.push('}');
         out.push('}');
         Ok(out)
     }
@@ -190,6 +207,15 @@ impl MigratablePreferences {
         out.theme = from_json_field(value.get("theme"), &["light", "dark", "system"]);
         out.export_format = from_json_field(value.get("exportFormat"), &["png", "jpeg", "tiff"]);
         out.export_size = from_json_field(value.get("exportSize"), &["original", "fit", "large"]);
+        if let Some(map) = value.get("values").and_then(serde_json::Value::as_object) {
+            for (key, item) in map {
+                if crate::user_preferences::group_of_key(key).is_some()
+                    && let Some(text) = item.as_str()
+                {
+                    out.values.insert(key.clone(), text.to_string());
+                }
+            }
+        }
         Ok(out)
     }
 
@@ -216,6 +242,11 @@ impl MigratablePreferences {
         ] {
             if let Some(v) = value {
                 current.insert(name.to_string(), v.to_string());
+            }
+        }
+        for (key, value) in &self.values {
+            if crate::user_preferences::group_of_key(key).is_some() {
+                current.insert(key.clone(), value.clone());
             }
         }
     }

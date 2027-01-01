@@ -39,6 +39,55 @@ pub fn prod_bundle_reconcile_creations(
     serde_json::to_value(records).map_err(|_| "bundle.serialize".to_string())
 }
 
+/// V4-21/任务14：从恢复预检独立应用选定组的偏好（不触碰档库与队列）。
+#[tauri::command]
+pub fn prod_bundle_preferences_apply(
+    state: State<'_, ProdState>,
+    ticket: String,
+    prefs_digest: String,
+    groups: Vec<String>,
+) -> Result<serde_json::Value, String> {
+    let view = state
+        .service
+        .bundle_preferences_apply(&ticket, &prefs_digest, &groups)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(view).map_err(|_| "bundle.prefs_apply_serialize".to_string())
+}
+
+/// V4-21/任务14：取消或回退待应用偏好候选。
+#[tauri::command]
+pub fn prod_bundle_preferences_cancel(
+    state: State<'_, ProdState>,
+    ticket: String,
+) -> Result<serde_json::Value, String> {
+    let view = state
+        .service
+        .bundle_preferences_cancel(&ticket)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(view).map_err(|_| "bundle.prefs_cancel_serialize".to_string())
+}
+
+/// V4-21/任务13：按选定偏好组从持久快照携带偏好并发布完整备份目录包。
+#[tauri::command]
+#[allow(non_snake_case, reason = "Tauri 命令参数沿用前端 camelCase 调用口径")]
+pub fn prod_bundle_publish_with_groups(
+    state: State<'_, ProdState>,
+    path: String,
+    includeOriginals: bool,
+    groups: Vec<String>,
+) -> Result<serde_json::Value, String> {
+    let published = state
+        .service
+        .bundle_publish_with_groups(&PathBuf::from(&path), includeOriginals, &groups)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "path": published.path.to_string_lossy().to_string(),
+        "format": published.manifest.format,
+        "hasPreferences": published.manifest.has_preferences,
+        "preferencesDigest": published.manifest.preferences_digest,
+    }))
+}
+
 /// 发布完整备份目录包。目标目录由前端经原生面板选定（尚不存在）。
 #[tauri::command]
 #[allow(non_snake_case, reason = "Tauri 命令参数沿用前端 camelCase 调用口径")]

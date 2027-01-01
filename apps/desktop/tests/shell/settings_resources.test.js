@@ -159,7 +159,7 @@ test("目录装载真实投影并按行渲染；已隐藏进找回列表", async
   const backend = controlledInvoke();
   const { registry, controller } = await setup(backend);
   assert.equal(backend.calls[0]?.cmd, "prod_resource_catalog");
-  assert.deepEqual(backend.calls[0].args, { query: "", includeHidden: true });
+  assert.deepEqual(backend.calls[0].args, { req: { query: "", includeHidden: true } });
   const list = registry.get("settings-resources-list");
   assert.equal(list.children.length, 4, "可见条目按行渲染");
   const hiddenButton = registry.get("settings-resources-hidden");
@@ -200,7 +200,7 @@ test("收藏、隐藏与找回按稳定条目 ID 调用并在完成后重装载"
   await tick();
   const catalogCalls = backend.calls.filter((c) => c.cmd === "prod_resource_catalog");
   assert.ok(catalogCalls.length >= 2, "refresh 重新装载");
-  assert.deepEqual(catalogCalls.at(-1).args, { query: "", includeHidden: true });
+  assert.deepEqual(catalogCalls.at(-1).args, { req: { query: "", includeHidden: true } });
   controller.dispose();
 });
 
@@ -342,7 +342,7 @@ test("核验把结果写入状态行；重连错件提示保留原引用", async
   await tick();
   const reconnectCall = backend.of("prod_resource_reconnect");
   assert.ok(reconnectCall, "重连请求已发出");
-  assert.equal(reconnectCall.args.path, "/tmp/candidate.cube");
+  assert.equal(reconnectCall.args.req.path, "/tmp/candidate.cube");
   reconnectCall.resolve({ status: "mismatch", reason: "resource.candidate_mismatch", contentId: "d" });
   await tick();
   await tick();

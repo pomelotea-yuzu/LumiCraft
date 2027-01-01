@@ -54,6 +54,9 @@ pub struct BundleManifest {
     pub missing: Vec<String>,
     /// 是否携带偏好文件。
     pub has_preferences: bool,
+    /// V4-21：偏好文件长度与摘要（发布内容、补回执与恢复预检核对）。
+    pub preferences_bytes: u64,
+    pub preferences_digest: String,
 }
 
 impl BundleManifest {
@@ -91,7 +94,13 @@ impl BundleManifest {
         write_string_array(&mut out, &self.external);
         out.push_str("],\"missing\":[");
         write_string_array(&mut out, &self.missing);
-        let _ = write!(out, "],\"hasPreferences\":{}}}", self.has_preferences);
+        let _ = write!(
+            out,
+            "],\"hasPreferences\":{},\"preferencesBytes\":{},\"preferencesDigest\":\"{}\"}}",
+            self.has_preferences,
+            self.preferences_bytes,
+            escape_for_json(&self.preferences_digest)
+        );
         Ok(out)
     }
 
@@ -165,6 +174,15 @@ impl BundleManifest {
                 .get("hasPreferences")
                 .and_then(serde_json::Value::as_bool)
                 .ok_or(BundleError::Scan("manifest_bool"))?,
+            preferences_bytes: value
+                .get("preferencesBytes")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            preferences_digest: value
+                .get("preferencesDigest")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         })
     }
 }
@@ -259,8 +277,19 @@ pub fn verify_bundle_dir(path: &Path) -> Result<BundleManifest, &'static str> {
     if !digest.eq_ignore_ascii_case(&manifest.snapshot_digest) {
         return Err("snapshot_corrupt");
     }
-    if manifest.has_preferences && !path.join(PREFERENCES_FILE).is_file() {
-        return Err("preferences_missing");
+    if manifest.has_preferences {
+        let prefs_path = path.join(PREFERENCES_FILE);
+        let meta = std::fs::metadata(&prefs_path).map_err(|_| "preferences_missing")?;
+        if !manifest.preferences_digest.is_empty() {
+            if meta.len() != manifest.preferences_bytes {
+                return Err("preferences_corrupt");
+            }
+            let digest =
+                super::super::file_sha256(&prefs_path).map_err(|_| "preferences_corrupt")?;
+            if !digest.eq_ignore_ascii_case(&manifest.preferences_digest) {
+                return Err("preferences_corrupt");
+            }
+        }
     }
     for entry in &manifest.payload {
         validate_payload_path(&entry.path).map_err(|_| "payload_corrupt")?;
@@ -335,6 +364,15 @@ pub fn build_manifest(
             }
         }
     }
+    let prefs_json = preferences
+        .map(super::preferences::MigratablePreferences::to_json)
+        .transpose()
+        .unwrap_or(None);
+    let preferences_bytes = prefs_json.as_ref().map_or(0, |text| text.len() as u64);
+    let preferences_digest = prefs_json
+        .as_ref()
+        .map(|text| super::super::file_sha256_from_bytes(text.as_bytes()))
+        .unwrap_or_default();
     BundleManifest {
         format: BUNDLE_FORMAT_VERSION,
         created_at: options.created_at,
@@ -345,6 +383,8 @@ pub fn build_manifest(
         external,
         missing,
         has_preferences: preferences.is_some(),
+        preferences_bytes,
+        preferences_digest,
     }
 }
 
@@ -594,6 +634,8 @@ mod tests {
             external: vec!["sha-ext".to_string()],
             missing: vec!["lut-miss".to_string()],
             has_preferences: true,
+            preferences_bytes: 0,
+            preferences_digest: String::new(),
         };
         let json = m.to_json().unwrap();
         assert_eq!(BundleManifest::from_json(&json).unwrap(), m);
@@ -628,6 +670,8 @@ mod tests {
             external: vec![],
             missing: vec![],
             has_preferences: false,
+            preferences_bytes: 0,
+            preferences_digest: String::new(),
         }
         .to_json()
         .unwrap();

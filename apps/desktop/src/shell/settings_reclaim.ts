@@ -153,8 +153,10 @@ export function createResourceReclaimDialog({
     setStatus("正在登记退休并清理…");
     try {
       const result = await invoke("prod_resource_reclaim", {
-        opId: `reclaim-${Date.now()}-${Math.floor(Math.random() * 1e6)}`,
-        entryIds: [target.id],
+        req: {
+          opId: `reclaim-${Date.now()}-${Math.floor(Math.random() * 1e6)}`,
+          entryIds: [target.id],
+        },
       }) as ReclaimOutcomeView | null;
       const freed = formatFreed(Number(result?.freedBytes ?? 0));
       setStatus(result?.status === "reclaimed" ? `已回收，释放 ${freed}。` : "确认时引用变化，实体已保留，请重新核对。");

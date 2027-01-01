@@ -25,6 +25,7 @@ import type { ThemeController, ThemeMode } from "./theme_prefs.js";
 import { createSettingsLoader, type Settled } from "./settings_async.js";
 import { createSettingsResources, type ResourceCatalogEntry } from "./settings_resources.js";
 import { createSettingsStorage } from "./settings_storage.js";
+import { createSettingsPreferences } from "./settings_preferences.js";
 import { ZH } from "./i18n_zh.js";
 
 const RESERVED_SHORTCUTS = ["⌘K", "⌘Z", "⌘⇧Z", "⌘Y", "⌘S", "⌘O", "⌘P", "⌘0", "⌘1", "⌘2"];
@@ -63,6 +64,10 @@ export interface SettingsDeps {
   onReclaimEntry?: (entry: ResourceCatalogEntry) => void;
   /** 存储页「更换位置…」：原生目录选择。 */
   pickCacheDirectory?: () => Promise<string | null>;
+  /** 偏好快照的本机存储（实际消费者键值）。 */
+  preferenceStorage?: { getItem: (key: string) => string | null; setItem: (key: string, value: string) => void; removeItem?: (key: string) => void } | null;
+  /** 偏好应用后刷新消费者（主题/工作区/选片）。 */
+  onPreferencesApplied?: () => void;
   /** 个人资源页「打开风格」：关闭设置并进入修图（风格所在）工作区。 */
   onOpenStyle?: () => void;
   /** 个人资源页「打开排版」：关闭设置并进入排版工作区。 */
@@ -91,6 +96,8 @@ export function createSettingsDialog({
   onImportPackage,
   onReclaimEntry,
   pickCacheDirectory,
+  preferenceStorage,
+  onPreferencesApplied,
   onOpenStyle,
   onOpenLayout,
   onOpenEditor,
@@ -98,6 +105,13 @@ export function createSettingsDialog({
   // V4-21/任务1：设置页异步状态统一挂请求代次；重开（sync）或离页（dispose）作废在途结果，
   // 晚到的预览、用量与状态只补记已执行的写操作，不覆盖新上下文。
   const loader = createSettingsLoader();
+  // V4-21/任务12：持久偏好快照（首次迁入、白名单提交、按组恢复默认值）。
+  const preferences = createSettingsPreferences({
+    document: doc,
+    invoke,
+    storage: preferenceStorage ?? null,
+    onApplied: onPreferencesApplied,
+  });
   // V4-21/任务9：存储页控制器（分类占用 + 缓存管理）。
   const storage = createSettingsStorage({ document: doc, invoke, pickDirectory: pickCacheDirectory });
   // V4-21/任务2：个人资源目录控制器（随设置页生命周期释放）。
@@ -465,6 +479,7 @@ export function createSettingsDialog({
     renderFavorites();
     resources.refresh();
     storage.refresh();
+    preferences.refresh();
     void renderBootHint();
     void renderBackupStatus();
     void renderModelsStatus();
@@ -563,6 +578,7 @@ export function createSettingsDialog({
     // 离页释放：页面监听随 AbortController 释放，在途异步结果一并作废。
     loader.invalidate();
     resources.dispose();
+    preferences.dispose();
     storage.dispose();
     controller.abort();
     shortcutList?.replaceChildren();

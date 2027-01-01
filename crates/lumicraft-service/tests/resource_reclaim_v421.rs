@@ -14,6 +14,7 @@ use lumicraft_service::EditorService;
 use lumicraft_service::resource_reclaim::{ReclaimRequest, load_retired};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn temp_dir(tag: &str) -> PathBuf {
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -73,6 +74,8 @@ fn seed_lut(service: &EditorService, root: &Path) -> (String, PathBuf, String) {
 
 #[test]
 fn reclaims_unreferenced_managed_objects_and_reports_actual_freed_bytes() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    EditorService::clear_resource_protections_for_test();
     let root = temp_dir("clean");
     let service = new_service(&root);
     let (material_id, material_object) = seed_material(&root);
@@ -90,13 +93,19 @@ fn reclaims_unreferenced_managed_objects_and_reports_actual_freed_bytes() {
                 material_id.clone(),
                 lut_id.clone(),
                 "font:PingFang SC".to_string(),
+                "builtin:soft-warm.v1".to_string(),
             ],
         })
         .unwrap();
     assert_eq!(outcome.status, "partial", "字体仅隐藏，拒绝回收");
     assert_eq!(outcome.reclaimed.len(), 2);
-    assert_eq!(outcome.skipped.len(), 1);
-    assert_eq!(outcome.skipped[0].1, "resource.hide_only");
+    assert_eq!(outcome.skipped.len(), 2);
+    assert!(
+        outcome
+            .skipped
+            .iter()
+            .all(|(_, reason)| reason == "resource.hide_only")
+    );
     assert!(outcome.freed_bytes > 4096, "按实际释放字节统计");
     assert!(!material_object.exists(), "受管素材文件已删");
     assert!(!lut_object.exists(), "受管 LUT 规范对象已删");
@@ -149,6 +158,7 @@ fn reclaims_unreferenced_managed_objects_and_reports_actual_freed_bytes() {
     reason = "备份快照、自足载荷与活动保护逐段核对"
 )]
 fn active_protection_and_unbundled_backup_snapshot_block_reclaim() {
+    let _guard = TEST_LOCK.lock().unwrap();
     let root = temp_dir("protected");
     let service = new_service(&root);
     let (material_id, material_object) = seed_material(&root);
@@ -210,6 +220,8 @@ fn active_protection_and_unbundled_backup_snapshot_block_reclaim() {
         external: Vec::new(),
         missing: Vec::new(),
         has_preferences: false,
+        preferences_bytes: 0,
+        preferences_digest: String::new(),
     };
     fs::write(
         self_contained.join("manifest.json"),
@@ -269,6 +281,8 @@ fn active_protection_and_unbundled_backup_snapshot_block_reclaim() {
 
 #[test]
 fn delete_failure_retry_and_reimport_identity_guard() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    EditorService::clear_resource_protections_for_test();
     let root = temp_dir("retry");
     let service = new_service(&root);
     let (material_id, material_object) = seed_material(&root);

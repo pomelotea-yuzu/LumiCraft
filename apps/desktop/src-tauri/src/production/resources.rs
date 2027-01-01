@@ -344,6 +344,90 @@ pub fn prod_resource_references(
     serde_json::to_value(check).map_err(|_| "resource.references_serialize".to_string())
 }
 
+// ---- V4-21/任务12 · 本机持久偏好快照与按组恢复默认值 ------------------------------
+
+/// 偏好视图（白名单快照、小组、冲突说明与待应用候选）。
+#[tauri::command]
+pub fn prod_prefs_view(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    serde_json::to_value(state.service.user_prefs_view())
+        .map_err(|_| "prefs.view_serialize".to_string())
+}
+
+/// 提交完整偏好快照（白名单之外拒绝；写成功才生效）。
+#[tauri::command]
+pub fn prod_prefs_commit(
+    state: State<'_, ProdState>,
+    values: std::collections::BTreeMap<String, String>,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let view = state
+        .service
+        .user_prefs_commit(&values)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(view).map_err(|_| "prefs.commit_serialize".to_string())
+}
+
+/// 按组恢复默认值（只移除选定组的白名单键）。
+#[tauri::command]
+pub fn prod_prefs_reset_groups(
+    state: State<'_, ProdState>,
+    groups: Vec<String>,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let view = state
+        .service
+        .user_prefs_reset_groups(&groups)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(view).map_err(|_| "prefs.reset_serialize".to_string())
+}
+
+/// 登记恢复候选（切库前复制到本机恢复操作目录）。
+#[tauri::command]
+pub fn prod_prefs_stage_candidate(
+    state: State<'_, ProdState>,
+    archive_id: String,
+    prefs_digest: String,
+    values: std::collections::BTreeMap<String, String>,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let view = state
+        .service
+        .user_prefs_stage_candidate(&archive_id, &prefs_digest, &values)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(view).map_err(|_| "prefs.stage_serialize".to_string())
+}
+
+/// 应用恢复候选的选定组。
+#[tauri::command]
+pub fn prod_prefs_apply_candidate(
+    state: State<'_, ProdState>,
+    archive_id: String,
+    prefs_digest: String,
+    groups: Vec<String>,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let view = state
+        .service
+        .user_prefs_apply_candidate(&archive_id, &prefs_digest, &groups)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(view).map_err(|_| "prefs.apply_serialize".to_string())
+}
+
+/// 取消或回退恢复候选。
+#[tauri::command]
+pub fn prod_prefs_cancel_candidate(
+    state: State<'_, ProdState>,
+    archive_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let view = state
+        .service
+        .user_prefs_cancel_candidate(&archive_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(view).map_err(|_| "prefs.cancel_serialize".to_string())
+}
+
 // ---- V4-21/任务11 · 永久回收与退休账本 ---------------------------------------------
 
 /// 永久回收：逐条目核对引用与活动占用、先登记退休再清理归属对象。

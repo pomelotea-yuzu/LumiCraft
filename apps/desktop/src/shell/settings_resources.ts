@@ -214,7 +214,7 @@ export function createSettingsResources({
     favorite.addEventListener(
       "click",
       () => void runOp(() =>
-        invoke?.("prod_resource_set_favorite", { entryId: entry.id, favorite: !entry.favorite }),
+        invoke?.("prod_resource_set_favorite", { req: { entryId: entry.id, favorite: !entry.favorite } }),
       ),
       { signal },
     );
@@ -265,7 +265,7 @@ export function createSettingsResources({
       actions.append(shareButton);
     }
 
-    if (RECLAIMABLE_CATEGORIES.has(entry.category)) {
+    if (RECLAIMABLE_CATEGORIES.has(entry.category) && !entry.id.startsWith("builtin:")) {
       const reclaimButton = doc.createElement("button");
       reclaimButton.type = "button";
       reclaimButton.textContent = "回收…";
@@ -296,7 +296,7 @@ export function createSettingsResources({
     hideOrRestore.addEventListener(
       "click",
       () => void runOp(() =>
-        invoke?.("prod_resource_set_hidden", { entryId: entry.id, hidden: !entry.hidden }),
+        invoke?.("prod_resource_set_hidden", { req: { entryId: entry.id, hidden: !entry.hidden } }),
       ),
       { signal },
     );
@@ -398,8 +398,7 @@ export function createSettingsResources({
     opBusy = true;
     try {
       const outcome = (await invoke("prod_resource_reconnect", {
-        entryId: entry.id,
-        path,
+        req: { entryId: entry.id, path },
       })) as { status: string; reason: string; contentId: string } | null;
       if (!disposed && outcome) {
         if (outcome.status === "reconnected") {
@@ -432,9 +431,11 @@ export function createSettingsResources({
     }
     await runOp(() =>
       invoke?.("prod_resource_rename", {
-        entryId: entry.id,
-        displayName: name,
-        expectedRevision: entry.revision,
+        req: {
+          entryId: entry.id,
+          displayName: name,
+          expectedRevision: entry.revision,
+        },
       }),
     );
     renamedId = null;
@@ -442,7 +443,7 @@ export function createSettingsResources({
 
   function refresh() {
     loader.begin();
-    const job = invoke?.("prod_resource_catalog", { query: "", includeHidden: true });
+    const job = invoke?.("prod_resource_catalog", { req: { query: "", includeHidden: true } });
     if (!job) return;
     void Promise.resolve(job)
       .then((page) => {
@@ -453,8 +454,8 @@ export function createSettingsResources({
         hiddenEntries = Array.isArray(typed.hidden) ? typed.hidden : [];
         renderList();
       })
-      .catch(() => {
-        if (loader.generationValid()) setStatus("资源目录读取失败");
+      .catch((error: unknown) => {
+        if (loader.generationValid()) setStatus(`资源目录读取失败（${String(error)}）`);
       });
   }
 

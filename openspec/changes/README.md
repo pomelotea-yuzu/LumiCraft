@@ -4,9 +4,9 @@
 
 ## 活动提案
 
-- [V4-21 · 个人资源、存储与偏好](2027-01-01-manage-personal-resources-storage-and-preferences/proposal.md) · 个人资源目录与跨档库分享、选片磁盘缓存与素材引用核对、完整备份的可选偏好及独立应用。
-
 ## 已归档
+
+- [V4-21 · 个人资源、存储与偏好](archive/2027-01-01-manage-personal-resources-storage-and-preferences/proposal.md) · 已交付：设置个人资源/存储/导出与备份两类入口；真实资源目录与预览/核验/同身份重连、具名文字水印接导出表单；服务端格式 2 分享派生预检、按预检身份发布与目标真实索引导入预检/确认导入；选片小图跨会话磁盘缓存与限额/换位置/清理；引用核对、使用保护、退休账本与永久回收；持久偏好快照迁入/按组恢复默认值与导出默认值；完整备份按组偏好与偏好摘要核对；恢复预检偏好状态与独立应用重试。验证：全量 `./scripts/check.sh` 绿（194 份 / 1331 项 node + Rust 门禁），候选 `.app` 两份隔离档库实机分享→导入 16/16、设置与资源交互 13/13 + 14/14、缓存清理 7/7、备份两类入口 4/4，并修复 7 处实机接线/边界问题。限制：DMG 受沙盒限制未产出、原生面板与模态中文输入受阻下的 GUI 逐项与定量 RSS/耗时未测，详见 [HANDOFF](archive/2027-01-01-manage-personal-resources-storage-and-preferences/HANDOFF.md)、[走查结果](../../artifacts/v4-21-verification/走查结果.md)与[任务](archive/2027-01-01-manage-personal-resources-storage-and-preferences/tasks.md)。
 
 - [V4-20 · 个人模板和切片输出](archive/2026-12-31-reuse-layout-templates-and-export-slices/proposal.md) · 已交付：题签对象与属性从来源框实际 EXIF 读取、样式/缺失策略与作用域回执；应用内隐私清单与个人模板按修订保存/更新/重命名/旧模板清理、延展背景槽与底色、本机标识受管导入与失联恢复、首屏个人模板卡与清理后小图；单框模板逐张套版草稿、行清单与单行微调、事务化生成与整批撤回；跨格前景按确切修法候选/覆盖预览/显式采用、共享场景前景像素/透明边/轮廓投影/独立层序；切片切线/裁切/留隙/手动顺序、画布叠加与主体覆盖检查；整幅/切片/套版逐行预检与目录/内容凭证、切片共享整幅场景实际矩形拼回、套版逐行多场景与冻结字形覆盖；按尝试条件的可续停止、发布意图与同目录独占暂存、核对补结算、同名占用与换目录保护；完整副本与旧整幅票、迁移后旧目录写保护与新目标核验。验证：全量 `./scripts/check.sh` 绿（186 份 node 测试 / 1297 项 + Rust 门禁），候选 `.app` 正式入口实机走查隐私清单、个人模板卡、正式按序导出、3×3 切片清单与 9/9 实际出片回读、968×690 窄窗，并修复 5 处实机接线/样式问题。限制：命名组图模态输入受阻、任务面板在途停止 GUI 点击、RAW 题签端到端、真实多人合照、Finder 拖放、定量耗时/RSS/DMG 未做，详见 [HANDOFF](archive/2026-12-31-reuse-layout-templates-and-export-slices/HANDOFF.md) 与[任务](archive/2026-12-31-reuse-layout-templates-and-export-slices/tasks.md)。
 

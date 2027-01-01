@@ -474,19 +474,24 @@ impl EditorService {
             };
             match category {
                 "preset" | "builtin" => {
-                    let record = self.load_preset(resource_id)?;
-                    let patch_json = crate::patch::to_json(&record.patch)
+                    let patch = if category == "builtin" {
+                        crate::style_catalog::builtin_patch(resource_id)
+                            .ok_or(ServiceError::Fault("share.entry_missing"))?
+                    } else {
+                        self.load_preset(resource_id)?.patch
+                    };
+                    let patch_json = crate::patch::to_json(&patch)
                         .map_err(|_| ServiceError::Fault("share.patch_serialize"))?;
-                    let content_id = crate::preset::patch_fingerprint(&record.patch);
-                    let path = format!("resources/preset-{}.json", package_name(entry_id));
+                    let content_id = crate::preset::patch_fingerprint(&patch);
+                    let payload_path = format!("resources/preset-{}.json", package_name(entry_id));
                     let bytes = patch_json.into_bytes();
                     payload_entries.push(SharePayloadEntry {
                         sha256: sha256_hex(&bytes),
                         bytes: bytes.len() as u64,
                         kind: "preset".to_string(),
-                        path: path.clone(),
+                        path: payload_path.clone(),
                     });
-                    payload_bytes.insert(path, bytes);
+                    payload_bytes.insert(payload_path, bytes);
                     rows.push(ShareRow {
                         entry_id: entry_id.clone(),
                         category: "preset".to_string(),

@@ -241,7 +241,7 @@ export function createResourceShareDialog({
       setStatus(
         String(error).includes("share.authorization_stale")
           ? "资源已更新，请重新打开分享并确认"
-          : "预检生成失败，请重试",
+          : `预检生成失败，请重试（${String(error)}）`,
       );
     } finally {
       deriving = false;
@@ -325,7 +325,7 @@ export function createResourceShareDialog({
       } else if (code.includes("share.prepared_missing")) {
         setStatus("预检已过期，请重新生成");
       } else {
-        setStatus("发布失败，请重试");
+        setStatus(`发布失败，请重试（${String(error)}）`);
       }
     } finally {
       publishing = false;

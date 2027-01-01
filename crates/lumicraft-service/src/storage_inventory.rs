@@ -207,7 +207,8 @@ impl EditorService {
             key: key.to_string(),
             bytes: estimate_dir(dir, 0).map_or(0, |(bytes, _)| bytes),
             entries: estimate_dir(dir, 0).map_or(0, |(_, entries)| entries),
-            available: available_hint && dir_readable(dir),
+            // 尚未创建的目录按空目录处理，只有存在但不可读才标「不可核实」。
+            available: available_hint && (!dir.exists() || dir_readable(dir)),
         };
         // 档库与作品：workspace 目录（sqlite 与排版文档）。
         categories.push(category("archive", &root.join("workspace"), true));
@@ -237,18 +238,20 @@ impl EditorService {
             dir: cache_dir.clone(),
         };
         let usage: StorageUsage = thumbnail_cache::usage(&config);
+        // 尚未创建的缓存目录按空缓存展示；存在但离线仍标「不可核实」。
+        let available = usage.available || !cache_dir.exists();
         let cache = CacheUsageView {
             dir: cache_dir.to_string_lossy().to_string(),
             soft_limit_bytes: prefs.soft_limit_bytes,
             entries: usage.entries,
             bytes: usage.bytes,
-            available: usage.available,
+            available,
         };
         categories.push(StorageCategoryUsage {
             key: "thumb_cache".to_string(),
             bytes: usage.bytes,
             entries: usage.entries,
-            available: usage.available,
+            available,
         });
         Ok(StorageInventory {
             data_root: root.to_string_lossy().to_string(),

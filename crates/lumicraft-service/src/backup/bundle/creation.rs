@@ -489,6 +489,8 @@ mod tests {
             external: vec![],
             missing: vec![],
             has_preferences: preferences,
+            preferences_bytes: 0,
+            preferences_digest: String::new(),
         };
         std::fs::write(dest.join(MANIFEST_FILE), manifest.to_json().unwrap()).unwrap();
         let manifest_digest = manifest_digest_from_bundle(&manifest);

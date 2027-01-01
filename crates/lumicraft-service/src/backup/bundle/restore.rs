@@ -147,8 +147,110 @@ pub struct BundleCandidate {
     /// 逐项依赖明细。
     pub dependencies: Vec<DependencyDetail>,
     pub has_preferences: bool,
+    /// V4-21/任务14：偏好可用性、摘要、可应用组与目标机待重设项。
+    pub preferences_status: PreferenceStatusView,
     /// 固定影响说明：界面必须逐字展示。
     pub impact_notice: &'static str,
+}
+
+/// 恢复预检的偏好状态视图（独立于整库校验，单列展示并支持独立重试）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreferenceStatusView {
+    /// `unavailable` / `ready` / `empty` / `damaged` / `unsupported_version`。
+    pub status: String,
+    pub reason: String,
+    pub digest: String,
+    pub groups: Vec<String>,
+    /// 目标机必须自行重设的类别（路径授权、服务开关与凭据、缓存位置）。
+    pub target_reset: Vec<String>,
+}
+
+/// 目标机待重设项（固定口径，不随包携带）。
+#[must_use]
+pub fn target_reset_categories() -> Vec<String> {
+    vec![
+        "原片与导出目录授权".to_string(),
+        "缓存位置与机器路径".to_string(),
+        "外部服务开关与凭据".to_string(),
+    ]
+}
+
+fn inspect_preferences_status(
+    manifest: &BundleManifest,
+    staged: Option<&std::path::Path>,
+) -> PreferenceStatusView {
+    let mut view = PreferenceStatusView {
+        status: "unavailable".to_string(),
+        reason: String::new(),
+        digest: String::new(),
+        groups: Vec::new(),
+        target_reset: target_reset_categories(),
+    };
+    if !manifest.has_preferences {
+        return view;
+    }
+    let Some(path) = staged else {
+        view.status = "damaged".to_string();
+        view.reason = "preferences_missing".to_string();
+        return view;
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        view.status = "damaged".to_string();
+        view.reason = "preferences_unreadable".to_string();
+        return view;
+    };
+    view.digest = super::super::file_sha256_from_bytes(&bytes);
+    if !manifest.preferences_digest.is_empty()
+        && (bytes.len() as u64 != manifest.preferences_bytes
+            || !view
+                .digest
+                .eq_ignore_ascii_case(&manifest.preferences_digest))
+    {
+        view.status = "damaged".to_string();
+        view.reason = "preferences_corrupt".to_string();
+        return view;
+    }
+    let Ok(text) = std::string::String::from_utf8(bytes) else {
+        view.status = "damaged".to_string();
+        view.reason = "preferences_unreadable".to_string();
+        return view;
+    };
+    match super::preferences::MigratablePreferences::from_json(&text) {
+        Ok(prefs) => {
+            let mut groups: Vec<String> = prefs
+                .values
+                .keys()
+                .filter_map(|key| crate::user_preferences::group_of_key(key))
+                .map(str::to_string)
+                .collect();
+            if prefs.theme.is_some()
+                || prefs.preferred_format.is_some()
+                || prefs.export_format.is_some()
+                || prefs.export_size.is_some()
+                || !prefs.favorite_tools.is_empty()
+                || !prefs.shortcuts.is_empty()
+            {
+                groups.push("legacy".to_string());
+            }
+            groups.sort();
+            groups.dedup();
+            view.groups.clone_from(&groups);
+            view.status = if groups.is_empty() { "empty" } else { "ready" }.to_string();
+        }
+        Err(error) => {
+            view.status = if format!("{error:?}").contains("preferences_version") {
+                "unsupported_version".to_string()
+            } else {
+                "damaged".to_string()
+            };
+            view.reason = if view.status == "unsupported_version" {
+                "preferences_version_unsupported".to_string()
+            } else {
+                "preferences_invalid".to_string()
+            };
+        }
+    }
+    view
 }
 
 /// 完整备份恢复的固定影响说明。
@@ -328,19 +430,15 @@ fn precheck_into(
         checks.push((identity.clone(), PayloadCheck::DeclaredMissing));
     }
 
-    // 偏好：如携带则拷入暂存并核对可解析。
+    // 偏好：拷入暂存并单独判定可用性；损坏或版本未知不阻断整库预检。
     let staged_preferences = if manifest.has_preferences {
         let src = candidate.join(PREFERENCES_FILE);
         let dest = staging.join(PREFERENCES_FILE);
-        copy_into(&src, &dest)?;
-        let text = std::fs::read_to_string(&dest)
-            .map_err(|_| BundleError::Damaged("preferences_unreadable"))?;
-        super::preferences::MigratablePreferences::from_json(&text)
-            .map_err(|_| BundleError::Damaged("preferences_invalid"))?;
-        Some(dest)
+        copy_into(&src, &dest).ok().map(|_| dest)
     } else {
         None
     };
+    let preferences_status = inspect_preferences_status(manifest, staged_preferences.as_deref());
 
     // 依赖明细与当前库对比：在一致只读视图里按内容身份与稳定版本 ID 配对比较索引列。
     let (dependencies, current_state, impact) =
@@ -359,6 +457,7 @@ fn precheck_into(
         impact,
         dependencies,
         has_preferences: manifest.has_preferences,
+        preferences_status,
         impact_notice: IMPACT_NOTICE,
     };
     let ticket = BundleTicket {
@@ -2048,6 +2147,8 @@ mod tests {
             external: vec!["ext-identity".to_string()],
             missing: vec!["miss-identity".to_string()],
             has_preferences: false,
+            preferences_bytes: 0,
+            preferences_digest: String::new(),
         };
         std::fs::write(bundle.join(MANIFEST_FILE), manifest.to_json().unwrap()).unwrap();
         Fixture {
@@ -2193,6 +2294,8 @@ mod tests {
             external: vec!["ext-identity".to_string()],
             missing: vec!["miss-identity".to_string()],
             has_preferences: false,
+            preferences_bytes: 0,
+            preferences_digest: String::new(),
         };
         std::fs::write(bundle.join(MANIFEST_FILE), manifest.to_json().unwrap()).unwrap();
         Fixture {

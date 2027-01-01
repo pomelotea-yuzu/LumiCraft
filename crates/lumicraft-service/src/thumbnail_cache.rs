@@ -251,14 +251,13 @@ pub fn scan(config: &CacheConfig) -> BTreeMap<String, CacheEntry> {
     out
 }
 
-/// 统计占用；目录存在但不可读才是离线（`available=false`，不显示为零）；
-/// 从未创建的目录按空缓存处理（首次回写会创建）。
+/// 统计占用；目录离线时 `available=false`（不显示为零）。
 #[must_use]
 pub fn usage(config: &CacheConfig) -> StorageUsage {
     let entries = scan(config);
-    let offline = config.dir.is_dir() && std::fs::read_dir(&config.dir).is_err();
+    let dir_ok = config.dir.is_dir();
     StorageUsage {
-        available: !offline,
+        available: dir_ok,
         entries: entries.len() as u64,
         bytes: entries.values().map(|e| e.bytes).sum(),
         active_entries: entries.values().filter(|e| e.active > 0).count() as u64,
