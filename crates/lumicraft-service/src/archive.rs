@@ -50,7 +50,7 @@ pub const LOCK_FILE_NAME: &str = "workspace.lock";
 /// → V4-02 加恢复身份／队列迁移状态与授权表升到 16
 /// → V4-09 给组图加预览模式与成员预览取景中心升到 17。
 /// 档库版本与文档版本彼此独立。
-pub const ARCHIVE_USER_VERSION: i32 = 17;
+pub const ARCHIVE_USER_VERSION: i32 = 18;
 /// C04 的库版本，只用于事务性升级判断。
 const PRESET_MIGRATION_FROM: i32 = 1;
 
@@ -68,6 +68,7 @@ pub use variants::{
 pub(crate) use variants::{inspect_version, migrate_to_current};
 
 mod lut_index;
+pub(crate) mod selective_store;
 pub use lut_index::{
     LUT_ASSET_DIR, LUT_INDEX_PAGE_SIZE, LutAsset, LutIssue, LutListEntry, LutQuery,
 };
@@ -749,6 +750,7 @@ impl Archive {
                 .map_err(|_| ArchiveError::Init("ensure_project"))?;
             conn.execute_batch(PAIRING_SCHEMA_SQL)
                 .map_err(|_| ArchiveError::Init("ensure_pairing"))?;
+            selective_store::ensure_schema(&conn)?;
         } else {
             // 备份成功后才进入写事务；备份前不改日志模式。
             variants::migrate_to_current(&mut conn, data_dir, version)?;
@@ -774,6 +776,7 @@ impl Archive {
         // V4-02：队列迁移状态／授权表幂等补齐；旧结构已由上方迁移链建表。
         conn.execute_batch(QUEUE_MIGRATION_SCHEMA_SQL)
             .map_err(|_| ArchiveError::Init("ensure_queue_migration"))?;
+        selective_store::ensure_schema(&conn)?;
         // V4-02：V3-27 已恢复库首次升级后核对并导入迁移旁文件（开放派工前完成）。
         queue_migration::settle_sidecar_import(&conn, data_dir)?;
         // FULL：提交返回即落盘，"提交后强杀必须恢复完整 B" 靠这一条而不是运气。
@@ -1826,7 +1829,7 @@ pub fn upgrade_restore_candidate(db: &Path) -> Result<(), ArchiveError> {
     if version == ARCHIVE_USER_VERSION {
         return Ok(());
     }
-    if version != 15 && version != 16 {
+    if !(15..=17).contains(&version) {
         return Err(ArchiveError::Unavailable("candidate_version"));
     }
     let staging = db

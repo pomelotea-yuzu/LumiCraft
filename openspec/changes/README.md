@@ -4,9 +4,10 @@
 
 ## 活动提案
 
-- [V4-22 · 选择性恢复](2027-01-01-restore-selected-photos-and-layouts/proposal.md) · 从备份取回指定照片版本或排版作品，先核对差异、依赖与落点，再恢复到当前档库。
-
+（当前无活动提案。）
 ## 已归档
+
+- [V4-22 · 选择性恢复](archive/2027-01-01-restore-selected-photos-and-layouts/proposal.md) · 已交付：独立入口与严格 TS 控制器；目录包/旧单文件候选读取与私有暂存升级；目录查找分页与按需预览；只读候选/目标视图依赖解析、确切修订/双框共享/隐藏题签来源/前景覆盖/待放映射；逐项核验与重连；目标比较与冲突计划/另类 LUT 解释/基线歧义诊断；正式确认页与计划重算；发布意图、原子无覆盖发布、单档库事务（档库 v18 实例与回执）、迁移白名单、重复确认；中断裁决、归属保留与条件恢复；恢复结果列表与按目标 ID 打开（未保存编辑保护）。验证：服务集成测试与 20 项前端选择性恢复测试通过，全量 `./scripts/check.sh` 绿；限制：候选安装版 GUI 实机走查未执行，详见 [HANDOFF](archive/2027-01-01-restore-selected-photos-and-layouts/HANDOFF.md)。
 
 - [V4-21 · 个人资源、存储与偏好](archive/2027-01-01-manage-personal-resources-storage-and-preferences/proposal.md) · 已交付：设置个人资源/存储/导出与备份两类入口；真实资源目录与预览/核验/同身份重连、具名文字水印接导出表单；服务端格式 2 分享派生预检、按预检身份发布与目标真实索引导入预检/确认导入；选片小图跨会话磁盘缓存与限额/换位置/清理；引用核对、使用保护、退休账本与永久回收；持久偏好快照迁入/按组恢复默认值与导出默认值；完整备份按组偏好与偏好摘要核对；恢复预检偏好状态与独立应用重试。验证：全量 `./scripts/check.sh` 绿（194 份 / 1331 项 node + Rust 门禁），候选 `.app` 两份隔离档库实机分享→导入 16/16、设置与资源交互 13/13 + 14/14、缓存清理 7/7、备份两类入口 4/4，并修复 7 处实机接线/边界问题。限制：DMG 受沙盒限制未产出、原生面板与模态中文输入受阻下的 GUI 逐项与定量 RSS/耗时未测，详见 [HANDOFF](archive/2027-01-01-manage-personal-resources-storage-and-preferences/HANDOFF.md)、[走查结果](../../artifacts/v4-21-verification/走查结果.md)与[任务](archive/2027-01-01-manage-personal-resources-storage-and-preferences/tasks.md)。
 

@@ -5,25 +5,35 @@
 
 pub mod candidate;
 pub mod catalog;
+pub mod commit;
 pub mod deps;
 pub mod plan;
 pub mod preview;
+pub mod publish;
+pub mod recover;
+pub mod result;
 pub mod verify;
 
 pub use candidate::{
     CandidateKind, CandidateView, OpenedCandidate, VerificationBasis, open_candidate,
 };
 pub use catalog::{CatalogItem, CatalogPage};
+pub use commit::{RestoreResultItem, SelectiveConfirmReq, SelectiveRestoreResult, execute_commit};
 pub use deps::{
     DepReference, DependencyAvailability, DependencyCandidate, DependencyIssue, DependencyKind,
     DependencyResolution, DependencySource, ResolvedComponent, ResolvedDependency, ResolvedItem,
     ResolvedPhotoInput, resolve_dependencies,
 };
 pub use plan::{
-    ItemPlan, PhotoInputPlan, PlanAction, PlanDiagnostic, PlanRename, ResourcePlan, SelectivePlan,
-    SelectivePlanReq, build_plan,
+    EditComparison, ItemPlan, PhotoInputPlan, PlanAction, PlanDiagnostic, PlanRename, PlanTicket,
+    ResourcePlan, SelectivePlan, SelectivePlanReq, build_plan,
 };
 pub use preview::{PreviewCandidate, SelectivePreviewMeta, SelectivePreviewReq, render_preview};
+pub use publish::{
+    IntentFile, PublishEnvironment, PublishIntent, file_sha256, publish_file_no_overwrite,
+};
+pub use recover::{SelectiveRecoveryEntry, reconcile, resolve_abandoned};
+pub use result::{SelectiveOpenResult, SelectiveOpenResultReq};
 pub use verify::{
     DependencyBlocker, ItemVerificationStatus, SelectiveReconnect, SelectiveVerification,
     SelectiveVerifyReq, verify_selection,

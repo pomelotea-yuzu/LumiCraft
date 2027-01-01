@@ -252,6 +252,14 @@ impl OpenedCandidate {
 }
 
 /// 从包根内按已核对规范相对路径安全打开载荷普通文件（逐级拒绝链接与特殊文件）。
+pub(super) fn open_payload_file_path(root: &Path, rel: &str) -> Result<PathBuf, BackupError> {
+    let canonical = canonical_payload_path(rel)?;
+    if !payload_entry_present(root, &canonical)? {
+        return Err(BackupError::Rejected("payload_missing"));
+    }
+    Ok(root.join(canonical))
+}
+
 pub(super) fn open_payload_file(root: &Path, rel: &str) -> Result<File, BackupError> {
     let canonical = canonical_payload_path(rel)?;
     if !payload_entry_present(root, &canonical)? {

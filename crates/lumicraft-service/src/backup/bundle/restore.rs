@@ -1723,6 +1723,11 @@ pub fn install_locked(
     if record_dirty && let Err(error) = provenance::write(workspace, &record) {
         return abort_install(assembly, ticket, &published, ServiceError::from(error));
     }
+    // 5.5) 换代：整库替换/回退后在候选库更新档库实例代号；随快照带来的旧代回执只作历史。
+    if let Ok(conn) = rusqlite::Connection::open(&assembly.candidate_path) {
+        let _ = crate::archive::selective_store::ensure_schema(&conn);
+        let _ = crate::archive::selective_store::rotate_instance(&conn);
+    }
     // 6) 安装并提交候选；安装之后的结果一律保留记录交由启动裁决处理。
     match switch::install(&plan, &switch::SwitchHooks::default()) {
         Ok(switch::SwitchOutcome::Committed) => {

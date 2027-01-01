@@ -10,6 +10,10 @@ use crate::backup::bundle::package::{BUNDLE_FORMAT_VERSION, PayloadEntry};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn current_version() -> u32 {
+    u32::try_from(crate::archive::ARCHIVE_USER_VERSION).unwrap()
+}
+
 fn temp(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -186,7 +190,7 @@ fn payload_entry(path: &str, bytes: &[u8]) -> PayloadEntry {
 
 #[test]
 fn bundle_candidate_verifies_identity_counts_and_cleans_staging_on_drop() {
-    let fx = write_bundle("bundle-ok", 17, |bundle| {
+    let fx = write_bundle("bundle-ok", current_version(), |bundle| {
         std::fs::write(bundle.join("payload/lut-0000"), b"lut-bytes").unwrap();
         vec![payload_entry("payload/lut-0000", b"lut-bytes")]
     });
@@ -195,7 +199,7 @@ fn bundle_candidate_verifies_identity_counts_and_cleans_staging_on_drop() {
     assert_eq!(opened.kind, CandidateKind::Bundle);
     assert_eq!(opened.view.kind, "bundle");
     assert_eq!(opened.view.created_at, 1_700_000_000);
-    assert_eq!(opened.view.db_version, 17);
+    assert_eq!(opened.view.db_version, current_version());
     assert_eq!(opened.view.snapshot_digest, fx.snapshot_digest);
     assert_eq!(opened.view.verification_basis, "manifest_sha256");
     assert_eq!(opened.view.photo_count, 1);
@@ -230,7 +234,7 @@ fn bundle_candidate_verifies_identity_counts_and_cleans_staging_on_drop() {
 #[test]
 fn rejects_bad_snapshot_digest_length_and_schema() {
     // 摘要不符：清单写好后篡改快照字节。
-    let fx = write_bundle("bad-digest", 17, |_| Vec::new());
+    let fx = write_bundle("bad-digest", current_version(), |_| Vec::new());
     let snapshot = fx.bundle.join(SNAPSHOT_FILE);
     let mut bytes = std::fs::read(&snapshot).unwrap();
     let mid = bytes.len() / 2;
@@ -282,7 +286,7 @@ fn rejects_bad_snapshot_digest_length_and_schema() {
 
 #[test]
 fn rejects_duplicate_canonical_paths_and_out_of_payload_paths() {
-    let fx = write_bundle("dup-canonical", 17, |bundle| {
+    let fx = write_bundle("dup-canonical", current_version(), |bundle| {
         std::fs::write(bundle.join("payload/a"), b"one").unwrap();
         vec![
             payload_entry("payload/a", b"one"),
@@ -402,14 +406,22 @@ fn legacy_candidate_verifies_envelope_and_rejects_tampering() {
     let db = dir.join("source.sqlite3");
     current_db_with_catalog(&db);
     let dest = dir.join("auto-1700000000.lcbackup");
-    format::create(&db, &dest, 1_700_000_000, 17, None, "stage.tmp").unwrap();
+    format::create(
+        &db,
+        &dest,
+        1_700_000_000,
+        current_version(),
+        None,
+        "stage.tmp",
+    )
+    .unwrap();
     let digest = file_digest(&db);
     let ws = workspace(&dir);
     let opened = open_candidate(&ws, &dest, "legacy").unwrap();
     assert_eq!(opened.kind, CandidateKind::Legacy);
     assert_eq!(opened.view.kind, "legacy");
     assert_eq!(opened.view.created_at, 1_700_000_000);
-    assert_eq!(opened.view.db_version, 17);
+    assert_eq!(opened.view.db_version, current_version());
     assert_eq!(opened.view.verification_basis, "envelope_sha256");
     assert_eq!(opened.view.snapshot_digest, digest);
     assert_eq!(opened.view.photo_count, 1);
@@ -524,7 +536,7 @@ fn rejects_unsupported_version_kind_mismatch_and_keeps_missing_payload_non_block
     let _ = std::fs::remove_dir_all(&dir);
 
     // 清单声明但包内缺失的载荷只记录为未随包存在，不拒绝整候选。
-    let fx = write_bundle("missing-payload", 17, |_bundle| {
+    let fx = write_bundle("missing-payload", current_version(), |_bundle| {
         vec![payload_entry("payload/missing-0000", b"12345")]
     });
     let ws2 = workspace(&fx.dir);

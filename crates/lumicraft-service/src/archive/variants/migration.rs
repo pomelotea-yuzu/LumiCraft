@@ -6,6 +6,7 @@ use super::{
     PRESET_SCHEMA_SQL, Path, PathBuf, SKIN_SCHEMA_SQL, SystemTime, UNIX_EPOCH, WARP_SCHEMA_SQL,
     new_id, params,
 };
+use crate::archive::selective_store::SELECTIVE_RESTORE_SCHEMA_SQL;
 use crate::archive::{
     AUTO_SCHEMA_SQL, BATCH_OPS_SCHEMA_SQL, CURATION_SCHEMA_SQL, DEPTH_SCHEMA_SQL,
     GENERATIVE_SCHEMA_SQL, HISTORY_SCHEMA_SQL, LAYOUT_SCHEMA_SQL, PAIRING_SCHEMA_SQL,
@@ -100,6 +101,9 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
         .map_err(|_| ArchiveError::Init("create_generative"))?;
     conn.execute_batch(QUEUE_MIGRATION_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("create_queue_migration"))?;
+    conn.execute_batch(SELECTIVE_RESTORE_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_selective_store"))?;
+    crate::archive::selective_store::ensure_instance(conn)?;
     conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
         .map_err(|_| ArchiveError::Init("user_version"))
 }
@@ -149,6 +153,9 @@ pub(crate) fn migrate_to_current(
     }
     if version < 17 {
         migrate_v16_to_v17(conn, data_dir, version)?;
+    }
+    if version < 18 {
+        migrate_v17_to_v18(conn, data_dir, version)?;
     }
     // V3-09：升级路径幂等补齐风格目录元数据表，使迁移候选通过备份结构校验。
     conn.execute_batch(STYLE_META_SCHEMA_SQL)
@@ -245,6 +252,47 @@ fn migrate_v16_to_v17(
         .map_err(|_| ArchiveError::Init("photo_set_preview_version"))?;
     tx.commit()
         .map_err(|_| ArchiveError::Init("photo_set_preview_commit"))
+}
+
+/// v17 → v18：加档库实例代号与选择性恢复回执表，幂等不改写任何既有对象。
+/// 原库本身是 v17 时先做一致备份并读回校验；更早库已由前序链备份。
+fn migrate_v17_to_v18(
+    conn: &mut Connection,
+    data_dir: &Path,
+    version: i32,
+) -> Result<(), ArchiveError> {
+    if version >= 17 {
+        let backup = consistent_backup(conn, data_dir, version)?;
+        verify_backup(&backup, version)?;
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("selective_store_begin"))?;
+    tx.execute_batch(SELECTIVE_RESTORE_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("selective_store_schema"))?;
+    let exists: i64 = tx
+        .query_row("SELECT COUNT(*) FROM archive_instance", [], |row| {
+            row.get(0)
+        })
+        .map_err(|_| ArchiveError::Init("selective_store_instance_probe"))?;
+    if exists == 0 {
+        tx.execute(
+            "INSERT INTO archive_instance (id, generation, created_at) VALUES (1, ?1, ?2)",
+            params![
+                super::new_id("lib-"),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |duration| {
+                        i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+                    })
+            ],
+        )
+        .map_err(|_| ArchiveError::Init("selective_store_instance_insert"))?;
+    }
+    tx.pragma_update(None, "user_version", 18)
+        .map_err(|_| ArchiveError::Init("selective_store_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("selective_store_commit"))
 }
 
 /// v15 → v16：加恢复身份与队列迁移状态／授权表，幂等不改写任何既有对象。

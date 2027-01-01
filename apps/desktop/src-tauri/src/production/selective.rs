@@ -81,3 +81,41 @@ pub fn prod_selective_restore_plan(
         .map_err(|error| state.fail(error))?;
     serde_json::to_value(plan).map_err(|_| "selective.serialize".to_string())
 }
+
+/// 提交已生成计划并执行选择性恢复（只提交计划标识，服务重新核对）。
+#[tauri::command]
+pub fn prod_selective_restore_confirm(
+    state: State<'_, ProdState>,
+    req: lumicraft_service::backup::selective::SelectiveConfirmReq,
+) -> Result<serde_json::Value, String> {
+    let result = state
+        .service
+        .selective_restore_confirm(&req)
+        .map_err(|error| state.fail(error))?;
+    serde_json::to_value(result).map_err(|_| "selective.serialize".to_string())
+}
+
+/// 查询档库内全部选择性恢复回执（重开后可查看）。
+#[tauri::command]
+pub fn prod_selective_restore_results(
+    state: State<'_, ProdState>,
+) -> Result<serde_json::Value, String> {
+    let results = state
+        .service
+        .selective_restore_results()
+        .map_err(|error| state.fail(error))?;
+    serde_json::to_value(results).map_err(|_| "selective.serialize".to_string())
+}
+
+/// 按目标 ID 打开恢复结果中的照片方案或排版作品。
+#[tauri::command]
+pub fn prod_selective_restore_open_result(
+    state: State<'_, ProdState>,
+    req: lumicraft_service::backup::selective::SelectiveOpenResultReq,
+) -> Result<serde_json::Value, String> {
+    let result = state
+        .service
+        .selective_restore_open_result(&req)
+        .map_err(|error| state.fail(error))?;
+    serde_json::to_value(result).map_err(|_| "selective.serialize".to_string())
+}

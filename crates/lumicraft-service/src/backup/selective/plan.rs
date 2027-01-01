@@ -179,6 +179,10 @@ pub struct ResourcePlan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelectivePlan {
+    /// 本次计划标识；确认只提交该标识，服务重新核对后使用。
+    pub plan_id: String,
+    /// 计划内容摘要（不含计划标识），确认时重新核对。
+    pub plan_digest: String,
     pub candidate_id: String,
     pub target_library_name: String,
     pub target_library_path: String,
@@ -698,6 +702,8 @@ pub fn build_plan(
     diagnostics.sort();
     diagnostics.dedup();
     Ok(SelectivePlan {
+        plan_id: String::new(),
+        plan_digest: String::new(),
         candidate_id: candidate.candidate_id.clone(),
         target_library_name: target_library_name.to_string(),
         target_library_path: target_library_path.to_string(),
@@ -1831,4 +1837,15 @@ fn layout_text_fingerprint(document: &LayoutDocument) -> Vec<String> {
     walk(&document.root, &mut out);
     out.sort();
     out
+}
+
+/// 服务在生成计划时登记的确认凭据；确认只提交计划标识并重新核对。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanTicket {
+    pub plan_id: String,
+    pub candidate_id: String,
+    pub request: SelectivePlanReq,
+    pub digest: String,
+    pub op_id: String,
+    pub target_generation: String,
 }

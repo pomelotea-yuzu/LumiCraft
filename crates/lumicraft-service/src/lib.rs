@@ -947,7 +947,8 @@ pub struct EditorService {
     /// V3-26 · 当前完整备份目录包恢复票；与单文件备份票分开仲裁。
     bundle_ticket: Mutex<Option<backup::bundle::restore::BundleTicket>>,
     /// V4-22 · 当前选择性恢复候选（已核对身份并落在私有暂存）；换选或关闭即释放暂存。
-    selective_candidate: Mutex<Option<backup::selective::OpenedCandidate>>,
+    selective_candidate: Mutex<Option<Box<backup::selective::OpenedCandidate>>>,
+    selective_plan_ticket: Mutex<Option<Box<backup::selective::PlanTicket>>>,
     /// V4-03：日常自动副本的最近成功、最近失败与在途状态。
     auto_backup_status: Mutex<backup::rotation::AutoBackupStatus>,
     auto_backup_busy: AtomicBool,
@@ -1249,6 +1250,7 @@ impl EditorService {
             backup_ticket: Mutex::new(None),
             bundle_ticket: Mutex::new(None),
             selective_candidate: Mutex::new(None),
+            selective_plan_ticket: Mutex::new(None),
             auto_backup_status: Mutex::new(backup::rotation::AutoBackupStatus::default()),
             auto_backup_busy: AtomicBool::new(false),
             boot_block: Mutex::new(None),
@@ -5714,7 +5716,8 @@ impl EditorService {
             }
         };
         self.set_boot_block(None);
-        self.finish_attach(archive, &workspace)?;
+        self.finish_attach(Arc::clone(&archive), &workspace)?;
+        let _ = backup::selective::reconcile(&workspace, &archive);
         Ok(BootReport {
             recovered: outcome.recovered,
             upgraded,
@@ -7262,9 +7265,12 @@ impl EditorService {
             .lock()
             .map_err(|_| ServiceError::Fault("selective.candidate_slot"))?;
         let previous = slot.take();
-        *slot = Some(opened);
+        *slot = Some(Box::new(opened));
         drop(slot);
         drop(previous);
+        if let Ok(mut ticket) = self.selective_plan_ticket.lock() {
+            *ticket = None;
+        }
         Ok(view)
     }
 
@@ -7281,6 +7287,9 @@ impl EditorService {
                 let old = slot.take();
                 drop(slot);
                 drop(old);
+                if let Ok(mut ticket) = self.selective_plan_ticket.lock() {
+                    *ticket = None;
+                }
             }
         }
     }
@@ -7499,7 +7508,7 @@ impl EditorService {
             coretext.as_deref(),
             max_source_bytes,
         )?;
-        backup::selective::build_plan(
+        let mut plan = backup::selective::build_plan(
             &candidate,
             &target_db,
             data_root,
@@ -7508,7 +7517,254 @@ impl EditorService {
             &verification,
             &req.skipped_item_ids,
             &req.renames,
+        )?;
+        let plan_id = backup::flow::new_id("selplan-");
+        let plan_json = serde_json::to_string(&plan)
+            .map_err(|_| ServiceError::Fault("selective.plan_encode"))?;
+        let plan_digest = lumicraft_core::digest(&[plan_id.clone(), plan_json]);
+        plan.plan_id.clone_from(&plan_id);
+        plan.plan_digest.clone_from(&plan_digest);
+        let target_generation = self
+            .archive_handle()
+            .and_then(|archive| {
+                let conn = archive.connection().ok()?;
+                crate::archive::selective_store::library_generation(&conn).ok()
+            })
+            .unwrap_or_default();
+        if let Ok(mut ticket) = self.selective_plan_ticket.lock() {
+            *ticket = Some(Box::new(backup::selective::PlanTicket {
+                plan_id,
+                candidate_id: plan.candidate_id.clone(),
+                request: req.clone(),
+                digest: plan_digest,
+                op_id: backup::flow::new_id("selop-"),
+                target_generation,
+            }));
+        }
+        Ok(plan)
+    }
+
+    /// 提交已生成计划并执行选择性恢复；只提交计划标识，服务重新核对后发布与写入。
+    ///
+    /// 计划变化、目标库换代、受影响记录变化或依赖掉线时拒绝并要求重新核对；重复提交
+    /// 同一计划返回原操作回执，不重复建立对象或文件。
+    ///
+    /// # Errors
+    ///
+    /// 计划过期/不存在、存在受阻项、候选不可用、空间不足、目标不可写/被占用、卷离线或
+    /// 不支持无覆盖发布、档库事务失败。
+    pub fn selective_restore_confirm(
+        &self,
+        req: &backup::selective::SelectiveConfirmReq,
+    ) -> Result<backup::selective::SelectiveRestoreResult, ServiceError> {
+        let ticket = {
+            let slot = self
+                .selective_plan_ticket
+                .lock()
+                .map_err(|_| ServiceError::Fault("selective.plan_ticket"))?;
+            slot.as_ref()
+                .filter(|ticket| ticket.plan_id == req.plan_id)
+                .cloned()
+                .ok_or(ServiceError::Stale("selective.plan_missing"))?
+        };
+        let (candidate, target_name, target_path) = {
+            let slot = self
+                .selective_candidate
+                .lock()
+                .map_err(|_| ServiceError::Fault("selective.candidate_slot"))?;
+            let current = slot
+                .as_ref()
+                .filter(|current| current.view.candidate_id == ticket.candidate_id)
+                .ok_or(ServiceError::Stale("selective.plan_stale"))?;
+            (
+                current.dependency_candidate(),
+                current.view.target_library_name.clone(),
+                current.view.target_library_path.clone(),
+            )
+        };
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        {
+            let conn = archive
+                .connection()
+                .map_err(|_| ServiceError::Fault("selective.target_busy"))?;
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT result_json FROM selective_restore_receipt WHERE op_id = ?1",
+                    rusqlite::params![ticket.op_id],
+                    |row| row.get(0),
+                )
+                .ok();
+            if let Some(json) = existing
+                && let Ok(result) =
+                    serde_json::from_str::<backup::selective::SelectiveRestoreResult>(&json)
+            {
+                return Ok(result);
+            }
+            let generation = crate::archive::selective_store::library_generation(&conn)
+                .map_err(|_| ServiceError::Fault("selective.target_generation"))?;
+            if !ticket.target_generation.is_empty() && generation != ticket.target_generation {
+                return Err(ServiceError::Stale("selective.target_changed"));
+            }
+        }
+        let workspace = self.backup_workspace_dir()?;
+        let target_db = workspace.join(crate::archive::DB_FILE_NAME);
+        let data_root = workspace.parent().unwrap_or(&workspace);
+        let verify_req: backup::selective::SelectiveVerifyReq = (&ticket.request).into();
+        let coretext = self.coretext_binary().ok();
+        let max_source_bytes = self.budget.config().max_source_bytes;
+        let verification = backup::selective::verify_selection(
+            &candidate,
+            &target_db,
+            data_root,
+            &verify_req,
+            coretext.as_deref(),
+            max_source_bytes,
+        )?;
+        let plan = backup::selective::build_plan(
+            &candidate,
+            &target_db,
+            data_root,
+            &target_name,
+            &target_path,
+            &verification,
+            &ticket.request.skipped_item_ids,
+            &ticket.request.renames,
+        )?;
+        let plan_json = serde_json::to_string(&plan)
+            .map_err(|_| ServiceError::Fault("selective.plan_encode"))?;
+        let digest = lumicraft_core::digest(&[ticket.plan_id.clone(), plan_json]);
+        if digest != ticket.digest {
+            return Err(ServiceError::Stale("selective.plan_stale"));
+        }
+        backup::selective::execute_commit(
+            self,
+            &archive,
+            &workspace,
+            &candidate,
+            &verification,
+            &plan,
+            &ticket.op_id,
+            &ticket.digest,
         )
+    }
+
+    /// 核对选择性恢复专用区域内的未决操作；只报告状态，不删除或覆盖文件。
+    ///
+    /// # Errors
+    ///
+    /// 无当前档库或档库读取失败。
+    pub fn selective_restore_recovery(
+        &self,
+    ) -> Result<Vec<backup::selective::SelectiveRecoveryEntry>, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let workspace = self.backup_workspace_dir()?;
+        backup::selective::reconcile(&workspace, &archive)
+    }
+
+    /// 条件恢复一条未决操作：仅清理能证明归属、未改动且无引用的文件，其余保留待核对。
+    ///
+    /// # Errors
+    ///
+    /// 无当前档库、操作记录不存在或档库读取失败。
+    pub fn selective_restore_recovery_resolve(
+        &self,
+        op_id: &str,
+    ) -> Result<backup::selective::SelectiveRecoveryEntry, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let workspace = self.backup_workspace_dir()?;
+        backup::selective::resolve_abandoned(&workspace, &archive, op_id)
+    }
+
+    /// 查询档库内全部选择性恢复回执（重开后可查看已完成结果与旧代历史记录）。
+    ///
+    /// # Errors
+    ///
+    /// 无当前档库或档库读取失败。
+    pub fn selective_restore_results(
+        &self,
+    ) -> Result<Vec<backup::selective::SelectiveRestoreResult>, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let conn = archive
+            .connection()
+            .map_err(|_| ServiceError::Fault("selective.target_busy"))?;
+        backup::selective::result::list_results(&conn)
+    }
+
+    /// 按恢复结果的目标 ID 打开照片方案或排版作品；切换前遵守未保存编辑保护。
+    ///
+    /// # Errors
+    ///
+    /// 无当前档库、目标对象不存在、修订不符或有未保存编辑且未明确放弃。
+    pub fn selective_restore_open_result(
+        &self,
+        req: &backup::selective::SelectiveOpenResultReq,
+    ) -> Result<backup::selective::SelectiveOpenResult, ServiceError> {
+        if self.has_unsaved_edits() && !req.abandon_unsaved {
+            return Err(ServiceError::Stale("selective.unsaved_edits"));
+        }
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        match req.target_kind.as_str() {
+            "layout" => {
+                let revision =
+                    backup::selective::result::resolve_layout_target(&archive, &req.target_id)?
+                        .ok_or(ServiceError::Fault("selective.result_missing"))?;
+                if req
+                    .target_revision
+                    .is_some_and(|expected| expected != revision)
+                {
+                    return Err(ServiceError::Stale("selective.result_changed"));
+                }
+                Ok(backup::selective::SelectiveOpenResult {
+                    target_kind: "layout".to_string(),
+                    target_id: req.target_id.clone(),
+                    opened: true,
+                    source_path: None,
+                    source_sha256: None,
+                    variant_id: None,
+                    revision: Some(revision),
+                    layout_asset_id: Some(req.target_id.clone()),
+                    reason: None,
+                })
+            }
+            "photo" => {
+                let variant_id = req
+                    .target_variant_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or(&req.target_id);
+                let conn = archive
+                    .connection()
+                    .map_err(|_| ServiceError::Fault("selective.target_busy"))?;
+                let resolved = backup::selective::result::resolve_photo_target(
+                    &conn,
+                    variant_id,
+                    req.target_revision,
+                )?
+                .ok_or(ServiceError::Fault("selective.result_missing"))?;
+                Ok(backup::selective::SelectiveOpenResult {
+                    target_kind: "photo".to_string(),
+                    target_id: req.target_id.clone(),
+                    opened: true,
+                    source_path: Some(resolved.0),
+                    source_sha256: Some(resolved.1),
+                    variant_id: Some(variant_id.to_string()),
+                    revision: Some(resolved.2),
+                    layout_asset_id: None,
+                    reason: None,
+                })
+            }
+            _ => Err(ServiceError::Fault("selective.result_kind")),
+        }
     }
 
     /// 手动创建备份：一致快照 → 封装 v1 → 无覆盖发布。成功仅在文件已发布时回报。

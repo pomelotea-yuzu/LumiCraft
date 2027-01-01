@@ -120,7 +120,10 @@ fn service_opens_bundle_and_legacy_candidates_and_releases_staging() {
     // 换选旧单文件候选：旧候选暂存立即释放，新候选成为当前。
     let legacy = dir.join("manual.lcbackup");
     let summary = service.backup_create(&legacy).unwrap();
-    assert_eq!(summary.db_version, 17);
+    assert_eq!(
+        summary.db_version,
+        u32::try_from(lumicraft_service::archive::ARCHIVE_USER_VERSION).unwrap()
+    );
     let legacy_view = service.selective_restore_open(&legacy, "auto").unwrap();
     assert_eq!(legacy_view.kind, "legacy");
     assert_eq!(legacy_view.verification_basis, "envelope_sha256");

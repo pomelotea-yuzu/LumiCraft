@@ -190,7 +190,7 @@ fn v15_upgrade_imports_sidecar_and_keeps_completed_facts() {
     .unwrap();
 
     let archive = Archive::open(&ws).unwrap();
-    assert_eq!(ARCHIVE_USER_VERSION, 17);
+    assert_eq!(ARCHIVE_USER_VERSION, 18);
     let state = archive.migration_state().unwrap();
     assert_eq!(state.restore_op_id.as_deref(), Some("op-v327"));
     assert_eq!(state.import_state.as_deref(), Some("imported"));
@@ -242,7 +242,7 @@ fn v15_upgrade_imports_sidecar_and_keeps_completed_facts() {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, ARCHIVE_USER_VERSION);
         let payload: String = conn
             .query_row(
                 "SELECT payload FROM layout_ticket WHERE batch_id = 'mix-batch'",

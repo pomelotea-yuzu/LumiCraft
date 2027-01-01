@@ -2080,6 +2080,8 @@ fn restore_accepts_v15_old_package_and_upgrades_candidate() {
              DROP TABLE watermark_resource;
              DROP TABLE photo_set;
              DROP TABLE photo_set_member;
+             DROP TABLE archive_instance;
+             DROP TABLE selective_restore_receipt;
              CREATE TABLE photo_set (set_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, per_page INTEGER NOT NULL DEFAULT 9, aspect_mode TEXT NOT NULL DEFAULT 'original', target_ratio TEXT NOT NULL DEFAULT '1:1', last_member_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
              CREATE TABLE photo_set_member (set_id TEXT NOT NULL, member_id TEXT NOT NULL, ordinal INTEGER NOT NULL, path_bytes BLOB NOT NULL, expected_sha256 TEXT, display_name TEXT NOT NULL, variant_id TEXT NOT NULL DEFAULT '', rel_path BLOB, PRIMARY KEY (set_id, member_id));
              CREATE INDEX photo_set_member_order ON photo_set_member (set_id, ordinal);
@@ -2166,7 +2168,11 @@ fn restore_accepts_v15_old_package_and_upgrades_candidate() {
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 17, "恢复后档库为当前 v17 结构");
+    assert_eq!(
+        version,
+        lumicraft_service::archive::ARCHIVE_USER_VERSION,
+        "恢复后档库为当前结构"
+    );
     let restored_set = service_b
         .archive()
         .unwrap()

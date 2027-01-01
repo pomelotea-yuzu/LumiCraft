@@ -182,6 +182,8 @@ export interface SelectivePlanDiagnostic {
 }
 
 export interface SelectivePlan {
+  planId?: string;
+  planDigest?: string;
   candidateId: string;
   targetLibraryName: string;
   targetLibraryPath: string;
@@ -195,6 +197,27 @@ export interface SelectivePlan {
     blockedItemIds: string[];
     items: SelectivePlanVerificationItem[];
   };
+}
+
+export interface SelectiveRestoreResultItem {
+  itemId: string;
+  itemKind: string;
+  displayName: string;
+  action: string;
+  status: string;
+  targetId: string;
+  targetVariantId?: string;
+  targetRevision?: number;
+  reason?: string;
+}
+
+export interface SelectiveRestoreResult {
+  opId: string;
+  candidateId: string;
+  targetGeneration: string;
+  planDigest: string;
+  createdAt: number;
+  items: SelectiveRestoreResultItem[];
 }
 
 export interface SelectivePlanState {
@@ -248,6 +271,8 @@ export interface SelectiveRestoreState {
   preview: SelectivePreviewState;
   selectedItemIds: string[];
   plan: SelectivePlanState;
+  confirming: boolean;
+  lastResult: SelectiveRestoreResult | null;
   reconnects: SelectiveReconnectRequest[];
   renames: Record<string, string>;
   skippedItemIds: string[];
@@ -270,6 +295,8 @@ export interface SelectiveRestoreController {
   renameItem: (itemId: string, name: string) => Promise<void>;
   setSkipped: (itemId: string, skipped: boolean) => Promise<void>;
   reconnectOriginal: (identity: string, path: string) => Promise<void>;
+  confirmPlan: () => Promise<void>;
+  openResult: (item: SelectiveRestoreResultItem) => Promise<void>;
   handleKey: (event: KeyboardEvent) => void;
   dispose: () => void;
 }
@@ -693,6 +720,8 @@ export function parsePlan(payload: unknown): SelectivePlan | null {
     });
   }
   return {
+    planId: optStr(raw.planId),
+    planDigest: optStr(raw.planDigest),
     candidateId: raw.candidateId,
     targetLibraryName: str(raw.targetLibraryName),
     targetLibraryPath: str(raw.targetLibraryPath),
@@ -718,6 +747,51 @@ export function planFailureMessage(error: unknown): string {
     return "所选条目已不存在或不合法，请重新勾选。";
   }
   return `核对计划失败：${text || "未知错误"}`;
+}
+
+export function parseRestoreResult(payload: unknown): SelectiveRestoreResult | null {
+  if (!payload || typeof payload !== "object") return null;
+  const raw = payload as Record<string, unknown>;
+  if (typeof raw.opId !== "string" || !raw.opId) return null;
+  const items: SelectiveRestoreResultItem[] = [];
+  for (const entry of Array.isArray(raw.items) ? raw.items : []) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Record<string, unknown>;
+    if (typeof item.itemId !== "string") continue;
+    items.push({
+      itemId: item.itemId,
+      itemKind: typeof item.itemKind === "string" ? item.itemKind : "",
+      displayName: typeof item.displayName === "string" ? item.displayName : "",
+      action: typeof item.action === "string" ? item.action : "",
+      status: typeof item.status === "string" ? item.status : "",
+      targetId: typeof item.targetId === "string" ? item.targetId : "",
+      targetVariantId: typeof item.targetVariantId === "string" ? item.targetVariantId : undefined,
+      targetRevision: typeof item.targetRevision === "number" ? item.targetRevision : undefined,
+      reason: typeof item.reason === "string" ? item.reason : undefined,
+    });
+  }
+  return {
+    opId: raw.opId,
+    candidateId: typeof raw.candidateId === "string" ? raw.candidateId : "",
+    targetGeneration: typeof raw.targetGeneration === "string" ? raw.targetGeneration : "",
+    planDigest: typeof raw.planDigest === "string" ? raw.planDigest : "",
+    createdAt: typeof raw.createdAt === "number" ? raw.createdAt : 0,
+    items,
+  };
+}
+
+export function confirmFailureMessage(error: unknown): string {
+  const text = errorText(error);
+  if (/plan_stale|target_changed|plan_blocked|plan_missing|stale/i.test(text)) {
+    return "目标库、所涉修订或依赖已变化，计划已失效；请重新核对计划。";
+  }
+  if (/space_insufficient/i.test(text)) return "目标卷空间不足，请换位置或清理空间后重试。";
+  if (/target_not_writable/i.test(text)) return "目标位置不可写，请换位置或检查权限后重试。";
+  if (/target_occupied/i.test(text)) return "目标位置已被其他内容占用，请换位置或重新核对落点。";
+  if (/volume_offline/i.test(text)) return "目标卷已离线，请重新连接后重试。";
+  if (/volume_unsupported/i.test(text)) return "目标卷不支持无覆盖发布，请改选位置。";
+  if (/resource_retired/i.test(text)) return "所需资源已回收，请重新核对或重新导入后重试。";
+  return `恢复失败：${text || "未知错误"}`;
 }
 
 export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRestoreController {
@@ -751,6 +825,9 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
   const confirmBackButton = get("selective-restore-confirm-back") as HTMLButtonElement | null;
   const refreshButton = get("selective-restore-refresh") as HTMLButtonElement | null;
   const submitButton = get("selective-restore-confirm-submit") as HTMLButtonElement | null;
+  const resultPanel = get("selective-restore-result");
+  const resultNote = get("selective-restore-result-note");
+  const resultItems = get("selective-restore-result-items");
 
   const pageLimit = Math.min(200, Math.max(1, deps.pageLimit ?? DEFAULT_PAGE_LIMIT));
   const previewEdge = Math.max(96, Math.min(1024, deps.previewMaxEdge ?? DEFAULT_PREVIEW_EDGE));
@@ -785,6 +862,8 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
   const planSkips = new Set<string>();
   const planReconnects: SelectiveReconnectRequest[] = [];
   let planState: SelectivePlanState = { phase: "idle", plan: null, message: "" };
+  let confirming = false;
+  let lastResult: SelectiveRestoreResult | null = null;
 
   let catalogQuery = "";
   let catalog: SelectiveCatalogState = {
@@ -901,8 +980,15 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
     if (refreshButton) refreshButton.hidden = !confirmVisible;
     if (submitButton) {
       submitButton.hidden = !confirmVisible;
-      submitButton.disabled = true;
+      const plan = planState.plan;
+      submitButton.disabled =
+        !confirmVisible ||
+        confirming ||
+        !plan ||
+        plan.verification.blockedItemIds.length > 0;
+      submitButton.textContent = confirming ? "正在恢复…" : "确认恢复";
     }
+    if (resultPanel) resultPanel.hidden = !lastResult;
   }
 
   function renderCatalog(): void {
@@ -1171,6 +1257,9 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
     planSkips.clear();
     planReconnects.splice(0, planReconnects.length);
     planState = { phase: "idle", plan: null, message: "" };
+    confirming = false;
+    lastResult = null;
+    renderResult();
     renderConfirm();
   }
 
@@ -1361,6 +1450,133 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
       const blocked = plan.verification.blockedItemIds.length;
       const diagnostics = plan.diagnostics.length;
       planNote.textContent = `可恢复 ${ready} 项${blocked > 0 ? `，受阻 ${blocked} 项` : ""}${diagnostics > 0 ? `，诊断 ${diagnostics} 条` : ""}。确认前可调整选择、改名或重连。`;
+    }
+  }
+
+  function renderResult(): void {
+    if (!resultPanel || !resultNote || !resultItems) return;
+    resultPanel.hidden = !lastResult;
+    if (!lastResult) {
+      resultItems.replaceChildren();
+      return;
+    }
+    const result = lastResult;
+    const added = result.items.filter((item) => item.status === "added").length;
+    const reused = result.items.filter((item) => item.status === "reused").length;
+    const skipped = result.items.filter((item) => item.status === "skipped").length;
+    resultNote.textContent = `恢复结果：新增 ${added} 项，复用 ${reused} 项，跳过 ${skipped} 项。`;
+    resultItems.replaceChildren();
+    for (const item of result.items) {
+      const row = doc.createElement("div");
+      row.setAttribute("role", "listitem");
+      row.className = "selective-result-row";
+      row.dataset.itemId = item.itemId;
+      row.dataset.status = item.status;
+      row.dataset.targetId = item.targetId;
+      const label = doc.createElement("span");
+      const statusText =
+        item.status === "added" ? "新增" : item.status === "reused" ? "复用已有" : item.status === "skipped" ? "跳过" : item.status;
+      label.textContent = `${item.itemKind === "layout" ? "排版作品" : "照片方案"} · ${item.displayName} → ${statusText}${item.targetRevision !== undefined ? ` · 修订 ${item.targetRevision}` : ""}${item.reason ? ` · ${planReasonLabel(item.reason)}` : ""}`;
+      row.append(label);
+      if (item.status !== "skipped" && item.targetId) {
+        const openButton = doc.createElement("button");
+        openButton.type = "button";
+        openButton.className = "selective-result-open";
+        openButton.dataset.openTargetId = item.targetId;
+        openButton.textContent = "打开结果";
+        openButton.addEventListener("click", () => {
+          void openResult(item);
+        });
+        row.append(openButton);
+      }
+      resultItems.append(row);
+    }
+  }
+
+  async function loadRecentResults(): Promise<void> {
+    if (!invoke) return;
+    try {
+      const payload = await invoke("prod_selective_restore_results");
+      const list = Array.isArray(payload) ? payload : [];
+      const latest = list.length > 0 ? parseRestoreResult(list[0]) : null;
+      if (latest && !lastResult) {
+        lastResult = latest;
+        renderResult();
+      }
+    } catch {
+      // 恢复结果查询失败不阻断选择性恢复主流程。
+    }
+  }
+
+  async function confirmPlan(): Promise<void> {
+    if (!invoke || !candidate || !planState.plan) return;
+    if (planState.plan.verification.blockedItemIds.length > 0) {
+      setStatus("尚有受阻项目，请先移除受阻项、重连或补齐依赖后再确认。");
+      return;
+    }
+    if (!planState.plan.planId) {
+      setError("计划缺少确认标识，请重新核对计划。");
+      return;
+    }
+    const myGeneration = generation;
+    const planId = planState.plan.planId;
+    confirming = true;
+    renderPlanButtons();
+    setStatus("正在执行恢复…");
+    try {
+      const payload = await invoke("prod_selective_restore_confirm", { req: { planId } });
+      if (myGeneration !== generation) return;
+      confirming = false;
+      const result = parseRestoreResult(payload);
+      if (!result) throw new Error("selective_restore.result_invalid");
+      lastResult = result;
+      renderResult();
+      renderConfirm();
+      const added = result.items.filter((item) => item.status === "added").length;
+      const reused = result.items.filter((item) => item.status === "reused").length;
+      setStatus(`恢复完成：新增 ${added} 项，复用 ${reused} 项。`);
+    } catch (confirmError) {
+      if (myGeneration !== generation) return;
+      confirming = false;
+      const message = confirmFailureMessage(confirmError);
+      const text = errorText(confirmError);
+      if (/plan_stale|target_changed|plan_blocked|plan_missing/i.test(text)) {
+        planState = { phase: "failed", plan: null, message };
+        phase = "catalog";
+        renderCatalog();
+        renderConfirm();
+      } else {
+        renderPlanButtons();
+      }
+      setError(message);
+    }
+  }
+
+  async function openResult(item: SelectiveRestoreResultItem): Promise<void> {
+    if (!invoke) return;
+    try {
+      const targetKind = item.itemKind === "layout" ? "layout" : "photo";
+      const opened = (await invoke("prod_selective_restore_open_result", {
+        req: {
+          targetKind,
+          targetId: item.targetId,
+          targetVariantId: targetKind === "photo" ? item.targetVariantId ?? item.targetId : null,
+          targetRevision: item.targetRevision ?? null,
+          abandonUnsaved: false,
+        },
+      })) as { opened?: boolean; revision?: number } | null;
+      if (opened?.opened) {
+        setStatus(`已定位恢复结果：${item.displayName}${opened.revision !== undefined ? ` · 修订 ${opened.revision}` : ""}`);
+      }
+    } catch (openError) {
+      const text = errorText(openError);
+      if (/unsaved_edits/i.test(text)) {
+        setError("当前有未保存编辑，请先保存或明确放弃后再打开恢复结果。");
+      } else if (/result_changed|result_missing/i.test(text)) {
+        setError("恢复结果对象已变化或不存在，请重新查看恢复结果。");
+      } else {
+        setError(`打开恢复结果失败：${text}`);
+      }
     }
   }
 
@@ -1640,6 +1856,7 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
     dialog.hidden = false;
     deps.openTopLayer?.(dialog, list ?? closeButton, () => close());
     void loadRecents(myGeneration);
+    void loadRecentResults();
   }
 
   function close(): void {
@@ -1748,6 +1965,7 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
   on(planButton, "click", () => void requestPlan());
   on(confirmBackButton, "click", () => backToCatalog());
   on(refreshButton, "click", () => void requestPlan());
+  on(submitButton, "click", () => void confirmPlan());
   on(chooseButton, "click", () => void chooseOther());
   on(openButton, "click", () => {
     if (selectedIndex >= 0) void openCandidateAt(selectedIndex);
@@ -1788,6 +2006,8 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
       preview: { ...preview },
       selectedItemIds: Array.from(selectedItemIds),
       plan: { ...planState, plan: planState.plan ? parsePlan(planState.plan) : null },
+      confirming,
+      lastResult,
       reconnects: planReconnects.map((entry) => ({ ...entry })),
       renames: Object.fromEntries(planRenames),
       skippedItemIds: Array.from(planSkips),
@@ -1805,6 +2025,8 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
     renameItem,
     setSkipped,
     reconnectOriginal,
+    confirmPlan,
+    openResult,
     handleKey,
     dispose,
   };

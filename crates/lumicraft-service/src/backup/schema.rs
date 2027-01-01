@@ -563,6 +563,24 @@ fn whitelist(version: i32) -> BTreeMap<&'static str, TableShape> {
             shape(&["id", "state", "pause_all", "imported_at"]),
         );
     }
+    if version >= 18 {
+        m.insert(
+            "archive_instance",
+            shape(&["id", "generation", "created_at"]),
+        );
+        m.insert(
+            "selective_restore_receipt",
+            shape(&[
+                "op_id",
+                "candidate_id",
+                "target_generation",
+                "plan_digest",
+                "status",
+                "result_json",
+                "created_at",
+            ]),
+        );
+    }
     m
 }
 
@@ -582,7 +600,7 @@ pub fn validate_schema(path: &std::path::Path) -> Result<(), BackupError> {
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|_| BackupError::Schema("version_probe"))?;
-    if version != ARCHIVE_USER_VERSION && version != 15 && version != 16 {
+    if version != ARCHIVE_USER_VERSION && version != 15 && version != 16 && version != 17 {
         return Err(BackupError::Rejected("db_version"));
     }
 
@@ -767,7 +785,9 @@ mod tests {
                  CREATE TABLE restore_identity (id INTEGER PRIMARY KEY CHECK (id = 1), op_id TEXT NOT NULL, created_at INTEGER NOT NULL);
                  CREATE TABLE queue_migration_batch (queue_kind TEXT NOT NULL, batch_id TEXT NOT NULL, restore_op_id TEXT NOT NULL DEFAULT '', paused INTEGER NOT NULL DEFAULT 1, old_target TEXT NOT NULL DEFAULT '', target_dir TEXT, state TEXT NOT NULL DEFAULT 'paused', plan_digest TEXT, dir_identity TEXT, confirmed_at INTEGER, generation INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (queue_kind, batch_id));
                  CREATE TABLE queue_migration_row (queue_kind TEXT NOT NULL, batch_id TEXT NOT NULL, row_id TEXT NOT NULL, ordinal INTEGER NOT NULL, class TEXT NOT NULL, reason TEXT NOT NULL, new_attempt INTEGER NOT NULL DEFAULT 0, attempt_id TEXT NOT NULL DEFAULT '', old_target TEXT NOT NULL DEFAULT '', old_destination TEXT, file_name TEXT NOT NULL DEFAULT '', sha256 TEXT, old_attempt_key TEXT, source_hint TEXT, planned_file_name TEXT, planned_target TEXT, confirmed INTEGER NOT NULL DEFAULT 0, generation INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (queue_kind, batch_id, row_id));
-                 CREATE TABLE queue_migration_import (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL DEFAULT 'imported', pause_all INTEGER NOT NULL DEFAULT 0, imported_at INTEGER NOT NULL);"
+                 CREATE TABLE queue_migration_import (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL DEFAULT 'imported', pause_all INTEGER NOT NULL DEFAULT 0, imported_at INTEGER NOT NULL);
+                 CREATE TABLE archive_instance (id INTEGER PRIMARY KEY CHECK (id = 1), generation TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE selective_restore_receipt (op_id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL, target_generation TEXT NOT NULL, plan_digest TEXT NOT NULL, status TEXT NOT NULL, result_json TEXT NOT NULL, created_at INTEGER NOT NULL);"
             )
             .unwrap();
             conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
