@@ -76,6 +76,10 @@ mod style_catalog;
 pub(crate) use style_catalog::STYLE_META_SCHEMA_SQL;
 pub use style_catalog::{StyleKind, StyleMeta};
 
+mod resource_meta;
+pub(crate) use resource_meta::RESOURCE_META_SCHEMA_SQL;
+pub use resource_meta::WatermarkResource;
+
 mod person_mask;
 pub use person_mask::StoredPersonMask;
 
@@ -752,6 +756,9 @@ impl Archive {
         // V3-09：风格目录元数据表幂等补齐；新库与升级库都走到这里。
         conn.execute_batch(style_catalog::STYLE_META_SCHEMA_SQL)
             .map_err(|_| ArchiveError::Init("ensure_style_meta"))?;
+        // V4-21：资源隐藏状态与具名水印表幂等补齐；新库与升级库都走到这里。
+        conn.execute_batch(resource_meta::RESOURCE_META_SCHEMA_SQL)
+            .map_err(|_| ArchiveError::Init("ensure_resource_meta"))?;
         // V3-10：同步撤销与导出队列表幂等补齐；已是当前版本、跳过迁移的库也走到这里。
         conn.execute_batch(BATCH_OPS_SCHEMA_SQL)
             .map_err(|_| ArchiveError::Init("ensure_batch_ops"))?;

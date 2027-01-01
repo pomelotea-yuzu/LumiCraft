@@ -61,6 +61,10 @@ export function createDesktopChrome({
       setWorkspacePref,
       onOpen: () => {},
       onResetLayout: resetWorkspaceLayout,
+      // V4-21/任务1：个人资源与导出设置引到现有工作区；先收起设置再切换。
+      onOpenStyle: () => { startPage.closeSettings(); onSelectEditor?.(); },
+      onOpenLayout: () => { startPage.closeSettings(); onSelectLayout?.(); },
+      onOpenEditor: () => { startPage.closeSettings(); onSelectEditor?.(); },
     });
     lifecycle?.add(() => settingsDialog?.dispose?.());
     shell = bindDesktopShell(document, {

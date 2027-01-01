@@ -9,7 +9,8 @@ use super::{
 use crate::archive::{
     AUTO_SCHEMA_SQL, BATCH_OPS_SCHEMA_SQL, CURATION_SCHEMA_SQL, DEPTH_SCHEMA_SQL,
     GENERATIVE_SCHEMA_SQL, HISTORY_SCHEMA_SQL, LAYOUT_SCHEMA_SQL, PAIRING_SCHEMA_SQL,
-    PROJECT_SCHEMA_SQL, QUEUE_MIGRATION_SCHEMA_SQL, RANGE_SCHEMA_SQL, STYLE_META_SCHEMA_SQL,
+    PROJECT_SCHEMA_SQL, QUEUE_MIGRATION_SCHEMA_SQL, RANGE_SCHEMA_SQL, RESOURCE_META_SCHEMA_SQL,
+    STYLE_META_SCHEMA_SQL,
 };
 use lumicraft_core::DOCUMENT_SCHEMA_VERSION;
 
@@ -87,6 +88,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
         .map_err(|_| ArchiveError::Init("create_curation"))?;
     conn.execute_batch(STYLE_META_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("create_style_meta"))?;
+    conn.execute_batch(RESOURCE_META_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_resource_meta"))?;
     conn.execute_batch(BATCH_OPS_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("create_batch_ops"))?;
     conn.execute_batch(RANGE_SCHEMA_SQL)
@@ -150,6 +153,9 @@ pub(crate) fn migrate_to_current(
     // V3-09：升级路径幂等补齐风格目录元数据表，使迁移候选通过备份结构校验。
     conn.execute_batch(STYLE_META_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("migrate_style_meta"))?;
+    // V4-21：升级路径幂等补齐资源隐藏状态与具名水印表。
+    conn.execute_batch(RESOURCE_META_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("migrate_resource_meta"))?;
     // V3-10：升级路径幂等补齐同步撤销与导出队列表。
     conn.execute_batch(BATCH_OPS_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("migrate_batch_ops"))?;

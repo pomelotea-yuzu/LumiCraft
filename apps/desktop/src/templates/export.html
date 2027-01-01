@@ -171,6 +171,14 @@
             <label for="export-watermark-opacity">不透明度 %</label>
             <input type="number" id="export-watermark-opacity" min="0" max="100" value="70" />
           </div>
+          <!-- V4-21/任务2：具名文字水印——从当前文字与样式显式另存，按名称取回同一组值 -->
+          <div class="dlg-row" id="export-watermark-named-row" hidden>
+            <label for="export-watermark-named">具名水印</label>
+            <select id="export-watermark-named"><option value="">（不使用具名水印）</option></select>
+            <input type="text" id="export-watermark-name" placeholder="另存名称" maxlength="64" aria-label="另存名称" />
+            <button type="button" id="export-watermark-save-named">另存具名水印</button>
+            <span id="export-watermark-named-note" role="status" aria-live="polite"></span>
+          </div>
           <fieldset class="export-section dlg-formats" aria-label="命名方式">
             <legend>命名</legend>
             <label class="fmt"><span><input type="radio" name="export-naming" value="original" checked /> 原文件名</span><em>加前后缀</em></label>

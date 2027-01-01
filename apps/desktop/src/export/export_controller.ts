@@ -55,6 +55,11 @@ import {
 } from "./export_photo_set.js";
 import type { PhotoSetManifestView } from "./export_photo_set.js";
 import {
+  watermarkSaveRequest,
+  watermarkToFormFields,
+  type NamedWatermarkRecord,
+} from "./named_watermarks.js";
+import {
   clampUnit,
   createExportObservationMemory,
   entryFromMeta,
@@ -302,6 +307,10 @@ export function createExportController({
   let buttonsBound = false;
   let eventsBound = false;
   let capabilities: ExportCapability[] = [];
+  // V4-21/任务2：具名文字水印（档库具名资源）；装载挂代次，重开面板刷新。
+  let namedWatermarks: NamedWatermarkRecord[] = [];
+  let namedWatermarkSeq = 0;
+  let savingWatermark = false;
   let review: ReviewState | null = null;
   let reviewIntent = 0;
   let reviewTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2444,6 +2453,8 @@ export function createExportController({
       const fresh = el.dialog.hidden || !pendingExport;
       if (pendingExport) retireIntent();
       refreshPresetList();
+      // V4-21/任务2：打开面板时装载具名水印（迟到结果按代次丢弃）。
+      void refreshNamedWatermarks();
       const context = readExportContext();
       if (!context.sessionToken) throw new Error("service.session.none");
       const captured = openExportContext(context);
@@ -3205,6 +3216,92 @@ export function createExportController({
     void refreshPreview();
   }
 
+  // ---- V4-21/任务2：具名文字水印 ----------------------------------------------------
+
+  function namedWatermarkNote(text: string): void {
+    const node = control("export-watermark-named-note");
+    if (node) node.textContent = text;
+  }
+
+  /** 装载具名水印并填充选用列表；档库未接入或读取失败时整行隐藏。 */
+  async function refreshNamedWatermarks(): Promise<void> {
+    const row = control("export-watermark-named-row");
+    const select = control("export-watermark-named") as HTMLSelectElement | null;
+    if (!row || !select) return;
+    const seq = ++namedWatermarkSeq;
+    let list: NamedWatermarkRecord[] | null = null;
+    try {
+      const value = await invoke("prod_resource_watermarks") as NamedWatermarkRecord[] | null;
+      list = Array.isArray(value) ? value : [];
+    } catch {
+      list = null;
+    }
+    if (seq !== namedWatermarkSeq) return; // 重开面板后的迟到结果不再应用
+    if (!list) {
+      row.hidden = true;
+      return;
+    }
+    namedWatermarks = list;
+    const previous = select.value;
+    select.replaceChildren();
+    const blank = doc.createElement("option");
+    blank.value = "";
+    blank.textContent = "（不使用具名水印）";
+    select.appendChild(blank);
+    for (const record of list) {
+      const option = doc.createElement("option");
+      option.value = record.watermarkId;
+      option.textContent = record.name;
+      select.appendChild(option);
+    }
+    if (list.some((record) => record.watermarkId === previous)) select.value = previous;
+    row.hidden = false;
+  }
+
+  /** 选用具名水印：把保存时的文字与样式四元组填回表单字段。 */
+  function applyNamedWatermark(id: string): void {
+    const record = namedWatermarks.find((item) => item.watermarkId === id);
+    if (!record) return;
+    const fields = watermarkToFormFields(record);
+    setValue("export-watermark", fields.text);
+    setValue("export-watermark-corner", fields.corner);
+    setValue("export-watermark-size", fields.sizePercent);
+    setValue("export-watermark-opacity", fields.opacityPercent);
+    settingsChanged();
+  }
+
+  async function saveNamedWatermark(): Promise<void> {
+    if (savingWatermark) return;
+    const text = value("export-watermark").trim();
+    const name = value("export-watermark-name").trim();
+    if (!text || !name) {
+      namedWatermarkNote(!text ? "先填写水印文字" : "请填写另存名称");
+      return;
+    }
+    savingWatermark = true;
+    try {
+      const req = watermarkSaveRequest(
+        name,
+        text,
+        value("export-watermark-corner", "bottomRight"),
+        value("export-watermark-size", "7"),
+        value("export-watermark-opacity", "70"),
+      );
+      await invoke("prod_resource_save_watermark", { ...req });
+      namedWatermarkNote(`已另存「${name}」`);
+      setValue("export-watermark-name", "");
+      await refreshNamedWatermarks();
+      const created = namedWatermarks.find((item) => item.name === name);
+      if (created) setValue("export-watermark-named", created.watermarkId);
+    } catch (error: unknown) {
+      namedWatermarkNote(
+        String(error).includes("preset.duplicate") ? "同名具名水印已存在" : "另存失败，请重试",
+      );
+    } finally {
+      savingWatermark = false;
+    }
+  }
+
   function bindButtons(): void {
     if (buttonsBound) return;
     buttonsBound = true;
@@ -3232,6 +3329,13 @@ export function createExportController({
     doc.getElementById("export-preset-save")?.addEventListener("click", savePreset);
     control("export-preset-rename")?.addEventListener("click", renamePreset);
     doc.getElementById("export-preset-delete")?.addEventListener("click", deletePreset);
+    // V4-21/任务2：具名文字水印的选用与另存。
+    control("export-watermark-named")?.addEventListener("change", () => {
+      applyNamedWatermark(value("export-watermark-named"));
+    });
+    doc.getElementById("export-watermark-save-named")?.addEventListener("click", () => {
+      void saveNamedWatermark();
+    });
     bindRadio("export-scope", () => {
       const scopeValue = (radioValue("export-scope", "current") ?? "current") as ExportScopeName;
       if (pendingExport?.culling) {

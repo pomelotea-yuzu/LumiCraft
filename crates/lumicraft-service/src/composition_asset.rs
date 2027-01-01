@@ -283,6 +283,152 @@ impl LocalFileCompositionProvider {
         }
         Ok(expected)
     }
+
+    /// V4-21/任务3 · 同身份补回：候选字节先解码验身份，与期望身份（受管对象名前缀，
+    /// 24 位十六进制）一致才把字节发布回受管位置（同名错件不落盘，返回失配让界面
+    /// 提示显式替换）。
+    ///
+    /// 已有对象存在且字节一致时幂等跳过；旧对象损坏则原子替换回正确内容。
+    ///
+    /// # Errors
+    /// 源不可读／超预算／解码失败，或受管对象发布失败。
+    pub fn reconnect_asset(
+        &self,
+        expected_content_prefix: &str,
+        source: &Path,
+    ) -> Result<AssetReconnectOutcome, ServiceError> {
+        let mut file = std::fs::File::open(source)
+            .map_err(|_| ServiceError::External("composition.source_unreadable".into()))?;
+        let len = file
+            .metadata()
+            .map_err(|_| ServiceError::External("composition.source_unreadable".into()))?
+            .len();
+        if len == 0 || len > MAX_ASSET_BYTES {
+            return Ok(AssetReconnectOutcome::unreadable());
+        }
+        let read_cap = len.saturating_add(1);
+        let _read_lease = self.budget.try_acquire(BudgetKind::External, read_cap)?;
+        let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(usize::MAX));
+        (&mut file)
+            .take(read_cap)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ServiceError::External("composition.source_read".into()))?;
+        if bytes.len() as u64 != len {
+            return Ok(AssetReconnectOutcome::unreadable());
+        }
+        let Ok((w, h, content_id, byte_sha256)) = decode_asset_identity(&self.budget, &bytes)
+        else {
+            return Ok(AssetReconnectOutcome::unreadable());
+        };
+        if content_id.get(..expected_content_prefix.len()) != Some(expected_content_prefix) {
+            return Ok(AssetReconnectOutcome {
+                status: AssetReconnectStatus::Mismatch,
+                content_id,
+                byte_sha256,
+                width: w,
+                height: h,
+            });
+        }
+        let dir = self.data_dir.join("composition-assets");
+        std::fs::create_dir_all(&dir)
+            .map_err(|_| ServiceError::External("composition.publish_dir".into()))?;
+        let object_name = format!("{}.png", content_id.chars().take(24).collect::<String>());
+        let final_path = dir.join(&object_name);
+        if final_path.is_file() {
+            // 已有对象：核对字节一致（同内容幂等），损坏才原子替换回正确内容。
+            let existing = std::fs::read(&final_path)
+                .map_err(|_| ServiceError::External("composition.asset_unreadable".into()))?;
+            if hex_digest(Sha256::digest(&existing)) != byte_sha256 {
+                publish_asset_atomic(&dir, &final_path, &bytes)?;
+            }
+        } else {
+            publish_asset_atomic(&dir, &final_path, &bytes)?;
+        }
+        Ok(AssetReconnectOutcome {
+            status: AssetReconnectStatus::Reconnected,
+            content_id,
+            byte_sha256,
+            width: w,
+            height: h,
+        })
+    }
+}
+
+/// V4-21 · 素材重连结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetReconnectOutcome {
+    pub status: AssetReconnectStatus,
+    /// 候选实际内容身份（失配时供界面说明差异）。
+    pub content_id: String,
+    pub byte_sha256: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 素材重连状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetReconnectStatus {
+    /// 同身份补回成功。
+    Reconnected,
+    /// 同名异内容：保留原引用，界面提示显式替换。
+    Mismatch,
+    /// 候选不可读或解码失败。
+    Unreadable,
+}
+
+impl AssetReconnectOutcome {
+    fn unreadable() -> Self {
+        Self {
+            status: AssetReconnectStatus::Unreadable,
+            content_id: String::new(),
+            byte_sha256: String::new(),
+            width: 0,
+            height: 0,
+        }
+    }
+}
+
+/// 有界解码并计算受管素材身份（导入与目录核验/重连共用同一口径）。
+/// 身份与字节摘要都按导入同一计费口径先租后算。
+///
+/// # Errors
+/// 尺寸越界、解码失败或预算不足时返回稳定错误。
+pub fn decode_asset_identity(
+    budget: &ResourceBudget,
+    bytes: &[u8],
+) -> Result<(u32, u32, String, String), ServiceError> {
+    let (w, h) = probe_asset_dimensions(bytes)?;
+    let (work_bytes, linear_bytes) = asset_budget_bytes(w, h)?;
+    let decode_lease = budget.try_acquire(BudgetKind::External, work_bytes)?;
+    let hold_lease = budget.try_acquire(BudgetKind::External, linear_bytes)?;
+    let image = image::load_from_memory(bytes)
+        .map_err(|_| ServiceError::External("composition.asset_decode".into()))?;
+    if image.width() != w || image.height() != h {
+        return Err(ServiceError::External("composition.asset_decode".into()));
+    }
+    let rgba8 = image.to_rgba8().into_raw();
+    drop(image);
+    let mut samples = Vec::with_capacity(rgba8.len());
+    for px in rgba8.as_chunks::<4>().0 {
+        samples.push(srgb_to_linear(px[0]));
+        samples.push(srgb_to_linear(px[1]));
+        samples.push(srgb_to_linear(px[2]));
+        samples.push(f32::from(px[3]) / 255.0);
+    }
+    drop(rgba8);
+    drop(decode_lease);
+    let content_id = managed_asset_content_id(
+        w,
+        h,
+        COMPOSITION_INPUT_INTERPRETATION,
+        COMPOSITION_OPERATOR_VERSION,
+        COMPOSITION_SOURCE_FILE,
+        &samples,
+    );
+    drop(samples);
+    drop(hold_lease);
+    let byte_sha256 = hex_digest(Sha256::digest(bytes));
+    Ok((w, h, content_id, byte_sha256))
 }
 
 impl CompositionAssetProvider for LocalFileCompositionProvider {

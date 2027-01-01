@@ -57,6 +57,10 @@ pub enum Availability {
     Missing,
     /// 存在已知引用条件未满足。
     NeedsDependency,
+    /// V4-21：无法核验（离线、权限或目录层不跑重核验时）。
+    Unverifiable,
+    /// V4-21：格式不受支持或记录损坏（按条目标注，不清库）。
+    Unsupported,
 }
 
 /// 目录中的一条资源。
@@ -196,6 +200,33 @@ impl ResourceLibrary {
                 )
             })
             .count()
+    }
+
+    /// V4-21 · 稳定条目 ID 是否合法：`<category>:<resource_id>` 两侧非空且无空白。
+    #[must_use]
+    pub fn is_valid_entry_id(id: &str) -> bool {
+        let Some((category, resource_id)) = id.split_once(':') else {
+            return false;
+        };
+        !category.is_empty()
+            && !resource_id.is_empty()
+            && !id.chars().any(char::is_whitespace)
+            && Self::parse_category(category).is_some()
+    }
+
+    /// 类别键 → 枚举（目录条目 ID 与元数据路由共用）。
+    #[must_use]
+    pub fn parse_category(key: &str) -> Option<ResourceCategory> {
+        match key {
+            "preset" => Some(ResourceCategory::Preset),
+            "lut" => Some(ResourceCategory::Lut),
+            "template" => Some(ResourceCategory::Template),
+            "badge" => Some(ResourceCategory::Badge),
+            "watermark" => Some(ResourceCategory::Watermark),
+            "material" => Some(ResourceCategory::Material),
+            "font" => Some(ResourceCategory::Font),
+            _ => None,
+        }
     }
 }
 

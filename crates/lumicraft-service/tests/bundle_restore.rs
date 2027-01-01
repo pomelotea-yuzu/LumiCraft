@@ -2074,6 +2074,8 @@ fn restore_accepts_v15_old_package_and_upgrades_candidate() {
              DROP TABLE queue_migration_batch;
              DROP TABLE queue_migration_import;
              DROP TABLE restore_identity;
+             DROP TABLE resource_hidden;
+             DROP TABLE watermark_resource;
              DROP TABLE photo_set;
              DROP TABLE photo_set_member;
              CREATE TABLE photo_set (set_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, per_page INTEGER NOT NULL DEFAULT 9, aspect_mode TEXT NOT NULL DEFAULT 'original', target_ratio TEXT NOT NULL DEFAULT '1:1', last_member_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);

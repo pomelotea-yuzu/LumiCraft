@@ -81,6 +81,12 @@ impl LutLibrary {
         }
     }
 
+    /// 已接入的档库工作区目录（`resource_catalog` 用它定位应用数据根）。
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     /// 从用户选择的单个文件导入。来源只读，不写进索引；内容身份只认规范字节。
     ///
     /// # Errors

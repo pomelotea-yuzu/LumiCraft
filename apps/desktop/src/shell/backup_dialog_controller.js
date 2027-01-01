@@ -195,6 +195,8 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
   }
 
   on(document.getElementById("backup-open"), "click", () => backupMenuOpen());
+  // V4-21/任务1：存储页的备份入口走同一对话框。
+  on(document.getElementById("storage-backup-open"), "click", () => backupMenuOpen());
   on(backupEls.close, "click", () => backupMenuClose());
   on(backupEls.create, "click", async () => {
     try {

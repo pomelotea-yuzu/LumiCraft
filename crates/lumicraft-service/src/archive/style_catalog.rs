@@ -27,6 +27,13 @@ pub enum StyleKind {
     Lut,
     /// V4-13：随应用附的自研风格（稳定内置身份）；收藏/显示名走同一元数据表。
     Builtin,
+    /// V4-21：资源目录扩展类别（模板收藏、具名水印、标识、素材、字体引用）；
+    /// 模板改名仍走模板元数据，这里只承载收藏与显示名覆盖。
+    Template,
+    Badge,
+    Watermark,
+    Material,
+    Font,
 }
 
 impl StyleKind {
@@ -36,6 +43,11 @@ impl StyleKind {
             Self::Preset => "preset",
             Self::Lut => "lut",
             Self::Builtin => "builtin",
+            Self::Template => "template",
+            Self::Badge => "badge",
+            Self::Watermark => "watermark",
+            Self::Material => "material",
+            Self::Font => "font",
         }
     }
 }
@@ -55,12 +67,15 @@ pub struct StyleMeta {
 }
 
 fn kind_from_str(value: &str) -> StyleKind {
-    if value == StyleKind::Lut.as_str() {
-        StyleKind::Lut
-    } else if value == StyleKind::Builtin.as_str() {
-        StyleKind::Builtin
-    } else {
-        StyleKind::Preset
+    match value {
+        "lut" => StyleKind::Lut,
+        "builtin" => StyleKind::Builtin,
+        "template" => StyleKind::Template,
+        "badge" => StyleKind::Badge,
+        "watermark" => StyleKind::Watermark,
+        "material" => StyleKind::Material,
+        "font" => StyleKind::Font,
+        _ => StyleKind::Preset,
     }
 }
 

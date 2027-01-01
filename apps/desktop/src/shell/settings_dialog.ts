@@ -22,6 +22,8 @@ import {
   toggleFavorite,
 } from "../shared/tool_prefs.js";
 import type { ThemeController, ThemeMode } from "./theme_prefs.js";
+import { createSettingsLoader, type Settled } from "./settings_async.js";
+import { createSettingsResources } from "./settings_resources.js";
 import { ZH } from "./i18n_zh.js";
 
 const RESERVED_SHORTCUTS = ["⌘K", "⌘Z", "⌘⇧Z", "⌘Y", "⌘S", "⌘O", "⌘P", "⌘0", "⌘1", "⌘2"];
@@ -52,6 +54,12 @@ export interface SettingsDeps {
   invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
   readWorkspacePrefs?: () => WorkspacePrefsView | null;
   setWorkspacePref?: (key: WorkspacePrefKey, value: boolean) => void;
+  /** 个人资源页「打开风格」：关闭设置并进入修图（风格所在）工作区。 */
+  onOpenStyle?: () => void;
+  /** 个人资源页「打开排版」：关闭设置并进入排版工作区。 */
+  onOpenLayout?: () => void;
+  /** 导出页「打开修图」：关闭设置并进入修图（导出面板所在）工作区。 */
+  onOpenEditor?: () => void;
 }
 
 export interface SettingsDialog {
@@ -70,7 +78,15 @@ export function createSettingsDialog({
   invoke,
   readWorkspacePrefs,
   setWorkspacePref,
+  onOpenStyle,
+  onOpenLayout,
+  onOpenEditor,
 }: SettingsDeps): SettingsDialog {
+  // V4-21/任务1：设置页异步状态统一挂请求代次；重开（sync）或离页（dispose）作废在途结果，
+  // 晚到的预览、用量与状态只补记已执行的写操作，不覆盖新上下文。
+  const loader = createSettingsLoader();
+  // V4-21/任务2：个人资源目录控制器（随设置页生命周期释放）。
+  const resources = createSettingsResources({ document: doc, invoke });
   const get = (id: string) => doc.getElementById(id);
   const view = doc.defaultView;
   const note = get("settings-note");
@@ -191,17 +207,23 @@ export function createSettingsDialog({
     }
   }
 
-  async function renderAbout() {
+  async function renderBootHint() {
     const version = get("settings-about-version");
     const dataDir = get("settings-about-data-dir");
+    const storageDataDir = get("settings-storage-data-dir");
     if (!invoke) return;
     try {
-      const boot = await invoke("prod_boot_hint") as { version?: string; dataDir?: string } | null;
-      if (version) version.textContent = boot?.version || "未知";
-      if (dataDir) dataDir.textContent = boot?.dataDir || "未知";
+      const boot = await loader.run(() => invoke("prod_boot_hint")) as
+        | Settled<{ version?: string; dataDir?: string } | null>;
+      if (!boot.current) return;
+      const hint = boot.value;
+      if (version) version.textContent = hint?.version || "未知";
+      if (dataDir) dataDir.textContent = hint?.dataDir || "未知";
+      if (storageDataDir) storageDataDir.textContent = hint?.dataDir || "未知";
     } catch {
       if (version) version.textContent = "未知";
       if (dataDir) dataDir.textContent = "未知";
+      if (storageDataDir) storageDataDir.textContent = "未知";
     }
   }
 
@@ -216,33 +238,36 @@ export function createSettingsDialog({
   async function renderBackupStatus() {
     if (!invoke) return;
     try {
-      const status = await invoke("prod_auto_backup_status") as {
+      const status = await loader.run(() => invoke("prod_auto_backup_status")) as Settled<{
         lastSuccess?: { createdAt?: number } | null;
         lastFailure?: unknown;
         busy?: boolean;
-      } | null;
+      } | null>;
+      if (!status.current) return;
+      const state = status.value;
       if (backupAuto) {
-        const when = status?.lastSuccess?.createdAt
-          ? new Date(Number(status.lastSuccess.createdAt) * 1000).toLocaleString()
+        const when = state?.lastSuccess?.createdAt
+          ? new Date(Number(state.lastSuccess.createdAt) * 1000).toLocaleString()
           : "";
-        const parts = [status?.lastSuccess ? `最近成功 ${when || "刚刚"}` : "尚无已验证的自动副本"];
-        if (status?.busy) parts.push("正在创建");
-        if (status?.lastFailure) parts.push("最近尝试失败");
+        const parts = [state?.lastSuccess ? `最近成功 ${when || "刚刚"}` : "尚无已验证的自动副本"];
+        if (state?.busy) parts.push("正在创建");
+        if (state?.lastFailure) parts.push("最近尝试失败");
         backupAuto.textContent = parts.join(" · ");
       }
     } catch {
       if (backupAuto) backupAuto.textContent = "状态读取失败";
     }
     try {
-      const boot = await invoke("prod_boot_status") as {
+      const boot = await loader.run(() => invoke("prod_boot_status")) as Settled<{
         blocked?: boolean;
         code?: string;
         archiveAttached?: boolean;
-      } | null;
+      } | null>;
+      if (!boot.current) return;
       if (bootStatus) {
-        bootStatus.textContent = boot?.blocked
-          ? `未通过（${boot.code || "受阻"}）`
-          : (boot?.archiveAttached ? "已通过，档库已接入" : "已通过");
+        bootStatus.textContent = boot.value?.blocked
+          ? `未通过（${boot.value.code || "受阻"}）`
+          : (boot.value?.archiveAttached ? "已通过，档库已接入" : "已通过");
       }
     } catch {
       if (bootStatus) bootStatus.textContent = "状态读取失败";
@@ -252,10 +277,11 @@ export function createSettingsDialog({
   async function renderModelsStatus() {
     if (!invoke || !modelsStatus) return;
     try {
-      const result = await invoke("prod_local_model_catalog") as {
+      const result = await loader.run(() => invoke("prod_local_model_catalog")) as Settled<{
         capabilities?: Array<{ readiness?: string }>;
-      } | null;
-      const caps = Array.isArray(result?.capabilities) ? result.capabilities : [];
+      } | null>;
+      if (!result.current) return;
+      const caps = Array.isArray(result.value?.capabilities) ? result.value.capabilities : [];
       const ready = caps.filter((cap) => cap.readiness === "ready").length;
       const pending = caps.filter((cap) => cap.readiness === "missing" || cap.readiness === "pending_verify").length;
       modelsStatus.textContent = caps.length
@@ -405,6 +431,8 @@ export function createSettingsDialog({
   }
 
   function sync() {
+    // 每次重开设置都是新一轮：作废上一轮在途的预览/用量/状态请求。
+    loader.begin();
     if (search) search.value = "";
     applySearch();
     activatePage(activePage);
@@ -414,7 +442,8 @@ export function createSettingsDialog({
     renderMarkKeyInputs();
     renderShortcuts();
     renderFavorites();
-    void renderAbout();
+    resources.refresh();
+    void renderBootHint();
     void renderBackupStatus();
     void renderModelsStatus();
     if (shortcutHelp) shortcutHelp.textContent = "";
@@ -503,7 +532,15 @@ export function createSettingsDialog({
     renderShortcuts();
   });
 
+  // V4-21/任务1：个人资源与导出入口引到现有工作区（由 chrome 先关闭设置再切换）。
+  on(get("settings-open-style"), "click", () => onOpenStyle?.());
+  on(get("settings-open-layout"), "click", () => onOpenLayout?.());
+  on(get("settings-open-editor"), "click", () => onOpenEditor?.());
+
   function dispose() {
+    // 离页释放：页面监听随 AbortController 释放，在途异步结果一并作废。
+    loader.invalidate();
+    resources.dispose();
     controller.abort();
     shortcutList?.replaceChildren();
     favoriteList?.replaceChildren();

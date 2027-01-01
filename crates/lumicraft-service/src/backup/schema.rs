@@ -499,6 +499,23 @@ fn whitelist(version: i32) -> BTreeMap<&'static str, TableShape> {
             "data",
         ]),
     );
+    // V4-21：资源隐藏状态与具名水印表。v17 起快照必含（Archive::open 幂等补齐）；
+    // v15/16 旧包产生于这些表存在之前，缺表照常通过，升级接库时再补齐。
+    if version >= 17 {
+        m.insert("resource_hidden", shape(&["entry_id", "hidden_at"]));
+        m.insert(
+            "watermark_resource",
+            shape(&[
+                "watermark_id",
+                "name",
+                "watermark_text",
+                "corner",
+                "relative_size_permille",
+                "opacity",
+                "created_at",
+            ]),
+        );
+    }
     // V4-02：恢复身份、队列迁移状态与目标授权表随 v16 建立；v15 旧包不含这些表。
     if version >= 16 {
         m.insert("restore_identity", shape(&["id", "op_id", "created_at"]));
@@ -731,6 +748,8 @@ mod tests {
                  CREATE INDEX photo_set_member_path ON photo_set_member (path_bytes);
                  CREATE INDEX photo_set_member_variant ON photo_set_member (set_id, variant_id);
                  CREATE TABLE style_meta (kind TEXT NOT NULL, resource_id TEXT NOT NULL, favorite INTEGER NOT NULL DEFAULT 0, display_name TEXT NOT NULL DEFAULT '', source_note TEXT NOT NULL DEFAULT '', import_report TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (kind, resource_id));
+                 CREATE TABLE resource_hidden (entry_id TEXT PRIMARY KEY, hidden_at INTEGER NOT NULL);
+                 CREATE TABLE watermark_resource (watermark_id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, watermark_text TEXT NOT NULL, corner TEXT NOT NULL, relative_size_permille INTEGER NOT NULL CHECK (relative_size_permille BETWEEN 1 AND 1000), opacity INTEGER NOT NULL CHECK (opacity BETWEEN 0 AND 255), created_at INTEGER NOT NULL);
                  CREATE TABLE sync_undo (batch_id TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at INTEGER NOT NULL);
                  CREATE TABLE export_queue (batch_id TEXT PRIMARY KEY, payload TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
                  CREATE TABLE layout_asset (asset_id TEXT PRIMARY KEY, kind TEXT NOT NULL, display_name TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0), revision_token TEXT NOT NULL DEFAULT '', document_schema INTEGER NOT NULL, engine TEXT NOT NULL, document TEXT NOT NULL, content_key TEXT NOT NULL, view_state TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);

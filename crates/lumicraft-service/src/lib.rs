@@ -119,8 +119,13 @@ pub mod local_models_install;
 pub mod object_select;
 /// V3-20 · 参考图会话（外部只读文件、取景与取色）。
 pub mod reference_flow;
+/// V4-21 · 个人资源目录的真实投影与元数据服务（设置 → 个人资源）。
+pub mod resource_catalog;
 /// V3-26 · 个人资源目录的统一投影与元数据操作。
 pub mod resource_library;
+pub use resource_catalog::{
+    ResourceCatalogEntry, ResourceCatalogPage, ResourceRenameRequest, WatermarkSaveRequest,
+};
 /// V3-26 · 资源移除的影响预览与保留决策。
 pub mod resource_removal;
 /// V3-26 · 分享包的文件级发布与预检闭环。
@@ -5844,6 +5849,11 @@ impl EditorService {
 
     pub(crate) fn archive_handle(&self) -> Option<Arc<Archive>> {
         self.archive.lock().ok().and_then(|a| a.clone())
+    }
+
+    /// V4-21：已接入的 LUT 库句柄快照（未接入返回 `None`；资源目录用它定位数据根）。
+    pub(crate) fn lut_snapshot(&self) -> Result<Option<Arc<crate::lut::LutLibrary>>, ServiceError> {
+        Ok(lock(&self.lut)?.clone())
     }
 
     /// V4-13：档库挂载／切换／分离都推进代次；后台导入据此停止接纳剩余文件。

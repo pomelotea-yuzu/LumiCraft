@@ -344,9 +344,12 @@
           <button type="button" class="settings-nav-item" data-settings-page="culling">选片</button>
           <button type="button" class="settings-nav-item" data-settings-page="shortcuts">快捷键</button>
           <button type="button" class="settings-nav-item" data-settings-page="workspace">工作区</button>
+          <button type="button" class="settings-nav-item" data-settings-page="export">导出</button>
         </div>
         <div class="settings-nav-group">
           <p class="settings-nav-title">功能与数据</p>
+          <button type="button" class="settings-nav-item" data-settings-page="resources">个人资源</button>
+          <button type="button" class="settings-nav-item" data-settings-page="storage">存储</button>
           <button type="button" class="settings-nav-item" data-settings-page="backup">备份与恢复</button>
           <button type="button" class="settings-nav-item" data-settings-page="models">本机模型</button>
           <button type="button" class="settings-nav-item" data-settings-page="generative">生成式处理</button>
@@ -493,21 +496,105 @@
             </div>
           </div>
         </section>
+        <!-- V4-21/任务2：个人资源目录（真实投影：搜索、分类、收藏、改名、找回隐藏项） -->
+        <section class="settings-page-panel" data-settings-panel="resources" aria-label="个人资源" hidden>
+          <div class="settings-card">
+            <div class="settings-item settings-item-stack">
+              <div class="settings-item-info">
+                <span class="settings-item-title">资源目录</span>
+                <p class="settings-help">预设、LUT、模板、标识、水印、素材与字体引用集中在这里整理；改名与收藏只影响显示，已有作品仍按原内容解析。</p>
+              </div>
+              <div class="settings-row">
+                <input id="settings-resources-search" type="search" placeholder="搜索资源…" aria-label="搜索资源">
+                <select id="settings-resources-category" aria-label="资源类别">
+                  <option value="">全部类别</option>
+                  <option value="preset">预设</option>
+                  <option value="lut">LUT</option>
+                  <option value="template">模板</option>
+                  <option value="badge">标识</option>
+                  <option value="watermark">水印</option>
+                  <option value="material">素材</option>
+                  <option value="font">字体</option>
+                </select>
+                <button id="settings-resources-hidden" type="button" aria-pressed="false">已隐藏（0）</button>
+              </div>
+              <div id="settings-resources-list" role="list" aria-label="资源列表"></div>
+              <div id="settings-resources-preview" class="settings-resource-preview" hidden></div>
+              <p class="settings-help" id="settings-resources-note" role="status" aria-live="polite"></p>
+            </div>
+          </div>
+          <div class="settings-card">
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">预设与 LUT</span>
+                <p class="settings-help">个人预设和 LUT 在风格面板试用、保存与取用；已有作品和冻结票仍按原身份解析保存时的内容。</p>
+              </div>
+              <button id="settings-open-style" type="button">打开风格…</button>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">排版模板</span>
+                <p class="settings-help">本机排版模板在排版工作区保存、复用与出片；模板列表指向当前修订，新建各自固定采用时的修订。</p>
+              </div>
+              <button id="settings-open-layout" type="button">打开排版…</button>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">标识与文字水印</span>
+                <p class="settings-help">导出署名与文字水印在导出面板中设置；具名水印在导出面板另存后也可从目录整理。</p>
+              </div>
+            </div>
+          </div>
+        </section>
+        <!-- V4-21/任务1：存储入口，先给数据位置与关联工具；分类占用与缓存清理由存储任务接入 -->
+        <section class="settings-page-panel" data-settings-panel="storage" aria-label="存储" hidden>
+          <div class="settings-card">
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">数据位置</span>
+                <p class="settings-help">本机档库、备份与最近记录所在目录；个人素材与缓存也在其下分类存放。</p>
+              </div>
+              <output id="settings-storage-data-dir" class="settings-about-path">—</output>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">备份占用</span>
+                <p class="settings-help">自动副本与完整备份的位置和恢复入口在备份页与备份对话框。</p>
+              </div>
+              <button id="storage-backup-open" type="button">打开备份与恢复…</button>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">模型占用</span>
+                <p class="settings-help">本机离线模型的安装与移除在「本机模型」页。</p>
+              </div>
+            </div>
+          </div>
+        </section>
+        <!-- V4-21/任务1：备份页分「日常副本」与「完整备份与迁移」两类入口（需求 45） -->
         <section class="settings-page-panel" data-settings-panel="backup" aria-label="备份与恢复" hidden>
           <div class="settings-card">
             <div class="settings-item">
               <div class="settings-item-info">
-                <span class="settings-item-title">备份与恢复</span>
-                <p class="settings-help">创建完整备份、从已验证副本恢复、导入编辑副本；自动副本状态与启动检查受阻信息在那里查看。</p>
+                <span class="settings-item-title">日常副本</span>
+                <p class="settings-help">编辑保存后自动轮换的防丢副本；最近自动轮换副本的状态如下，副本清单与恢复入口在备份对话框。</p>
               </div>
-              <button id="backup-open" type="button">打开备份与恢复…</button>
+              <output id="settings-backup-auto" class="settings-about-path">—</output>
             </div>
             <div class="settings-item">
               <div class="settings-item-info">
-                <span class="settings-item-title">自动副本</span>
-                <p class="settings-help">最近自动轮换副本的状态。</p>
+                <span class="settings-item-title">打开备份与恢复…</span>
+                <p class="settings-help">创建完整备份、从已验证副本恢复、导入编辑副本；自动副本清单在那里查看。</p>
               </div>
-              <output id="settings-backup-auto" class="settings-about-path">—</output>
+              <button id="backup-open" type="button">打开备份与恢复…</button>
+            </div>
+          </div>
+          <div class="settings-card">
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">完整备份与迁移</span>
+                <p class="settings-help">迁移到另一台机器或另一份档库时使用完整备份；恢复前会核对差异、缺件与待重设项。</p>
+              </div>
             </div>
             <div class="settings-item">
               <div class="settings-item-info">
@@ -515,6 +602,30 @@
                 <p class="settings-help">档库恢复裁决与升级检查的当前结果。</p>
               </div>
               <output id="settings-boot-status">—</output>
+            </div>
+          </div>
+        </section>
+        <!-- V4-21/任务1：可搜索的导出设置入口；新建表单默认值接线由偏好任务接入 -->
+        <section class="settings-page-panel" data-settings-panel="export" aria-label="导出" hidden>
+          <div class="settings-card">
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">单张导出</span>
+                <p class="settings-help">在修图工作区按 ⌘E 打开导出面板；格式、尺寸、命名与水印在面板中逐项确认。</p>
+              </div>
+              <button id="settings-open-editor" type="button">打开修图…</button>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">命名导出预设</span>
+                <p class="settings-help">常用规格可保存为命名预设，在导出面板顶部选用；预设保存在本机。</p>
+              </div>
+            </div>
+            <div class="settings-item">
+              <div class="settings-item-info">
+                <span class="settings-item-title">批量出片</span>
+                <p class="settings-help">选片与排版的批量出片在任务面板查看进度、重试与回执。</p>
+              </div>
             </div>
           </div>
         </section>

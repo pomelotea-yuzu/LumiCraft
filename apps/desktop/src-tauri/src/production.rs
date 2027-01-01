@@ -78,6 +78,8 @@ pub(crate) mod reference;
 /// V3-17 · 液化、脸形与身形命令。
 pub(crate) mod refine;
 pub(crate) mod repair;
+/// V4-21 · 个人资源目录：投影、元数据操作与具名水印。
+pub(crate) mod resources;
 /// V3-26 · 资源分享包命令。
 pub(crate) mod share;
 pub(crate) mod skin;
