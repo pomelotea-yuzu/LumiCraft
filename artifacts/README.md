@@ -49,3 +49,14 @@ Git 只跟踪这份目录说明，其余文件都是本机产物。不要强制�
 - 清理空目录 145 个。
 
 **引用影响**：被删路径当前文档与脚本无引用；历史重跑脚本需从 `artifacts/v4-05-verification/fixtures/` 重新复制输入；`release-evidence/`、`datasets/`、各走查导出成片、结果 JSON 与 `v4-5.5-verification` 摘要/探针结果保持完整。
+
+## 2027-01-01 本机清理记录（深度清理 · 安全档）
+
+按用户确认清理零引用重复构建与重复拷贝，`artifacts/` 由 **10G 降至 9.4G**（释放约 1.0G）；另 `cargo clean` 删除 `target/` 的 374895 个可重建文件（63.4GiB）。
+
+- `v3-27-verification/builds/` 9 个仅含 `stage/` 的重复构建（482M；最终候选已登记在 `release-evidence/`）与 `v4-21-verification/builds/20270101-201500-f15722c8`（53.6M，stage-only）。
+- `v4-21-verification/{gui-a,gui-b,gui-cache}/LumiCraft.app` 三份重复拷贝（288M），与保留的 `v4-21-verification/LumiCraft.app` 二进制 SHA-256 一致。
+- 9 份零引用 `_DSC3073.NEF` 重复拷贝（202M）；权威副本保留在 `v4-05-verification/fixtures/`（Rust example 引用）、`c05-verification/t31-photos/`（集成测试引用）与 `v3-27-verification/install-d4e2dbb/gui/mixed-load-extended/inputs/`（关联 `measurements.json`）。
+- 清理空目录 39 个；`git gc` 整理松散对象。
+
+**引用影响**：`v4-21-verification/walkthrough*.py` 中指向 `gui-a`/`gui-b`/`gui-cache` 下 `LumiCraft.app` 的重跑脚本需先从 `v4-21-verification/LumiCraft.app` 复制；v4-04/08/12/13 的 GUI 重跑脚本需从上述权威副本重新复制 `_DSC3073.NEF`。归档文档中指向已清 stage 构建的路径为历史路径。`release-evidence/`、`datasets/`、V4-19~V4-22 走查日志与结果、`v4-18-verification/builds/20261228-013052-94752d88/app`、`apps/desktop/build` 与 `src-tauri/resources`、`c18/c21-verification/probe` 均保持完整。
