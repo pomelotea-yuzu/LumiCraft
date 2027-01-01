@@ -130,6 +130,12 @@ pub use share_derive::{
     SHARE_FORMAT_V2, ShareAssetEntry, ShareAuthorization, ShareDeriveRequest, ShareManifestV2,
     SharePrepared, ShareRow,
 };
+/// V4-21 · 使用保护登记（备份/出片/导入/恢复装配依赖）。
+pub mod resource_protection;
+/// V4-21 · 无引用受管对象的永久回收与退休账本。
+pub mod resource_reclaim;
+/// V4-21 · 资源移除前的引用核对扫描（真实档库与备份位置）。
+pub mod resource_reference_check;
 /// V3-26 · 资源移除的影响预览与保留决策。
 pub mod resource_removal;
 /// V4-21 · 服务端分享派生、正式预检与按预检身份发布（格式 2）。
@@ -142,6 +148,8 @@ pub mod share_import;
 pub mod share_import_v2;
 /// V3-26 · 分享包的显式派生与发布清单。
 pub mod share_package;
+/// V4-21 · 存储清单与磁盘缓存管理（位置、限额、换位置、清理）。
+pub mod storage_inventory;
 /// V3-26 · 选片缩略图可重建磁盘缓存。
 pub mod thumbnail_cache;
 pub mod version_snapshot;
@@ -956,6 +964,11 @@ pub struct EditorService {
         Mutex<std::collections::VecDeque<(String, crate::share_import_v2::ImportPrecheckV2)>>,
     share_import_log:
         Mutex<std::collections::VecDeque<(String, crate::share_import_v2::ImportOutcomeV2)>>,
+    /// V4-21：缓存偏好状态缓存（懒加载自数据根 storage-prefs.json；命令写穿落盘）。
+    thumb_cache_prefs: Mutex<Option<crate::storage_inventory::StoragePrefs>>,
+    /// V4-21：回收操作结果（按 `op_id` 去重，有界 FIFO）。
+    reclaim_log:
+        Mutex<std::collections::VecDeque<(String, crate::resource_reclaim::ReclaimOutcome)>>,
     trace: Arc<TraceLog>,
     /// 已接入的本机存档（`None` = 只读诊断路径）。
     archive: Mutex<Option<Arc<Archive>>>,
@@ -1241,6 +1254,8 @@ impl EditorService {
             share_prepared: Mutex::new(std::collections::VecDeque::new()),
             share_import_prepared: Mutex::new(std::collections::VecDeque::new()),
             share_import_log: Mutex::new(std::collections::VecDeque::new()),
+            thumb_cache_prefs: Mutex::new(None),
+            reclaim_log: Mutex::new(std::collections::VecDeque::new()),
             trace: Arc::new(TraceLog::new()),
             archive: Mutex::new(None),
             queue: Arc::new(SaveQueue::new()),
@@ -5874,17 +5889,6 @@ impl EditorService {
         Ok(lock(&self.lut)?.clone())
     }
 
-    /// V4-21/任务8：选片小图磁盘缓存句柄（数据根下 `thumb-cache/`）。
-    /// 未接入档库返回 `None`（不做缓存，按需生成）。
-    pub(crate) fn thumb_disk_cache(&self) -> Option<crate::thumbnail_cache::ThumbDiskCache> {
-        let lut = lock(&self.lut).ok()?;
-        let root = lut.as_ref()?.data_dir().parent()?.to_path_buf();
-        Some(crate::thumbnail_cache::ThumbDiskCache::new(
-            &root,
-            crate::thumbnail_cache::DEFAULT_SOFT_LIMIT_BYTES,
-        ))
-    }
-
     /// V4-13：档库挂载／切换／分离都推进代次；后台导入据此停止接纳剩余文件。
     fn bump_archive_epoch(&self) {
         self.archive_epoch.fetch_add(1, Ordering::SeqCst);
@@ -6592,6 +6596,16 @@ impl EditorService {
             .map(|text| backup::file_sha256_from_bytes(text.as_bytes()))
             .unwrap_or_default();
         let op_id = backup::flow::new_id("bundle-c-");
+        // V4-21/任务11：从取得一致快照起保护其全部依赖，直到载荷复制完成或失败。
+        let _protection = self.protect_resource_identities(
+            &op_id,
+            "backup",
+            inventory
+                .manifest
+                .dependencies
+                .iter()
+                .map(|dep| dep.identity.clone()),
+        )?;
         // 一次创建操作的身份贯穿登记、目标卷暂存与发布：暂存名以创建意图为准。
         let staging_name = format!(".lumicraft-stage-{op_id}");
         let record = creation::record_pending(

@@ -2,6 +2,7 @@
 import { createStartPage } from "./start_page.js";
 import { createResourceShareDialog } from "./settings_share.js";
 import { createResourceImportDialog } from "./settings_import.js";
+import { createResourceReclaimDialog } from "./settings_reclaim.js";
 import { createThemeController } from "./theme_prefs.js";
 import { createSettingsDialog } from "./settings_dialog.js";
 import { bindDesktopShell } from "./desktop_shell.js";
@@ -79,6 +80,13 @@ export function createDesktopChrome({
       },
     });
     lifecycle?.add(() => importDialog?.dispose?.());
+    const reclaimDialog = createResourceReclaimDialog({
+      document,
+      invoke,
+      openTopLayer,
+      closeTopLayer,
+    });
+    lifecycle?.add(() => reclaimDialog?.dispose?.());
     settingsDialog = createSettingsDialog({
       document,
       invoke,
@@ -97,6 +105,16 @@ export function createDesktopChrome({
       onImportPackage: () => {
         startPage.closeSettings();
         importDialog.open();
+      },
+      onReclaimEntry: (entry) => {
+        startPage.closeSettings();
+        reclaimDialog.open(entry);
+      },
+      pickCacheDirectory: async () => {
+        const chosen = await invoke("plugin:dialog|open", {
+          options: { title: "选择缓存位置", directory: true, multiple: false },
+        }).catch(() => null);
+        return typeof chosen === "string" ? chosen : (Array.isArray(chosen) ? chosen[0] : null);
       },
       // V4-21/任务1：个人资源与导出设置引到现有工作区；先收起设置再切换。
       onOpenStyle: () => { startPage.closeSettings(); onSelectEditor?.(); },

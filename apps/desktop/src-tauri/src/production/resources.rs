@@ -330,6 +330,111 @@ pub fn prod_share_import_confirm(
     serde_json::to_value(outcome).map_err(|_| "share.import_confirm_serialize".to_string())
 }
 
+/// V4-21/任务10 · 引用核对：按类别扫描真实记录与备份位置（移除预检）。
+#[tauri::command]
+pub fn prod_resource_references(
+    state: State<'_, ProdState>,
+    entry_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let check = state
+        .service
+        .resource_references(&entry_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(check).map_err(|_| "resource.references_serialize".to_string())
+}
+
+// ---- V4-21/任务11 · 永久回收与退休账本 ---------------------------------------------
+
+/// 永久回收：逐条目核对引用与活动占用、先登记退休再清理归属对象。
+#[tauri::command]
+pub fn prod_resource_reclaim(
+    state: State<'_, ProdState>,
+    req: ReclaimReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let outcome = state
+        .service
+        .resource_reclaim(&lumicraft_service::resource_reclaim::ReclaimRequest {
+            op_id: req.op_id,
+            entry_ids: req.entry_ids,
+        })
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(outcome).map_err(|_| "resource.reclaim_serialize".to_string())
+}
+
+/// 回收状态与退休账本（重开显示实际释放量与活动占用）。
+#[tauri::command]
+pub fn prod_resource_reclaim_history(
+    state: State<'_, ProdState>,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    Ok(json!({
+        "outcomes": state.service.resource_reclaim_history(),
+        "retired": state.service.resource_retired_entries(),
+        "protections": state.service.active_resource_protections(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReclaimReq {
+    pub op_id: String,
+    pub entry_ids: Vec<String>,
+}
+
+// ---- V4-21/任务9 · 存储清单与缓存管理 ---------------------------------------------
+
+/// 存储清单：分类占用 + 缓存视图。
+#[tauri::command]
+pub fn prod_storage_inventory(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let inventory = state
+        .service
+        .storage_inventory()
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(inventory).map_err(|_| "storage.inventory_serialize".to_string())
+}
+
+/// 设置缓存软上限并立即回收（降低限额即释放）。
+#[tauri::command]
+pub fn prod_storage_cache_set_limit(
+    state: State<'_, ProdState>,
+    soft_limit_bytes: u64,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let view = state
+        .service
+        .storage_cache_set_limit(soft_limit_bytes)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(view).map_err(|_| "storage.limit_serialize".to_string())
+}
+
+/// 换缓存位置（校验可写 → 持久化 → 回收旧位置归属条目）。
+#[tauri::command]
+pub fn prod_storage_cache_switch_location(
+    state: State<'_, ProdState>,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let view = state
+        .service
+        .storage_cache_switch_location(std::path::Path::new(&path))
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(view).map_err(|_| "storage.switch_serialize".to_string())
+}
+
+/// 清理缓存，返回实际释放字节与清理后视图。
+#[tauri::command]
+pub fn prod_storage_cache_clean(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let (freed, view) = state
+        .service
+        .storage_cache_clean()
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "freedBytes": freed, "cache": view }))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportSelectionReq {

@@ -503,6 +503,8 @@
     #resource-share-rows { display: flex; flex-direction: column; max-height: 180px; overflow: auto; }
     #resource-share-thumb { display: flex; justify-content: flex-start; }
     #resource-import-rows { display: flex; flex-direction: column; max-height: 260px; overflow: auto; }
+    #resource-reclaim-sources { display: flex; flex-direction: column; max-height: 220px; overflow: auto; }
+    #resource-reclaim-sources .settings-resource-row { justify-content: space-between; }
     .settings-key-list { display: flex; flex-direction: column; }
     .settings-key-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 0; font-size: 13px; color: var(--text-2); }
     .settings-key-row + .settings-key-row { border-top: 1px dashed var(--line-soft); }

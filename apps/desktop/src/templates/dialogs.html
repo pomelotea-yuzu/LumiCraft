@@ -361,6 +361,18 @@
       <p class="dlg-note" id="resource-share-note" role="status" aria-live="polite"></p>
     </div>
   </div>
+  <!-- V4-21/任务11：永久回收确认（逐类引用核对 → 退休登记 → 归属对象清理） -->
+  <div id="resource-reclaim-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-labelledby="resource-reclaim-title" hidden>
+    <div class="dlg-card resource-share-card">
+      <p class="dlg-title" id="resource-reclaim-title">永久回收</p>
+      <div id="resource-reclaim-sources" role="list" aria-label="引用核对来源"></div>
+      <p class="dlg-note" id="resource-reclaim-note" role="status" aria-live="polite"></p>
+      <div class="dlg-actions">
+        <button id="resource-reclaim-cancel" data-dialog-cancel>取消</button>
+        <button id="resource-reclaim-confirm">确认永久回收</button>
+      </div>
+    </div>
+  </div>
   <!-- V4-21/任务6-7：分享包导入（真实索引预检 → 逐行选择 → 确认导入） -->
   <div id="resource-import-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-labelledby="resource-import-title" hidden>
     <div class="dlg-card resource-share-card">
@@ -590,7 +602,7 @@
             </div>
           </div>
         </section>
-        <!-- V4-21/任务1：存储入口，先给数据位置与关联工具；分类占用与缓存清理由存储任务接入 -->
+        <!-- V4-21/任务9：存储页（分类占用 + 缓存限额/位置/清理） -->
         <section class="settings-page-panel" data-settings-panel="storage" aria-label="存储" hidden>
           <div class="settings-card">
             <div class="settings-item">
@@ -600,6 +612,34 @@
               </div>
               <output id="settings-storage-data-dir" class="settings-about-path">—</output>
             </div>
+            <div class="settings-item settings-item-stack">
+              <div class="settings-item-info">
+                <span class="settings-item-title">分类占用</span>
+                <p class="settings-help">按已知目录单一归属估算；目录离线或部分不可读显示「不可核实」。备份占用在备份对话框查看。</p>
+              </div>
+              <div id="settings-storage-categories" role="list" aria-label="分类占用"></div>
+              <p class="settings-help" id="settings-storage-status" role="status" aria-live="polite"></p>
+            </div>
+          </div>
+          <div class="settings-card">
+            <div class="settings-item settings-item-stack">
+              <div class="settings-item-info">
+                <span class="settings-item-title">选片小图缓存</span>
+                <p class="settings-help" id="settings-storage-cache-desc">可重建缓存：位置、占用与软上限；超出后最旧条目被逐步回收。</p>
+              </div>
+              <div class="settings-row">
+                <label class="settings-check">软上限
+                  <input id="settings-storage-limit" type="number" min="16" max="102400" step="16" aria-label="缓存软上限（MiB）">
+                  <span>MiB</span>
+                </label>
+                <button id="settings-storage-limit-apply" type="button">应用限额</button>
+                <button id="settings-storage-location" type="button">更换位置…</button>
+                <button id="settings-storage-clean" type="button">清理缓存</button>
+              </div>
+              <output id="settings-storage-cache-view" class="settings-about-path">—</output>
+            </div>
+          </div>
+          <div class="settings-card">
             <div class="settings-item">
               <div class="settings-item-info">
                 <span class="settings-item-title">备份占用</span>

@@ -107,6 +107,26 @@ impl ThumbDiskCache {
         }
     }
 
+    /// 以显式目录建立缓存句柄（换盘位置与旧位置回收用）。
+    #[must_use]
+    pub fn from_dir(dir: PathBuf, soft_limit_bytes: u64) -> Self {
+        Self {
+            dir,
+            soft_limit_bytes,
+        }
+    }
+
+    /// 清理全部归属明确的条目，返回实际释放字节。
+    #[must_use]
+    pub fn clean_all(&self) -> u64 {
+        let config = CacheConfig {
+            soft_limit_bytes: self.soft_limit_bytes,
+            dir: self.dir.clone(),
+        };
+        let keys: Vec<String> = scan(&config).keys().cloned().collect();
+        clean(&config, &keys).unwrap_or(0)
+    }
+
     /// 按核验过的来源摘要 + 规格 + 策略版本计算缓存键。
     #[must_use]
     pub fn key_for(digest: &str) -> String {
@@ -154,7 +174,7 @@ impl ThumbDiskCache {
     }
 
     /// 软上限执行：按文件修改时间从旧到新回收闲置条目，直到预计降到上限内。
-    fn enforce_soft_limit(&self) {
+    pub fn enforce_soft_limit(&self) {
         let config = CacheConfig {
             soft_limit_bytes: self.soft_limit_bytes,
             dir: self.dir.clone(),
@@ -231,13 +251,14 @@ pub fn scan(config: &CacheConfig) -> BTreeMap<String, CacheEntry> {
     out
 }
 
-/// 统计占用；目录离线时 `available=false`（不显示为零）。
+/// 统计占用；目录存在但不可读才是离线（`available=false`，不显示为零）；
+/// 从未创建的目录按空缓存处理（首次回写会创建）。
 #[must_use]
 pub fn usage(config: &CacheConfig) -> StorageUsage {
     let entries = scan(config);
-    let dir_ok = config.dir.is_dir();
+    let offline = config.dir.is_dir() && std::fs::read_dir(&config.dir).is_err();
     StorageUsage {
-        available: dir_ok,
+        available: !offline,
         entries: entries.len() as u64,
         bytes: entries.values().map(|e| e.bytes).sum(),
         active_entries: entries.values().filter(|e| e.active > 0).count() as u64,

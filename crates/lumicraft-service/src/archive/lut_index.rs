@@ -159,6 +159,22 @@ pub struct LutQuery {
 }
 
 impl Archive {
+    /// 删除一条 LUT 索引（永久回收：仅在引用核对通过且已登记退休后调用）。
+    ///
+    /// # Errors
+    ///
+    /// SQL 失败时返回写入错误。
+    pub fn delete_lut_asset(&self, asset_id: &str) -> Result<bool, ArchiveError> {
+        let conn = self.connection()?;
+        let changed = conn
+            .execute(
+                "DELETE FROM local_lut WHERE asset_id = ?1",
+                params![asset_id],
+            )
+            .map_err(|_| ArchiveError::Write("lut_delete"))?;
+        Ok(changed > 0)
+    }
+
     /// 插入一条索引；同一内容与解释已有有效对象时复用旧条目，不重复建对象。
     ///
     /// # Errors

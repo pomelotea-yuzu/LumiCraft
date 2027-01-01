@@ -52,12 +52,24 @@ export interface SettingsResourcesDeps {
   onShareEntry?: (entry: ResourceCatalogEntry) => void;
   /** 「导入分享包…」入口。 */
   onImportPackage?: () => void;
+  /** 「永久回收…」入口（仅受管类别）。 */
+  onReclaimEntry?: (entry: ResourceCatalogEntry) => void;
 }
 
 export interface SettingsResources {
   refresh: () => void;
   dispose: () => void;
 }
+
+/** 可永久回收的受管类别（外部文件与字体仅隐藏）。 */
+export const RECLAIMABLE_CATEGORIES = new Set([
+  "preset",
+  "lut",
+  "template",
+  "watermark",
+  "material",
+  "badge",
+]);
 
 /** 可重连类别：对象可能离开本机位置的资源。 */
 export const RECONNECTABLE_CATEGORIES = new Set(["lut", "material", "badge", "font"]);
@@ -71,6 +83,7 @@ export function createSettingsResources({
   pickFile,
   onShareEntry,
   onImportPackage,
+  onReclaimEntry,
 }: SettingsResourcesDeps): SettingsResources {
   const get = (id: string) => doc.getElementById(id);
   const search = get("settings-resources-search") as HTMLInputElement | null;
@@ -250,6 +263,18 @@ export function createSettingsResources({
         { signal },
       );
       actions.append(shareButton);
+    }
+
+    if (RECLAIMABLE_CATEGORIES.has(entry.category)) {
+      const reclaimButton = doc.createElement("button");
+      reclaimButton.type = "button";
+      reclaimButton.textContent = "回收…";
+      reclaimButton.addEventListener(
+        "click",
+        () => onReclaimEntry?.(entry),
+        { signal },
+      );
+      actions.append(reclaimButton);
     }
 
     const rename = doc.createElement("button");

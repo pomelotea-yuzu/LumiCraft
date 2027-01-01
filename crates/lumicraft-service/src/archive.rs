@@ -1683,6 +1683,23 @@ impl Archive {
         })
     }
 
+    /// 删除一条预设（永久回收：仅在引用核对通过且已登记退休后调用）。
+    ///
+    /// # Errors
+    ///
+    /// 身份不合法或 SQL 失败。
+    pub fn delete_preset(&self, id: &str) -> Result<bool, ArchiveError> {
+        let preset_id: i64 = id.parse().map_err(|_| ArchiveError::PresetCorrupt)?;
+        let conn = self.connection()?;
+        let changed = conn
+            .execute(
+                "DELETE FROM preset WHERE preset_id = ?1",
+                params![preset_id],
+            )
+            .map_err(|_| ArchiveError::Write("preset_delete"))?;
+        Ok(changed > 0)
+    }
+
     /// 预设条数：验证"坏行不清库""重名不覆盖"。
     ///
     /// # Errors
@@ -1779,7 +1796,7 @@ impl Archive {
         Lookup::Incompatible(reason)
     }
 
-    fn connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>, ArchiveError> {
+    pub(crate) fn connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>, ArchiveError> {
         self.conn
             .lock()
             .map_err(|_| ArchiveError::Unavailable("connection_lock"))

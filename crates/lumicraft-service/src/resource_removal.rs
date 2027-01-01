@@ -15,6 +15,8 @@ use crate::backup::bundle::BundleError;
 pub enum ReferenceSource {
     /// 当前作品/方案的确认文档。
     Current,
+    /// 个人预设（补丁携带 LUT 引用等依赖）。
+    Preset,
     /// 历史步骤或保存点。
     History,
     /// 冻结的出片工作票（照片或排版）。
@@ -25,6 +27,8 @@ pub enum ReferenceSource {
     LegacyBackup,
     /// 进行中的恢复候选。
     ActiveRestore,
+    /// 正在装配依赖的活动占用（备份/出片/导入/恢复保护）。
+    ActiveProtection,
 }
 
 impl ReferenceSource {
@@ -32,11 +36,13 @@ impl ReferenceSource {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Current => "current",
+            Self::Preset => "preset",
             Self::History => "history",
             Self::FrozenTicket => "frozen_ticket",
             Self::ActiveBackup => "active_backup",
             Self::LegacyBackup => "legacy_backup",
             Self::ActiveRestore => "active_restore",
+            Self::ActiveProtection => "active_protection",
         }
     }
 

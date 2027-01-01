@@ -161,6 +161,26 @@ impl Archive {
             .map_err(|_| ArchiveError::Write("style_meta_commit"))
     }
 
+    /// 删除一条元数据（资源永久回收时连带清理收藏与显示名）。
+    ///
+    /// # Errors
+    ///
+    /// SQL 失败时返回写入错误。
+    pub fn delete_style_meta(
+        &self,
+        kind: StyleKind,
+        resource_id: &str,
+    ) -> Result<bool, ArchiveError> {
+        let conn = self.connection()?;
+        let changed = conn
+            .execute(
+                "DELETE FROM style_meta WHERE kind = ?1 AND resource_id = ?2",
+                params![kind.as_str(), resource_id],
+            )
+            .map_err(|_| ArchiveError::Write("style_meta_delete"))?;
+        Ok(changed > 0)
+    }
+
     /// 只改收藏位（不碰其它元数据）。
     ///
     /// # Errors
