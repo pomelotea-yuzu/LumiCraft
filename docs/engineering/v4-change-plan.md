@@ -426,7 +426,7 @@
 
 **范围边界**　先覆盖已有工具和可自动化的出片操作。交互式画笔、人物点选等依赖画布的编辑按已保存结果读取。具体命令名、参数优先级和退出码在设计时确定。
 
-**相关规范与代码**　[CLI 入口](../../crates/lumicraft-cli/src/main.rs) · [导出预检](../../crates/lumicraft-service/src/export_preflight.rs) · [成片处理](../../crates/lumicraft-service/src/export_finish.rs)
+**相关提案、规范与代码**　[活动提案](../../openspec/changes/2027-01-01-export-photos-from-cli/proposal.md) · [CLI 入口](../../crates/lumicraft-cli/src/main.rs) · [导出预检](../../crates/lumicraft-service/src/export_preflight.rs) · [成片处理](../../crates/lumicraft-service/src/export_finish.rs)
 
 ### V4-24 可选生成式操作
 
