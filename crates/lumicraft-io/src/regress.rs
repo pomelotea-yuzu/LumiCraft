@@ -98,6 +98,21 @@ impl Report {
     }
 }
 
+/// 本次回归实际发布的事实。即使后续独立回读或对照失败也保留，供脚本对账。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Publication {
+    pub path: PathBuf,
+    pub bytes: usize,
+    pub dir_identity: Option<String>,
+}
+
+/// 回归运行结果：始终保留已发生的发布事实。
+#[derive(Debug, Clone)]
+pub struct RunOutcome {
+    pub publication: Option<Publication>,
+    pub result: Result<Report, IoError>,
+}
+
 /// 走一遍闭环并返回报告。
 ///
 /// # Errors
@@ -114,6 +129,61 @@ pub fn run_one(
     ev: f32,
     keep_alpha: bool,
 ) -> Result<Report, IoError> {
+    run_one_detailed(source, out_dir, ev, keep_alpha).result
+}
+
+/// 与 [`run_one`] 同流程，但区分"发布前失败"和"发布后回读/对照失败"：
+/// 发布成功后即记录路径、字节数与目录身份，后续失败仍可在 [`RunOutcome::publication`] 查到。
+#[must_use]
+pub fn run_one_detailed(source: &Path, out_dir: &Path, ev: f32, keep_alpha: bool) -> RunOutcome {
+    match run_inner(source, out_dir, ev, keep_alpha, ReadbackFault::None) {
+        Ok((report, publication)) => RunOutcome {
+            publication: Some(publication),
+            result: Ok(report),
+        },
+        Err(RunError { error, publication }) => RunOutcome {
+            publication,
+            result: Err(error),
+        },
+    }
+}
+
+struct RunError {
+    error: IoError,
+    publication: Option<Publication>,
+}
+
+impl From<IoError> for RunError {
+    fn from(error: IoError) -> Self {
+        Self {
+            error,
+            publication: None,
+        }
+    }
+}
+
+type Step<T> = Result<T, RunError>;
+
+/// 仅测试使用的发布后故障注入点。
+#[allow(dead_code, reason = "仅单元测试构造发布后回读失败")]
+#[derive(Debug, Clone, Copy, Default)]
+enum ReadbackFault {
+    #[default]
+    None,
+    CorruptPublished,
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "闭环回归按既有阶段顺序展开，不合并读回对照"
+)]
+fn run_inner(
+    source: &Path,
+    out_dir: &Path,
+    ev: f32,
+    keep_alpha: bool,
+    fault: ReadbackFault,
+) -> Step<(Report, Publication)> {
     let input = ReadOnlyInput::open(source, DEFAULT_MAX_SOURCE_BYTES)?;
     let bytes = verify::VerifiedBytes::establish(input);
     let limits = Limits::default();
@@ -174,8 +244,24 @@ pub fn run_one(
     } else {
         AlphaHandling::FlattenOnLinearWhite
     };
-    let (target, _written) =
-        publish_output(source, out_dir, &delivered, &frame, alpha, keep_alpha)?;
+    let dir_identity = crate::dir_fs::DirHandle::open(out_dir)
+        .ok()
+        .map(|handle| handle.identity().as_string());
+    let (target, written) = publish_output(source, out_dir, &delivered, &frame, alpha, keep_alpha)?;
+    let publication = Publication {
+        path: target.clone(),
+        bytes: written,
+        dir_identity,
+    };
+    // 发布已发生：此后任何回读/标签失败都带上本次发布事实。
+    let with_published = |error: IoError| RunError {
+        error,
+        publication: Some(publication.clone()),
+    };
+
+    if matches!(fault, ReadbackFault::CorruptPublished) {
+        let _ = std::fs::write(&target, b"corrupted-after-publish");
+    }
 
     // —— 从这里开始是独立读取路径：不复用上面任何缓冲 ——
     let redecoded = image::open(&target)
@@ -185,18 +271,20 @@ pub fn run_one(
                 crate::IoErrorCode::EncodeFailed,
                 "成品无法独立重读",
             )
-        })?
+        })
+        .map_err(with_published)?
         .to_rgba8();
     let anchors = compare_with_frame(&redecoded, &to_srgb8(&frame, alpha), region);
     let max_code_diff = anchors.iter().map(|a| a.max_channel).max().unwrap_or(0);
     let alpha_exact = anchors.iter().all(|a| a.published[3] == a.frame[3]);
-    let (color_declaration, orientation_tag, file_len) = read_back_labels(&target, keep_alpha)?;
+    let (color_declaration, orientation_tag, file_len) =
+        read_back_labels(&target, keep_alpha).map_err(with_published)?;
 
     let stages = full.stages();
     let full_plan_id = full.plan_id.clone();
     let region_plan_id = cropped.plan_id.clone();
     let imaging_id = full.imaging_id.clone();
-    Ok(Report {
+    let report = Report {
         source_label: src.log_label(),
         container: match src.container {
             crate::Container::Png => "png",
@@ -221,7 +309,8 @@ pub fn run_one(
         anchors,
         max_code_diff,
         alpha_exact,
-    })
+    };
+    Ok((report, publication))
 }
 
 /// 把成片当"别人的文件"重读一次：色彩声明与方向标签都从盘上的字节里取。
@@ -357,4 +446,44 @@ fn png_chunk_list(bytes: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
 #[must_use]
 pub const fn codec_policy() -> &'static str {
     CODEC_POLICY_VERSION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_png(path: &Path) {
+        let pixels = crate::Srgb8 {
+            width: 16,
+            height: 12,
+            rgba: vec![128; 16 * 12 * 4],
+            opaque: true,
+        };
+        std::fs::write(path, crate::encode_png(&pixels).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn publication_fact_survives_post_publish_readback_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumicraft-regress-pub-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("sample.png");
+        sample_png(&source);
+
+        let outcome = run_inner(&source, &dir, 0.0, true, ReadbackFault::CorruptPublished)
+            .expect_err("发布后成品损坏应使回读失败");
+        assert_eq!(outcome.error.stage(), Stage::Encode);
+        let published = outcome.publication.expect("已发布事实不得丢失");
+        assert_eq!(published.path, dir.join("sample-full.png"));
+        assert!(published.bytes > 0);
+        assert!(published.dir_identity.is_some());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

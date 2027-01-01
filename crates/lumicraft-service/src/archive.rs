@@ -2143,7 +2143,10 @@ fn report_default_keys(import_report: &str) -> Vec<String> {
 }
 
 /// 读取一条预设的默认选中键；无报告或旧行返回 `None`（沿用旧全部语义）。
-fn preset_default_keys(conn: &Connection, id: &str) -> Result<Option<Vec<String>>, ArchiveError> {
+pub(crate) fn preset_default_keys(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<Vec<String>>, ArchiveError> {
     let report: Option<String> = conn
         .query_row(
             "SELECT import_report FROM style_meta WHERE kind = ?1 AND resource_id = ?2",

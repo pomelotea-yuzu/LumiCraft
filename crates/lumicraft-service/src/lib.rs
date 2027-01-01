@@ -30,6 +30,9 @@ pub mod composite_test;
 /// FIX10 · 确认点统一身份、回执与保存票。
 mod confirm;
 pub use confirm::{ConfirmContext, ConfirmReceipt, SaveTicket};
+/// C28 · 辅助选片的服务编排（只读，不进编辑/出片状态）。
+pub mod cli_archive;
+pub mod cli_export;
 /// C19 · 合成素材绑定与方案内确认（与 C06 构图回执模块分开）。
 pub mod compositing;
 pub mod composition;
@@ -39,7 +42,6 @@ pub mod composition_asset;
 pub mod creative_style;
 /// C28 · 离线辅助选片：只读、按需的四类建议。
 pub mod culling;
-/// C28 · 辅助选片的服务编排（只读，不进编辑/出片状态）。
 pub mod culling_flow;
 /// V3-06 · 选片标记与命名组图的服务编排。
 pub mod curation_flow;

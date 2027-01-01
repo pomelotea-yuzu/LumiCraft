@@ -73,6 +73,15 @@ fn effect_kind_code(kind: crate::style_preflight::EffectKind) -> String {
     .to_string()
 }
 
+/// 桌面「试全部」的默认预设投影：导入预设只采用默认选中项，旧／手工预设沿用全部。
+///
+/// # Errors
+///
+/// 默认项集合与保存补丁不兼容时返回 [`ServiceError::Patch`]。
+pub fn project_default_preset(preset: &PresetRecord) -> Result<AdjustmentPatch, ServiceError> {
+    project(preset, &[], true)
+}
+
 /// 取预设中被勾选的项。
 ///
 /// 审阅意见 1：`all=true`（"试全部"）才展开预设保存的全部项；`all=false` 时即使

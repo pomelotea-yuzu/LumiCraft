@@ -1575,13 +1575,22 @@ impl EditorService {
     }
 
     fn snapshot_for(prepared: &PreparedItem) -> Result<ImagingSnapshot, ServiceError> {
-        let mut snapshot = lumicraft_io::snapshot_with_document(
-            &prepared.source,
-            &prepared.document,
-            prepared.revision,
-        );
-        snapshot.validate_params()?;
-        crate::stamp_blur_interpretation(&mut snapshot);
-        Ok(snapshot)
+        snapshot_for_document(&prepared.source, &prepared.document, prepared.revision)
     }
+}
+
+/// 桌面接纳端与 CLI 共用的快照解释入口。
+///
+/// # Errors
+///
+/// 参数校验失败时返回文档错误。
+pub(crate) fn snapshot_for_document(
+    source: &crate::SourceRef,
+    document: &lumicraft_core::EditDocument,
+    revision: u64,
+) -> Result<ImagingSnapshot, ServiceError> {
+    let mut snapshot = lumicraft_io::snapshot_with_document(source, document, revision);
+    snapshot.validate_params()?;
+    crate::stamp_blur_interpretation(&mut snapshot);
+    Ok(snapshot)
 }

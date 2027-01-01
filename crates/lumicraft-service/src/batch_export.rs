@@ -652,7 +652,7 @@ pub(super) fn verify_current_identity(
 }
 
 /// 文件名只用单个合法分量，避免路径穿越。
-pub(super) fn safe_stem(name: &str) -> String {
+pub(crate) fn safe_stem(name: &str) -> String {
     let stem: String = name
         .chars()
         .map(|c| match c {
@@ -964,7 +964,7 @@ impl EditorService {
     }
 }
 
-mod accept;
+pub(crate) mod accept;
 mod drive;
 mod retry;
 
