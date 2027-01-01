@@ -5,10 +5,26 @@
 
 pub mod candidate;
 pub mod catalog;
+pub mod deps;
+pub mod plan;
 pub mod preview;
+pub mod verify;
 
 pub use candidate::{
     CandidateKind, CandidateView, OpenedCandidate, VerificationBasis, open_candidate,
 };
 pub use catalog::{CatalogItem, CatalogPage};
+pub use deps::{
+    DepReference, DependencyAvailability, DependencyCandidate, DependencyIssue, DependencyKind,
+    DependencyResolution, DependencySource, ResolvedComponent, ResolvedDependency, ResolvedItem,
+    ResolvedPhotoInput, resolve_dependencies,
+};
+pub use plan::{
+    ItemPlan, PhotoInputPlan, PlanAction, PlanDiagnostic, PlanRename, ResourcePlan, SelectivePlan,
+    SelectivePlanReq, build_plan,
+};
 pub use preview::{PreviewCandidate, SelectivePreviewMeta, SelectivePreviewReq, render_preview};
+pub use verify::{
+    DependencyBlocker, ItemVerificationStatus, SelectiveReconnect, SelectiveVerification,
+    SelectiveVerifyReq, verify_selection,
+};

@@ -7373,6 +7373,144 @@ impl EditorService {
         backup::selective::render_preview(self, &candidate, req)
     }
 
+    /// 用只读候选与目标视图解析所选项目的依赖；不登记来源绑定、不写目标档库。
+    ///
+    /// `selected_item_ids` 是目录条目 ID（`photo:<id>` / `layout:<id>`）；结果只含所选
+    /// 范围及其附带的确切照片修订，按依赖身份去重并保留来源与初步可用状态。
+    ///
+    /// # Errors
+    ///
+    /// 无当前候选、候选标识已过期、条目非法或不存在、快照或目标只读视图不可读。
+    pub fn selective_restore_dependencies(
+        &self,
+        candidate_id: Option<&str>,
+        selected_item_ids: &[String],
+    ) -> Result<backup::selective::DependencyResolution, ServiceError> {
+        let candidate = {
+            let slot = self
+                .selective_candidate
+                .lock()
+                .map_err(|_| ServiceError::Fault("selective.candidate_slot"))?;
+            let current = slot
+                .as_ref()
+                .ok_or(ServiceError::Stale("selective.no_candidate"))?;
+            if let Some(id) = candidate_id.filter(|id| !id.is_empty())
+                && current.view.candidate_id != id
+            {
+                return Err(ServiceError::Stale("selective.candidate_stale"));
+            }
+            current.dependency_candidate()
+        };
+        let workspace = self.backup_workspace_dir()?;
+        let target_db = workspace.join(crate::archive::DB_FILE_NAME);
+        let data_root = workspace.parent().unwrap_or(&workspace);
+        backup::selective::resolve_dependencies(
+            &candidate,
+            &target_db,
+            data_root,
+            selected_item_ids,
+        )
+    }
+
+    /// 逐项核验所选依赖并应用本次重连选择；只读候选与目标视图，不写目标档库。
+    ///
+    /// 结果逐项给出可恢复或受阻、阻塞原因与验证范围；重连仅影响本次结果，补齐依赖后
+    /// 再次调用即可按最新证据刷新。
+    ///
+    /// # Errors
+    ///
+    /// 无当前候选、候选标识已过期、条目非法或不存在、快照或目标只读视图不可读。
+    pub fn selective_restore_verify(
+        &self,
+        req: &backup::selective::SelectiveVerifyReq,
+    ) -> Result<backup::selective::SelectiveVerification, ServiceError> {
+        let candidate = {
+            let slot = self
+                .selective_candidate
+                .lock()
+                .map_err(|_| ServiceError::Fault("selective.candidate_slot"))?;
+            let current = slot
+                .as_ref()
+                .ok_or(ServiceError::Stale("selective.no_candidate"))?;
+            if let Some(id) = req.candidate_id.as_deref().filter(|id| !id.is_empty())
+                && current.view.candidate_id != id
+            {
+                return Err(ServiceError::Stale("selective.candidate_stale"));
+            }
+            current.dependency_candidate()
+        };
+        let workspace = self.backup_workspace_dir()?;
+        let target_db = workspace.join(crate::archive::DB_FILE_NAME);
+        let data_root = workspace.parent().unwrap_or(&workspace);
+        let coretext = self.coretext_binary().ok();
+        let max_source_bytes = self.budget.config().max_source_bytes;
+        backup::selective::verify_selection(
+            &candidate,
+            &target_db,
+            data_root,
+            req,
+            coretext.as_deref(),
+            max_source_bytes,
+        )
+    }
+
+    /// 比较目标档库并生成冲突与落点计划；不写目标档库、受管资源或输出目录。
+    ///
+    /// 计划含每项的新增/新方案/另名副本/复用/跳过选项、附带的照片修订、资源落点与
+    /// 歧义诊断；同一请求含重连时按最新核验结果重算。
+    ///
+    /// # Errors
+    ///
+    /// 无当前候选、候选标识已过期、条目非法或不存在、候选或目标只读视图不可读。
+    pub fn selective_restore_plan(
+        &self,
+        req: &backup::selective::SelectivePlanReq,
+    ) -> Result<backup::selective::SelectivePlan, ServiceError> {
+        let (candidate, target_name, target_path) = {
+            let slot = self
+                .selective_candidate
+                .lock()
+                .map_err(|_| ServiceError::Fault("selective.candidate_slot"))?;
+            let current = slot
+                .as_ref()
+                .ok_or(ServiceError::Stale("selective.no_candidate"))?;
+            if let Some(id) = req.candidate_id.as_deref().filter(|id| !id.is_empty())
+                && current.view.candidate_id != id
+            {
+                return Err(ServiceError::Stale("selective.candidate_stale"));
+            }
+            (
+                current.dependency_candidate(),
+                current.view.target_library_name.clone(),
+                current.view.target_library_path.clone(),
+            )
+        };
+        let workspace = self.backup_workspace_dir()?;
+        let target_db = workspace.join(crate::archive::DB_FILE_NAME);
+        let data_root = workspace.parent().unwrap_or(&workspace);
+        let verify_req: backup::selective::SelectiveVerifyReq = req.into();
+        let coretext = self.coretext_binary().ok();
+        let max_source_bytes = self.budget.config().max_source_bytes;
+        let verification = backup::selective::verify_selection(
+            &candidate,
+            &target_db,
+            data_root,
+            &verify_req,
+            coretext.as_deref(),
+            max_source_bytes,
+        )?;
+        backup::selective::build_plan(
+            &candidate,
+            &target_db,
+            data_root,
+            &target_name,
+            &target_path,
+            &verification,
+            &req.skipped_item_ids,
+            &req.renames,
+        )
+    }
+
     /// 手动创建备份：一致快照 → 封装 v1 → 无覆盖发布。成功仅在文件已发布时回报。
     ///
     /// `dest` 是用户选择的保存位置；应用数据目录内的路径被拒，不覆盖既有文件。

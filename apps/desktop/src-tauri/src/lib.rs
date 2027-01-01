@@ -710,6 +710,7 @@ pub fn run() {
             production::selective::prod_selective_restore_close,
             production::selective::prod_selective_restore_catalog,
             production::selective::prod_selective_restore_preview,
+            production::selective::prod_selective_restore_plan,
             production::bundle::prod_bundle_migration_status,
             production::bundle::prod_bundle_migration_confirm,
             production::bundle::prod_bundle_migration_reconcile,

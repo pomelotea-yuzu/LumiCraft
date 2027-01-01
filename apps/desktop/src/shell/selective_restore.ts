@@ -95,6 +95,127 @@ export interface SelectivePreviewState {
   message: string;
 }
 
+/** 目标库比较计划中的一条阻塞或警告。 */
+export interface SelectivePlanBlocker {
+  code: string;
+  dependencyKind?: string;
+  identity?: string;
+  displayName?: string;
+  availability?: string;
+  verificationScope?: string;
+  component: string;
+  role?: string;
+  required: boolean;
+}
+
+export interface SelectivePlanVerificationItem {
+  itemId: string;
+  itemKind: string;
+  displayName: string;
+  revision: number;
+  ready: boolean;
+  blockers: SelectivePlanBlocker[];
+  warnings: SelectivePlanBlocker[];
+}
+
+export interface SelectiveEditComparison {
+  basis: string;
+  targetResource?: string;
+  targetRevision?: number;
+  changedGroups: string[];
+}
+
+export interface SelectivePlanItem {
+  itemId: string;
+  itemKind: string;
+  displayName: string;
+  revision: number;
+  action: string;
+  options: string[];
+  targetName?: string;
+  targetResource?: string;
+  targetVariantId?: string;
+  targetRevision?: number;
+  reason?: string;
+  editComparison?: SelectiveEditComparison;
+}
+
+export interface SelectivePlanPhotoInput {
+  contentId: string;
+  sourcePath: string;
+  variantId: string;
+  revision: number;
+  documentOrigin: string;
+  baseline: boolean;
+  displayName?: string;
+  action: string;
+  options: string[];
+  targetVariantId?: string;
+  targetRevision?: number;
+  targetName?: string;
+  targetSourceId?: number;
+  reason?: string;
+  itemIds: string[];
+}
+
+export interface SelectivePlanResource {
+  kind: string;
+  identity: string;
+  contentId?: string;
+  interpretation?: string;
+  displayName?: string;
+  action: string;
+  options: string[];
+  targetIdentity?: string;
+  targetName?: string;
+  landingPath?: string;
+  reason?: string;
+  itemIds: string[];
+}
+
+export interface SelectivePlanDiagnostic {
+  code: string;
+  itemId?: string;
+  component?: string;
+  identity?: string;
+  detail?: string;
+}
+
+export interface SelectivePlan {
+  candidateId: string;
+  targetLibraryName: string;
+  targetLibraryPath: string;
+  items: SelectivePlanItem[];
+  photoInputs: SelectivePlanPhotoInput[];
+  resources: SelectivePlanResource[];
+  diagnostics: SelectivePlanDiagnostic[];
+  possibleRemovals: string[];
+  verification: {
+    readyItemIds: string[];
+    blockedItemIds: string[];
+    items: SelectivePlanVerificationItem[];
+  };
+}
+
+export interface SelectivePlanState {
+  phase: "idle" | "loading" | "ready" | "failed";
+  plan: SelectivePlan | null;
+  message: string;
+}
+
+export interface SelectiveReconnectRequest {
+  kind: string;
+  identity: string;
+  path?: string;
+}
+
+export interface SelectiveBlockerRequest {
+  dependencyKind?: string;
+  identity?: string;
+  code: string;
+  component: string;
+}
+
 export interface SelectiveRestoreDeps {
   document: Document;
   invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
@@ -113,16 +234,23 @@ export interface SelectiveRestoreDeps {
   previewMaxEdge?: number;
   /** 单页目录条数（默认 80，服务端上限 200）。 */
   pageLimit?: number;
+  /** 重连选择文件（单测可注入；默认走原生文件选择器）。 */
+  pickReconnect?: (blocker: SelectiveBlockerRequest) => Promise<string | null>;
 }
 
 export interface SelectiveRestoreState {
-  phase: "closed" | "recents" | "opening" | "catalog" | "error";
+  phase: "closed" | "recents" | "opening" | "catalog" | "confirm" | "error";
   recents: SelectiveRecentryEntry[];
   selectedIndex: number;
   busy: boolean;
   candidate: SelectiveCandidateView | null;
   catalog: SelectiveCatalogState;
   preview: SelectivePreviewState;
+  selectedItemIds: string[];
+  plan: SelectivePlanState;
+  reconnects: SelectiveReconnectRequest[];
+  renames: Record<string, string>;
+  skippedItemIds: string[];
   error: string;
   generation: number;
 }
@@ -136,6 +264,12 @@ export interface SelectiveRestoreController {
   search: (query: string) => Promise<void>;
   loadMore: () => Promise<void>;
   selectItem: (itemId: string) => Promise<void>;
+  toggleSelection: (itemId: string, selected?: boolean) => Promise<void>;
+  requestPlan: () => Promise<void>;
+  backToCatalog: () => void;
+  renameItem: (itemId: string, name: string) => Promise<void>;
+  setSkipped: (itemId: string, skipped: boolean) => Promise<void>;
+  reconnectOriginal: (identity: string, path: string) => Promise<void>;
   handleKey: (event: KeyboardEvent) => void;
   dispose: () => void;
 }
@@ -283,6 +417,309 @@ export function previewFailureMessage(error: unknown): string {
   return "预览不可用；仍可查看文字列表与其他条目。";
 }
 
+export const PLAN_ACTION_LABELS: Record<string, string> = {
+  add_new: "新增",
+  add_variant: "挂为新方案",
+  add_copy: "另名副本",
+  reuse: "复用已有",
+  skip: "跳过",
+  blocked: "受阻",
+};
+
+export function planActionLabel(action: string): string {
+  return PLAN_ACTION_LABELS[action] ?? action;
+}
+
+export const PLAN_REASON_LABELS: Record<string, string> = {
+  existing_revision: "目标已有相同修订",
+  existing_source: "目标已有该原片来源",
+  existing_work_revision: "目标已有相同作品修订",
+  existing_lut: "目标已登记同一 LUT",
+  existing_asset: "目标已有同一受管素材",
+  existing_snapshot: "目标已有同一固定快照",
+  existing_object: "目标已有同一档库对象",
+  same_source_other_edit: "同一原片已有不同修法，将挂为新方案",
+  same_name: "目标已有同名作品，将另名副本",
+  same_work_other_revision: "目标已有该作品的其他修订，将另名副本",
+  same_name_other_content: "目标已有同名内容，将另名或另存",
+  different_interpretation: "同表不同 LUT 成像解释，不合并复用",
+  new_source: "新增原片来源",
+  independent_same_bytes_source: "同字节独立原片保留独立身份",
+  new_work: "新增排版作品",
+  new_photo: "新增照片方案",
+  new_lut: "登记新的 LUT 内容",
+  new_asset: "导入新的受管素材",
+  new_snapshot: "发布新的固定快照",
+  new_object: "写入新的档库对象",
+  baseline_target_source: "按目标已有原片来源建立基线方案",
+  baseline_new_source: "按新增原片来源建立基线方案",
+  ambiguous_baseline_source: "目标库有多份同字节独立原片，无法只按摘要确定基线绑定",
+  existing_source_new_variant: "已有原片来源，挂为新方案",
+  original_offline: "原片离线或不可读",
+  original_mismatch: "候选文件内容与来源身份不符",
+  original_path_occupied: "原片位置被其他内容占用",
+  user_skip: "已选择跳过",
+  local_environment: "本机环境可用",
+};
+
+export function planReasonLabel(reason: string | undefined): string {
+  if (!reason) return "";
+  return PLAN_REASON_LABELS[reason] ?? reason;
+}
+
+export const PLAN_KIND_LABELS: Record<string, string> = {
+  original: "原片",
+  lut: "LUT",
+  composition_asset: "合成素材/标识",
+  version_snapshot: "固定版本快照",
+  font: "字体",
+  model: "模型",
+  generative_object: "生成对象",
+  auto_mask: "自动覆盖蒙版",
+  person_mask: "人物覆盖",
+  skin_mask: "皮肤蒙版",
+  warp_object: "形变对象",
+  makeup_mask: "美妆蒙版",
+  depth_object: "深度对象",
+  range_object: "范围对象",
+};
+
+export function planKindLabel(kind: string): string {
+  return PLAN_KIND_LABELS[kind] ?? kind;
+}
+
+export const EDIT_GROUP_LABELS: Record<string, string> = {
+  global: "全局参数",
+  crop_framing: "裁剪与构图",
+  local_regions: "局部选区",
+  repair: "修补与蒙版",
+  color: "曲线与颜色",
+  lut: "LUT",
+  portrait: "人像精修",
+  composition: "合成与图层",
+  lens_blur: "景深与虚化",
+  generative: "生成式处理",
+  input_raw_hdr: "输入/RAW/HDR",
+  canvas: "画幅与背景",
+  photos: "照片引用与修订",
+  text: "文字与题签",
+  objects: "对象与版式",
+};
+
+export function editGroupLabel(group: string): string {
+  return EDIT_GROUP_LABELS[group] ?? group;
+}
+
+export function describeEditComparison(comparison: SelectiveEditComparison | undefined): string {
+  if (!comparison) return "编辑差异：无法比较。";
+  if (comparison.basis === "no_target") return "编辑差异：目标库暂无同源对象，将按备份内容新增。";
+  if (comparison.basis === "unreadable") return "编辑差异：无法比较（正文不可读），仍显示可核实的范围。";
+  if (comparison.changedGroups.length === 0) {
+    return `编辑差异：与目标${comparison.targetRevision !== undefined ? `修订 ${comparison.targetRevision}` : "对象"}一致。`;
+  }
+  const groups = comparison.changedGroups.map(editGroupLabel).join("、");
+  const target = comparison.targetResource ? `（对比目标 ${comparison.targetResource}）` : "";
+  return `编辑差异：${groups}${target}`;
+}
+
+export function blockerFailureLabel(code: string): string {
+  const labels: Record<string, string> = {
+    original_offline: "原片离线或不可读，需要重连",
+    original_mismatch: "所选文件与原片内容不符",
+    original_unreadable: "原片无法读取",
+    font_missing: "缺少所需字体，请安装后重试",
+    font_unverifiable: "暂时无法核对字体，仅能按已保存字体族标识查验",
+    payload_missing: "随包载荷缺失",
+    payload_changed: "随包载荷内容与身份不符",
+    payload_unreadable: "随包载荷不可读",
+    foreground_mask_missing: "前景覆盖对象缺失",
+    foreground_mask_mismatch: "前景覆盖与所选修法不一致",
+    object_missing: "档库对象缺失",
+    asset_external_unverified: "外部素材尚未核验",
+    model_unverifiable: "模型标识无法核验",
+    "selective.incompatible_document": "照片修订结构不兼容",
+    "selective.incompatible_layout": "排版作品结构不兼容",
+    "selective.revision_missing": "缺少所选照片修订",
+    "selective.source_missing": "缺少照片来源记录",
+    "selective.foreground_mask_mismatch": "前景覆盖与所选修法不一致",
+    "selective.foreground_mask_missing": "前景覆盖缺失",
+    "selective.foreground_mask_unverified": "前景覆盖未核验",
+    "selective.foreground_binding_missing": "前景缺少照片绑定",
+    "selective.layout_mask_unsupported": "画框布局蒙版当前不支持同源装配",
+    "selective.caption_source_missing": "题签来源框不存在",
+    "selective.caption_source_unbound": "题签来源框未绑定照片",
+    "selective.extend_source_missing": "延展背景来源框不存在",
+    "selective.extend_source_unbound": "延展背景来源框未绑定照片",
+    "selective.pending_source_missing": "待放照片缺少来源",
+    "selective.photo_reference_invalid": "照片引用无效",
+  };
+  return labels[code] ?? code;
+}
+
+export function parsePlan(payload: unknown): SelectivePlan | null {
+  if (!payload || typeof payload !== "object") return null;
+  const raw = payload as Record<string, unknown>;
+  if (typeof raw.candidateId !== "string" || !raw.candidateId) return null;
+  const str = (value: unknown): string => (typeof value === "string" ? value : "");
+  const optStr = (value: unknown): string | undefined => (typeof value === "string" && value ? value : undefined);
+  const num = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
+  const arr = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+  const parseAction = (value: unknown): string => (typeof value === "string" ? value : "blocked");
+  const parseOptions = (value: unknown): string[] => arr(value).filter((entry): entry is string => typeof entry === "string");
+  const parseBlocker = (entry: unknown): SelectivePlanBlocker | null => {
+    if (!entry || typeof entry !== "object") return null;
+    const item = entry as Record<string, unknown>;
+    const code = str(item.code);
+    if (!code) return null;
+    return {
+      code,
+      dependencyKind: optStr(item.dependencyKind),
+      identity: optStr(item.identity),
+      displayName: optStr(item.displayName),
+      availability: optStr(item.availability),
+      verificationScope: optStr(item.verificationScope),
+      component: str(item.component),
+      role: optStr(item.role),
+      required: item.required !== false,
+    };
+  };
+  const parseBlockerList = (value: unknown): SelectivePlanBlocker[] =>
+    arr(value).map(parseBlocker).filter((entry): entry is SelectivePlanBlocker => entry !== null);
+  const verificationRaw = raw.verification && typeof raw.verification === "object" ? (raw.verification as Record<string, unknown>) : {};
+  const verificationItems: SelectivePlanVerificationItem[] = [];
+  for (const entry of arr(verificationRaw.items)) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Record<string, unknown>;
+    const itemId = str(item.itemId);
+    if (!itemId) continue;
+    verificationItems.push({
+      itemId,
+      itemKind: str(item.itemKind),
+      displayName: str(item.displayName),
+      revision: num(item.revision) ?? 0,
+      ready: item.ready === true,
+      blockers: parseBlockerList(item.blockers),
+      warnings: parseBlockerList(item.warnings),
+    });
+  }
+  const items: SelectivePlanItem[] = [];
+  for (const entry of arr(raw.items)) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Record<string, unknown>;
+    const itemId = str(item.itemId);
+    if (!itemId) continue;
+    let editComparison: SelectiveEditComparison | undefined;
+    if (item.editComparison && typeof item.editComparison === "object") {
+      const comp = item.editComparison as Record<string, unknown>;
+      editComparison = {
+        basis: str(comp.basis) || "unreadable",
+        targetResource: optStr(comp.targetResource),
+        targetRevision: num(comp.targetRevision),
+        changedGroups: arr(comp.changedGroups).filter((group): group is string => typeof group === "string"),
+      };
+    }
+    items.push({
+      itemId,
+      itemKind: str(item.itemKind),
+      displayName: str(item.displayName),
+      revision: num(item.revision) ?? 0,
+      action: parseAction(item.action),
+      options: parseOptions(item.options),
+      targetName: optStr(item.targetName),
+      targetResource: optStr(item.targetResource),
+      targetVariantId: optStr(item.targetVariantId),
+      targetRevision: num(item.targetRevision),
+      reason: optStr(item.reason),
+      editComparison,
+    });
+  }
+  const photoInputs: SelectivePlanPhotoInput[] = [];
+  for (const entry of arr(raw.photoInputs)) {
+    if (!entry || typeof entry !== "object") continue;
+    const input = entry as Record<string, unknown>;
+    const contentId = str(input.contentId);
+    if (!contentId) continue;
+    photoInputs.push({
+      contentId,
+      sourcePath: str(input.sourcePath),
+      variantId: str(input.variantId),
+      revision: num(input.revision) ?? 0,
+      documentOrigin: str(input.documentOrigin),
+      baseline: input.baseline === true,
+      displayName: optStr(input.displayName),
+      action: parseAction(input.action),
+      options: parseOptions(input.options),
+      targetVariantId: optStr(input.targetVariantId),
+      targetRevision: num(input.targetRevision),
+      targetName: optStr(input.targetName),
+      targetSourceId: num(input.targetSourceId),
+      reason: optStr(input.reason),
+      itemIds: arr(input.itemIds).filter((id): id is string => typeof id === "string"),
+    });
+  }
+  const resources: SelectivePlanResource[] = [];
+  for (const entry of arr(raw.resources)) {
+    if (!entry || typeof entry !== "object") continue;
+    const resource = entry as Record<string, unknown>;
+    const identity = str(resource.identity);
+    if (!identity) continue;
+    resources.push({
+      kind: str(resource.kind),
+      identity,
+      contentId: optStr(resource.contentId),
+      interpretation: optStr(resource.interpretation),
+      displayName: optStr(resource.displayName),
+      action: parseAction(resource.action),
+      options: parseOptions(resource.options),
+      targetIdentity: optStr(resource.targetIdentity),
+      targetName: optStr(resource.targetName),
+      landingPath: optStr(resource.landingPath),
+      reason: optStr(resource.reason),
+      itemIds: arr(resource.itemIds).filter((id): id is string => typeof id === "string"),
+    });
+  }
+  const diagnostics: SelectivePlanDiagnostic[] = [];
+  for (const entry of arr(raw.diagnostics)) {
+    if (!entry || typeof entry !== "object") continue;
+    const diagnostic = entry as Record<string, unknown>;
+    const code = str(diagnostic.code);
+    if (!code) continue;
+    diagnostics.push({
+      code,
+      itemId: optStr(diagnostic.itemId),
+      component: optStr(diagnostic.component),
+      identity: optStr(diagnostic.identity),
+      detail: optStr(diagnostic.detail),
+    });
+  }
+  return {
+    candidateId: raw.candidateId,
+    targetLibraryName: str(raw.targetLibraryName),
+    targetLibraryPath: str(raw.targetLibraryPath),
+    items,
+    photoInputs,
+    resources,
+    diagnostics,
+    possibleRemovals: arr(raw.possibleRemovals).filter((item): item is string => typeof item === "string"),
+    verification: {
+      readyItemIds: arr(verificationRaw.readyItemIds).filter((id): id is string => typeof id === "string"),
+      blockedItemIds: arr(verificationRaw.blockedItemIds).filter((id): id is string => typeof id === "string"),
+      items: verificationItems,
+    },
+  };
+}
+
+export function planFailureMessage(error: unknown): string {
+  const text = errorText(error);
+  if (/stale|candidate_stale|no_candidate|plan_expired/i.test(text)) {
+    return "候选、目标库或所涉修订已变化，请重新核对计划。";
+  }
+  if (/item_missing|item_invalid/i.test(text)) {
+    return "所选条目已不存在或不合法，请重新勾选。";
+  }
+  return `核对计划失败：${text || "未知错误"}`;
+}
+
 export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRestoreController {
   const doc = deps.document;
   const invoke = deps.invoke;
@@ -302,6 +739,18 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
   const previewBox = get("selective-restore-preview");
   const previewImg = get("selective-restore-preview-img") as HTMLImageElement | null;
   const previewNote = get("selective-restore-preview-note");
+  const planButton = get("selective-restore-plan") as HTMLButtonElement | null;
+  const confirmPanel = get("selective-restore-confirm");
+  const targetLine = get("selective-restore-target");
+  const missingLine = get("selective-restore-missing");
+  const planItemsEl = get("selective-restore-plan-items");
+  const planPhotosEl = get("selective-restore-plan-photos");
+  const planResourcesEl = get("selective-restore-plan-resources");
+  const removalsLine = get("selective-restore-removals");
+  const planNote = get("selective-restore-plan-note");
+  const confirmBackButton = get("selective-restore-confirm-back") as HTMLButtonElement | null;
+  const refreshButton = get("selective-restore-refresh") as HTMLButtonElement | null;
+  const submitButton = get("selective-restore-confirm-submit") as HTMLButtonElement | null;
 
   const pageLimit = Math.min(200, Math.max(1, deps.pageLimit ?? DEFAULT_PAGE_LIMIT));
   const previewEdge = Math.max(96, Math.min(1024, deps.previewMaxEdge ?? DEFAULT_PREVIEW_EDGE));
@@ -309,6 +758,16 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
     deps.createObjectUrl ??
     ((bytes: Uint8Array) => URL.createObjectURL(new Blob([bytes as BlobPart], { type: "image/png" })));
   const revokeObjectUrl = deps.revokeObjectUrl ?? ((url: string) => URL.revokeObjectURL(url));
+  const pickReconnect =
+    deps.pickReconnect ??
+    (async () => {
+      if (!invoke) return null;
+      const chosen = await invoke("plugin:dialog|open", {
+        options: { title: "选择重连的原片", multiple: false },
+      }).catch(() => null);
+      const path = Array.isArray(chosen) ? chosen[0] : chosen;
+      return typeof path === "string" && path ? path : null;
+    });
 
   let phase: SelectiveRestoreState["phase"] = "closed";
   let recents: SelectiveRecentryEntry[] = [];
@@ -319,7 +778,13 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
   let generation = 0;
   let catalogSeq = 0;
   let previewSeq = 0;
+  let planSeq = 0;
   let disposed = false;
+  const selectedItemIds = new Set<string>();
+  const planRenames = new Map<string, string>();
+  const planSkips = new Set<string>();
+  const planReconnects: SelectiveReconnectRequest[] = [];
+  let planState: SelectivePlanState = { phase: "idle", plan: null, message: "" };
 
   let catalogQuery = "";
   let catalog: SelectiveCatalogState = {
@@ -422,8 +887,27 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
     return `共 ${catalog.totalItems} 项（照片方案与排版作品）· ${shown}`;
   }
 
+  function renderPlanButtons(): void {
+    if (planButton) {
+      planButton.hidden = !(candidate && phase === "catalog");
+      planButton.disabled = busy || selectedItemIds.size === 0;
+      planButton.textContent =
+        selectedItemIds.size > 0
+          ? `核对所选（${selectedItemIds.size} 项）…`
+          : "核对所选与目标库…";
+    }
+    const confirmVisible = Boolean(candidate && phase === "confirm" && planState.plan && planState.phase === "ready");
+    if (confirmBackButton) confirmBackButton.hidden = !confirmVisible;
+    if (refreshButton) refreshButton.hidden = !confirmVisible;
+    if (submitButton) {
+      submitButton.hidden = !confirmVisible;
+      submitButton.disabled = true;
+    }
+  }
+
   function renderCatalog(): void {
     if (catalogPanel) catalogPanel.hidden = !(candidate && phase === "catalog");
+    renderPlanButtons();
     if (catalogNote) catalogNote.textContent = candidate ? catalogNoteText() : "";
     if (moreButton) {
       const remaining = Math.max(0, catalog.matchedItems - catalog.items.length);
@@ -450,15 +934,29 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
       return;
     }
     catalog.items.forEach((item) => {
-      const row = doc.createElement("button");
-      row.type = "button";
+      const row = doc.createElement("div");
       row.setAttribute("role", "option");
       row.setAttribute("aria-selected", String(item.itemId === catalog.selectedItemId));
       row.className = "settings-key-row";
       row.dataset.itemId = item.itemId;
       row.dataset.itemKind = item.itemKind;
       row.dataset.revision = String(item.revision);
-      row.textContent = catalogItemLabel(item);
+      const checkbox = doc.createElement("input") as HTMLInputElement;
+      checkbox.type = "checkbox";
+      checkbox.className = "selective-select";
+      checkbox.dataset.selectItemId = item.itemId;
+      checkbox.checked = selectedItemIds.has(item.itemId);
+      checkbox.setAttribute("aria-label", `勾选 ${item.displayName}`);
+      checkbox.addEventListener("click", (event) => {
+        (event as Event).stopPropagation?.();
+      });
+      checkbox.addEventListener("change", () => {
+        void toggleSelection(item.itemId, Boolean(checkbox.checked));
+      });
+      const label = doc.createElement("span");
+      label.className = "selective-item-label";
+      label.textContent = catalogItemLabel(item);
+      row.append(checkbox, label);
       row.addEventListener("click", () => {
         void selectItem(item.itemId);
       });
@@ -666,9 +1164,338 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
     await loadCatalog(false, generation);
   }
 
+  function resetSelectionAndPlan(): void {
+    planSeq += 1;
+    selectedItemIds.clear();
+    planRenames.clear();
+    planSkips.clear();
+    planReconnects.splice(0, planReconnects.length);
+    planState = { phase: "idle", plan: null, message: "" };
+    renderConfirm();
+  }
+
+  function blockerLine(prefix: string, blocker: SelectivePlanBlocker): string {
+    const kind = blocker.dependencyKind ? ` · ${planKindLabel(blocker.dependencyKind)}` : "";
+    const identity = blocker.identity ? `（${blocker.identity}）` : "";
+    const scope = blocker.verificationScope ? ` · 验证范围 ${blocker.verificationScope}` : "";
+    return `${prefix}：${blockerFailureLabel(blocker.code)}${kind}${identity} · 部件 ${blocker.component}${scope}`;
+  }
+
+  function missingText(plan: SelectivePlan): string {
+    const lines: string[] = [];
+    for (const item of plan.verification.items) {
+      for (const blocker of item.blockers) {
+        lines.push(`「${item.displayName}」${blockerLine("受阻", blocker)}`);
+      }
+      for (const blocker of item.warnings) {
+        lines.push(`「${item.displayName}」${blockerLine("缺件提示（仅重新启用时需）", blocker)}`);
+      }
+    }
+    return lines.length > 0 ? lines.join("；") : "缺失项：无；必要依赖均已核验。";
+  }
+
+  function verificationItem(plan: SelectivePlan, itemId: string): SelectivePlanVerificationItem | null {
+    return plan.verification.items.find((item) => item.itemId === itemId) ?? null;
+  }
+
+  function buildPlanItemRow(item: SelectivePlanItem, plan: SelectivePlan): HTMLElement {
+    const row = doc.createElement("div");
+    row.setAttribute("role", "listitem");
+    row.className = "selective-plan-row";
+    row.dataset.itemId = item.itemId;
+    row.dataset.action = item.action;
+    const label = doc.createElement("span");
+    label.className = "selective-plan-label";
+    const kind = item.itemKind === "layout" ? "排版作品" : "照片方案";
+    const name = item.targetName ? ` · 名称：${item.targetName}` : "";
+    const target = item.targetResource ? ` · 目标：${item.targetResource}` : "";
+    const reason = item.reason ? ` · ${planReasonLabel(item.reason)}` : "";
+    label.textContent = `${kind} · ${item.displayName}（修订 ${item.revision}）→ ${planActionLabel(item.action)}${name}${target}${reason}`;
+    row.append(label);
+    if (item.editComparison) {
+      const diff = doc.createElement("span");
+      diff.className = "selective-plan-diff";
+      diff.textContent = describeEditComparison(item.editComparison);
+      row.append(diff);
+    }
+    const verification = verificationItem(plan, item.itemId);
+    if (verification) {
+      for (const blocker of verification.blockers) {
+        const blockerEl = doc.createElement("span");
+        blockerEl.className = "selective-plan-blocker";
+        blockerEl.dataset.blockerCode = blocker.code;
+        blockerEl.textContent = blockerLine("受阻", blocker);
+        row.append(blockerEl);
+        if (blocker.dependencyKind === "original" && blocker.identity) {
+          const reconnect = doc.createElement("button");
+          reconnect.type = "button";
+          reconnect.className = "selective-plan-reconnect";
+          reconnect.dataset.reconnectIdentity = blocker.identity;
+          reconnect.textContent = "重连原片…";
+          reconnect.addEventListener("click", () => {
+            void pickReconnectFor(blocker);
+          });
+          row.append(reconnect);
+        } else if (blocker.dependencyKind === "font") {
+          const recheck = doc.createElement("button");
+          recheck.type = "button";
+          recheck.className = "selective-plan-refresh-font";
+          recheck.addEventListener("click", () => {
+            void requestPlan();
+          });
+          recheck.textContent = "安装后重新核对字体";
+          row.append(recheck);
+        }
+      }
+      for (const warning of verification.warnings) {
+        const warningEl = doc.createElement("span");
+        warningEl.className = "selective-plan-warning";
+        warningEl.dataset.blockerCode = warning.code;
+        warningEl.textContent = blockerLine("提示", warning);
+        row.append(warningEl);
+      }
+    }
+    if (["add_new", "add_variant", "add_copy"].includes(item.action)) {
+      const rename = doc.createElement("input") as HTMLInputElement;
+      rename.type = "text";
+      rename.className = "selective-plan-rename";
+      rename.dataset.renameItemId = item.itemId;
+      rename.value = planRenames.get(item.itemId) ?? item.targetName ?? "";
+      rename.setAttribute("aria-label", `名称：${item.displayName}`);
+      rename.addEventListener("change", () => {
+        void renameItem(item.itemId, rename.value);
+      });
+      row.append(rename);
+    }
+    const skipBox = doc.createElement("input") as HTMLInputElement;
+    skipBox.type = "checkbox";
+    skipBox.className = "selective-plan-skip";
+    skipBox.dataset.skipItemId = item.itemId;
+    skipBox.checked = planSkips.has(item.itemId);
+    skipBox.addEventListener("change", () => {
+      void setSkipped(item.itemId, Boolean(skipBox.checked));
+    });
+    const skipText = doc.createElement("span");
+    skipText.textContent = "跳过本项目";
+    row.append(skipBox, skipText);
+    return row;
+  }
+
+  function buildPhotoPlanRow(input: SelectivePlanPhotoInput): HTMLElement {
+    const row = doc.createElement("div");
+    row.setAttribute("role", "listitem");
+    row.className = "selective-plan-photo-row";
+    row.dataset.contentId = input.contentId;
+    row.dataset.revision = String(input.revision);
+    row.dataset.action = input.action;
+    const attached = input.itemIds.some((id) => id.startsWith("layout:")) && !input.itemIds.some((id) => id.startsWith("photo:"));
+    row.dataset.attached = String(attached);
+    const name = input.displayName || input.sourcePath || input.contentId;
+    const variant = input.variantId ? `方案 ${input.variantId}` : "原片解释";
+    const baseline = input.baseline || input.revision === 0 ? " · 原片基线" : "";
+    const targetVariant = input.targetVariantId
+      ? ` · 目标方案 ${input.targetVariantId}@${input.targetRevision ?? 0}`
+      : input.targetRevision !== undefined
+        ? ` · 目标修订 ${input.targetRevision}`
+        : "";
+    const targetName = input.targetName ? ` · 名称 ${input.targetName}` : "";
+    const reason = input.reason ? ` · ${planReasonLabel(input.reason)}` : "";
+    const linked = input.itemIds.length > 0 ? ` · 关联 ${input.itemIds.join("、")}` : "";
+    row.textContent = `${attached ? "附带照片修订" : "照片修订"}：${name} · ${variant} · 修订 ${input.revision}${baseline} · ${input.documentOrigin} → ${planActionLabel(input.action)}${targetVariant}${targetName}${reason}${linked}`;
+    return row;
+  }
+
+  function buildResourcePlanRow(resource: SelectivePlanResource): HTMLElement {
+    const row = doc.createElement("div");
+    row.setAttribute("role", "listitem");
+    row.className = "selective-plan-resource-row";
+    row.dataset.kind = resource.kind;
+    row.dataset.identity = resource.identity;
+    row.dataset.action = resource.action;
+    const name = resource.displayName || resource.identity;
+    const target = resource.targetIdentity ? ` · 复用 ${resource.targetIdentity}` : "";
+    const targetName = resource.targetName ? ` · 名称 ${resource.targetName}` : "";
+    const landing = resource.landingPath ? ` · 落点 ${resource.landingPath}` : "";
+    const reason = resource.reason ? ` · ${planReasonLabel(resource.reason)}` : "";
+    row.textContent = `资源 ${planKindLabel(resource.kind)} · ${name} → ${planActionLabel(resource.action)}${target}${targetName}${landing}${reason}`;
+    return row;
+  }
+
+  function renderConfirm(): void {
+    renderPlanButtons();
+    const plan = planState.plan;
+    const visible = Boolean(candidate && phase === "confirm" && plan && planState.phase === "ready");
+    if (confirmPanel) confirmPanel.hidden = !visible;
+    if (!visible || !plan) return;
+    if (targetLine) {
+      targetLine.textContent = `目标档库：${plan.targetLibraryName || "当前档库"}（${plan.targetLibraryPath || "路径未知"}） · 本次选择 ${plan.items.length} 项`;
+    }
+    if (missingLine) missingLine.textContent = missingText(plan);
+    if (planItemsEl) {
+      planItemsEl.replaceChildren();
+      if (plan.items.length === 0) {
+        const empty = doc.createElement("div");
+        empty.className = "dlg-note";
+        empty.textContent = "尚未选择要恢复的项目。";
+        planItemsEl.append(empty);
+      } else {
+        for (const item of plan.items) planItemsEl.append(buildPlanItemRow(item, plan));
+      }
+    }
+    if (planPhotosEl) {
+      planPhotosEl.replaceChildren();
+      for (const input of plan.photoInputs) planPhotosEl.append(buildPhotoPlanRow(input));
+    }
+    if (planResourcesEl) {
+      planResourcesEl.replaceChildren();
+      for (const resource of plan.resources) planResourcesEl.append(buildResourcePlanRow(resource));
+    }
+    if (removalsLine) {
+      removalsLine.textContent =
+        plan.possibleRemovals.length === 0
+          ? "可能移出的现有内容：无（恢复只新增对象或连接已核验对象）。"
+          : `可能移出的现有内容：${plan.possibleRemovals.join("；")}`;
+    }
+    if (planNote) {
+      const ready = plan.verification.readyItemIds.length;
+      const blocked = plan.verification.blockedItemIds.length;
+      const diagnostics = plan.diagnostics.length;
+      planNote.textContent = `可恢复 ${ready} 项${blocked > 0 ? `，受阻 ${blocked} 项` : ""}${diagnostics > 0 ? `，诊断 ${diagnostics} 条` : ""}。确认前可调整选择、改名或重连。`;
+    }
+  }
+
+  async function requestPlan(): Promise<void> {
+    if (!invoke || !candidate) return;
+    if (selectedItemIds.size === 0) {
+      setStatus("请先勾选要恢复的照片方案或排版作品");
+      return;
+    }
+    const myGeneration = generation;
+    const candidateId = candidate.candidateId;
+    const seq = ++planSeq;
+    planState = { phase: "loading", plan: planState.plan, message: "正在核对目标库与依赖…" };
+    renderPlanButtons();
+    setStatus("正在核对目标库与依赖…");
+    try {
+      const payload = await invoke("prod_selective_restore_plan", {
+        req: {
+          candidateId,
+          selectedItemIds: Array.from(selectedItemIds),
+          reconnects: planReconnects.map((entry) => ({ ...entry })),
+          skippedItemIds: Array.from(planSkips),
+          renames: Array.from(planRenames, ([itemId, name]) => ({ itemId, name })),
+        },
+      });
+      if (seq !== planSeq || myGeneration !== generation) return;
+      const parsed = parsePlan(payload);
+      if (!parsed) throw new Error("selective_restore.plan_invalid");
+      if (parsed.candidateId && parsed.candidateId !== candidateId) return;
+      planState = { phase: "ready", plan: parsed, message: "" };
+      phase = "confirm";
+      renderCatalog();
+      renderConfirm();
+      const blocked = parsed.verification.blockedItemIds.length;
+      setStatus(`计划已生成：可恢复 ${parsed.verification.readyItemIds.length} 项${blocked > 0 ? `，受阻 ${blocked} 项` : ""}`);
+    } catch (planError) {
+      if (seq !== planSeq || myGeneration !== generation) return;
+      const message = planFailureMessage(planError);
+      planState = { phase: "failed", plan: null, message };
+      phase = "catalog";
+      renderCatalog();
+      renderConfirm();
+      setError(message);
+    }
+  }
+
+  function backToCatalog(): void {
+    if (!candidate) return;
+    planSeq += 1;
+    phase = "catalog";
+    planState = { phase: "idle", plan: null, message: "" };
+    renderCatalog();
+    renderConfirm();
+    setStatus("可调整勾选、改名或重连后重新核对计划");
+  }
+
+  async function toggleSelection(itemId: string, selected?: boolean): Promise<void> {
+    if (!candidate) return;
+    const next = selected ?? !selectedItemIds.has(itemId);
+    if (next) selectedItemIds.add(itemId);
+    else selectedItemIds.delete(itemId);
+    if (selectedItemIds.size === 0 && phase === "confirm") {
+      backToCatalog();
+      return;
+    }
+    if (phase === "confirm" || planState.phase === "ready") {
+      await requestPlan();
+    } else {
+      renderCatalog();
+      renderConfirm();
+    }
+  }
+
+  async function renameItem(itemId: string, name: string): Promise<void> {
+    if (!candidate) return;
+    const trimmed = name.trim();
+    if (trimmed) planRenames.set(itemId, trimmed);
+    else planRenames.delete(itemId);
+    if (phase === "confirm" || planState.phase === "ready") {
+      await requestPlan();
+    } else {
+      renderConfirm();
+    }
+  }
+
+  async function setSkipped(itemId: string, skipped: boolean): Promise<void> {
+    if (!candidate) return;
+    if (skipped) planSkips.add(itemId);
+    else planSkips.delete(itemId);
+    if (phase === "confirm" || planState.phase === "ready") {
+      await requestPlan();
+    } else {
+      renderConfirm();
+    }
+  }
+
+  async function reconnectOriginal(identity: string, path: string): Promise<void> {
+    if (!candidate) return;
+    const trimmed = path.trim();
+    if (!trimmed) return;
+    const existing = planReconnects.find(
+      (entry) => entry.kind === "original" && entry.identity.toLowerCase() === identity.toLowerCase(),
+    );
+    if (existing) existing.path = trimmed;
+    else planReconnects.push({ kind: "original", identity, path: trimmed });
+    if (phase === "confirm" || planState.phase === "ready") {
+      await requestPlan();
+    } else {
+      renderConfirm();
+    }
+  }
+
+  async function pickReconnectFor(blocker: SelectivePlanBlocker): Promise<void> {
+    if (blocker.dependencyKind === "original" && blocker.identity) {
+      let path: string | null = null;
+      try {
+        path = await pickReconnect({
+          dependencyKind: blocker.dependencyKind,
+          identity: blocker.identity,
+          code: blocker.code,
+          component: blocker.component,
+        });
+      } catch {
+        path = null;
+      }
+      if (path) await reconnectOriginal(blocker.identity, path);
+      return;
+    }
+    await requestPlan();
+  }
+
   async function closeCandidate(): Promise<void> {
     if (!candidate) return;
     candidate = null;
+    resetSelectionAndPlan();
     resetCatalog(true);
     renderMeta();
     renderList();
@@ -729,6 +1556,7 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
       candidate = opened;
       phase = "catalog";
       busy = false;
+      resetSelectionAndPlan();
       resetCatalog(true);
       renderMeta();
       renderList();
@@ -804,6 +1632,7 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
     selectedIndex = -1;
     busy = false;
     error = "";
+    resetSelectionAndPlan();
     resetCatalog(true);
     renderMeta();
     renderList();
@@ -823,6 +1652,7 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
     void closeCandidate();
     if (chooseButton) chooseButton.disabled = false;
     if (list) list.replaceChildren();
+    resetSelectionAndPlan();
     resetCatalog(true);
   }
 
@@ -876,7 +1706,7 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
     const target = event.target as { id?: string } | null | undefined;
     if (searchInput && target === searchInput) return;
     if (itemsList && target === itemsList) return;
-    if (candidate && phase === "catalog") return;
+    if (candidate && (phase === "catalog" || phase === "confirm")) return;
     if (recents.length === 0) return;
     if (key === "ArrowDown") {
       event.preventDefault?.();
@@ -915,6 +1745,9 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
     }
   });
   on(moreButton, "click", () => void loadMore());
+  on(planButton, "click", () => void requestPlan());
+  on(confirmBackButton, "click", () => backToCatalog());
+  on(refreshButton, "click", () => void requestPlan());
   on(chooseButton, "click", () => void chooseOther());
   on(openButton, "click", () => {
     if (selectedIndex >= 0) void openCandidateAt(selectedIndex);
@@ -927,6 +1760,7 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
     generation += 1;
     catalogSeq += 1;
     previewSeq += 1;
+    planSeq += 1;
     abort.abort();
     releasePreviewUrl();
     void closeCandidate();
@@ -952,6 +1786,11 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
         selectedItemId: catalog.selectedItemId,
       },
       preview: { ...preview },
+      selectedItemIds: Array.from(selectedItemIds),
+      plan: { ...planState, plan: planState.plan ? parsePlan(planState.plan) : null },
+      reconnects: planReconnects.map((entry) => ({ ...entry })),
+      renames: Object.fromEntries(planRenames),
+      skippedItemIds: Array.from(planSkips),
       error,
       generation,
     }),
@@ -960,6 +1799,12 @@ export function createSelectiveRestore(deps: SelectiveRestoreDeps): SelectiveRes
     search,
     loadMore,
     selectItem,
+    toggleSelection,
+    requestPlan,
+    backToCatalog,
+    renameItem,
+    setSkipped,
+    reconnectOriginal,
     handleKey,
     dispose,
   };

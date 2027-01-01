@@ -237,6 +237,32 @@ impl OpenedCandidate {
             payload_present: self.payload_present.clone(),
         }
     }
+
+    /// 供锁外依赖解析使用的只读候选视图。
+    #[must_use]
+    pub fn dependency_candidate(&self) -> super::deps::DependencyCandidate {
+        super::deps::DependencyCandidate {
+            candidate_id: self.view.candidate_id.clone(),
+            staged_snapshot: self.staged_snapshot.clone(),
+            manifest: self.manifest.clone(),
+            payload_present: self.payload_present.clone(),
+            bundle_root: self.bundle_root.clone(),
+        }
+    }
+}
+
+/// 从包根内按已核对规范相对路径安全打开载荷普通文件（逐级拒绝链接与特殊文件）。
+pub(super) fn open_payload_file(root: &Path, rel: &str) -> Result<File, BackupError> {
+    let canonical = canonical_payload_path(rel)?;
+    if !payload_entry_present(root, &canonical)? {
+        return Err(BackupError::Rejected("payload_missing"));
+    }
+    open_regular(
+        &root.join(&canonical),
+        "payload_missing",
+        "bundle_symlink",
+        "bundle_special_file",
+    )
 }
 
 fn target_library_name(workspace: &Path) -> String {

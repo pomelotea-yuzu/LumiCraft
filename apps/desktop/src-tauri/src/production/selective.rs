@@ -68,3 +68,16 @@ pub async fn prod_selective_restore_preview(
     reply.extend_from_slice(&png);
     Ok(tauri::ipc::Response::new(reply))
 }
+
+/// 比较目标档库并生成冲突、落点与编辑差异计划；不写目标档库或受管资源。
+#[tauri::command]
+pub fn prod_selective_restore_plan(
+    state: State<'_, ProdState>,
+    req: lumicraft_service::backup::selective::SelectivePlanReq,
+) -> Result<serde_json::Value, String> {
+    let plan = state
+        .service
+        .selective_restore_plan(&req)
+        .map_err(|error| state.fail(error))?;
+    serde_json::to_value(plan).map_err(|_| "selective.serialize".to_string())
+}

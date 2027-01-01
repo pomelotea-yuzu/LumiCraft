@@ -973,8 +973,25 @@
           <p class="dlg-note" id="selective-restore-preview-note" role="status"></p>
         </div>
       </div>
+      <!-- V4-22/任务7：确认页显示目标库、编辑差异、缺失项、附带修订、资源落点与可能移出内容 -->
+      <div id="selective-restore-confirm" class="selective-confirm" hidden>
+        <p class="dlg-note" id="selective-restore-target"></p>
+        <p class="dlg-note" id="selective-restore-missing" role="status"></p>
+        <p class="dlg-note selective-plan-heading">恢复项目与编辑差异</p>
+        <div id="selective-restore-plan-items" role="list" aria-label="恢复项目"></div>
+        <p class="dlg-note selective-plan-heading">照片修订与附带项</p>
+        <div id="selective-restore-plan-photos" role="list" aria-label="照片修订"></div>
+        <p class="dlg-note selective-plan-heading">资源与实际落点</p>
+        <div id="selective-restore-plan-resources" role="list" aria-label="资源落点"></div>
+        <p class="dlg-note" id="selective-restore-removals"></p>
+        <p class="dlg-note" id="selective-restore-plan-note" role="status"></p>
+      </div>
       <p class="dlg-note" id="selective-restore-status" role="status" aria-live="polite"></p>
       <div class="dlg-actions">
+        <button id="selective-restore-plan" type="button" hidden>核对所选与目标库…</button>
+        <button id="selective-restore-confirm-back" type="button" hidden>返回选择</button>
+        <button id="selective-restore-refresh" type="button" hidden>重新核对</button>
+        <button id="selective-restore-confirm-submit" type="button" hidden disabled>确认恢复</button>
         <button id="selective-restore-choose" type="button">选择其他备份…</button>
         <button id="selective-restore-open" type="button">查看所选副本…</button>
         <button id="selective-restore-close" type="button">关闭</button>
