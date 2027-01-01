@@ -13,8 +13,14 @@ workspace = true
 [dependencies]
 lumicraft-core = { path = "../lumicraft-core" }
 lumicraft-io = { path = "../lumicraft-io" }
+lumicraft-service = { path = "../lumicraft-service" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rusqlite = "0.43"
 serde_json = "1"
 
 [[bin]]

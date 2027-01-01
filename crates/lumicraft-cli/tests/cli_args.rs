@@ -86,9 +86,17 @@ fn help_and_version_are_machine_readable_and_distinguish_app_and_engine() {
     assert!(text.contains(lumicraft_core::ENGINE_VERSION), "{text}");
 
     let extra = run(&["version", "--json", "extra"]);
-    assert!(!extra.status.success(), "多余参数必须拒绝");
+    assert_eq!(
+        extra.status.code(),
+        Some(2),
+        "多余参数必须返回 invalid_request"
+    );
     assert!(stderr(&extra).contains("参数错误"));
-    assert_eq!(stdout(&extra), "");
+    let extra_json: serde_json::Value =
+        serde_json::from_str(stdout(&extra).trim()).expect("JSON 参数错误须返回统一信封");
+    assert_eq!(extra_json["schemaVersion"], 1);
+    assert_eq!(extra_json["status"], "invalid_request");
+    assert_eq!(extra_json["error"]["code"], "argument.extra");
 
     let plan_extra = run(&["plan", "extra"]);
     assert!(!plan_extra.status.success());
