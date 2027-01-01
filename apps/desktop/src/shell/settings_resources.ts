@@ -48,6 +48,10 @@ export interface SettingsResourcesDeps {
   invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
   /** 重连选文件：由装配层接原生对话框；测试注入受控实现。 */
   pickFile?: () => Promise<string | null>;
+  /** 分享入口（预设/LUT/模板可分享；打开分享对话框）。 */
+  onShareEntry?: (entry: ResourceCatalogEntry) => void;
+  /** 「导入分享包…」入口。 */
+  onImportPackage?: () => void;
 }
 
 export interface SettingsResources {
@@ -58,10 +62,15 @@ export interface SettingsResources {
 /** 可重连类别：对象可能离开本机位置的资源。 */
 export const RECONNECTABLE_CATEGORIES = new Set(["lut", "material", "badge", "font"]);
 
+/** 可分享类别（字体是本机引用，不分享）。 */
+export const SHAREABLE_CATEGORIES = new Set(["preset", "lut", "template"]);
+
 export function createSettingsResources({
   document: doc,
   invoke,
   pickFile,
+  onShareEntry,
+  onImportPackage,
 }: SettingsResourcesDeps): SettingsResources {
   const get = (id: string) => doc.getElementById(id);
   const search = get("settings-resources-search") as HTMLInputElement | null;
@@ -229,6 +238,18 @@ export function createSettingsResources({
         { signal },
       );
       actions.append(reconnectButton);
+    }
+
+    if (SHAREABLE_CATEGORIES.has(entry.category)) {
+      const shareButton = doc.createElement("button");
+      shareButton.type = "button";
+      shareButton.textContent = "分享…";
+      shareButton.addEventListener(
+        "click",
+        () => onShareEntry?.(entry),
+        { signal },
+      );
+      actions.append(shareButton);
     }
 
     const rename = doc.createElement("button");
@@ -418,6 +439,7 @@ export function createSettingsResources({
     showHidden = !showHidden;
     renderList();
   });
+  on(get("settings-resources-import"), "click", () => onImportPackage?.());
 
   function dispose() {
     disposed = true;

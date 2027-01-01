@@ -23,7 +23,7 @@ import {
 } from "../shared/tool_prefs.js";
 import type { ThemeController, ThemeMode } from "./theme_prefs.js";
 import { createSettingsLoader, type Settled } from "./settings_async.js";
-import { createSettingsResources } from "./settings_resources.js";
+import { createSettingsResources, type ResourceCatalogEntry } from "./settings_resources.js";
 import { ZH } from "./i18n_zh.js";
 
 const RESERVED_SHORTCUTS = ["⌘K", "⌘Z", "⌘⇧Z", "⌘Y", "⌘S", "⌘O", "⌘P", "⌘0", "⌘1", "⌘2"];
@@ -54,6 +54,10 @@ export interface SettingsDeps {
   invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
   readWorkspacePrefs?: () => WorkspacePrefsView | null;
   setWorkspacePref?: (key: WorkspacePrefKey, value: boolean) => void;
+  /** 资源行「分享…」：打开分享对话框（携带完整条目身份）。 */
+  onShareEntry?: (entry: ResourceCatalogEntry) => void;
+  /** 「导入分享包…」：打开导入对话框。 */
+  onImportPackage?: () => void;
   /** 个人资源页「打开风格」：关闭设置并进入修图（风格所在）工作区。 */
   onOpenStyle?: () => void;
   /** 个人资源页「打开排版」：关闭设置并进入排版工作区。 */
@@ -78,6 +82,8 @@ export function createSettingsDialog({
   invoke,
   readWorkspacePrefs,
   setWorkspacePref,
+  onShareEntry,
+  onImportPackage,
   onOpenStyle,
   onOpenLayout,
   onOpenEditor,
@@ -86,7 +92,12 @@ export function createSettingsDialog({
   // 晚到的预览、用量与状态只补记已执行的写操作，不覆盖新上下文。
   const loader = createSettingsLoader();
   // V4-21/任务2：个人资源目录控制器（随设置页生命周期释放）。
-  const resources = createSettingsResources({ document: doc, invoke });
+  const resources = createSettingsResources({
+    document: doc,
+    invoke,
+    onShareEntry: (entry) => onShareEntry?.(entry),
+    onImportPackage: () => onImportPackage?.(),
+  });
   const get = (id: string) => doc.getElementById(id);
   const view = doc.defaultView;
   const note = get("settings-note");

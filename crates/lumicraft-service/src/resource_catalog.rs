@@ -519,7 +519,9 @@ impl EditorService {
         clippy::too_many_lines,
         reason = "逐类别投影集中一处：预设/LUT/内置、模板/徽标/字体、素材与水印同批产出"
     )]
-    fn resource_catalog_entries(&self) -> Result<Vec<ResourceCatalogEntry>, ServiceError> {
+    pub(crate) fn resource_catalog_entries(
+        &self,
+    ) -> Result<Vec<ResourceCatalogEntry>, ServiceError> {
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;
@@ -731,8 +733,18 @@ fn template_signals(
     }
 }
 
+/// 遍历排版文档树收集字体（文字与题签），供分享派生列环境依赖。
+pub(crate) fn document_font_families(
+    document: &lumicraft_core::LayoutDocument,
+) -> BTreeMap<String, String> {
+    let mut fonts = BTreeMap::new();
+    let mut badges = BTreeSet::new();
+    collect_document_fonts(document, &mut fonts, &mut badges);
+    fonts
+}
+
 /// 遍历排版文档树收集字体（文字与题签）与徽标素材引用。
-fn collect_document_fonts(
+pub(crate) fn collect_document_fonts(
     document: &lumicraft_core::LayoutDocument,
     fonts: &mut BTreeMap<String, String>,
     badges: &mut BTreeSet<String>,
@@ -933,6 +945,15 @@ fn verify_material_identity(
             status: "unsupported".to_string(),
             reason: "composition.asset_decode".to_string(),
         }),
+    }
+}
+
+/// 字体核验状态码（导入预检复用）：`ok` | `missing` | `unverifiable`。
+pub(crate) fn verify_font_public(family: &str) -> &'static str {
+    match verify_font(family) {
+        verdict if verdict.status == "missing" => "missing",
+        verdict if verdict.status == "unverifiable" => "unverifiable",
+        _ => "ok",
     }
 }
 

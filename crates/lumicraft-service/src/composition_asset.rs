@@ -32,7 +32,7 @@ const MAX_ASSET_PIXELS: u32 = 4096 * 4096;
 const DECODE_WORK_BYTES_PER_PIXEL: u64 = 12;
 
 /// 只读容器头取得尺寸：在取得预算与解码像素前先核对像素上下界。
-fn probe_asset_dimensions(bytes: &[u8]) -> Result<(u32, u32), ServiceError> {
+pub(crate) fn probe_asset_dimensions(bytes: &[u8]) -> Result<(u32, u32), ServiceError> {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| ServiceError::External("composition.asset_decode".into()))?;

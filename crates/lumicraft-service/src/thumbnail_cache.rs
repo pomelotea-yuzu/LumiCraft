@@ -78,6 +78,112 @@ pub fn cache_key(content_id: &str, spec: ThumbSpec) -> String {
     format!("{}-{}-{}", safe, spec.max_edge, spec.codec)
 }
 
+/// V4-21/任务8 · 缓存生成策略版本：写入/读取键的一部分，算子语义变化时递增。
+pub const CACHE_STRATEGY: u32 = 1;
+/// 软上限缺省值（任务 9 接入设置后可调；超出后渐进回收最旧条目）。
+pub const DEFAULT_SOFT_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
+/// 选片小图规格：与 `lumicraft_io::THUMBNAIL_MAX_EDGE` 一致。
+const THUMB_EDGE: u32 = 256;
+/// PNG 文件签名（损坏检测只做廉价头部校验，完整解码仍由使用方）。
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// 选片小图磁盘缓存的读穿句柄：绑定数据根下的缓存目录与软上限。
+///
+/// 命中省解码与编码；未命中由调用方生成后回写（写失败只影响缓存状态）。
+/// 同路径换文件时内容身份变化，自然落到新键，不复用旧像素。
+#[derive(Debug, Clone)]
+pub struct ThumbDiskCache {
+    dir: PathBuf,
+    soft_limit_bytes: u64,
+}
+
+impl ThumbDiskCache {
+    /// 建立缓存句柄；目录位于应用数据根下（`thumb-cache/`）。
+    #[must_use]
+    pub fn new(data_root: &Path, soft_limit_bytes: u64) -> Self {
+        Self {
+            dir: data_root.join(CACHE_DIR),
+            soft_limit_bytes,
+        }
+    }
+
+    /// 按核验过的来源摘要 + 规格 + 策略版本计算缓存键。
+    #[must_use]
+    pub fn key_for(digest: &str) -> String {
+        let spec = ThumbSpec {
+            max_edge: THUMB_EDGE,
+            codec: "png",
+        };
+        format!("{}-s{CACHE_STRATEGY}", cache_key(digest, spec))
+    }
+
+    /// 读取缓存条目；文件缺失、损坏（非 PNG 头）或不可读按未命中处理。
+    /// 损坏条目当场删除，下次由调用方重建。
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<Vec<u8>> {
+        let path = entry_path(&self.dir, key);
+        let Ok(bytes) = std::fs::read(&path) else {
+            return None;
+        };
+        if bytes.len() < PNG_SIGNATURE.len() || bytes[..8] != PNG_SIGNATURE {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        Some(bytes)
+    }
+
+    /// 回写缓存条目（临时文件 + 原子发布）；随后按软上限渐进回收最旧条目。
+    /// 写失败或回收失败只影响缓存状态，不影响调用方结果。
+    pub fn put(&self, key: &str, bytes: &[u8]) {
+        if self
+            .dir
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::RootDir))
+        {
+            return;
+        }
+        if std::fs::create_dir_all(&self.dir).is_err() {
+            return;
+        }
+        let path = entry_path(&self.dir, key);
+        let tmp = path.with_extension("part");
+        if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        self.enforce_soft_limit();
+    }
+
+    /// 软上限执行：按文件修改时间从旧到新回收闲置条目，直到预计降到上限内。
+    fn enforce_soft_limit(&self) {
+        let config = CacheConfig {
+            soft_limit_bytes: self.soft_limit_bytes,
+            dir: self.dir.clone(),
+        };
+        let entries = scan(&config);
+        let mut total: u64 = entries.values().map(|e| e.bytes).sum();
+        if total <= self.soft_limit_bytes {
+            return;
+        }
+        let mut candidates: Vec<(PathBuf, u64, std::time::SystemTime)> = entries
+            .keys()
+            .filter_map(|key| {
+                let path = entry_path(&self.dir, key);
+                let meta = std::fs::metadata(&path).ok()?;
+                Some((path, meta.len(), meta.modified().ok()?))
+            })
+            .collect();
+        candidates.sort_by_key(|(_, _, modified)| *modified);
+        for (path, size, _) in candidates {
+            if total <= self.soft_limit_bytes {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(size);
+            }
+        }
+    }
+}
+
 /// 落盘路径：只接受本模块生成的固定命名文件，拒绝越界。
 #[must_use]
 pub fn entry_path(dir: &Path, key: &str) -> PathBuf {

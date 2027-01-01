@@ -197,3 +197,152 @@ pub fn prod_resource_reconnect(
         .map_err(|e| state.fail(e))?;
     serde_json::to_value(outcome).map_err(|_| "resource.reconnect_serialize".to_string())
 }
+
+// ---- V4-21/任务4-5 · 服务端分享派生与正式发布 -------------------------------------
+
+/// 派生请求（条目 + 逐资源授权 + 分享名）。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareDeriveReq {
+    pub entries: Vec<String>,
+    #[serde(default)]
+    pub authorizations: Vec<lumicraft_service::share_derive::ShareAuthorization>,
+    #[serde(default)]
+    pub share_names: std::collections::BTreeMap<String, String>,
+}
+
+/// 模板可授权项清单（分享确认面板数据源）。
+#[tauri::command]
+pub fn prod_share_items(
+    state: State<'_, ProdState>,
+    entry_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let items = state
+        .service
+        .share_items(&entry_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(items).map_err(|_| "share.items_serialize".to_string())
+}
+
+/// 服务端派生：返回预检身份、逐行结论、清理摘要与派生小图（base64）。
+#[tauri::command]
+pub fn prod_share_derive_v2(
+    state: State<'_, ProdState>,
+    req: ShareDeriveReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let prepared = state
+        .service
+        .share_derive(&lumicraft_service::share_derive::ShareDeriveRequest {
+            entries: req.entries,
+            authorizations: req.authorizations,
+            share_names: req.share_names,
+        })
+        .map_err(|e| state.fail(e))?;
+    let thumbnails: std::collections::BTreeMap<String, String> = prepared
+        .thumbnails
+        .iter()
+        .map(|(entry_id, png)| (entry_id.clone(), lumicraft_service::preset::base64(png)))
+        .collect();
+    Ok(json!({
+        "previewKey": prepared.manifest.preview_key,
+        "rows": prepared.manifest.rows,
+        "templates": prepared.manifest.templates,
+        "payloads": prepared.manifest.payloads,
+        "dependencies": prepared.manifest.dependencies,
+        "thumbnails": thumbnails,
+    }))
+}
+
+/// 正式发布：只接收预检身份与目标位置。
+#[tauri::command]
+pub fn prod_share_publish_v2(
+    state: State<'_, ProdState>,
+    preview_key: String,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let outcome = state
+        .service
+        .share_publish(&preview_key, std::path::Path::new(&path))
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(outcome).map_err(|_| "share.publish_serialize".to_string())
+}
+
+/// 丢回执核对：按预检身份与目标位置核对实际包内容。
+#[tauri::command]
+pub fn prod_share_publish_result(
+    state: State<'_, ProdState>,
+    preview_key: String,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let outcome = state
+        .service
+        .share_publish_result(&preview_key, std::path::Path::new(&path))
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(outcome).map_err(|_| "share.result_serialize".to_string())
+}
+
+// ---- V4-21/任务6-7 · 目标档库真实索引的导入预检与确认导入 -------------------------
+
+/// 导入预检（真实索引逐行决策 + 缺字体待补项）。
+#[tauri::command]
+pub fn prod_share_import_precheck(
+    state: State<'_, ProdState>,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let precheck = state
+        .service
+        .share_import_precheck(std::path::Path::new(&path))
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(precheck).map_err(|_| "share.import_precheck_serialize".to_string())
+}
+
+/// 确认导入（选择逐行：导入（另名）/跳过；重复确认复用原结果）。
+#[tauri::command]
+pub fn prod_share_import_confirm(
+    state: State<'_, ProdState>,
+    req: ImportConfirmReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let outcome = state
+        .service
+        .share_import_confirm(&lumicraft_service::share_import_v2::ImportConfirmRequest {
+            package_path: req.package_path,
+            precheck_key: req.precheck_key,
+            selections: req
+                .selections
+                .into_iter()
+                .map(
+                    |selection| lumicraft_service::share_import_v2::ImportSelection {
+                        entry_id: selection.entry_id,
+                        action: selection.action,
+                        name: selection.name,
+                    },
+                )
+                .collect(),
+            op_id: req.op_id,
+        })
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(outcome).map_err(|_| "share.import_confirm_serialize".to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSelectionReq {
+    pub entry_id: String,
+    pub action: String,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportConfirmReq {
+    pub package_path: String,
+    pub precheck_key: String,
+    pub selections: Vec<ImportSelectionReq>,
+    pub op_id: String,
+}

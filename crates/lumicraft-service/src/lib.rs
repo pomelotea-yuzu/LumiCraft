@@ -126,12 +126,20 @@ pub mod resource_library;
 pub use resource_catalog::{
     ResourceCatalogEntry, ResourceCatalogPage, ResourceRenameRequest, WatermarkSaveRequest,
 };
+pub use share_derive::{
+    SHARE_FORMAT_V2, ShareAssetEntry, ShareAuthorization, ShareDeriveRequest, ShareManifestV2,
+    SharePrepared, ShareRow,
+};
 /// V3-26 · 资源移除的影响预览与保留决策。
 pub mod resource_removal;
+/// V4-21 · 服务端分享派生、正式预检与按预检身份发布（格式 2）。
+pub mod share_derive;
 /// V3-26 · 分享包的文件级发布与预检闭环。
 pub mod share_flow;
 /// V3-26 · 分享包预检与确认导入。
 pub mod share_import;
+/// V4-21 · 目标档库真实索引的导入预检与确认导入（格式 2）。
+pub mod share_import_v2;
 /// V3-26 · 分享包的显式派生与发布清单。
 pub mod share_package;
 /// V3-26 · 选片缩略图可重建磁盘缓存。
@@ -941,6 +949,13 @@ pub struct EditorService {
     layout_dispatch_hook: Mutex<Option<ReconcileHook>>,
     /// FIX10：测试／诊断用的历史读盘前钩子（模拟读盘期间切图/切版/新确认）。
     history_read_hook: Mutex<Option<ReconcileHook>>,
+    /// V4-21：按 `preview_key` 保留的服务端分享派生结果（有界 FIFO；发布与丢回执核对共用）。
+    share_prepared: Mutex<std::collections::VecDeque<(String, crate::share_derive::SharePrepared)>>,
+    /// V4-21：按稳定 key 保留的导入预检结果与操作记录（有界 FIFO）。
+    share_import_prepared:
+        Mutex<std::collections::VecDeque<(String, crate::share_import_v2::ImportPrecheckV2)>>,
+    share_import_log:
+        Mutex<std::collections::VecDeque<(String, crate::share_import_v2::ImportOutcomeV2)>>,
     trace: Arc<TraceLog>,
     /// 已接入的本机存档（`None` = 只读诊断路径）。
     archive: Mutex<Option<Arc<Archive>>>,
@@ -1223,6 +1238,9 @@ impl EditorService {
             layout_reconcile_hook: Mutex::new(None),
             layout_dispatch_hook: Mutex::new(None),
             history_read_hook: Mutex::new(None),
+            share_prepared: Mutex::new(std::collections::VecDeque::new()),
+            share_import_prepared: Mutex::new(std::collections::VecDeque::new()),
+            share_import_log: Mutex::new(std::collections::VecDeque::new()),
             trace: Arc::new(TraceLog::new()),
             archive: Mutex::new(None),
             queue: Arc::new(SaveQueue::new()),
@@ -5854,6 +5872,17 @@ impl EditorService {
     /// V4-21：已接入的 LUT 库句柄快照（未接入返回 `None`；资源目录用它定位数据根）。
     pub(crate) fn lut_snapshot(&self) -> Result<Option<Arc<crate::lut::LutLibrary>>, ServiceError> {
         Ok(lock(&self.lut)?.clone())
+    }
+
+    /// V4-21/任务8：选片小图磁盘缓存句柄（数据根下 `thumb-cache/`）。
+    /// 未接入档库返回 `None`（不做缓存，按需生成）。
+    pub(crate) fn thumb_disk_cache(&self) -> Option<crate::thumbnail_cache::ThumbDiskCache> {
+        let lut = lock(&self.lut).ok()?;
+        let root = lut.as_ref()?.data_dir().parent()?.to_path_buf();
+        Some(crate::thumbnail_cache::ThumbDiskCache::new(
+            &root,
+            crate::thumbnail_cache::DEFAULT_SOFT_LIMIT_BYTES,
+        ))
     }
 
     /// V4-13：档库挂载／切换／分离都推进代次；后台导入据此停止接纳剩余文件。

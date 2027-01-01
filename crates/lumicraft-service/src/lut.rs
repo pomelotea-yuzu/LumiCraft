@@ -180,6 +180,103 @@ impl LutLibrary {
         })
     }
 
+    /// V4-21/任务7 · 导入分享包携带的规范化对象（不经 cube 解析；摘要与身份由
+    /// 调用方按清单核对）。同内容条目按既有口径复用；失败只清本次创建的对象。
+    ///
+    /// # Errors
+    ///
+    /// 名称非法、字节数非法或索引失败。
+    pub fn import_canonical_bytes(
+        &self,
+        canonical: &[u8],
+        name: impl AsRef<str>,
+    ) -> Result<LutImport, ServiceError> {
+        let name =
+            normalize_name(name.as_ref()).ok_or(ArchiveError::Lut(LutIssue::InvalidAsset))?;
+        if canonical.is_empty() {
+            return Err(ServiceError::Lut(LutError::InvalidCanonicalLength));
+        }
+        let canonical_len = u64::try_from(canonical.len()).unwrap_or(u64::MAX);
+        let asset_id = new_asset_id();
+        let digest = self.publish_canonical_bytes(&asset_id, canonical)?;
+        if let Some(existing) = self
+            .archive
+            .lut_asset_by_content(&digest, LOCAL_LUT_INTERPRETATION)?
+        {
+            if self.diagnose_asset(&existing).is_ok() {
+                self.remove_object_dir(&asset_id);
+                return Ok(LutImport {
+                    asset: existing,
+                    short_digest: short_digest(&digest),
+                    duplicate: true,
+                });
+            }
+            let location = format!("{}/{asset_id}/v1.lut", crate::archive::LUT_ASSET_DIR);
+            if let Err(error) = self.archive.rebind_lut_asset(
+                &existing.asset_id,
+                &existing.content_sha256,
+                &location,
+                canonical_len,
+            ) {
+                self.remove_object_dir(&asset_id);
+                return Err(error.into());
+            }
+            self.invalidate_prepared(&existing.content_sha256);
+            let updated = self
+                .archive
+                .lut_asset(&existing.asset_id)?
+                .ok_or(ArchiveError::Rejected)?;
+            return Ok(LutImport {
+                asset: updated,
+                short_digest: short_digest(&digest),
+                duplicate: true,
+            });
+        }
+        let location = format!("{}/{asset_id}/v1.lut", crate::archive::LUT_ASSET_DIR);
+        let asset = LutAsset::new(asset_id, name, digest.clone(), canonical_len, location)
+            .map_err(ArchiveError::Lut)?;
+        match self.archive.insert_lut_asset(&asset) {
+            Ok(()) => Ok(LutImport {
+                asset,
+                short_digest: short_digest(&digest),
+                duplicate: false,
+            }),
+            Err(error) => {
+                self.remove_object_dir(&asset.asset_id);
+                Err(error.into())
+            }
+        }
+    }
+
+    /// 写规范化字节到全新对象路径（临时文件 + 原子发布），返回摘要。
+    fn publish_canonical_bytes(
+        &self,
+        asset_id: &str,
+        bytes: &[u8],
+    ) -> Result<String, ServiceError> {
+        let dir = self
+            .data_dir
+            .join(crate::archive::LUT_ASSET_DIR)
+            .join(asset_id);
+        std::fs::create_dir_all(&dir)
+            .map_err(|_| ServiceError::Archive(ArchiveError::Unavailable("lut_dir")))?;
+        let final_path = dir.join("v1.lut");
+        let temp_path = dir.join(format!(".tmp-v1-{}", new_asset_id()));
+        {
+            let mut file = File::create(&temp_path)
+                .map_err(|_| ServiceError::Archive(ArchiveError::Unavailable("lut_temp")))?;
+            file.write_all(bytes)
+                .map_err(|_| ServiceError::Archive(ArchiveError::Write("lut_object")))?;
+            file.flush()
+                .map_err(|_| ServiceError::Archive(ArchiveError::Write("lut_flush")))?;
+            file.sync_all()
+                .map_err(|_| ServiceError::Archive(ArchiveError::Write("lut_sync")))?;
+        }
+        std::fs::rename(&temp_path, &final_path)
+            .map_err(|_| ServiceError::Archive(ArchiveError::Write("lut_publish")))?;
+        Ok(hex_digest(Sha256::digest(bytes)))
+    }
+
     /// 把规范对象写到私有数据根的临时文件，复核后原子发布。
     fn publish_object(
         &self,

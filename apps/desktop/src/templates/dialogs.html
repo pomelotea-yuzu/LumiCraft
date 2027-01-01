@@ -332,6 +332,49 @@
       </div>
     </div>
   </div>
+  <!-- V4-21/任务4-5：资源分享（服务端派生预检 → 逐项授权确认 → 按预检身份发布） -->
+  <div id="resource-share-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-labelledby="resource-share-title" hidden>
+    <div class="dlg-card resource-share-card">
+      <p class="dlg-title" id="resource-share-title">分享资源</p>
+      <div id="resource-share-authorize">
+        <div class="dlg-row">
+          <label for="resource-share-name">分享名称</label>
+          <input type="text" id="resource-share-name" maxlength="64" />
+        </div>
+        <div id="resource-share-items" role="list" aria-label="可授权内容"></div>
+        <p class="dlg-note">未勾选的内容默认去除或换成通用占位；授权只对这份资源生效。</p>
+        <div class="dlg-actions">
+          <button id="resource-share-cancel" data-dialog-cancel>取消</button>
+          <button id="resource-share-derive">生成预检</button>
+        </div>
+      </div>
+      <div id="resource-share-confirm" hidden>
+        <div id="resource-share-thumb"></div>
+        <div id="resource-share-rows" role="list" aria-label="携带清单"></div>
+        <p class="dlg-note" id="resource-share-summary"></p>
+        <p class="dlg-note" id="resource-share-deps"></p>
+        <div class="dlg-actions">
+          <button id="resource-share-back">返回修改</button>
+          <button id="resource-share-publish">选择位置并发布…</button>
+        </div>
+      </div>
+      <p class="dlg-note" id="resource-share-note" role="status" aria-live="polite"></p>
+    </div>
+  </div>
+  <!-- V4-21/任务6-7：分享包导入（真实索引预检 → 逐行选择 → 确认导入） -->
+  <div id="resource-import-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-labelledby="resource-import-title" hidden>
+    <div class="dlg-card resource-share-card">
+      <p class="dlg-title" id="resource-import-title">导入分享包</p>
+      <div id="resource-import-rows" role="list" aria-label="导入清单"></div>
+      <p class="dlg-note" id="resource-import-pending" role="status" aria-live="polite"></p>
+      <div class="dlg-actions">
+        <button id="resource-import-cancel" data-dialog-cancel>取消</button>
+        <button id="resource-import-recheck">重新预检…</button>
+        <button id="resource-import-confirm">确认导入</button>
+      </div>
+      <p class="dlg-note" id="resource-import-note" role="status" aria-live="polite"></p>
+    </div>
+  </div>
   <!-- FIX11：独立设置页（左侧分类 + 搜索，右侧内容卡片）；由统一对话框层管理 Esc 与焦点循环 -->
   <section id="settings-dialog" class="dialog-shell settings-page" role="dialog" aria-modal="true" aria-labelledby="settings-title" hidden>
     <aside class="settings-side">
@@ -517,6 +560,7 @@
                   <option value="font">字体</option>
                 </select>
                 <button id="settings-resources-hidden" type="button" aria-pressed="false">已隐藏（0）</button>
+                <button id="settings-resources-import" type="button">导入分享包…</button>
               </div>
               <div id="settings-resources-list" role="list" aria-label="资源列表"></div>
               <div id="settings-resources-preview" class="settings-resource-preview" hidden></div>

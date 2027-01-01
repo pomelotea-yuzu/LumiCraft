@@ -7,6 +7,7 @@ use super::{
     TraceContext, VariantIdentity, VerifiedBytes, Workspace, WorkspaceEntry, inspect, is_retryable,
     limits_from, lock, verify, workspace,
 };
+use crate::thumbnail_cache;
 
 /// V4-07/2.6：从比较格续修时所见的保存版本与实际内容身份。
 #[derive(Debug, Clone, Default)]
@@ -1030,7 +1031,22 @@ impl EditorService {
                 Err(error) => return Err(error),
             };
         // V3-05/1.3：缩略图消费本轮已核对字节；WebP/AVIF 由 IO 层分流到 Apple 适配层。
+        // V4-21/任务8：先以核验过的内容身份读磁盘缓存（命中省解码与编码），
+        // 未命中生成后回写；同路径换文件自然落到新键，损坏条目当场重建。
+        let digest = binding.sha256.clone();
+        let cache = self.thumb_disk_cache();
+        let cache_key = thumbnail_cache::ThumbDiskCache::key_for(&digest);
+        if let Some(cached) = cache.as_ref().and_then(|cache| cache.get(&cache_key)) {
+            let lease = self.budget.try_acquire(
+                BudgetKind::IpcCopy,
+                u64::try_from(cached.len()).unwrap_or(u64::MAX),
+            )?;
+            return Ok((cached, lease));
+        }
         let bytes = lumicraft_io::thumbnail_png_from_verified(&verified, &binding.canonical_path)?;
+        if let Some(cache) = cache.as_ref() {
+            cache.put(&cache_key, &bytes);
+        }
         let lease = self.budget.try_acquire(
             BudgetKind::IpcCopy,
             u64::try_from(bytes.len()).unwrap_or(u64::MAX),

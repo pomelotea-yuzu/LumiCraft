@@ -1,5 +1,7 @@
 // FIX10 · 任务25：启动页、设置、主题与顶栏文件菜单/工作区导航装配。
 import { createStartPage } from "./start_page.js";
+import { createResourceShareDialog } from "./settings_share.js";
+import { createResourceImportDialog } from "./settings_import.js";
 import { createThemeController } from "./theme_prefs.js";
 import { createSettingsDialog } from "./settings_dialog.js";
 import { bindDesktopShell } from "./desktop_shell.js";
@@ -50,6 +52,33 @@ export function createDesktopChrome({
     lifecycle?.subscribe(listen, "prod-system-theme", (event) => {
       theme.setSystemDark(Boolean(event?.payload?.dark));
     });
+    // V4-21/任务4-5：资源分享对话框（独立顶层；从资源行分享按钮打开）。
+    const shareDialog = createResourceShareDialog({
+      document,
+      invoke,
+      openTopLayer,
+      closeTopLayer,
+      pickDirectory: async () => {
+        const chosen = await invoke("plugin:dialog|open", {
+          options: { title: "选择发布位置", directory: true, multiple: false },
+        }).catch(() => null);
+        return typeof chosen === "string" ? chosen : (Array.isArray(chosen) ? chosen[0] : null);
+      },
+    });
+    lifecycle?.add(() => shareDialog?.dispose?.());
+    const importDialog = createResourceImportDialog({
+      document,
+      invoke,
+      openTopLayer,
+      closeTopLayer,
+      pickDirectory: async () => {
+        const chosen = await invoke("plugin:dialog|open", {
+          options: { title: "选择分享包目录", directory: true, multiple: false },
+        }).catch(() => null);
+        return typeof chosen === "string" ? chosen : (Array.isArray(chosen) ? chosen[0] : null);
+      },
+    });
+    lifecycle?.add(() => importDialog?.dispose?.());
     settingsDialog = createSettingsDialog({
       document,
       invoke,
@@ -61,6 +90,14 @@ export function createDesktopChrome({
       setWorkspacePref,
       onOpen: () => {},
       onResetLayout: resetWorkspaceLayout,
+      onShareEntry: (entry) => {
+        startPage.closeSettings();
+        shareDialog.open(entry);
+      },
+      onImportPackage: () => {
+        startPage.closeSettings();
+        importDialog.open();
+      },
       // V4-21/任务1：个人资源与导出设置引到现有工作区；先收起设置再切换。
       onOpenStyle: () => { startPage.closeSettings(); onSelectEditor?.(); },
       onOpenLayout: () => { startPage.closeSettings(); onSelectLayout?.(); },
