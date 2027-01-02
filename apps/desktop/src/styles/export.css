@@ -1,7 +1,7 @@
     /* 导出对话框 */
     #export-dialog {
-      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-      background: rgba(0, 0, 0, 0.45); z-index: 6;
+      position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+      background: rgba(0, 0, 0, 0.45); z-index: 40;
     }
     #export-dialog[hidden] { display: none; }
     /* 面板顶部工具查找：搜索框 + 就地结果下拉 */
@@ -88,13 +88,13 @@
 
     /* C26 方案另存：不用 WebView 的 window.prompt，正式面板内完成命名。 */
     #variant-name-dialog {
-      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-      background: rgba(0, 0, 0, 0.45); z-index: 8;
+      position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+      background: rgba(0, 0, 0, 0.45); z-index: 40;
     }
     #variant-name-dialog[hidden] { display: none; }
     #variant-name-dialog .dlg-card { width: min(400px, calc(100vw - 32px)); }
-    #variant-name-dialog label { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
-    #variant-name-dialog input { flex: 1; min-width: 0; width: auto; box-sizing: border-box; height: 28px; }
+    #variant-name-dialog label { display: flex; align-items: center; gap: 10px; white-space: nowrap; font-size: 12px; color: var(--text-2); }
+    #variant-name-dialog input { flex: 1; min-width: 0; width: auto; box-sizing: border-box; height: 30px; }
 
     #history-panel {
       width: min(250px, 34vw); min-width: 175px; flex: none; overflow: auto; position: relative;
@@ -125,13 +125,21 @@
 
     /* C10 项选择器与预设面板 */
     #c10-dialog {
-      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-      background: rgba(0, 0, 0, 0.45); z-index: 7;
+      position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+      background: rgba(0, 0, 0, 0.45); z-index: 40;
     }
     #c10-dialog[hidden] { display: none; }
     #c10-dialog .dlg-card { width: min(580px, calc(100vw - 24px)); max-height: 85vh; overflow: auto; }
-    #c10-dialog.sync-mode .dlg-card { width: min(1180px, calc(100vw - 24px)); max-height: 92vh; }
+    #c10-dialog.sync-mode .dlg-card {
+      width: min(1180px, calc(100vw - 24px)); max-height: 92vh; overflow: hidden;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    #c10-dialog.sync-mode .dlg-card > * { flex: none; }
     #c10-dialog .dlg-actions { position: sticky; bottom: 0; background: var(--surface); }
+    #c10-dialog.sync-mode .dlg-actions {
+      position: static; background: transparent; margin-top: 0;
+      padding-top: 10px; border-top: 1px solid var(--line-soft);
+    }
     #c10-dialog:not(.sync-mode) .sync-body,
     #c10-dialog:not(.sync-mode) .sync-pane-tabs { display: none !important; }
     #c10-dialog.sync-mode #c10-items { display: none !important; }
@@ -141,31 +149,52 @@
     .sync-compare-sides button[aria-pressed="true"] {
       border-color: var(--gold-text); color: var(--gold-text); background: var(--accent-soft);
     }
-    .sync-body { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(320px, 0.9fr); gap: 12px; margin-top: 8px; align-items: start; }
-    .sync-compare-pane { min-width: 0; position: sticky; top: 0; outline: none; }
-    .sync-compare-pane:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
-    .sync-compare-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 12px; }
+    .sync-body {
+      display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(340px, 0.85fr);
+      gap: 12px; margin-top: 0; align-items: stretch; grid-template-rows: minmax(0, 1fr);
+    }
+    #c10-dialog.sync-mode .sync-body { flex: 1 1 auto; min-height: 0; overflow: hidden; }
+    .sync-compare-pane {
+      min-width: 0; position: sticky; top: 0; outline: none;
+      display: flex; flex-direction: column; gap: 8px; min-height: 260px;
+      padding: 12px; border: 1px solid var(--line-soft); border-radius: 10px; background: var(--surface);
+    }
+    #c10-dialog.sync-mode .sync-compare-pane { position: static; min-height: 0; overflow: auto; }
+    .sync-compare-pane:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 10px; }
+    .sync-compare-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
     .sync-compare-position { font-weight: 600; overflow-wrap: anywhere; }
     .sync-compare-sides { display: none; gap: 4px; }
     .sync-compare-sides button { height: 24px; padding: 0 8px; font-size: 11px; }
-    .sync-compare-frames { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .sync-compare-frames { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-height: 0; }
     .sync-compare-figure { margin: 0; min-width: 0; }
     .sync-compare-figure figcaption { font-size: 11px; color: var(--muted); margin-top: 4px; overflow-wrap: anywhere; }
-    .sync-compare-figure img { display: block; width: auto; max-width: 100%; max-height: 56vh; height: auto; margin: 0 auto; border-radius: 4px; }
+    .sync-compare-figure img { display: block; width: auto; max-width: 100%; max-height: 48vh; height: auto; margin: 0 auto; border-radius: 4px; }
     .sync-compare-missing {
       display: flex; align-items: center; justify-content: center; min-height: 140px;
       border: 1px dashed var(--line); border-radius: 4px; color: var(--muted); font-size: 12px;
     }
     #sync-compare-empty[hidden] { display: none !important; }
-    .sync-side-pane { min-width: 0; display: flex; flex-direction: column; gap: 8px; max-height: 68vh; overflow: auto; }
+    #sync-compare-empty { margin: auto; max-width: min(100%, 340px); padding: 20px 10px; text-align: center; line-height: 1.6; }
+    .sync-side-pane { min-width: 0; display: flex; flex-direction: column; gap: 6px; max-height: 68vh; overflow: auto; }
+    #c10-dialog.sync-mode .sync-side-pane { max-height: none; min-height: 0; overflow: auto; padding-right: 4px; }
     .sync-actions { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
-    .sync-target-row { cursor: pointer; border-radius: 4px; }
+    .sync-source { align-items: center; gap: 10px; margin: 0; padding: 0 2px 8px; }
+    .sync-source button { margin-left: auto; height: 26px; padding: 0 10px; font-size: 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--raised); }
+    .sync-target-row {
+      cursor: pointer; border-radius: 6px; align-items: flex-start;
+      gap: 10px; padding: 7px 4px; border-top: 1px solid var(--line-soft);
+    }
+    .sync-target-row:hover:not(.sync-target-current) { background: var(--hover); }
+    .sync-target-row > label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; font-size: 12px; }
+    .sync-target-row input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
+    .sync-target-file { gap: 10px; }
+    .sync-target-versions { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
     .sync-target-row.sync-target-current { background: var(--accent-soft); }
     @media (max-width: 980px) {
       #c10-dialog.sync-mode .sync-pane-tabs { display: flex; }
-      #c10-dialog.sync-mode .sync-body { display: block; }
-      #c10-dialog.sync-mode .sync-side-pane { max-height: none; }
-      #c10-dialog.sync-mode .sync-compare-pane { position: static; }
+      #c10-dialog.sync-mode .sync-body { display: block; overflow: auto; }
+      #c10-dialog.sync-mode .sync-side-pane { max-height: none; overflow: visible; }
+      #c10-dialog.sync-mode .sync-compare-pane { position: static; overflow: visible; }
       #c10-dialog.sync-mode .sync-body[data-pane="image"] .sync-side-pane { display: none; }
       #c10-dialog.sync-mode .sync-body[data-pane="settings"] .sync-compare-pane { display: none; }
       #c10-dialog.sync-mode .sync-compare-sides { display: inline-flex; }

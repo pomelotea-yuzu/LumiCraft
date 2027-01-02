@@ -171,12 +171,50 @@
     }
     .dialog-shell[hidden] { display: none; }
     .dialog-shell > .dlg-card {
+      width: min(420px, calc(100vw - 24px));
       min-width: 0; max-width: 100%; max-height: calc(100vh - 24px); overflow: auto;
-      background: var(--raised); border: 1px solid var(--line); border-radius: 12px; padding: 18px;
+      background: var(--raised); border: 1px solid var(--line); border-radius: 12px; padding: 20px; gap: 12px;
     }
-    .dialog-shell .dlg-title { font-size: 16px; }
+    .dialog-shell > .dlg-card.resource-share-card { width: min(560px, calc(100vw - 24px)); }
+    #mask-compare-dialog .dlg-card, #auto-coverage-dialog .dlg-card { width: min(560px, calc(100vw - 24px)); }
+    .dialog-shell .dlg-title { font-size: 17px; font-weight: 650; line-height: 1.3; }
+    .dialog-shell .dlg-note { font-size: 12px; line-height: 1.55; }
     .dialog-shell .dlg-row, .dialog-shell .dlg-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .dialog-shell .dlg-actions { justify-content: flex-end; align-items: center; }
     .dialog-shell .dlg-actions > button { height: 30px; }
+    .dialog-shell > .dlg-card:not(.export-card) > .dlg-actions > button {
+      height: 32px; min-width: 72px; padding: 0 14px; font-size: 12px;
+    }
+    /* FIX12：小弹窗表单行统一为「标签 + 自适应控件」，避免文字被控件挤成竖排。 */
+    .dialog-shell .dlg-card label:has(> select),
+    .dialog-shell .dlg-card label:has(> input:not([type="checkbox"]):not([type="radio"]):not([type="range"])) {
+      display: grid; grid-template-columns: max-content minmax(0, 1fr);
+      align-items: center; gap: 4px 10px; white-space: nowrap; font-size: 12px; color: var(--text-2);
+    }
+    .dialog-shell .dlg-card label > :is(select, input:not([type="checkbox"]):not([type="radio"]):not([type="range"])) {
+      width: 100%; min-width: 0; height: 30px; box-sizing: border-box; font-size: 12px;
+    }
+    .dialog-shell .tool-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+    .dialog-shell .tool-row > label { grid-template-columns: 64px minmax(0, 1fr); }
+    .dialog-shell .ps-create-head label, .dialog-shell .ps-edit-head label { flex: 1 1 200px; min-width: 0; }
+    .dialog-shell #sync-combos .sync-combos-row label { flex: 1 1 200px; min-width: 0; }
+    #resource-share-dialog .dlg-row { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 8px 10px; }
+    #resource-share-dialog .dlg-row > label { white-space: nowrap; font-size: 12px; color: var(--text-2); }
+    #resource-share-dialog .dlg-row > input { width: 100%; min-width: 0; height: 30px; box-sizing: border-box; font-size: 12px; }
+    .dialog-shell .dlg-note:empty { display: none; }
+    .dialog-shell .dlg-card > * { min-width: 0; }
+    .dialog-shell .dlg-subtitle { margin: 0; font-size: 12px; font-weight: 600; color: var(--text-2); }
+    /* FIX12：命名组图弹窗空状态、分隔线与按钮对齐。 */
+    .ps-card { gap: 10px; }
+    .ps-card > section { display: flex; flex-direction: column; gap: 8px; }
+    .ps-create-preview:empty { display: none; }
+    .ps-sep { border: 0; border-top: 1px solid var(--line-soft); margin: 2px 0; }
+    .ps-create-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; }
+    .ps-scope button { height: 30px; padding: 0 10px; font-size: 12px; }
+    .ps-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+    .ps-primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.05); }
+    #photo-set-list { display: flex; flex-direction: column; gap: 2px; }
+    #photo-set-dialog .dlg-actions { border-top: 1px solid var(--line-soft); padding-top: 10px; }
     .dialog-shell :is(.project-card, .photo-set-card, .photo-set-member, .relocate-row) { flex-wrap: wrap; }
     #export-dialog .export-card { width: min(980px, 100%); overflow: hidden; }
     .export-grid {
