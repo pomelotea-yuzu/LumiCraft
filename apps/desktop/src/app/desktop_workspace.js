@@ -1132,6 +1132,9 @@ const {
   onDiagnosticsUpdated: (update) => handleWorkDiagnosticsUpdated(update),
   onFrameError: (info) => {
     handleBackgroundPreviewError(info);
+    if (info?.generativeCandidateGeneration) {
+      state.generativeFrameError = String(info.error || "");
+    }
     generativeReviewController?.setFrameError(info);
     syncGenerativeReviewPanel();
   },
@@ -1148,6 +1151,7 @@ const {
     state.presentationUpdating = false;
     syncColorStatus();
     if (accepted.generativeCandidateGeneration) {
+      state.generativeFrameError = "";
       generativeReviewController?.setFrameAccepted(accepted);
       syncGenerativeReviewPanel();
     }
@@ -4575,8 +4579,14 @@ async function presentGenerativeReview(draftId) {
     return;
   }
   state.generativeBefore = false;
-  const nextAck = await generativeReviewController.present(draft).catch(() => null);
+  // 先挂上草稿投影：present 内部推进呈现代次时会回调 syncGenerativeReviewPanel，
+  // 若此时草稿仍为空会把刚装配的呈现凭据误判为离开来源而清掉。
   state.generativeReviewDraft = draft;
+  const nextAck = await generativeReviewController.present(draft).catch((error) => {
+    state.generativeAssemblyError = `候选装配失败：${error?.message || String(error)}`;
+    return null;
+  });
+  state.generativeAssemblyError = nextAck ? "" : "候选装配未返回呈现凭据。";
   state.generativeReviewAck = nextAck;
   if (nextAck && (!state.generativeTrimBaseline
     || state.generativeTrimBaseline.draftId !== draftId)) {
@@ -4588,6 +4598,8 @@ async function presentGenerativeReview(draftId) {
     };
   }
   syncGenerativeReviewPanel();
+  // 装配候选后必须发一帧带呈现代次的预览，画布实际呈现后才回报凭据。
+  if (nextAck) void requestPreview().catch(() => {});
 }
 
 function trimBaselineOf(draft) {
@@ -4621,7 +4633,9 @@ function syncGenerativeReviewPanel() {
   const failed = generativeReviewController.failed;
   const statusEl = document.getElementById("generative-review-status");
   if (statusEl) {
-    statusEl.textContent = reviewStatusText(ack, claim, failed, draft);
+    statusEl.textContent = reviewStatusText(ack, claim, failed, draft)
+      + (state.generativeAssemblyError ? `（${state.generativeAssemblyError}）` : "")
+      + (state.generativeFrameError ? `［${state.generativeFrameError}］` : "");
   }
   const beforeBtn = document.getElementById("generative-review-before");
   if (beforeBtn) beforeBtn.setAttribute("aria-pressed", String(state.generativeBefore));

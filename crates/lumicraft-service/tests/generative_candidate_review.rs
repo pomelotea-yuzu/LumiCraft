@@ -256,6 +256,11 @@ fn patch_presentation_shares_protection_and_presented_adoption_requires_normal_f
         .unwrap();
     let draft_id = view.draft_id;
     confirm(&service, draft_id);
+    assert_eq!(
+        service.generative_task_view().unwrap().unwrap().draft_id,
+        Some(draft_id),
+        "接纳后的任务必须给出可呈现的草稿身份"
+    );
     let ready = wait_candidate(&service, draft_id);
     transport.set_color([220, 40, 40]);
 

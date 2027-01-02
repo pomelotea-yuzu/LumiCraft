@@ -146,6 +146,10 @@ impl ProdState {
             .is_ok_and(|value| !value.is_empty())
             && std::env::var("LUMICRAFT_GENERATIVE_MOCK").as_deref() == Ok("1");
         if mock_generative {
+            // 隔离验收环境没有登录钥匙串；配套内存凭据，正式路径始终使用系统钥匙串。
+            service.set_generative_credential_store(Arc::new(
+                lumicraft_service::generative::MemoryCredentialStore::new(),
+            ));
             service.set_generative_transport(Arc::new(generative::MockGenerativeTransport::new()));
         } else {
             service.set_generative_transport(Arc::new(

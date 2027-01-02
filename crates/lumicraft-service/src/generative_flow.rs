@@ -1678,7 +1678,9 @@ impl EditorService {
             submitted: true,
             request_id: String::new(),
         };
-        if let Some(draft) = runtime.draft.as_ref() {
+        if let Some(draft) = runtime.draft.as_mut() {
+            // V4-24/4.2：把接纳的任务身份回填到草稿，任务视图才能给出可呈现的 draftId。
+            draft.task_id = task_id;
             runtime.task = Some(AcceptedTask {
                 task_id,
                 archive_epoch: draft.archive_epoch,

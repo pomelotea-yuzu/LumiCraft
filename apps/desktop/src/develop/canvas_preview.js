@@ -258,7 +258,9 @@ export function createCanvasPreview({
   function targetPlan(vp, report) {
     // 三种观察配方各自的几何由服务算好：构图工具看 G，其余看成片 O。
     // V3-07「检查成片」在草稿的裁后画面上用适窗/100%，返回继续改框。
-    const inCropView = state.tool === "crop" && !state.compare && !state.checkingFinal;
+    // V4-24/4.2：候选呈现期间按成片几何取景；扩图候选的画幅与构图工具 G 视图不同。
+    const inCropView = state.tool === "crop" && !state.compare && !state.checkingFinal
+      && !(Number(state.generativeCandidateGeneration ?? 0) > 0);
     const composition = inCropView
       ? report.cropView
       : state.compare
@@ -618,7 +620,9 @@ export function createCanvasPreview({
             sourceId: state.sourceId,
             viewGeneration: state.viewGeneration,
             editGeneration: state.editGeneration,
-            compositionId: plan.composition.compositionId,
+            // V4-24/4.2：生成候选（尤其扩图）以临时配方改变画幅，其构图身份与确认文档不同；
+            // 候选帧改由来源、视图与呈现代次把关，不按确认画幅的 compositionId 拒绝。
+            compositionId: generativeGeneration > 0 ? "" : plan.composition.compositionId,
             displayGeneration: requestedDisplay.displayGeneration,
             colorSpace: requestedDisplay.displayTarget,
             // 当前活跃手势（确认/取消/换片/切版后为 null，旧候选严格拒绝）。
