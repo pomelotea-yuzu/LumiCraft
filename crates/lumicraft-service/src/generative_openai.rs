@@ -19,11 +19,13 @@ use crate::generative::{
     validate_result_url,
 };
 use crate::generative_net::CurlGenerativeTransport;
+use crate::generative_temp::PayloadSet;
 
 const MAX_RESPONSE_BYTES: u64 = 96 * 1024 * 1024;
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 const REQUEST_TIMEOUT_SECS: u32 = 300;
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+/// multipart 边界唯一序号；只用于组包，不涉及文件命名。
+static BOUNDARY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 组包结果：端点、内容类型与请求体字节。
 #[derive(Debug)]
@@ -58,7 +60,7 @@ pub(crate) fn build_request_body(request: &GenerativeRequest) -> Result<RequestB
             })
         }
         (Some(image), mask) => {
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
+            let seq = BOUNDARY_SEQ.fetch_add(1, Ordering::SeqCst);
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_nanos());
@@ -159,23 +161,38 @@ pub(crate) fn build_curl_config(
     )
 }
 
-struct TempSet(Vec<PathBuf>);
-
-impl TempSet {
-    fn path(&mut self, tag: &str) -> PathBuf {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
-        let path =
-            std::env::temp_dir().join(format!("lumicraft-gen-{}-{seq}.{tag}", std::process::id()));
-        self.0.push(path.clone());
-        path
-    }
+/// 提交用载荷文件组：body（请求体）、reply（响应体）、head（响应头）。
+/// 全部位于本机用户专用暂存目录，独占创建并由守卫统一清理。
+pub(crate) struct SubmitPayloads {
+    pub body_path: PathBuf,
+    pub reply_path: PathBuf,
+    pub header_path: PathBuf,
+    _guard: PayloadSet,
 }
 
-impl Drop for TempSet {
-    fn drop(&mut self) {
-        for path in &self.0 {
-            let _ = fs::remove_file(path);
+impl SubmitPayloads {
+    /// 独占创建三份载荷；任何一步失败即整体失败且不遗留半成品。
+    pub(crate) fn create(body_bytes: &[u8]) -> Result<Self, &'static str> {
+        let guard = PayloadSet::create(&["body", "reply", "head"]).map_err(|_| "provider_spawn")?;
+        let paths = guard.paths().to_vec();
+        let Some(body_path) = paths.first().cloned() else {
+            return Err("provider_spawn");
+        };
+        let Some(reply_path) = paths.get(1).cloned() else {
+            return Err("provider_spawn");
+        };
+        let Some(header_path) = paths.get(2).cloned() else {
+            return Err("provider_spawn");
+        };
+        if std::fs::write(&body_path, body_bytes).is_err() {
+            return Err("provider_spawn");
         }
+        Ok(Self {
+            body_path,
+            reply_path,
+            header_path,
+            _guard: guard,
+        })
     }
 }
 
@@ -196,22 +213,24 @@ pub(crate) fn submit(
             };
         }
     };
-    let mut temps = TempSet(Vec::new());
-    let body_path = temps.path("body");
-    let reply_path = temps.path("reply");
-    let header_path = temps.path("head");
-    if fs::write(&body_path, &body.bytes).is_err() {
-        return GenerativeSubmitOutcome::Rejected {
-            code: "provider_spawn".to_string(),
-        };
-    }
+    let payloads = match SubmitPayloads::create(&body.bytes) {
+        Ok(payloads) => payloads,
+        Err(code) => {
+            return GenerativeSubmitOutcome::Rejected {
+                code: code.to_string(),
+            };
+        }
+    };
+    let body_path = &payloads.body_path;
+    let reply_path = &payloads.reply_path;
+    let header_path = &payloads.header_path;
     let config = build_curl_config(
         &body.endpoint,
         &body.content_type,
         &request.api_key,
-        &body_path,
-        &reply_path,
-        &header_path,
+        body_path,
+        reply_path,
+        header_path,
     );
     let Ok(mut child) = Command::new("/usr/bin/curl")
         .args(["--config", "-", "--no-progress-meter"])
@@ -258,7 +277,7 @@ pub(crate) fn submit(
     if let Some(out) = child.stdout.take() {
         let _ = out.take(1024).read_to_string(&mut stdout);
     }
-    let request_id = read_request_id(&header_path);
+    let request_id = read_request_id(header_path);
     let Some(status) = exit else {
         return GenerativeSubmitOutcome::Unknown {
             code: "provider_wait".to_string(),
@@ -291,7 +310,7 @@ pub(crate) fn submit(
             request_id,
         };
     };
-    interpret_http(http_status, &reply_path, &request_id)
+    interpret_http(http_status, reply_path, &request_id)
 }
 
 fn interpret_http(

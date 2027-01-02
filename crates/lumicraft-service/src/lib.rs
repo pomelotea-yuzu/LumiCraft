@@ -85,6 +85,7 @@ mod generative_mask;
 mod generative_net;
 mod generative_openai;
 mod generative_package;
+mod generative_temp;
 /// V4-09 · 组图候选备图、指定版本预览与交接编排。
 pub mod photo_set_flow;
 pub use generative_flow::{
@@ -5589,6 +5590,8 @@ impl EditorService {
         }
         // V4-24：接库后从本机尝试记录重建可继续任务（应用中断后的状态与可能计费提示）。
         self.restore_generative_task();
+        // V4-24/2.5：重开时清理可核验属本应用且已无传输占用的遗留传输载荷。
+        generative_temp::sweep_stale_payloads_now();
         Ok(())
     }
 

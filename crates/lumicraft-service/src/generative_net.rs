@@ -1,20 +1,19 @@
 //! V3-25 · 受限结果下载：仅 HTTPS、仅核验主机、拒绝重定向、不继承提交密钥、有界读取。
 //!
 //! curl 配置经标准输入传入，签名链接与将来可能加入的请求头不出现在进程参数里；
-//! 下载请求不带认证头，响应体写入独占临时文件并按状态行与长度上限核对。
+//! 下载请求不带认证头，响应体写入应用专用暂存目录内的独占临时文件并按状态行
+//! 与长度上限核对；结束（成功或失败）即删除。
 
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::ServiceError;
 use crate::generative::{
     GenerativeQueryOutcome, GenerativeRequest, GenerativeSubmitOutcome, GenerativeTransport,
     MAX_RESULT_BYTES, parse_download_status, validate_download_reply, validate_result_url,
 };
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+use crate::generative_temp::PayloadSet;
 
 /// 走系统 curl 的生成式结果传输；仅用于 macOS／Linux 桌面构建。
 #[derive(Debug, Default)]
@@ -36,11 +35,13 @@ impl CurlGenerativeTransport {
 
     pub(crate) fn download_inner(url: &str) -> Result<Vec<u8>, ServiceError> {
         validate_result_url(url).map_err(|code| ServiceError::Generative(code.to_string()))?;
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "lumicraft-generative-result-{}-{seq}.bin",
-            std::process::id()
-        ));
+        let guard = PayloadSet::create(&["result"])
+            .map_err(|_| ServiceError::Generative("download_spawn".to_string()))?;
+        let path = guard
+            .paths()
+            .first()
+            .cloned()
+            .ok_or_else(|| ServiceError::Generative("download_spawn".to_string()))?;
         let output = path.to_string_lossy().to_string();
         let config = Self::download_config(url, &output);
         let mut child = Command::new("/usr/bin/curl")
@@ -59,17 +60,14 @@ impl CurlGenerativeTransport {
             .wait_with_output()
             .map_err(|_| ServiceError::Generative("download_wait".to_string()))?;
         let stdout = String::from_utf8_lossy(&reply.stdout);
+        // 载荷由守卫在本作用域结束（成功或失败）时删除。
         let Some((status, content_type)) = parse_download_status(&stdout) else {
-            let _ = fs::remove_file(&path);
             return Err(ServiceError::Generative("download_failed".to_string()));
         };
         if let Err(code) = validate_download_reply(status, &content_type, file_len(&path)) {
-            let _ = fs::remove_file(&path);
             return Err(ServiceError::Generative(code.to_string()));
         }
-        let bytes = read_bounded(&path);
-        let _ = fs::remove_file(&path);
-        let bytes = bytes?;
+        let bytes = read_bounded(&path)?;
         validate_download_reply(status, &content_type, bytes.len() as u64)
             .map_err(|code| ServiceError::Generative(code.to_string()))?;
         Ok(bytes)
