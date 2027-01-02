@@ -3113,8 +3113,25 @@ fn render_binding_photo(
     let session = std::sync::Arc::get_mut(&mut prepared.session)
         .ok_or(ServiceError::Fault("layout_export.session_shared"))?;
     session.set_input_profile(document.input_profile);
-    let image =
-        service.render_document_linear(session, &document, binding.revision, RenderTarget::Full)?;
+    let image = match service.render_document_linear(
+        session,
+        &document,
+        binding.revision,
+        RenderTarget::Full,
+    ) {
+        Ok(image) => image,
+        Err(ServiceError::Budget(_) | ServiceError::BudgetOverLimit(_))
+            if service.release_idle_work_caches() =>
+        {
+            service.render_document_linear(
+                session,
+                &document,
+                binding.revision,
+                RenderTarget::Full,
+            )?
+        }
+        Err(error) => return Err(error),
+    };
     if image.width() != crop_w || image.height() != crop_h {
         return Err(ServiceError::Fault("layout_export.render_size"));
     }

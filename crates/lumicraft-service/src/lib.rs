@@ -4123,6 +4123,23 @@ impl EditorService {
 
     /// Make room for a cold decode or export band by retiring recomputable
     /// cache entries only as needed. Live holders keep their leases.
+    /// V4-25：排版整幅/预览重渲染遇 Work 预算拒绝时，释放空闲工作缓存后重试一次。
+    /// 只驱逐无在途持有者的缓存条目，不改上限、成像配方或已确认结果。
+    pub(crate) fn release_idle_work_caches(&self) -> bool {
+        let mut released = false;
+        for cache in [&self.base_cache, &self.fit_base_cache, &self.cache] {
+            if let Ok(mut cache) = lock(cache) {
+                while cache.evict_oldest_idle() {
+                    released = true;
+                }
+            }
+        }
+        if let Ok(mut block) = lock(&self.block_cache) {
+            block.clear();
+        }
+        released
+    }
+
     fn reclaim_work_for(&self, bytes: u64) -> Result<(), ServiceError> {
         let available = || self.budget.available(BudgetKind::Work);
         for cache in [&self.base_cache, &self.fit_base_cache, &self.cache] {
