@@ -3267,6 +3267,11 @@ impl EditorService {
         let working_span = self.trace.timed("working", working_ctx);
         let working = self.working_for_with(source, bytes, &plan, lease)?;
         drop(working_span);
+        // V4-25：全尺寸一次求值同时需要工作图与输出工作集；先释放空闲底图/显影缓存，
+        // 只驱逐无在途持有者的条目，避免大图（约 20MP 及以上）与旧缓存叠加把 Work 预算顶满。
+        if matches!(plan.target, RenderTarget::Full) {
+            let _ = self.release_idle_work_caches();
+        }
         // V4-15/13：景深/拖影预览在模糊算子前按预算工作格求值，先按启用项预租工作缓冲。
         if plan.has_photo_blur()
             && let Some(rendered) =

@@ -3120,9 +3120,9 @@ fn render_binding_photo(
         RenderTarget::Full,
     ) {
         Ok(image) => image,
-        Err(ServiceError::Budget(_) | ServiceError::BudgetOverLimit(_))
-            if service.release_idle_work_caches() =>
-        {
+        Err(ServiceError::Budget(_) | ServiceError::BudgetOverLimit(_)) => {
+            // 一次重试：若仍被临时占用挡住，释放空闲缓存（只驱逐无持有者条目）后再试一次。
+            let _ = service.release_idle_work_caches();
             service.render_document_linear(
                 session,
                 &document,
