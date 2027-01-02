@@ -1080,6 +1080,17 @@
       <p class="dlg-note" id="backup-confirm-note"></p>
     </div>
   </div>
+  <!-- V4-24/3.4：空间依据变更与已采用生成结果冲突时的一次确认 -->
+  <div id="generative-conflict-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="已采用结果与新构图冲突" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">已采用结果与新构图冲突</p>
+      <p class="dlg-note" id="generative-conflict-text"></p>
+      <div class="dlg-actions">
+        <button id="generative-conflict-cancel" type="button">取消此次改动</button>
+        <button id="generative-conflict-disable" type="button">停用受影响项并继续</button>
+      </div>
+    </div>
+  </div>
   <script type="module" src="production.js"></script>
 </body>
 </html>

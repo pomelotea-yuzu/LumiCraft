@@ -240,6 +240,12 @@ import {
   createGenerativeReviewController,
   reviewStatusText,
 } from "../develop/generative_review_controller.js";
+import {
+  adoptedItemsOf,
+  conflictSummaryText,
+  createGenerativeAdoptedController,
+  spatialChangeOf,
+} from "../develop/generative_adopted_controller.js";
 import { taskPhaseText as generativePhaseTextImpl, taskButtons } from "../develop/generative_task_banner.js";
 import {
   createFrameProbe,
@@ -827,6 +833,9 @@ const state = {
   generativeReviewDraft: null,
   generativeReviewAck: null,
   generativeTrimBaseline: null,
+  // V4-24/3.4：已采用生成项面板与空间依据冲突的一次确认。
+  generativeAdoptedItems: [],
+  generativeConflict: null,
   // V4-15/5-7：景深/动态模糊的画布操作、覆盖预览与在途笔迹/中心拖动。
   blurCanvasOp: null,
   blurDepthOverlay: null,
@@ -1321,6 +1330,8 @@ let generativeEntryController = null;
 let generativeTaskTimer = null;
 let generativeTaskView = null;
 let generativeTaskOrigin = null;
+// V4-24/3.4：已采用生成项的本机入口与冲突门（在初始化段实例化）。
+let generativeAdoptedController = null;
 // FIX10 · 任务25：任务面板与迁移视图由 shell/task_session.js 装配并随生命周期释放。
 const { taskController, migrationPanel } = createTaskSession({
   document,
@@ -3828,6 +3839,7 @@ function syncControlsFrom(doc) {
   rawDevelopController?.syncFromContext();
   // FIX08：图层面板可见时随确认文档刷新（按 state.doc，不受草稿影响）。
   if (styleController?.mode === "layers" && typeof renderLayers === "function") renderLayers();
+  syncGenerativeAdoptedPanel(doc);
 }
 
 /** 文档里的构图角是 snake_case（存档形态），线上补丁是 camelCase：只在边界换算一次。 */
@@ -3912,6 +3924,7 @@ async function setTool(tool) {
   repairControlsEl.hidden = tool !== "repair";
   // V4-24/1.1：打开修复/构图面板时读取本机可用状态，不发起外部请求。
   if (tool === "repair" || tool === "crop") void generativeEntryController?.refresh?.();
+  syncGenerativeAdoptedPanel();
   panelBody.scrollTop = !inTool ? state.panelScrollTop : 0;
   // 焦点：已有可见导航焦点不抢；被隐藏的「返回调整」交还给顶栏「调整」。
   const hiddenActive = active && active !== document.body
@@ -4743,6 +4756,183 @@ function wireGenerativeReviewControls() {
   });
   document.getElementById("generative-review-cancel")?.addEventListener("click", () => {
     void discardGenerativeTask();
+  });
+}
+
+// ---------- V4-24/3.4：已采用生成项的本机入口与空间依据冲突门 ----------
+
+generativeAdoptedController = createGenerativeAdoptedController({ invoke });
+
+function syncGenerativeAdoptedPanel(doc = state.doc) {
+  const items = adoptedItemsOf(doc);
+  state.generativeAdoptedItems = items;
+  const panel = document.getElementById("generative-adopted");
+  if (!panel) return;
+  const visible = items.length > 0 && !state.compare
+    && ["repair", "crop", "layers"].includes(state.tool);
+  panel.hidden = !visible;
+  if (!visible) return;
+  const list = document.getElementById("generative-adopted-list");
+  if (!list) return;
+  list.replaceChildren();
+  for (const item of items) {
+    const row = document.createElement("div");
+    row.setAttribute("role", "listitem");
+    row.dataset.adoptedKind = item.kind;
+    row.dataset.adoptedId = item.id;
+    const info = document.createElement("span");
+    info.textContent = `${item.enabled ? "" : "（已停用）"}${item.label} · ${item.detail}`;
+    row.appendChild(info);
+    const actions = document.createElement("div");
+    actions.className = "tool-row";
+    const addButton = (action, label) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.dataset.adoptedAction = action;
+      button.textContent = label;
+      actions.appendChild(button);
+    };
+    addButton("locate", "定位");
+    if (item.kind === "patch") addButton("resume", "续修");
+    addButton(item.enabled ? "disable" : "enable", item.enabled ? "停用" : "启用");
+    addButton("remove", "移除");
+    row.appendChild(actions);
+    list.appendChild(row);
+  }
+}
+
+async function refreshAdoptedDocument(view, message) {
+  state.revision = view?.revision ?? state.revision;
+  state.doc = await invoke("prod_document").catch(() => state.doc);
+  const report = await invoke("prod_geometry", { activation: state.activationId })
+    .catch(() => null);
+  if (report?.editGeneration != null) state.editGeneration = report.editGeneration;
+  syncControlsFrom(state.doc);
+  await refreshVariantIdentity();
+  await requestPreview();
+  void refreshStatus();
+  if (message) status(message);
+}
+
+async function resumeAdoptedPatch(item) {
+  if (!item?.patch) return;
+  if (state.tool !== "repair") await setTool("repair");
+  const { operation, rect, blendRadius } = item.patch;
+  enterGenerativePatch(operation);
+  const gp = state.generativePatch;
+  gp.targetShape = lassoShape([
+    { x: rect.x, y: rect.y },
+    { x: rect.x + rect.width, y: rect.y },
+    { x: rect.x + rect.width, y: rect.y + rect.height },
+    { x: rect.x, y: rect.y + rect.height },
+  ], 0.25, 1);
+  gp.shapeFrame = null; // 补片 rect 是 O 坐标；缺省 shapeFrame 即按 O 坐标解释。
+  gp.blendRadius = blendRadius;
+  syncGenerativePatchPanel();
+  scheduleOverlay();
+  status("已按已采用补片的范围与融合边建立续修草稿；保护与边缘羽化请重新确认后再准备发送包。");
+}
+
+async function handleAdoptedItemAction(item, action) {
+  if (!item || !generativeAdoptedController) return;
+  if (action === "locate") {
+    const tool = item.kind === "patch" ? "repair"
+      : item.kind === "expansion" ? "crop" : "layers";
+    if (state.tool !== tool) await setTool(tool);
+    if (item.kind === "expansion") {
+      const exp = generativeExpansionOf(current());
+      status(exp
+        ? `已定位到构图：当前生效扩图 ${exp.left}/${exp.top}/${exp.right}/${exp.bottom} 像素。`
+        : "已定位到构图；该扩图当前已停用。");
+    } else if (item.kind === "background") {
+      status(`已定位到图层：主体 ${item.id} 的生成背景层。`);
+    }
+    return;
+  }
+  if (action === "resume") {
+    await resumeAdoptedPatch(item);
+    return;
+  }
+  try {
+    const view = await generativeAdoptedController.update({
+      kind: item.kind,
+      id: item.id,
+      action,
+    });
+    const label = action === "disable" ? "停用"
+      : action === "enable" ? "启用" : "移除";
+    await refreshAdoptedDocument(view, `已${label}已采用生成项（一步可撤销编辑）。`);
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+}
+
+function wireGenerativeAdoptedControls() {
+  const list = document.getElementById("generative-adopted-list");
+  list?.addEventListener("click", (event) => {
+    const button = event.target?.closest?.("button[data-adopted-action]");
+    if (!button || !list.contains(button)) return;
+    const row = button.closest("[data-adopted-kind]");
+    const kind = row?.dataset.adoptedKind;
+    const id = row?.dataset.adoptedId;
+    const item = state.generativeAdoptedItems.find(
+      (entry) => entry.kind === kind && entry.id === id,
+    );
+    if (item) void handleAdoptedItemAction(item, button.dataset.adoptedAction);
+  });
+}
+
+/** 构图完成前预检空间依据；冲突时一次确认：取消此次改动，或同一步停用受影响项并继续。 */
+async function checkGenerativeSpatialConflict(candidate) {
+  if (!generativeAdoptedController) return { status: "none" };
+  const change = spatialChangeOf(candidate);
+  if (!Object.keys(change).length) return { status: "none" };
+  let conflicts = [];
+  try {
+    conflicts = await generativeAdoptedController.conflictsForChange(change);
+  } catch {
+    // 预检不可用时仍按正常构图提交；服务侧对受保护对象引用继续把关。
+    return { status: "none" };
+  }
+  if (!conflicts.length) return { status: "none" };
+  const text = conflictSummaryText(conflicts, state.generativeAdoptedItems);
+  return await new Promise((resolve) => {
+    const dialog = document.getElementById("generative-conflict-dialog");
+    const textEl = document.getElementById("generative-conflict-text");
+    const cancelBtn = document.getElementById("generative-conflict-cancel");
+    const disableBtn = document.getElementById("generative-conflict-disable");
+    if (!dialog || !textEl || !cancelBtn || !disableBtn) {
+      resolve({ status: "none" });
+      return;
+    }
+    textEl.textContent = text;
+    state.generativeConflict = { change, conflicts };
+    const finish = async (decision) => {
+      dialog.hidden = true;
+      closeTopLayer(dialog);
+      cancelBtn.removeEventListener("click", onCancel);
+      disableBtn.removeEventListener("click", onDisable);
+      state.generativeConflict = null;
+      if (decision === "disable") {
+        // 回退未提交的构图手势，随后由原子方法一次提交空间变更与停用。
+        await cancelGesture().catch(() => {});
+      }
+      try {
+        const result = await generativeAdoptedController.commitSpatialChange(
+          change, conflicts, decision,
+        );
+        resolve(result);
+      } catch (error) {
+        fail(error?.message || String(error));
+        resolve({ status: "cancelled" });
+      }
+    };
+    const onCancel = () => { void finish("cancel"); };
+    const onDisable = () => { void finish("disable"); };
+    cancelBtn.addEventListener("click", onCancel);
+    disableBtn.addEventListener("click", onDisable);
+    dialog.hidden = false;
+    openTopLayer(dialog, cancelBtn, onCancel);
   });
 }
 
@@ -5803,6 +5993,23 @@ async function completeCropDraft() {
   if (sliderComposeRun) await sliderComposeRun.catch(() => {});
   await cropComposeIdle();
   if (state.cropDraft !== draft) return;
+  const conflict = await checkGenerativeSpatialConflict(draft.candidate);
+  if (conflict.status === "cancelled") {
+    await abandonCropDraft();
+    status("已取消此次构图改动，原空间关系与已采用结果保持不变。");
+    return;
+  }
+  if (conflict.status === "committed") {
+    exitCheckingFinal();
+    state.cropDraft = null;
+    resetCropComposeQueue();
+    await cancelGesture().catch(() => {});
+    await refreshAdoptedDocument(
+      conflict.view,
+      "已在新构图中同一步停用受影响的已采用结果；撤销可恢复原构图与原结果。",
+    );
+    return;
+  }
   const result = await finishGesture();
   if (result && result.status === "rejected") return;
   exitCheckingFinal();
@@ -12913,6 +13120,8 @@ generativeEntryController = createGenerativeEntryController({
 lifecycle?.add(() => generativeEntryController?.dispose?.());
 wireGenerativePatchControls();
 wireGenerativeReviewControls();
+wireGenerativeAdoptedControls();
+syncGenerativeAdoptedPanel();
 wireOutpaintControls();
 document.getElementById("generative-task-discard")?.addEventListener("click", () => {
   void discardGenerativeTask();

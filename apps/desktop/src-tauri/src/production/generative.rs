@@ -6,7 +6,8 @@
 use super::*;
 
 use lumicraft_service::generative::{
-    CredentialStore, GenerativeAdoptPresent, GenerativeDraftInput, GenerativeTrimInput,
+    CredentialStore, GenerativeAdoptPresent, GenerativeAdoptedUpdate, GenerativeDraftInput,
+    GenerativeSpatialChange, GenerativeSpatialCommit, GenerativeTrimInput,
 };
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -319,6 +320,38 @@ pub fn prod_generative_candidate_present(
     draft_id: u64,
 ) -> Result<serde_json::Value, String> {
     draft_json(&state, state.service.generative_candidate_present(draft_id))
+}
+
+/// V4-24/3.4：预检一次空间依据变更将影响的已采用生成项（不提交）。
+#[tauri::command]
+pub fn prod_generative_placement_conflicts_for_change(
+    state: State<'_, ProdState>,
+    change: GenerativeSpatialChange,
+) -> Result<serde_json::Value, String> {
+    draft_json(
+        &state,
+        state
+            .service
+            .generative_placement_conflicts_for_change(&change),
+    )
+}
+
+/// V4-24/3.4：已采用生成项的本机停用、启用或移除（一步可撤销历史）。
+#[tauri::command]
+pub fn prod_generative_adopted_update(
+    state: State<'_, ProdState>,
+    req: GenerativeAdoptedUpdate,
+) -> Result<serde_json::Value, String> {
+    draft_json(&state, state.service.generative_adopted_update(&req))
+}
+
+/// V4-24/3.4：一次确认内提交空间依据变更并随同停用受影响生成项（一步可撤销历史）。
+#[tauri::command]
+pub fn prod_generative_commit_spatial_change(
+    state: State<'_, ProdState>,
+    req: GenerativeSpatialCommit,
+) -> Result<serde_json::Value, String> {
+    draft_json(&state, state.service.generative_commit_spatial_change(&req))
 }
 
 /// 读取已接纳任务状态（独立于当前活动草稿与照片）。

@@ -604,6 +604,74 @@ pub struct GenerativeAdoptSettlement {
 
 pub const GENERATIVE_ADOPT_LOG_CAP: usize = 16;
 
+/// 空间依据变更（裁剪、取景、附加构图、层序）的预检输入；不提交即列出将停用的生成项。
+///
+/// 双层 `Option` 用来区分「未提供，不改动」与显式 `null`（清空该字段）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GenerativeSpatialChange {
+    #[serde(default)]
+    pub crop: Option<Option<lumicraft_core::CropRect>>,
+    #[serde(default)]
+    pub framing: Option<lumicraft_core::Framing>,
+    #[serde(default)]
+    pub frame_extras: Option<Option<lumicraft_core::FrameExtras>>,
+    #[serde(default)]
+    pub layer_composition: Option<Option<lumicraft_core::LayerComposition>>,
+}
+
+/// 一次确认内提交空间依据变更并随同停用受影响已采用项；一步历史，可整体撤销。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GenerativeSpatialCommit {
+    #[serde(default)]
+    pub crop: Option<Option<lumicraft_core::CropRect>>,
+    #[serde(default)]
+    pub framing: Option<lumicraft_core::Framing>,
+    #[serde(default)]
+    pub frame_extras: Option<Option<lumicraft_core::FrameExtras>>,
+    #[serde(default)]
+    pub layer_composition: Option<Option<lumicraft_core::LayerComposition>>,
+    /// 必须与预检冲突一一对应；每一项 action 均为 `disable`。
+    #[serde(default)]
+    pub disable: Vec<GenerativeAdoptedUpdate>,
+}
+
+impl From<&GenerativeSpatialCommit> for GenerativeSpatialChange {
+    fn from(commit: &GenerativeSpatialCommit) -> Self {
+        Self {
+            crop: commit.crop,
+            framing: commit.framing,
+            frame_extras: commit.frame_extras.clone(),
+            layer_composition: commit.layer_composition.clone(),
+        }
+    }
+}
+
+/// 已采用生成项的本机操作：停用、启用或移除（只解引用，不删除受保护对象）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GenerativeAdoptedUpdate {
+    /// `patch` / `expansion` / `background`。
+    pub kind: String,
+    /// 补片 ID；扩图固定 `expansion`；背景为主体层 ID 字符串。
+    pub id: String,
+    /// `disable` / `enable` / `remove`。
+    pub action: String,
+}
+
+/// 已采用项本机操作回执；文档与修订一次落地，可一步撤销。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerativeAdoptedUpdateView {
+    pub kind: String,
+    pub id: String,
+    pub action: String,
+    pub revision: u64,
+    pub render_generation: u64,
+    pub document: lumicraft_core::EditDocument,
+}
+
 /// 单操作可用性与原因；不可用时给出稳定原因码。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

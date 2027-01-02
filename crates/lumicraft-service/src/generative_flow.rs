@@ -13,13 +13,14 @@ use crate::error::ServiceError;
 use crate::generative::{
     AcceptedTask, CredentialStore, DEFAULT_BLEND_RADIUS, DraftStatusView, GENERATIVE_ADOPT_LOG_CAP,
     GENERATIVE_MODEL_DEFAULT, GENERATIVE_MODELS, GENERATIVE_PROVIDER, GENERATIVE_SERVICE,
-    GenerativeAdoptPresent, GenerativeAdoptSettlement, GenerativeConfirmReceipt,
-    GenerativeDraftInput, GenerativeDraftView, GenerativeOperation, GenerativePreferenceView,
-    GenerativePresentAck, GenerativePresentCoverage, GenerativePresentFrame, GenerativePresentSlot,
-    GenerativePricing, GenerativeQueryOutcome, GenerativeRequest, GenerativeSubmitOutcome,
-    GenerativeTaskView, GenerativeTransport, GenerativeTrimInput, MAX_BLEND_RADIUS, MAX_INNER_SEAM,
-    OperationAvailability, PendingOutcome, SendRect, SubmissionPhase, validate_api_key,
-    validate_result_url,
+    GenerativeAdoptPresent, GenerativeAdoptSettlement, GenerativeAdoptedUpdate,
+    GenerativeAdoptedUpdateView, GenerativeConfirmReceipt, GenerativeDraftInput,
+    GenerativeDraftView, GenerativeOperation, GenerativePreferenceView, GenerativePresentAck,
+    GenerativePresentCoverage, GenerativePresentFrame, GenerativePresentSlot, GenerativePricing,
+    GenerativeQueryOutcome, GenerativeRequest, GenerativeSpatialChange, GenerativeSpatialCommit,
+    GenerativeSubmitOutcome, GenerativeTaskView, GenerativeTransport, GenerativeTrimInput,
+    MAX_BLEND_RADIUS, MAX_INNER_SEAM, OperationAvailability, PendingOutcome, SendRect,
+    SubmissionPhase, validate_api_key, validate_result_url,
 };
 use crate::generative_candidate::{
     align_expansion_candidate, cover_scale_percent, decode_background_candidate,
@@ -388,6 +389,144 @@ impl EditorService {
             Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?)
         };
         Self::generative_placement_conflicts_for(&session, document)
+    }
+
+    /// 预检一次空间依据变更（裁剪、取景、附加构图、层序）将影响的已采用生成项；不提交、不写历史。
+    ///
+    /// # Errors
+    ///
+    /// 未打开作品、无会话或候选文档几何不可计算。
+    pub fn generative_placement_conflicts_for_change(
+        &self,
+        change: &GenerativeSpatialChange,
+    ) -> Result<Vec<GenerativePlacementConflict>, ServiceError> {
+        let (session, mut document) = {
+            let state = crate::lock(&self.state)?;
+            let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            (session, ledger.confirmed().clone())
+        };
+        apply_spatial_change(&mut document, change);
+        Self::generative_placement_conflicts_for(&session, &document)
+    }
+
+    /// 已采用生成项的本机停用、启用或移除（一步历史，可撤销；不删除受保护对象）。
+    ///
+    /// # Errors
+    ///
+    /// 无会话、目标不存在、操作不受支持或保存被拒。
+    pub fn generative_adopted_update(
+        &self,
+        req: &GenerativeAdoptedUpdate,
+    ) -> Result<GenerativeAdoptedUpdateView, ServiceError> {
+        let mut doc = self.document().ok_or(ServiceError::NoSession)?;
+        let target = apply_adopted_update_to_document(&mut doc, req)?;
+        let patch = match target {
+            AdoptedTarget::Generative => {
+                crate::gesture::EditPatch::Generative(doc.generative.clone())
+            }
+            AdoptedTarget::LayerComposition => {
+                crate::gesture::EditPatch::LayerComposition(doc.layer_composition.clone())
+            }
+        };
+        self.apply_implicit_patches(&[patch])?;
+        let snapshot = self.commit()?;
+        Ok(GenerativeAdoptedUpdateView {
+            kind: req.kind.clone(),
+            id: req.id.clone(),
+            action: req.action.clone(),
+            revision: snapshot.revision,
+            render_generation: self.render_generation().unwrap_or_default(),
+            document: self.document().unwrap_or_default(),
+        })
+    }
+
+    /// 一次确认内提交空间依据变更并随同停用受影响的已采用项；一步历史，整体可撤销。
+    ///
+    /// `disable` 必须与预检冲突一一对应；有冲突而未确认停用，或停用项与冲突不符时拒绝提交。
+    ///
+    /// # Errors
+    ///
+    /// 无会话、存在未确认的受影响项、目标不存在或保存被拒。
+    pub fn generative_commit_spatial_change(
+        &self,
+        req: &GenerativeSpatialCommit,
+    ) -> Result<GenerativeAdoptedUpdateView, ServiceError> {
+        let change = GenerativeSpatialChange::from(req);
+        let (session, mut next) = {
+            let state = crate::lock(&self.state)?;
+            let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            (session, ledger.confirmed().clone())
+        };
+        apply_spatial_change(&mut next, &change);
+        let conflicts = Self::generative_placement_conflicts_for(&session, &next)?;
+        if req.disable.len() != conflicts.len() {
+            return Err(error("adopted_conflict"));
+        }
+        for item in &req.disable {
+            if item.action != "disable"
+                || !conflicts
+                    .iter()
+                    .any(|conflict| conflict.kind == item.kind && conflict.id == item.id)
+            {
+                return Err(error("adopted_conflict"));
+            }
+        }
+        let mut touched_generative = false;
+        let mut touched_layers = false;
+        for item in &req.disable {
+            match apply_adopted_update_to_document(&mut next, item)? {
+                AdoptedTarget::Generative => touched_generative = true,
+                AdoptedTarget::LayerComposition => touched_layers = true,
+            }
+        }
+        let mut patches = Vec::new();
+        if let Some(framing) = change.framing {
+            patches.push(crate::gesture::EditPatch::Framing(framing));
+        }
+        if let Some(crop) = &change.crop {
+            patches.push(crate::gesture::EditPatch::Crop(*crop));
+        }
+        if let Some(extras) = &change.frame_extras {
+            patches.push(crate::gesture::EditPatch::FrameExtras(extras.clone()));
+        }
+        if touched_layers || change.layer_composition.is_some() {
+            patches.push(crate::gesture::EditPatch::LayerComposition(
+                next.layer_composition.clone(),
+            ));
+        }
+        if touched_generative {
+            patches.push(crate::gesture::EditPatch::Generative(
+                next.generative.clone(),
+            ));
+        }
+        self.apply_implicit_patches(&patches)?;
+        let snapshot = self.commit()?;
+        Ok(GenerativeAdoptedUpdateView {
+            kind: "spatial".to_string(),
+            id: req
+                .disable
+                .iter()
+                .map(|item| format!("{}:{}", item.kind, item.id))
+                .collect::<Vec<_>>()
+                .join(","),
+            action: "commit".to_string(),
+            revision: snapshot.revision,
+            render_generation: self.render_generation().unwrap_or_default(),
+            document: self.document().unwrap_or_default(),
+        })
+    }
+
+    fn apply_implicit_patches(
+        &self,
+        patches: &[crate::gesture::EditPatch],
+    ) -> Result<(), ServiceError> {
+        let mut state = crate::lock(&self.state)?;
+        let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+        let draft = ledger.apply_implicit(patches)?;
+        state.draft = draft.global.clone();
+        Ok(())
     }
 
     fn generative_placement_conflicts_for(
@@ -3297,6 +3436,95 @@ fn find_background_for_path(node: &LayerNode, subject_id: u64) -> Option<Vec<usi
         None
     }
     walk(node, subject_id, &mut Vec::new())
+}
+
+enum AdoptedTarget {
+    Generative,
+    LayerComposition,
+}
+
+fn apply_spatial_change(document: &mut EditDocument, change: &GenerativeSpatialChange) {
+    if let Some(crop) = &change.crop {
+        document.crop = *crop;
+    }
+    if let Some(framing) = change.framing {
+        document.framing = framing;
+    }
+    if let Some(extras) = &change.frame_extras {
+        document.frame_extras.clone_from(extras);
+    }
+    if let Some(layer_composition) = &change.layer_composition {
+        document.layer_composition.clone_from(layer_composition);
+    }
+}
+
+fn apply_adopted_update_to_document(
+    doc: &mut EditDocument,
+    req: &GenerativeAdoptedUpdate,
+) -> Result<AdoptedTarget, ServiceError> {
+    let action = req.action.as_str();
+    if !matches!(action, "disable" | "enable" | "remove") {
+        return Err(error("adopted_action"));
+    }
+    match req.kind.as_str() {
+        "patch" => {
+            let Some(segment) = doc.generative.as_mut() else {
+                return Err(error("adopted_missing"));
+            };
+            let Some(patch) = segment.patches.iter_mut().find(|patch| patch.id == req.id) else {
+                return Err(error("adopted_missing"));
+            };
+            match action {
+                "disable" => patch.enabled = false,
+                "enable" => patch.enabled = true,
+                _ => segment.patches.retain(|patch| patch.id != req.id),
+            }
+            Ok(AdoptedTarget::Generative)
+        }
+        "expansion" => {
+            let Some(segment) = doc.generative.as_mut() else {
+                return Err(error("adopted_missing"));
+            };
+            let Some(expansion) = segment.expansion.as_mut() else {
+                return Err(error("adopted_missing"));
+            };
+            match action {
+                "disable" => expansion.enabled = false,
+                "enable" => expansion.enabled = true,
+                _ => segment.expansion = None,
+            }
+            Ok(AdoptedTarget::Generative)
+        }
+        "background" => {
+            let subject_id = req
+                .id
+                .parse::<u64>()
+                .map_err(|_| error("adopted_missing"))?;
+            let Some(tree) = doc.layer_composition.as_mut() else {
+                return Err(error("adopted_missing"));
+            };
+            let path = find_background_for_path(&tree.root, subject_id)
+                .ok_or_else(|| error("adopted_missing"))?;
+            let node = tree_node_at_mut(&mut tree.root, &path);
+            match action {
+                "disable" => node.visible = false,
+                "enable" => node.visible = true,
+                _ => {
+                    if path.len() < 2 {
+                        return Err(error("adopted_missing"));
+                    }
+                    let parent_path = &path[..path.len() - 1];
+                    let index = *path.last().ok_or_else(|| error("adopted_missing"))?;
+                    tree_node_at_mut(&mut tree.root, parent_path)
+                        .children
+                        .remove(index);
+                }
+            }
+            tree.validate().map_err(|_| error("layer_tree_invalid"))?;
+            Ok(AdoptedTarget::LayerComposition)
+        }
+        _ => Err(error("adopted_kind")),
+    }
 }
 
 fn max_layer_node_id(node: &LayerNode) -> u64 {
