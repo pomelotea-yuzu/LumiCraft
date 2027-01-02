@@ -92,6 +92,8 @@ pub struct DraftRuntime {
     pub candidate_revision: u64,
     /// 候选修边：补片边缘羽化半径（0 表示不羽化）。
     pub edge_feather: u32,
+    /// 准备草稿时的档库实例代次：换库后旧草稿与确认不得被接纳。
+    pub archive_epoch: u64,
 }
 
 impl DraftRuntime {
@@ -535,6 +537,13 @@ fn prepare_background(
         original_offset_x: 0,
         original_offset_y: 0,
         sent_rect_on_original: None,
+        context_note: format!(
+            "外发上下文：只发送背景描述与输出规格 {}×{}，不发送照片像素、蒙版或 EXIF。",
+            request_size.0, request_size.1
+        ),
+        editable_note: "可编辑范围：无外发图像可编辑区域；生成结果作为新的背景层由本机合成主体。"
+            .to_string(),
+        editable_rect_on_original: None,
         sent_pixel_fraction: 0.0,
         image_digest: String::new(),
         mask_digest: String::new(),
@@ -577,7 +586,19 @@ fn prepare_patch(
     if let Some(protect) = input.protect_mask.as_ref() {
         validate_mask_dims(protect, width, height)?;
     }
-    let bbox = mask_bbox(target).ok_or("mask_empty")?;
+    // V4-24/1.2：先在扣除保护后的本机有效目标上判空与取范围；目标全被保护覆盖时
+    // 单独报告（留在草稿并提示调整选区或保护）。
+    let effective = LocalMaskData {
+        width,
+        height,
+        values: combined_mask(target, input.protect_mask.as_ref()),
+    };
+    let raw_bbox = mask_bbox(target);
+    let bbox = match mask_bbox(&effective) {
+        Some(bbox) => bbox,
+        None if raw_bbox.is_some() => return Err("mask_empty_protected"),
+        None => return Err("mask_empty"),
+    };
     if input.blend_radius > MAX_BLEND_RADIUS {
         return Err("blend_radius_range");
     }
@@ -620,12 +641,6 @@ fn prepare_patch(
         return Err("image_too_large");
     }
 
-    let effective_values = combined_mask(target, input.protect_mask.as_ref());
-    let effective = LocalMaskData {
-        width,
-        height,
-        values: effective_values,
-    };
     let mask_crop = crop_luma(&effective, fitted)?;
     let mask_resized = imageops::resize(
         &mask_crop,
@@ -633,6 +648,10 @@ fn prepare_patch(
         request_size.1,
         FilterType::Triangle,
     );
+    // 缩放编码后的发送蒙版必须仍有可编辑像素；成空时留在草稿并提示放大选区。
+    if !mask_resized.pixels().any(|pixel| pixel[0] > 0) {
+        return Err("mask_empty_scaled");
+    }
     let mut mask_rgba = RgbaImage::new(request_size.0, request_size.1);
     for (x, y, pixel) in mask_resized.enumerate_pixels() {
         mask_rgba.put_pixel(x, y, image::Rgba([255, 255, 255, 255 - pixel[0]]));
@@ -694,6 +713,27 @@ fn prepare_patch(
         original_offset_x: 0,
         original_offset_y: 0,
         sent_rect_on_original: Some(fitted),
+        context_note: if full {
+            format!(
+                "外发上下文：整幅画面 {width}×{height} 缩放到 {}×{}；画面中的受保护或非目标像素也会一并发送",
+                request_size.0, request_size.1
+            )
+        } else {
+            format!(
+                "外发上下文：原画幅 ({}, {}) 处 {}×{} 局部裁区，缩放到 {}×{}；裁区内受保护像素也会作为上下文发送",
+                fitted.x, fitted.y, fitted.width, fitted.height, request_size.0, request_size.1
+            )
+        },
+        editable_note: format!(
+            "可编辑范围：原画幅 ({}, {}) 处 {}×{}（已扣除保护；发送蒙版透明处为可编辑像素）",
+            bbox.0, bbox.1, bbox.2, bbox.3
+        ),
+        editable_rect_on_original: Some(SendRect {
+            x: bbox.0,
+            y: bbox.1,
+            width: bbox.2,
+            height: bbox.3,
+        }),
         sent_pixel_fraction: fraction,
         image_digest: String::new(),
         mask_digest: String::new(),
@@ -832,6 +872,15 @@ fn prepare_outpaint(
         original_offset_x: offset_x,
         original_offset_y: offset_y,
         sent_rect_on_original: None,
+        context_note: format!(
+            "外发上下文：扩展后新画幅 {final_width}×{final_height}（原画面 {width}×{height} 位于偏移 ({offset_x}, {offset_y})），缩放到 {}×{}",
+            request_size.0, request_size.1
+        ),
+        editable_note: format!(
+            "可编辑范围：四侧新增区域 左{} 上{} 右{} 下{} 与内侧接缝 {} 像素；原画面默认保留",
+            expand.left, expand.top, expand.right, expand.bottom, input.inner_seam
+        ),
+        editable_rect_on_original: None,
         sent_pixel_fraction: 1.0,
         image_digest: String::new(),
         mask_digest: String::new(),
@@ -1258,5 +1307,96 @@ mod tests {
         let too_long = "a".repeat(MAX_DESCRIPTION_CHARS + 1);
         assert_eq!(build(&too_long).unwrap_err(), "description_too_long");
         assert_eq!(build("").unwrap_err(), "description_required");
+    }
+
+    #[test]
+    fn protected_target_reports_empty_protected_and_empty_target_stays_mask_empty() {
+        let width = 128;
+        let height = 128;
+        let work = solid_work(width, height, [10, 20, 30, 255]);
+        let target = mask_with_rect(
+            width,
+            height,
+            SendRect {
+                x: 40,
+                y: 40,
+                width: 40,
+                height: 40,
+            },
+        );
+        let full_protect = mask_with_rect(
+            width,
+            height,
+            SendRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+        );
+        let build = |target: LocalMaskData, protect: Option<LocalMaskData>| {
+            prepare_send_package(PackageInput {
+                operation: GenerativeOperation::Erase,
+                description: "remove",
+                work: Some(&work),
+                work_size: (width, height),
+                target_mask: Some(target),
+                protect_mask: protect,
+                blend_radius: DEFAULT_BLEND_RADIUS,
+                expand: ExpansionPixels::default(),
+                inner_seam: 0,
+            })
+        };
+        assert_eq!(
+            build(target.clone(), Some(full_protect)).unwrap_err(),
+            "mask_empty_protected"
+        );
+        let empty = LocalMaskData {
+            width,
+            height,
+            values: vec![0; (width * height) as usize],
+        };
+        assert_eq!(build(empty, None).unwrap_err(), "mask_empty");
+    }
+
+    #[test]
+    fn scaled_mask_without_editable_pixels_is_reported() {
+        // 2800×2800 全幅目标被稀疏保护扣到只剩 1/255 的孤立像素，缩小到 1024×1024 后归零。
+        let width = 2800;
+        let height = 2800;
+        let work = solid_work(width, height, [10, 20, 30, 255]);
+        let target = mask_with_rect(
+            width,
+            height,
+            SendRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+        );
+        let mut protect = vec![255_u8; (width * height) as usize];
+        for y in (0..height).step_by(2) {
+            for x in (0..width).step_by(2) {
+                protect[(y * width + x) as usize] = 254;
+            }
+        }
+        let err = prepare_send_package(PackageInput {
+            operation: GenerativeOperation::Erase,
+            description: "remove",
+            work: Some(&work),
+            work_size: (width, height),
+            target_mask: Some(target),
+            protect_mask: Some(LocalMaskData {
+                width,
+                height,
+                values: protect,
+            }),
+            blend_radius: DEFAULT_BLEND_RADIUS,
+            expand: ExpansionPixels::default(),
+            inner_seam: 0,
+        })
+        .unwrap_err();
+        assert_eq!(err, "mask_empty_scaled");
     }
 }

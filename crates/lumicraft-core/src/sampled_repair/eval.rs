@@ -260,6 +260,20 @@ fn apply_edge(
     w.clamp(0.0, 1.0)
 }
 
+/// V4-24/1.2：按与取样修复相同的覆盖解释求形状在 (x, y) 处的权重。
+/// 生成式草稿把套索／画笔目标与保护栅格化为 O 网格蒙版时复用，不复制求值规则。
+#[must_use]
+pub fn repair_shape_weight(
+    shape: &RepairShape,
+    refine: &CoverageRefine,
+    bindings: &[RangeBinding],
+    x: f32,
+    y: f32,
+) -> f32 {
+    let ranges = RangeLookup::new(bindings);
+    coverage_weight(shape, refine, x, y, &ranges)
+}
+
 /// 一层覆盖的最终权重：基础形状 → 边缘 → 人工补擦 → 钳制。
 fn coverage_weight(
     shape: &RepairShape,

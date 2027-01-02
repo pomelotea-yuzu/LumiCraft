@@ -81,6 +81,7 @@ pub mod frame_ledger;
 pub mod generative;
 mod generative_candidate;
 mod generative_flow;
+mod generative_mask;
 mod generative_net;
 mod generative_openai;
 mod generative_package;

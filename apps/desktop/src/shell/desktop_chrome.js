@@ -40,6 +40,14 @@ export function createDesktopChrome({
   lifecycle?.add(() => startPage.dispose?.());
   startPage.setHasRecent(false);
   lifecycle?.subscribe(listen, "prod-open-settings", () => startPage.openSettings());
+  // V4-24/1.1：工具入口把用户导向指定设置页（本机打开，不触发任何外部请求）。
+  const onOpenSettingsPage = (event) => {
+    const page = event?.detail?.page;
+    startPage.openSettings();
+    if (page) settingsDialog?.openPage?.(page);
+  };
+  document.addEventListener("lumicraft:open-settings", onOpenSettingsPage);
+  lifecycle?.add(() => document.removeEventListener("lumicraft:open-settings", onOpenSettingsPage));
 
   function bindAppearance() {
     if (theme) return { theme, settingsDialog, shell };

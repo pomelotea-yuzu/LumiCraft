@@ -21,6 +21,12 @@ export function createGenerativePrefsController({ document, invoke, fail }) {
   let view = null;
   let busy = false;
 
+  // V4-24/1.1：把最新偏好投影同步给三处工具入口；只在本机内存传递，不含密钥。
+  function publish() {
+    if (typeof document.dispatchEvent !== "function") return;
+    document.dispatchEvent(new CustomEvent("lumicraft:generative-state", { detail: view }));
+  }
+
   function render() {
     if (!statusEl && !enabledBtn && !opsEl) return;
     if (statusEl) statusEl.textContent = statusSummary(view);
@@ -64,6 +70,7 @@ export function createGenerativePrefsController({ document, invoke, fail }) {
     try {
       view = await invoke("prod_generative_preferences");
       render();
+      publish();
     } catch (error) {
       if (noteEl) noteEl.textContent = `读取生成式处理状态失败：${error?.message || error}`;
     }
@@ -75,6 +82,7 @@ export function createGenerativePrefsController({ document, invoke, fail }) {
     render();
     try {
       view = await invoke("prod_generative_set_enabled", { enabled: !view.enabled });
+      publish();
       if (noteEl) noteEl.textContent = view.enabled ? "外部服务已启用；发送前仍需逐次确认。" : "外部服务已停用；未提交的发送确认已失效。";
     } catch (error) {
       if (noteEl) noteEl.textContent = "启停未完成，请重试。";
@@ -96,6 +104,7 @@ export function createGenerativePrefsController({ document, invoke, fail }) {
     render();
     try {
       view = await invoke("prod_generative_set_credential", { key: keyInput.value });
+      publish();
       if (keyInput) keyInput.value = "";
       if (noteEl) noteEl.textContent = "密钥已保存到系统钥匙串，旧的发送确认已失效。";
     } catch (err) {
@@ -113,6 +122,7 @@ export function createGenerativePrefsController({ document, invoke, fail }) {
     render();
     try {
       view = await invoke("prod_generative_remove_credential");
+      publish();
       if (noteEl) noteEl.textContent = "密钥已移除；已采用的本机结果仍可编辑和出片。";
     } catch (err) {
       if (noteEl) noteEl.textContent = "移除密钥失败，请重试。";

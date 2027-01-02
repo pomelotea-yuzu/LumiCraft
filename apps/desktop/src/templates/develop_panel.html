@@ -76,6 +76,26 @@
                 <button id="layer-tree-bg-commit" type="button" disabled>采用</button>
                 <button id="layer-tree-bg-cancel" type="button" disabled>取消</button>
                 <p id="layer-tree-bg-hint" class="tool-hint" hidden></p>
+                <!-- V4-24/1.1：生成背景入口；可用状态以服务返回的逐操作可用性为准 -->
+                <div id="layer-generative" class="tool-row" role="group" aria-label="生成式背景" data-generative-group="layer">
+                  <button id="layer-tree-bg-generate" type="button" data-generative-operation="background">生成背景…</button>
+                  <button type="button" data-generative-guide="settings" hidden>前往生成式设置…</button>
+                  <button type="button" data-generative-guide="manual" hidden>改用本机换背景</button>
+                  <p class="tool-hint" data-generative-status></p>
+                  <p class="tool-hint" data-generative-hint></p>
+                  <!-- V4-24/1.3：按当前主体生成背景（纯文字请求，不外发照片或蒙版） -->
+                  <div id="layer-generative-draft" class="tool-group" hidden>
+                    <p id="layer-generative-target" class="tool-hint"></p>
+                    <label>背景描述 <input id="layer-generative-description" type="text" autocomplete="off" /></label>
+                    <div class="tool-row">
+                      <button id="layer-generative-prepare" type="button">准备发送包</button>
+                      <button id="layer-generative-send" type="button" hidden>核对并发送…</button>
+                      <button id="layer-generative-exit" type="button">退出生成草稿</button>
+                    </div>
+                    <p id="layer-generative-result" class="tool-hint" role="status"></p>
+                    <p id="layer-generative-prompt" class="tool-hint" hidden></p>
+                  </div>
+                </div>
               </div>
               <div id="layer-tree-bg-sources" class="tool-row" hidden>
                 <button id="layer-tree-bg-solid" type="button">纯色底</button>
@@ -685,6 +705,39 @@
             </div>
             <button id="check-final" type="button" title="适窗/100% 检查裁后画面" aria-pressed="false">检查成片</button>
           </section>
+          <!-- V4-24/1.1：生成式扩图入口；可用状态以服务返回的逐操作可用性为准 -->
+          <section class="crop-section" id="crop-generative" aria-label="生成式扩图" data-generative-group="crop">
+            <div class="crop-section-head">
+              <h3 class="crop-section-title">生成式扩图</h3>
+              <button id="crop-generative-outpaint" type="button" data-generative-operation="outpaint">生成式扩图…</button>
+            </div>
+            <div class="crop-action-grid crop-action-grid--2" role="group" aria-label="生成式扩图导向">
+              <button type="button" data-generative-guide="settings" hidden>前往生成式设置…</button>
+              <button type="button" data-generative-guide="manual" hidden>改用本机裁剪</button>
+            </div>
+            <p class="tool-hint" data-generative-status></p>
+            <p class="tool-hint" data-generative-hint></p>
+            <!-- V4-24/1.4：四侧扩图草稿：新尺寸、原画面位置与已有扩图替换提示 -->
+            <div id="crop-generative-draft" class="tool-group" hidden>
+              <p id="crop-generative-existing" class="tool-hint" hidden></p>
+              <div class="crop-select-row">
+                <label>左 <input id="crop-outpaint-left" type="number" min="0" max="16384" step="1" value="0" /></label>
+                <label>上 <input id="crop-outpaint-top" type="number" min="0" max="16384" step="1" value="0" /></label>
+                <label>右 <input id="crop-outpaint-right" type="number" min="0" max="16384" step="1" value="0" /></label>
+                <label>下 <input id="crop-outpaint-bottom" type="number" min="0" max="16384" step="1" value="0" /></label>
+              </div>
+              <label>内侧接缝 <input id="crop-outpaint-seam" type="number" min="0" max="512" step="1" value="0" /> 像素</label>
+              <label>描述 <input id="crop-generative-description" type="text" autocomplete="off" /></label>
+              <p id="crop-outpaint-summary" class="tool-hint" role="status"></p>
+              <div class="crop-action-grid crop-action-grid--2" role="group" aria-label="生成式扩图草稿">
+                <button id="crop-generative-prepare" type="button">准备发送包</button>
+                <button id="crop-generative-send" type="button" hidden>核对并发送…</button>
+                <button id="crop-generative-cancel" type="button">取消</button>
+              </div>
+              <p id="crop-generative-result" class="tool-hint" role="status"></p>
+              <p id="crop-generative-prompt" class="tool-hint" hidden></p>
+            </div>
+          </section>
           <div class="crop-actions">
             <div class="crop-actions-main">
               <button id="crop-cancel" type="button">取消</button>
@@ -1203,6 +1256,35 @@
               <button type="button" data-repair-tool="brush" aria-pressed="false">修复画笔</button>
               <button type="button" data-repair-tool="clone" aria-pressed="false">仿制图章</button>
               <button type="button" data-repair-tool="area" aria-pressed="false">区域修补</button>
+            </div>
+            <!-- V4-24/1.1：生成式修复入口；可用状态以服务返回的逐操作可用性为准 -->
+            <div id="repair-generative" class="tool-row" role="group" aria-label="生成式修复" data-generative-group="repair">
+              <button id="repair-generative-erase" type="button" data-generative-operation="erase">生成式消除…</button>
+              <button id="repair-generative-replace" type="button" data-generative-operation="replace">局部替换…</button>
+              <button type="button" data-generative-guide="settings" hidden>前往生成式设置…</button>
+              <button type="button" data-generative-guide="manual" hidden>改用本机修复</button>
+              <p class="tool-hint" data-generative-status></p>
+              <p class="tool-hint" data-generative-hint></p>
+              <!-- V4-24/1.2：生成式消除／局部替换草稿：圈定范围、保护与文字，准备发送包 -->
+              <div id="generative-patch" class="tool-group" hidden>
+                <p id="generative-patch-hint" class="tool-hint"></p>
+                <div class="tool-row" role="group" aria-label="生成范围">
+                  <button id="generative-patch-lasso" type="button" aria-pressed="false">套索圈定</button>
+                  <button id="generative-patch-brush" type="button" aria-pressed="false">画笔涂抹</button>
+                  <button id="generative-patch-protect" type="button" aria-pressed="false">保护画笔</button>
+                  <button id="generative-patch-use-mask" type="button" aria-pressed="false">使用已确认蒙版</button>
+                  <button id="generative-patch-clear" type="button">清除范围</button>
+                </div>
+                <label>描述 <input id="generative-patch-description" type="text" autocomplete="off" /></label>
+                <label>融合边 <input id="generative-patch-blend" type="number" min="0" max="64" step="1" value="8" /> 像素</label>
+                <div class="tool-row">
+                  <button id="generative-patch-prepare" type="button">准备发送包</button>
+                  <button id="generative-patch-send" type="button" hidden>核对并发送…</button>
+                  <button id="generative-patch-exit" type="button">退出生成草稿</button>
+                </div>
+                <p id="generative-patch-result" class="tool-hint" role="status"></p>
+                <p id="generative-patch-prompt" class="tool-hint" hidden></p>
+              </div>
             </div>
             <div id="repair-params" class="tool-params"></div>
             <div class="tool-row">

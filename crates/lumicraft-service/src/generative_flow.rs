@@ -522,6 +522,7 @@ impl EditorService {
     /// 存档未接入、SQL 失败或运行时锁损坏。
     pub fn generative_preferences(&self) -> Result<GenerativePreferenceView, ServiceError> {
         let archive = self.archive_handle().ok_or(ServiceError::NoSession)?;
+        self.settle_generative_outcomes();
         let config = archive.generative_config(GENERATIVE_SERVICE)?.unwrap_or(
             crate::archive::GenerativeConfigRecord {
                 service: GENERATIVE_SERVICE.to_string(),
@@ -530,7 +531,14 @@ impl EditorService {
                 updated_at: 0,
             },
         );
-        let store = { crate::lock(&self.generative)?.credential.clone() };
+        let (store, offline, credential_invalid_observed) = {
+            let runtime = crate::lock(&self.generative)?;
+            (
+                runtime.credential.clone(),
+                runtime.network_offline,
+                runtime.credential_invalid,
+            )
+        };
         let (configured, credential_reason) = match store {
             None => (false, Some("credential_store_unavailable")),
             Some(store) => match store.load() {
@@ -539,14 +547,18 @@ impl EditorService {
                 Err(_) => (false, Some("credential_unavailable")),
             },
         };
-        let operation_reason = if config.enabled {
-            if configured {
-                None
-            } else {
-                Some(credential_reason.unwrap_or("credential_missing"))
-            }
-        } else {
+        let credential_invalid = configured && credential_invalid_observed;
+        // 优先级：主动停用 → 缺/失效凭据 → 已观察到的离线 → 可用。
+        let operation_reason = if !config.enabled {
             Some("disabled")
+        } else if !configured {
+            Some(credential_reason.unwrap_or("credential_missing"))
+        } else if credential_invalid {
+            Some("credential_invalid")
+        } else if offline {
+            Some("offline")
+        } else {
+            None
         };
         let operations = GenerativeOperation::ALL
             .iter()
@@ -563,6 +575,8 @@ impl EditorService {
             configured,
             model: supported_model(&config.model),
             credential_reason,
+            offline,
+            credential_invalid,
             operations,
             pricing: PRICING,
             billing_subject: BILLING_SUBJECT,
@@ -601,14 +615,18 @@ impl EditorService {
     ) -> Result<GenerativePreferenceView, ServiceError> {
         let key =
             validate_api_key(raw).map_err(|code| ServiceError::Generative(code.to_string()))?;
-        let store = crate::lock(&self.generative)?
-            .credential
-            .clone()
-            .ok_or_else(|| ServiceError::Generative("credential_store_unavailable".to_string()))?;
-        store
-            .save(&key)
-            .map_err(|code| ServiceError::Generative(code.to_string()))?;
-        crate::lock(&self.generative)?.bump_epoch();
+        // 保存凭据与推进确认代次在同一运行时锁内完成，避免确认在改键期间用旧代次接纳。
+        {
+            let mut runtime = crate::lock(&self.generative)?;
+            let store = runtime.credential.clone().ok_or_else(|| {
+                ServiceError::Generative("credential_store_unavailable".to_string())
+            })?;
+            store
+                .save(&key)
+                .map_err(|code| ServiceError::Generative(code.to_string()))?;
+            runtime.credential_invalid = false;
+            runtime.bump_epoch();
+        }
         self.generative_preferences()
     }
 
@@ -618,14 +636,17 @@ impl EditorService {
     ///
     /// 凭据存储不可用／删除失败或运行时锁损坏。
     pub fn generative_remove_credential(&self) -> Result<GenerativePreferenceView, ServiceError> {
-        let store = crate::lock(&self.generative)?
-            .credential
-            .clone()
-            .ok_or_else(|| ServiceError::Generative("credential_store_unavailable".to_string()))?;
-        store
-            .remove()
-            .map_err(|code| ServiceError::Generative(code.to_string()))?;
-        crate::lock(&self.generative)?.bump_epoch();
+        {
+            let mut runtime = crate::lock(&self.generative)?;
+            let store = runtime.credential.clone().ok_or_else(|| {
+                ServiceError::Generative("credential_store_unavailable".to_string())
+            })?;
+            store
+                .remove()
+                .map_err(|code| ServiceError::Generative(code.to_string()))?;
+            runtime.credential_invalid = false;
+            runtime.bump_epoch();
+        }
         self.generative_preferences()
     }
 
@@ -654,11 +675,16 @@ impl EditorService {
         &self,
         input: GenerativeDraftInput,
     ) -> Result<GenerativeDraftView, ServiceError> {
-        let epoch = {
+        let (epoch, prepare_seq, archive_epoch) = {
             let mut runtime = crate::lock(&self.generative)?;
             runtime.draft = None;
             runtime.pending_outcomes.clear();
-            runtime.confirm_epoch
+            runtime.prepare_seq = runtime.prepare_seq.wrapping_add(1);
+            (
+                runtime.confirm_epoch,
+                runtime.prepare_seq,
+                self.archive_epoch.load(Ordering::SeqCst),
+            )
         };
         let archive = self.archive_handle().ok_or(ServiceError::NoSession)?;
         let config = archive.generative_config(GENERATIVE_SERVICE)?;
@@ -695,7 +721,7 @@ impl EditorService {
             )
         };
 
-        let (work_size, work): ((u32, u32), Option<Srgb8>) =
+        let (work_size, work, pre_expansion): ((u32, u32), Option<Srgb8>, Option<EditDocument>) =
             if input.operation == GenerativeOperation::Background {
                 let snapshot =
                     lumicraft_io::snapshot_with_document(&session.source, &document, revision);
@@ -704,20 +730,20 @@ impl EditorService {
                     session.source.effective_size.1,
                 );
                 let output = snapshot.geometry(extent)?.output();
-                ((output.width, output.height), None)
+                ((output.width, output.height), None, None)
             } else {
                 // 局部补片与扩图请求都读取扩展前的 O 画面（已含当前补片）。
-                let pre_expansion = document_without_expansion(&document);
+                let pre = document_without_expansion(&document);
                 let rendered = self.render_document_preview(
                     &session,
-                    &pre_expansion,
+                    &pre,
                     revision,
                     RenderTarget::Full,
                     &[],
                     None,
                     None,
                 )?;
-                ((rendered.width, rendered.height), Some(rendered))
+                ((rendered.width, rendered.height), Some(rendered), Some(pre))
             };
 
         let decode = |value: Option<&str>| -> Result<Option<LocalMaskData>, ServiceError> {
@@ -730,8 +756,88 @@ impl EditorService {
                 _ => Ok(None),
             }
         };
-        let target_mask = decode(input.mask_png_base64.as_deref())?;
-        let protect_mask = decode(input.protect_png_base64.as_deref())?;
+        let mut target_mask = decode(input.mask_png_base64.as_deref())?;
+        let mut protect_mask = decode(input.protect_png_base64.as_deref())?;
+        // V4-24/1.2：套索／画笔／保护形状与已确认蒙版选区按同一口径栅格化为 O 网格蒙版。
+        if input.target_shape.is_some()
+            || input.protect_shape.is_some()
+            || input.target_mask_id.is_some()
+        {
+            if !matches!(
+                input.operation,
+                GenerativeOperation::Erase | GenerativeOperation::Replace
+            ) {
+                return Err(error("shape_unsupported"));
+            }
+            let pre = pre_expansion
+                .as_ref()
+                .ok_or_else(|| error("work_missing"))?;
+            let source_size = session.source.effective_size;
+            let snapshot = lumicraft_io::snapshot_with_document(&session.source, pre, revision);
+            let ranges =
+                crate::manual_mask_range::resolve_range_bindings(self, &snapshot, source_size)?;
+            let basis_for_expansion = placement_basis(&session, pre, work_size);
+            let expansion = active_expansion_pixels(&document, &basis_for_expansion);
+            let refine = lumicraft_core::CoverageRefine::default();
+            if let Some(shape) = input.target_shape.as_ref() {
+                let mask = crate::generative_mask::rasterize_shape(
+                    &crate::generative_mask::ShapeRaster {
+                        shape,
+                        refine: &refine,
+                        bindings: &ranges,
+                    },
+                    work_size,
+                    input.shape_frame.as_ref(),
+                    expansion,
+                )
+                .map_err(error)?;
+                target_mask = Some(crate::generative_mask::merge_masks(target_mask, mask));
+            }
+            if let Some(shape) = input.protect_shape.as_ref() {
+                let mask = crate::generative_mask::rasterize_shape(
+                    &crate::generative_mask::ShapeRaster {
+                        shape,
+                        refine: &refine,
+                        bindings: &ranges,
+                    },
+                    work_size,
+                    input.shape_frame.as_ref(),
+                    expansion,
+                )
+                .map_err(error)?;
+                protect_mask = Some(crate::generative_mask::merge_masks(protect_mask, mask));
+            }
+            if let Some(mask_id) = input.target_mask_id {
+                let geometry = crate::mask_overlay::frame_geometry_of(pre, source_size)?;
+                let person = crate::person::resolve_person_attachment(self, &snapshot)?;
+                let warp = crate::warp::resolve_warp_attachment(
+                    self,
+                    &snapshot,
+                    pre.warp.as_ref(),
+                    person.as_ref(),
+                )?;
+                let deform = lumicraft_core::DeformField::with_ranges(
+                    warp.as_ref().map(|attachment| &attachment.binding),
+                    pre.refine.as_ref(),
+                    &ranges,
+                )
+                .map_err(|_| ServiceError::Fault("mask.deform"))?;
+                let compiled =
+                    lumicraft_core::CompiledMasks::compile(snapshot.manual_masks.as_ref(), &ranges);
+                let index = compiled
+                    .iter()
+                    .position(|mask| mask.id() == mask_id)
+                    .ok_or_else(|| error("mask_selection_missing"))?;
+                let mask = crate::generative_mask::rasterize_source_weight(
+                    work_size,
+                    &geometry,
+                    deform.is_effective().then_some(&deform),
+                    source_size,
+                    |x, y| compiled.weight_at(index, x, y),
+                );
+                target_mask = Some(crate::generative_mask::merge_masks(target_mask, mask));
+            }
+        }
         let blend_radius = match input.blend_radius {
             Some(radius) if radius > MAX_BLEND_RADIUS => return Err(error("blend_radius_range")),
             Some(radius) => radius,
@@ -756,8 +862,17 @@ impl EditorService {
         })
         .map_err(error)?;
 
+        // 成像完成后复查：仍属本次准备、当前照片/版本/修订未变且档库未切换才发布。
+        let latest = self.generative_state_token()?;
         let mut runtime = crate::lock(&self.generative)?;
-        if runtime.confirm_epoch != epoch {
+        if runtime.confirm_epoch != epoch
+            || runtime.prepare_seq != prepare_seq
+            || self.archive_epoch.load(Ordering::SeqCst) != archive_epoch
+            || latest.activation != activation
+            || latest.variant_id != variant_id
+            || latest.revision != revision
+            || latest.has_draft
+        {
             return Err(ServiceError::Stale("generative_draft"));
         }
         let id = runtime.next_draft();
@@ -783,6 +898,7 @@ impl EditorService {
             request_id: String::new(),
             candidate_revision: 0,
             edge_feather: 0,
+            archive_epoch,
         };
         let view = draft_view(&draft);
         runtime.draft = Some(draft);
@@ -1111,12 +1227,43 @@ impl EditorService {
         token: u64,
     ) -> Result<GenerativeConfirmReceipt, ServiceError> {
         self.settle_generative_outcomes();
-        let state_token = self.generative_state_token()?;
         let mut runtime = crate::lock(&self.generative)?;
+        // V4-24/2.2：先重查当前档库、照片/版本/修订、配置与草稿代次，再消费令牌。
+        let archive_epoch_now = self.archive_epoch.load(Ordering::SeqCst);
+        let archive = self.archive_handle().ok_or(ServiceError::NoSession)?;
+        let enabled_now = archive
+            .generative_config(GENERATIVE_SERVICE)?
+            .is_some_and(|config| config.enabled);
+        if !enabled_now {
+            if runtime
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.id == draft_id)
+            {
+                runtime.draft = None;
+            }
+            return Err(error("disabled"));
+        }
+        let archive_matches = runtime
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.archive_epoch == archive_epoch_now);
+        if !archive_matches {
+            if runtime
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.id == draft_id)
+            {
+                runtime.draft = None;
+            }
+            return Err(ServiceError::Stale("generative_confirmation"));
+        }
+        // 锁内再读一次活动上下文，避免校验期间切图/切版仍被接纳。
+        let latest = self.generative_state_token()?;
         if !draft_matches(
             runtime.draft.as_ref(),
             draft_id,
-            &state_token,
+            &latest,
             runtime.confirm_epoch,
         ) {
             if runtime
@@ -1326,6 +1473,7 @@ impl EditorService {
         let outcome = transport.query(&request_id, &|| false);
         let token = self.generative_state_token()?;
         let mut runtime = crate::lock(&self.generative)?;
+        runtime.observe_query_outcome(&outcome);
         if !draft_matches(
             runtime.draft.as_ref(),
             draft_id,
@@ -1933,6 +2081,10 @@ impl EditorService {
         if pending.is_empty() {
             return;
         }
+        // 即使回执不属于当前草稿，也记下实际请求观察到的连通性与凭据状态（仅本机记录）。
+        for item in &pending {
+            runtime.observe_submit_outcome(&item.outcome);
+        }
         let epoch = runtime.confirm_epoch;
         let Some(draft) = runtime.draft.as_mut() else {
             return;
@@ -1971,6 +2123,35 @@ impl EditorService {
 }
 
 /// 冻结采用时的放置依据：原片身份、O 尺寸、源到 O 映射与影响位置的图层结构摘要。
+/// 当前文档中与扩展前 O 画幅放置一致的生效扩图增量；供形状反投判定扩展新增区。
+fn active_expansion_pixels(
+    document: &EditDocument,
+    basis: &lumicraft_core::PlacementBasis,
+) -> crate::generative::ExpansionPixels {
+    document
+        .generative
+        .as_ref()
+        .and_then(|segment| segment.expansion.as_ref())
+        .filter(|expansion| {
+            expansion.enabled
+                && expansion.basis.matches(
+                    &basis.source_hex,
+                    basis.o_width,
+                    basis.o_height,
+                    &basis.mapping_key,
+                    &basis.layer_key,
+                )
+        })
+        .map_or_else(crate::generative::ExpansionPixels::default, |expansion| {
+            crate::generative::ExpansionPixels {
+                left: expansion.left,
+                top: expansion.top,
+                right: expansion.right,
+                bottom: expansion.bottom,
+            }
+        })
+}
+
 fn placement_basis(
     session: &crate::Session,
     document: &lumicraft_core::EditDocument,

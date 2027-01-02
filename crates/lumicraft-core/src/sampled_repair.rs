@@ -18,7 +18,7 @@ pub mod eval;
 
 pub use eval::{
     RangeLookup, SampledRepairResolver, SourceSuggestion, repair_protection_weight,
-    search_sampled_source,
+    repair_shape_weight, search_sampled_source,
 };
 
 use crate::document::{DocumentError, GradientEnd};

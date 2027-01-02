@@ -28,6 +28,12 @@ import {
   type LayerTreeController,
 } from "./layer_tree_controller.js";
 import { maskWhite, maskBlack, maskFromObject, projectedMask, setEdge, setMaskDetachedTransform } from "./layer_tree_mask.js";
+import {
+  backgroundDraftSummary,
+  backgroundEntryState,
+  backgroundErrorHint,
+  buildBackgroundRequest,
+} from "./generative_background.js";
 import { createLayerThumbLoader, thumbKeyOf, type LayerThumbEntry } from "./layer_tree_thumbs.js";
 import { confirmContextFrom } from "../shared/confirm_context.js";
 import {
@@ -69,6 +75,11 @@ export interface LayerTreePanelHost {
   selectedManualMaskId?: () => number | null;
   setCandidatePreview?: (draft: BackgroundDraft | null) => void;
   refreshStatus?: () => Promise<void> | void;
+  /** V4-24/2.1：用已准备的草稿打开正式发送确认框。 */
+  openGenerativeConfirm?: (
+    view: any,
+    options: { onConfirmed?: (receipt: unknown) => void; onCancelled?: (view: any) => void },
+  ) => void;
 }
 
 export interface LayerTreePanel {
@@ -98,6 +109,8 @@ export interface LayerTreePanel {
   }) => boolean;
   markBackgroundCandidateFailed: (serviceGeneration: number, reason?: string) => void;
   resetBackgroundDraft: (message?: string) => void;
+  /** V4-24/1.3：从「生成背景」入口进入按当前主体生成背景的草稿（只做本机检查与准备）。 */
+  openGenerativeBackground: () => void;
 }
 
 interface LayerDiagnosticWire {
@@ -321,6 +334,14 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     bgSourcesCancel: get<HTMLButtonElement>(doc, "layer-tree-bg-sources-cancel"),
     bgCommit: get<HTMLButtonElement>(doc, "layer-tree-bg-commit"),
     bgCancel: get<HTMLButtonElement>(doc, "layer-tree-bg-cancel"),
+    bgGenerativeDraft: get(doc, "layer-generative-draft"),
+    bgGenerativeTarget: get(doc, "layer-generative-target"),
+    bgGenerativeDescription: get<HTMLInputElement>(doc, "layer-generative-description"),
+    bgGenerativePrepare: get<HTMLButtonElement>(doc, "layer-generative-prepare"),
+    bgGenerativeSend: get<HTMLButtonElement>(doc, "layer-generative-send"),
+    bgGenerativeExit: get<HTMLButtonElement>(doc, "layer-generative-exit"),
+    bgGenerativeResult: get(doc, "layer-generative-result"),
+    bgGenerativePrompt: get(doc, "layer-generative-prompt"),
     matchEv: get<HTMLInputElement>(doc, "layer-tree-match-ev"),
     matchTemp: get<HTMLInputElement>(doc, "layer-tree-match-temp"),
     matchExposure: get<HTMLInputElement>(doc, "layer-tree-match-exposure"),
@@ -746,6 +767,156 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
     } catch (err) {
       showError(err);
     }
+  }
+
+  interface GenerativeBackgroundDraft {
+    subjectId: number;
+    subjectName: string;
+    locationText: string;
+    replacesExisting: boolean;
+    origin: BackgroundOrigin;
+    description: string;
+    busy: boolean;
+    error: string;
+    draft: any | null;
+  }
+  let generativeBackground: GenerativeBackgroundDraft | null = null;
+
+  function syncGenerativeBackgroundPanel() {
+    const gen = generativeBackground;
+    setHidden(el.bgGenerativeDraft, !gen);
+    if (!gen) return;
+    setText(
+      el.bgGenerativeTarget,
+      `主体「${gen.subjectName}」 · ${gen.locationText}`,
+    );
+    if (el.bgGenerativeDescription) {
+      el.bgGenerativeDescription.disabled = gen.busy;
+      if (el.bgGenerativeDescription.value !== gen.description) {
+        el.bgGenerativeDescription.value = gen.description;
+      }
+    }
+    if (el.bgGenerativePrepare) el.bgGenerativePrepare.disabled = gen.busy;
+    if (el.bgGenerativeSend) {
+      setHidden(el.bgGenerativeSend, !(gen.draft && gen.draft.confirmationToken && !gen.busy));
+    }
+    setText(
+      el.bgGenerativeResult,
+      gen.busy
+        ? "正在准备发送包（只做本机冻结，不发送）…"
+        : gen.error
+          ? gen.error
+          : gen.draft
+            ? `已准备：${backgroundDraftSummary(gen.draft)}`
+            : "",
+    );
+    if (el.bgGenerativePrompt) {
+      const prompt = gen.draft?.prompt ?? "";
+      setHidden(el.bgGenerativePrompt, prompt === "");
+      setText(el.bgGenerativePrompt, prompt === "" ? "" : `实际发送文字：${prompt}`);
+    }
+  }
+
+  function exitGenerativeBackground(reason = "") {
+    const gen = generativeBackground;
+    generativeBackground = null;
+    syncGenerativeBackgroundPanel();
+    if (gen?.draft?.draftId != null) {
+      void host.invoke("prod_generative_draft_discard", { draftId: gen.draft.draftId }).catch(() => {});
+    }
+    if (reason) panelStatus(reason);
+  }
+
+  function openGenerativeBackground() {
+    const sel = controller.selectedNode();
+    if (!sel) {
+      panelStatus("请先在图层列表中选中主体内容层。");
+      return;
+    }
+    const state = backgroundEntryState(controller.tree(), sel.id);
+    if (!state.ok) {
+      generativeBackground = null;
+      syncGenerativeBackgroundPanel();
+      panelStatus(state.hint);
+      return;
+    }
+    generativeBackground = {
+      subjectId: sel.id,
+      subjectName: state.subjectName,
+      locationText: state.locationText,
+      replacesExisting: state.replacesExisting,
+      origin: backgroundOrigin(host.readContext()),
+      description: "",
+      busy: false,
+      error: "",
+      draft: null,
+    };
+    syncGenerativeBackgroundPanel();
+    panelStatus(
+      `生成背景：${state.locationText}；只发送文字与输出规格，主体在本机合成。`,
+    );
+  }
+
+  async function prepareGenerativeBackground() {
+    const gen = generativeBackground;
+    if (!gen || gen.busy) return;
+    gen.busy = true;
+    gen.error = "";
+    gen.draft = null;
+    syncGenerativeBackgroundPanel();
+    const built = buildBackgroundRequest({
+      subjectNodeId: gen.subjectId,
+      description: gen.description,
+    });
+    if (built.error) {
+      gen.busy = false;
+      gen.error = built.error;
+      syncGenerativeBackgroundPanel();
+      return;
+    }
+    const origin = backgroundOrigin(host.readContext());
+    try {
+      const view = await host.invoke("prod_generative_draft_prepare", { req: built.req });
+      if (generativeBackground !== gen) return;
+      if (!sameBackgroundOrigin(origin, backgroundOrigin(host.readContext()))) {
+        gen.error = "已切换照片、版本或选中对象：请重新准备生成背景发送包。";
+        if (view?.draftId != null) {
+          void host.invoke("prod_generative_draft_discard", { draftId: view.draftId }).catch(() => {});
+        }
+      } else {
+        gen.draft = view;
+      }
+    } catch (err) {
+      if (generativeBackground === gen) {
+        gen.error = `未准备成功：${backgroundErrorHint(err)}`;
+      }
+    } finally {
+      if (generativeBackground === gen) {
+        gen.busy = false;
+        syncGenerativeBackgroundPanel();
+      }
+    }
+  }
+
+  function openGenerativeBackgroundConfirm() {
+    const gen = generativeBackground;
+    if (!gen?.draft?.confirmationToken) return;
+    const draft = gen.draft;
+    host.openGenerativeConfirm?.(draft, {
+      onConfirmed: () => {
+        if (generativeBackground === gen) {
+          gen.draft = { ...draft, confirmationToken: null, confirmed: true };
+          syncGenerativeBackgroundPanel();
+        }
+        panelStatus("已确认发送：等待背景候选返回；采用前不会改写图层。");
+      },
+      onCancelled: (view: any) => {
+        if (generativeBackground === gen && gen.draft?.draftId === view?.draftId) {
+          gen.draft = { ...gen.draft, confirmationToken: null };
+          syncGenerativeBackgroundPanel();
+        }
+      },
+    });
   }
 
   function renderLegacy() {
@@ -1258,6 +1429,10 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
   }
 
   function render() {
+    // V4-24/1.3：切换选中图层时作废生成背景草稿，不把旧主体带到新选择上。
+    if (generativeBackground && controller.selectedNode()?.id !== generativeBackground.subjectId) {
+      exitGenerativeBackground("已切换选中图层，生成背景草稿已作废。");
+    }
     if (pendingAdjustmentTarget) {
       const treeNow = currentTree();
       const loc = locateNode(treeNow, pendingAdjustmentTarget.adjustmentId);
@@ -1753,6 +1928,23 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
       });
     }
     if (el.bgSourcesCancel) el.bgSourcesCancel.addEventListener("click", () => setHidden(el.bgSources, true));
+    el.bgGenerativeDescription?.addEventListener("input", () => {
+      if (!generativeBackground) return;
+      generativeBackground.description = el.bgGenerativeDescription?.value ?? "";
+      if (generativeBackground.error) {
+        generativeBackground.error = "";
+        syncGenerativeBackgroundPanel();
+      }
+    });
+    el.bgGenerativePrepare?.addEventListener("click", () => {
+      void prepareGenerativeBackground();
+    });
+    el.bgGenerativeSend?.addEventListener("click", () => {
+      openGenerativeBackgroundConfirm();
+    });
+    el.bgGenerativeExit?.addEventListener("click", () => {
+      exitGenerativeBackground("已退出生成背景草稿。");
+    });
     if (el.bgDetect) {
       el.bgDetect.addEventListener("click", () => { void detectSubjectForBackground(); });
     }
@@ -2051,6 +2243,7 @@ export function createLayerTreePanel(host: LayerTreePanelHost): LayerTreePanel {
   return {
     render,
     controller,
+    openGenerativeBackground,
     invalidateLegacy: () => layerController.invalidate(),
     diagnoseLegacy: () => layerController.diagnose(),
     pickFile,

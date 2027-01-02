@@ -100,6 +100,22 @@ impl ExpansionPixels {
     }
 }
 
+/// 形状坐标所在的当前呈现帧：服务据此把呈现帧坐标反投到扩展前 O 画幅。
+/// 缩放由呈现帧尺寸与最终画幅尺寸之比得出，旋转绕帧中心，扩展新增区视为越界。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GenerativeShapeFrame {
+    /// 呈现帧像素尺寸（画布上实际显示的帧）。
+    pub width: u32,
+    pub height: u32,
+    /// 呈现帧相对最终画幅的顺时针旋转角（度，绕中心；默认 0）。
+    #[serde(default)]
+    pub rotation_degrees: f64,
+    /// 呈现帧是否已包含当前生效扩图的新增区域。
+    #[serde(default)]
+    pub includes_expansion: bool,
+}
+
 /// 发起生成草稿的输入：操作、描述、可选蒙版与边界。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -113,6 +129,18 @@ pub struct GenerativeDraftInput {
     /// 保护遮罩 PNG（base64）：白色（不透明）处禁止修改；尺寸等于当前 O 画幅。
     #[serde(default)]
     pub protect_png_base64: Option<String>,
+    /// 目标形状（套索／画笔／已确认选区组件），坐标按 `shape_frame` 解释，缺省为 O 坐标。
+    #[serde(default)]
+    pub target_shape: Option<lumicraft_core::RepairShape>,
+    /// 保护形状（画笔／套索），坐标按 `shape_frame` 解释。
+    #[serde(default)]
+    pub protect_shape: Option<lumicraft_core::RepairShape>,
+    /// 已确认手动蒙版作为目标选区（按当前文档求值后反投到 O 画幅）。
+    #[serde(default)]
+    pub target_mask_id: Option<u32>,
+    /// 形状坐标所在的当前呈现帧；省略时形状坐标即扩展前 O 坐标。
+    #[serde(default)]
+    pub shape_frame: Option<GenerativeShapeFrame>,
     /// 允许融合边缘外扩像素（0..=64）。
     #[serde(default)]
     pub blend_radius: Option<u32>,
@@ -177,6 +205,12 @@ pub struct SendPackageSummary {
     pub original_offset_x: i32,
     pub original_offset_y: i32,
     pub sent_rect_on_original: Option<SendRect>,
+    /// 外发上下文说明：实际送入服务的图像范围（可能包含受保护或非目标像素）。
+    pub context_note: String,
+    /// 可编辑范围说明：扣除保护后的目标区域或新增画幅区域。
+    pub editable_note: String,
+    /// 可编辑目标在原画幅上的矩形（补片为扣除保护后的有效范围；其它操作无）。
+    pub editable_rect_on_original: Option<SendRect>,
     pub sent_pixel_fraction: f64,
     pub image_digest: String,
     pub mask_digest: String,
@@ -395,6 +429,10 @@ pub struct GenerativePricing {
 /// 偏好的投影：不含密钥本身，只含配置状态与逐操作可用性。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "启用、已配置、离线与密钥失效分别来自配置、钥匙串和实际请求观察，不能合并"
+)]
 pub struct GenerativePreferenceView {
     pub service: &'static str,
     pub provider: &'static str,
@@ -403,6 +441,10 @@ pub struct GenerativePreferenceView {
     pub model: &'static str,
     /// 密钥侧的稳定原因（缺凭据、钥匙串不可用）；密钥已配置时为 `None`。
     pub credential_reason: Option<&'static str>,
+    /// 依据本机最近一次实际请求结果记录的离线提示；不代表实时探测，也不触发联网。
+    pub offline: bool,
+    /// 密钥已配置但最近一次实际请求被服务判为未授权；更换或移除密钥、或再次成功后清除。
+    pub credential_invalid: bool,
     pub operations: Vec<OperationAvailability>,
     pub pricing: GenerativePricing,
     pub billing_subject: &'static str,
@@ -538,8 +580,14 @@ pub struct GenerativeRuntime {
     pub(crate) next_token: u64,
     /// 后台提交完成但尚未按当前状态落定的回执；下次读取时校验身份后应用或丢弃。
     pub(crate) pending_outcomes: Vec<PendingOutcome>,
+    /// 草稿准备代次：新准备递增；旧准备晚到时不得覆盖新草稿。
+    pub(crate) prepare_seq: u64,
     /// 后台线程累计回执条数（测试与诊断用来等待落定前同步）。
     pub(crate) last_completed_attempt: u64,
+    /// 实际请求观察到网络不可达时的本机提示；只在观察到服务可达后清除。
+    pub(crate) network_offline: bool,
+    /// 实际请求被服务以未授权拒绝后的密钥失效提示；改凭据、移除凭据或成功后清除。
+    pub(crate) credential_invalid: bool,
 }
 
 impl fmt::Debug for GenerativeRuntime {
@@ -552,7 +600,10 @@ impl fmt::Debug for GenerativeRuntime {
             .field("next_draft_id", &self.next_draft_id)
             .field("next_token", &self.next_token)
             .field("pending_outcomes", &self.pending_outcomes.len())
+            .field("prepare_seq", &self.prepare_seq)
             .field("last_completed_attempt", &self.last_completed_attempt)
+            .field("network_offline", &self.network_offline)
+            .field("credential_invalid", &self.credential_invalid)
             .finish()
     }
 }
@@ -562,6 +613,59 @@ impl GenerativeRuntime {
         self.confirm_epoch = self.confirm_epoch.wrapping_add(1);
         // 停用、改凭据或移除凭据时，未提交的草稿与确认一并失效。
         self.draft = None;
+    }
+
+    /// 记录一次实际提交结果对「离线」与「密钥失效」提示的影响；不改任何请求状态。
+    pub(crate) fn observe_submit_outcome(&mut self, outcome: &GenerativeSubmitOutcome) {
+        match outcome {
+            GenerativeSubmitOutcome::Ready(_) => {
+                self.network_offline = false;
+                self.credential_invalid = false;
+            }
+            GenerativeSubmitOutcome::Rejected { code } => match code.as_str() {
+                "provider_unreachable" => self.network_offline = true,
+                "provider_unauthorized" => {
+                    self.network_offline = false;
+                    self.credential_invalid = true;
+                }
+                // 本地未发起：不更新连通性与凭据状态。
+                "provider_spawn" => {}
+                _ => self.network_offline = false,
+            },
+            GenerativeSubmitOutcome::Unknown { code, .. } => {
+                if matches!(
+                    code.as_str(),
+                    "provider_unavailable"
+                        | "provider_http"
+                        | "provider_bad_response"
+                        | "provider_bad_image"
+                        | "provider_response_too_large"
+                ) {
+                    self.network_offline = false;
+                }
+            }
+            GenerativeSubmitOutcome::Cancelled { .. } => {}
+        }
+    }
+
+    /// 记录一次同请求查询结果对可用性提示的影响。
+    pub(crate) fn observe_query_outcome(&mut self, outcome: &GenerativeQueryOutcome) {
+        match outcome {
+            GenerativeQueryOutcome::Pending => self.network_offline = false,
+            GenerativeQueryOutcome::Ready(_) => {
+                self.network_offline = false;
+                self.credential_invalid = false;
+            }
+            GenerativeQueryOutcome::Failed { code } => match code.as_str() {
+                "provider_unreachable" => self.network_offline = true,
+                "provider_unauthorized" => {
+                    self.network_offline = false;
+                    self.credential_invalid = true;
+                }
+                _ => {}
+            },
+            GenerativeQueryOutcome::Unsupported => {}
+        }
     }
 
     pub(crate) fn next_draft(&mut self) -> u64 {

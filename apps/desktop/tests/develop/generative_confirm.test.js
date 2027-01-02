@@ -5,6 +5,7 @@ import {
   cancelNote,
   confirmEnabled,
   confirmTitle,
+  previewNote,
   previewVisibility,
   sendMetaLines,
 } from "../../src/develop/generative_confirm.js";
@@ -23,6 +24,9 @@ const view = {
     scopeKind: "crop",
     purpose: "生成式消除：移除圈定干扰物并补全周围画面",
     scopeNote: "局部区域 400×300（位于原画幅 (100, 100)），缩放到 1024×1024 发送；占原画幅 12.0%",
+    contextNote: "外发上下文：原画幅 (100, 100) 处 400×300 局部裁区，缩放到 1024×1024；裁区内受保护像素也会作为上下文发送",
+    editableNote: "可编辑范围：原画幅 (120, 120) 处 300×220（已扣除保护；发送蒙版透明处为可编辑像素）",
+    editableRectOnOriginal: { x: 120, y: 120, width: 300, height: 220 },
     prompt: "Remove the content...",
     provider: "OpenAI GPT Image API",
     model: "gpt-image-2.5-sunburst",
@@ -55,10 +59,26 @@ const view = {
 
 test("confirm title uses operation label and token enables confirm", () => {
   assert.equal(confirmTitle(view), "生成式消除 · 核对本次发送");
-  assert.equal(confirmEnabled(view), true);
-  assert.equal(confirmEnabled({ ...view, confirmationToken: null }), false);
-  assert.equal(confirmEnabled({ ...view, confirmed: true }), false);
-  assert.equal(confirmEnabled(null), false);
+  assert.equal(confirmEnabled(view, { ready: true }), true);
+  assert.equal(confirmEnabled({ ...view, confirmationToken: null }, { ready: true }), false);
+  assert.equal(confirmEnabled({ ...view, confirmed: true }, { ready: true }), false);
+  assert.equal(confirmEnabled(null, { ready: true }), false);
+});
+
+test("V4-24/2.1 image and mask previews must both be presented before confirm", () => {
+  // 图像与蒙版任一未就绪、失败或缺失都不允许确认。
+  assert.equal(confirmEnabled(view), false);
+  assert.equal(confirmEnabled(view, { ready: false }), false);
+  assert.equal(confirmEnabled(view, { ready: true, failed: true }), false);
+  assert.match(previewNote(view, { ready: false }), /两者均成功显示后才能确认/);
+  assert.match(previewNote(view, { ready: false, failed: true, error: "蒙版预览为空" }), /确认不可用：蒙版预览为空/);
+  assert.equal(previewNote(view, { ready: true }), "");
+  const textOnly = {
+    ...view,
+    send: { ...view.send, hasImage: false, hasMask: false, requestKind: "text_only", scopeKind: "text_only" },
+  };
+  assert.equal(confirmEnabled(textOnly), true, "纯文字请求没有预览要求");
+  assert.equal(previewNote(textOnly, { ready: false }), "");
 });
 
 test("send metadata lists every confirmation item", () => {
@@ -68,6 +88,11 @@ test("send metadata lists every confirmation item", () => {
     "gpt-image-2.5-sunburst",
     "生成式消除",
     "局部区域",
+    "外发上下文：",
+    "受保护像素也会作为上下文发送",
+    "可编辑范围：",
+    "已扣除保护",
+    "可编辑目标：原画幅 (120, 120) 处 300×220",
     "1024×1024",
     "去元数据",
     "透明处为生成区",
@@ -126,6 +151,8 @@ test("expanded canvas and text-only summaries describe placement accurately", ()
   const bgLines = sendMetaLines(background).join("\n");
   assert.ok(bgLines.includes("不发送任何照片像素"));
   assert.ok(bgLines.includes("不发送蒙版"));
+  assert.ok(bgLines.includes("外发上下文："));
+  assert.ok(bgLines.includes("可编辑范围："));
 });
 
 test("cancel note distinguishes consumed confirmation", () => {

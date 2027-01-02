@@ -35,6 +35,7 @@ function drawOverlay() {
   if (view.diagnosticOverlay && drawDiagnosticOverlay) {
     drawDiagnosticOverlay(ctx, view.diagnosticOverlay);
   }
+  if (view.generativePatch) drawGenerativePatchOverlay();
   if (view.gesture && view.fix02Pending > 0) {
     fix02("overlay", {
       intent: view.gesture.intent, coveredT: view.fix02LastInputT,
@@ -688,6 +689,94 @@ function drawHandle(devicePoint) {
 }
 
 /** 源坐标 → 当前画面网格坐标：旋转、裁框原点一次性由构图回执扣掉。 */
+/** V4-24/1.2：生成式草稿范围轮廓；形状坐标按呈现帧像素记录，设备坐标只加居中留白。 */
+function drawGenerativePatchOverlay() {
+  const m = view.mapping;
+  const spec = view.generativePatch;
+  if (!m || !spec) return;
+  const device = (p) => ({ x: p.x + m.dx, y: p.y + m.dy });
+  const drawShape = (shape, color, width, dashed) => {
+    if (!shape) return;
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.setLineDash(dashed ? [5, 4] : []);
+    if (shape.kind === "circle") {
+      const c = device(shape.center);
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, Math.max(3, shape.radius), 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (shape.kind === "brush") {
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      for (const stroke of shape.strokes ?? []) {
+        ctx.lineWidth = Math.max(1.5, stroke.radius * 2);
+        for (const path of stroke.paths ?? []) {
+          if (!path.length) continue;
+          ctx.beginPath();
+          path.forEach((point, index) => {
+            const p = device(point);
+            if (index === 0) ctx.moveTo(p.x, p.y);
+            else ctx.lineTo(p.x, p.y);
+          });
+          if (path.length === 1) {
+            const p = device(path[0]);
+            ctx.lineTo(p.x + 0.01, p.y);
+          }
+          ctx.stroke();
+        }
+      }
+    } else if (shape.kind === "area") {
+      for (const component of shape.components ?? []) {
+        const g = component.geometry;
+        if (!g) continue;
+        if (g.kind === "lasso" && (g.points ?? []).length >= 3) {
+          ctx.beginPath();
+          g.points.forEach((point, index) => {
+            const p = device(point);
+            if (index === 0) ctx.moveTo(p.x, p.y);
+            else ctx.lineTo(p.x, p.y);
+          });
+          ctx.closePath();
+          ctx.stroke();
+        } else if (g.kind === "brush") {
+          drawShape({ kind: "brush", strokes: g.strokes ?? [] }, color, width, dashed);
+        } else if (g.kind === "radial") {
+          const c = device(g.center);
+          ctx.beginPath();
+          ctx.ellipse(c.x, c.y, Math.max(2, g.radius_x), Math.max(2, g.radius_y), 0, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+    }
+    ctx.restore();
+  };
+  drawShape(spec.targetShape, "rgba(255,150,60,0.95)", 1.6, false);
+  drawShape(spec.protectShape, "rgba(106,214,140,0.9)", 1.4, true);
+  const paint = spec.paint;
+  if (paint) {
+    ctx.save();
+    ctx.strokeStyle = paint.kind === "protect"
+      ? "rgba(106,214,140,0.95)"
+      : "rgba(255,150,60,0.95)";
+    ctx.lineWidth = paint.kind === "lasso" ? 1.6 : Math.max(1.5, paint.radius * 2);
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.setLineDash(paint.kind === "protect" ? [5, 4] : []);
+    for (const path of paint.paths ?? []) {
+      if (!path.length) continue;
+      ctx.beginPath();
+      path.forEach((point, index) => {
+        const p = device(point);
+        if (index === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+      });
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+}
+
 function overlayPoint(point) {
   if (!view.composition) return point;
   return geometrySourceToVisible(view.composition, point, view.compositionMode);

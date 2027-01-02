@@ -102,3 +102,27 @@ test("key input validation matches backend constraints", () => {
   assert.equal(keyInputError("short"), "密钥长度应在 20 到 512 个字符之间");
   assert.match(keyInputError("sk-proj-" + "a".repeat(20) + " bad!"), /只能包含/);
 });
+
+test("V4-24/1.1 offline and invalid credential reasons are surfaced", () => {
+  assert.equal(reasonText("offline"), "当前离线，联网后可重试");
+  assert.equal(reasonText("credential_invalid"), "API 密钥无效或已失效");
+  const offline = {
+    ...view,
+    offline: true,
+    operations: view.operations.map((op) => ({ ...op, available: false, reason: "offline" })),
+  };
+  assert.match(statusSummary(offline), /离线/);
+  assert.deepEqual(
+    operationRows(offline).map((row) => row.state),
+    ["当前离线，联网后可重试", "当前离线，联网后可重试", "当前离线，联网后可重试", "当前离线，联网后可重试"],
+  );
+  const invalid = {
+    ...view,
+    credentialInvalid: true,
+    operations: view.operations.map((op) => ({ ...op, available: false, reason: "credential_invalid" })),
+  };
+  assert.match(statusSummary(invalid), /密钥无效或已失效/);
+  assert.match(keyStateText(invalid), /失效/);
+  // 停用仍优先于离线与失效提示。
+  assert.match(statusSummary({ ...offline, enabled: false }), /^已停用/);
+});

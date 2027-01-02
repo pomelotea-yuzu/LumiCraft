@@ -382,7 +382,7 @@ pub use sampled_repair::{
     SAMPLED_REPAIR_DOCUMENT_SCHEMA_VERSION, SAMPLED_REPAIR_ENGINE_VERSION,
     SAMPLED_REPAIR_OPERATOR_V1, SAMPLED_REPAIR_OPERATOR_VERSION, SAMPLED_REPAIR_SEGMENT_VERSION,
     SampledRepair, SampledRepairId, SampledRepairResolver, SampledRepairSegment, SourceMode,
-    SourceSuggestion, repair_protection_weight, search_sampled_source,
+    SourceSuggestion, repair_protection_weight, repair_shape_weight, search_sampled_source,
 };
 pub use skin::{
     SKIN_COVERAGE_RESULT_TYPE, SKIN_HALO, SKIN_MAPPING_VERSION, SKIN_MASK_SCHEMA_VERSION,

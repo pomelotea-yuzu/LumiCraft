@@ -89,6 +89,23 @@ import {
   singlePointStroke,
   toggleItem,
 } from "../develop/sampled_repair_tools.js";
+import {
+  buildPatchRequest,
+  draftPromptText,
+  normalizeBlend,
+  patchErrorHint,
+  patchRangeSummary,
+  preparedDraftText,
+} from "../develop/generative_patch.js";
+import {
+  buildOutpaintRequest,
+  existingExpansionNotice,
+  normalizeExtend,
+  normalizeInnerSeam,
+  outpaintDraftSummary,
+  outpaintErrorHint,
+  outpaintPlan,
+} from "../develop/generative_outpaint.js";
 import { createSampledRepairQueue } from "../develop/sampled_repair_queue.js";
 import { bindSliderControl } from "../develop/slider_binding.js";
 import { confirmContextFrom } from "../shared/confirm_context.js";
@@ -216,6 +233,7 @@ import { createCompareSession } from "../culling/compare_session.js";
 import { createLayoutController } from "../layout/layout_controller.js";
 import { createModelDialogController } from "../develop/model_dialog_controller.js";
 import { createGenerativePrefsController } from "../develop/generative_prefs_controller.js";
+import { createGenerativeEntryController } from "../develop/generative_entry_controller.js";
 import { createGenerativeConfirmController } from "../develop/generative_confirm_controller.js";
 import {
   createFrameProbe,
@@ -838,6 +856,17 @@ const state = {
     queue: [], queueBusy: false, failedHead: null, protectBrush: "paint",
   },
   repairProtectPaint: null,
+  // V4-24/1.2：修复面板的生成式消除／局部替换草稿（形状按当前呈现帧坐标）。
+  generativePatch: {
+    operation: null, tool: "lasso", targetShape: null, protectShape: null,
+    targetMaskId: null, shapeFrame: null, description: "", blendRadius: 8,
+    paint: null, busy: false, error: "", draft: null,
+  },
+  // V4-24/1.4：构图面板的生成式四侧扩图草稿（新尺寸与原画面位置）。
+  outpaintDraft: {
+    open: false, left: 0, top: 0, right: 0, bottom: 0, seam: 0,
+    description: "", busy: false, error: "", draft: null,
+  },
   // V4-17/4：人像手工建人当前笔迹（松手后提交到服务暂存）。
   portraitPaint: null,
   // V4-17/5：人物/部位有效覆盖视图与当前目标（按呈现帧对齐）。
@@ -1265,6 +1294,8 @@ async function refreshVariantIdentity() {
 }
 
 let exportController = null;
+// V4-24/1.1：三处工具的生成式入口可用状态控制器（开工具时按需本机读取）。
+let generativeEntryController = null;
 // FIX10 · 任务25：任务面板与迁移视图由 shell/task_session.js 装配并随生命周期释放。
 const { taskController, migrationPanel } = createTaskSession({
   document,
@@ -1507,6 +1538,8 @@ const styleController = createStyleController({
       layerTreePanel.invalidateLegacy();
       renderLayers();
       void layerTreePanel.diagnoseLegacy().then(renderLayers);
+      // V4-24/1.1：打开图层（换背景）时读取本机可用状态，不发起外部请求。
+      void generativeEntryController?.refresh?.();
     } else {
       resetLayerBackgroundDraft("已退出图层，换底草稿已作废。");
     }
@@ -1767,6 +1800,9 @@ const layerTreePanel = createLayerTreePanel({
   selectedManualMaskId: () => maskPanel.state.selectedMaskId ?? null,
   refreshStatus,
   setCandidatePreview: setBackgroundCandidatePreview,
+  openGenerativeConfirm: (view, options) => {
+    generativeConfirmController.open(view, options);
+  },
 });
 
 function renderLayers() {
@@ -3807,6 +3843,14 @@ async function setTool(tool) {
   // V3-07：离开裁剪工具时，未完成的构图草稿按"放弃"处理（R1：切工具须先有草稿决策；
   // 这里先落定再让 invalidateContext 冻结上下文，避免旧守门把活跃手势直接清掉）。
   if (previous === "crop" && state.cropDraft) await abandonCropDraft();
+  // V4-24/1.2：离开修复工具时放弃生成式草稿（不写文档、丢弃未确认草稿）。
+  if (previous === "repair" && tool !== "repair" && state.generativePatch.operation) {
+    await exitGenerativePatch();
+  }
+  // V4-24/1.4：离开构图工具时放弃扩图草稿；现有扩图与构图保持不变。
+  if (previous === "crop" && tool !== "crop" && state.outpaintDraft.open) {
+    await exitOutpaintDraft();
+  }
   await invalidateContext();
   state.tool = tool;
   if (state.panDrag) endPanDrag(true);
@@ -3827,6 +3871,8 @@ async function setTool(tool) {
   localControlsEl.hidden = tool !== "gradient";
   portraitControlsEl.hidden = tool !== "portrait";
   repairControlsEl.hidden = tool !== "repair";
+  // V4-24/1.1：打开修复/构图面板时读取本机可用状态，不发起外部请求。
+  if (tool === "repair" || tool === "crop") void generativeEntryController?.refresh?.();
   panelBody.scrollTop = !inTool ? state.panelScrollTop : 0;
   // 焦点：已有可见导航焦点不抢；被隐藏的「返回调整」交还给顶栏「调整」。
   const hiddenActive = active && active !== document.body
@@ -3853,6 +3899,534 @@ async function setTool(tool) {
 }
 
 // ---- V4-12/7：观察点、几何核对与会话内记忆 ----
+// ---------- V4-24/1.2：修复面板的生成式消除／局部替换草稿（只做本机准备，不自动发送） ----------
+
+function emptyGenerativePatch() {
+  return {
+    operation: null, tool: "lasso", targetShape: null, protectShape: null,
+    targetMaskId: null, shapeFrame: null, description: "", blendRadius: 8,
+    paint: null, busy: false, error: "", draft: null,
+  };
+}
+
+/** 当前文档中生效的扩图增量（只读；无扩图返回 null）。 */
+function generativeExpansionOf(doc) {
+  const expansion = doc?.generative?.expansion;
+  if (!expansion || expansion.enabled === false) return null;
+  const left = Number(expansion.left) || 0;
+  const top = Number(expansion.top) || 0;
+  const right = Number(expansion.right) || 0;
+  const bottom = Number(expansion.bottom) || 0;
+  if (left + top + right + bottom <= 0) return null;
+  return { left, top, right, bottom };
+}
+
+/** 呈现帧描述：形状按画布实际显示帧像素记录，由服务反投到扩展前 O 画幅。 */
+function generativeShapeFrame() {
+  const frame = state.frame;
+  const active = activeViewGrid();
+  if (!frame?.width || !frame?.height || !active) return null;
+  const base = active.grid;
+  const exp = generativeExpansionOf(current());
+  const includesExpansion = Boolean(exp)
+    && frame.width === base.width + exp.left + exp.right
+    && frame.height === base.height + exp.top + exp.bottom;
+  return { width: frame.width, height: frame.height, rotationDegrees: 0, includesExpansion };
+}
+
+function sameShapeFrame(a, b) {
+  return Boolean(a && b)
+    && a.width === b.width && a.height === b.height
+    && a.rotationDegrees === b.rotationDegrees
+    && a.includesExpansion === b.includesExpansion;
+}
+
+/** 指针 → 呈现帧像素坐标（未除缩放、未加裁片原点）。 */
+function pointerFramePoint(event) {
+  const m = state.mapping;
+  const rect = canvas.getBoundingClientRect?.();
+  if (!m || !rect) return null;
+  const x = (event.clientX - rect.left) * m.backing - m.dx;
+  const y = (event.clientY - rect.top) * m.backing - m.dy;
+  return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
+}
+
+function freshGenerativeDraft(draft) {
+  return draft && draft.confirmationToken && !draft.confirmed
+    && draft.activation === state.activationId && draft.baselineRevision === state.revision
+    ? draft
+    : null;
+}
+
+function openPatchGenerativeConfirm() {
+  const gp = state.generativePatch;
+  const draft = freshGenerativeDraft(gp.draft);
+  if (!draft) return;
+  generativeConfirmController.open(draft, {
+    onConfirmed: () => {
+      if (state.generativePatch === gp) {
+        gp.draft = { ...draft, confirmationToken: null, confirmed: true };
+        syncGenerativePatchPanel();
+      }
+      status("已确认发送：正在后台生成，候选返回前不改变已保存编辑。");
+    },
+    onCancelled: (view) => {
+      if (state.generativePatch === gp && gp.draft?.draftId === view?.draftId) {
+        gp.draft = { ...gp.draft, confirmationToken: null };
+        syncGenerativePatchPanel();
+      }
+    },
+  });
+}
+
+function syncGenerativePatchPanel() {
+  const gp = state.generativePatch;
+  const panel = document.getElementById("generative-patch");
+  if (!panel) return;
+  const active = Boolean(gp.operation);
+  panel.hidden = !active;
+  if (!active) return;
+  for (const tool of ["lasso", "brush", "protect"]) {
+    document.getElementById(`generative-patch-${tool}`)?.setAttribute(
+      "aria-pressed", String(gp.tool === tool));
+  }
+  const useMask = document.getElementById("generative-patch-use-mask");
+  useMask?.setAttribute("aria-pressed", String(gp.targetMaskId != null));
+  const desc = document.getElementById("generative-patch-description");
+  if (desc) {
+    desc.placeholder = gp.operation === "replace"
+      ? "描述要替换成什么（必填）"
+      : "补充说明（可选）；准备后显示服务实际收到的文字";
+  }
+  const blend = document.getElementById("generative-patch-blend");
+  if (blend && document.activeElement !== blend) blend.value = String(gp.blendRadius);
+  const hint = document.getElementById("generative-patch-hint");
+  if (hint) {
+    const toolHint = gp.tool === "protect"
+      ? "在画面上画保护（保留原像素）"
+      : gp.tool === "brush"
+        ? "在画面上涂抹目标范围"
+        : "在画面上圈出目标范围";
+    hint.textContent = `${patchRangeSummary(gp)} · ${toolHint}`;
+  }
+  const result = document.getElementById("generative-patch-result");
+  if (result) {
+    const stale = gp.draft && (gp.draft.activation !== state.activationId
+      || gp.draft.baselineRevision !== state.revision);
+    if (gp.error) result.textContent = gp.error;
+    else if (gp.busy) result.textContent = "正在准备发送包（只做本机编码与冻结，不发送）…";
+    else if (gp.draft && !stale) result.textContent = `已准备：${preparedDraftText(gp.draft)}`;
+    else if (stale) result.textContent = "画面或版本已变化，旧草稿失效：请重新准备发送包。";
+    else result.textContent = "";
+  }
+  const promptEl = document.getElementById("generative-patch-prompt");
+  if (promptEl) {
+    const fresh = gp.draft && gp.draft.activation === state.activationId
+      && gp.draft.baselineRevision === state.revision;
+    promptEl.hidden = !fresh;
+    promptEl.textContent = fresh ? draftPromptText(gp.draft) : "";
+  }
+  const prepare = document.getElementById("generative-patch-prepare");
+  if (prepare) prepare.disabled = gp.busy;
+  const send = document.getElementById("generative-patch-send");
+  if (send) send.hidden = !freshGenerativeDraft(gp.draft);
+}
+
+async function exitGenerativePatch(reason = "") {
+  const gp = state.generativePatch;
+  const draftId = gp.draft?.draftId;
+  const hadOperation = Boolean(gp.operation);
+  state.generativePatch = emptyGenerativePatch();
+  state.generativePatch.description = "";
+  syncGenerativePatchPanel();
+  scheduleOverlay();
+  if (draftId != null) {
+    try { await invoke("prod_generative_draft_discard", { draftId }); } catch { /* 草稿已过期 */ }
+  }
+  if (reason) status(reason);
+  else if (hadOperation) status("已退出生成草稿；已确认的编辑保持不变。");
+}
+
+function enterGenerativePatch(operation) {
+  if (operation !== "erase" && operation !== "replace") return;
+  const previous = state.generativePatch;
+  state.generativePatch = {
+    ...emptyGenerativePatch(),
+    operation,
+    tool: "lasso",
+    description: previous.operation === operation ? previous.description : "",
+  };
+  syncGenerativePatchPanel();
+  status(operation === "erase"
+    ? "生成式消除：用套索或画笔圈定目标，可加保护；准备只做本机冻结，不发送。"
+    : "局部替换：圈定目标并填写替换描述；准备只做本机冻结，不发送。");
+}
+
+function setGenerativePatchTool(tool) {
+  const gp = state.generativePatch;
+  if (!gp.operation) return;
+  if (!["lasso", "brush", "protect"].includes(tool)) return;
+  gp.tool = tool;
+  status(tool === "protect" ? "保护画笔：在画面上画要保留原像素的区域。"
+    : tool === "brush" ? "画笔：在画面上涂抹要处理的目标范围。" : "套索：在画面上圈出要处理的范围。");
+  syncGenerativePatchPanel();
+}
+
+function clearGenerativePatchRange() {
+  const gp = state.generativePatch;
+  gp.targetShape = null;
+  gp.protectShape = null;
+  gp.targetMaskId = null;
+  gp.shapeFrame = null;
+  gp.error = "";
+  gp.draft = null;
+  syncGenerativePatchPanel();
+  scheduleOverlay();
+  status("已清除生成范围与保护。");
+}
+
+function useConfirmedGenerativeMask() {
+  const gp = state.generativePatch;
+  if (!gp.operation) return;
+  const maskId = maskPanel.state.selectedMaskId;
+  if (maskId == null) {
+    status("先在蒙版面板选择一个已确认的蒙版，再用作生成目标范围。");
+    return;
+  }
+  gp.targetMaskId = maskId;
+  gp.targetShape = null;
+  gp.shapeFrame = null;
+  gp.error = "";
+  gp.draft = null;
+  syncGenerativePatchPanel();
+  scheduleOverlay();
+  status(`已选用蒙版 #${maskId} 作为生成目标范围（按当前文档求值反投）。`);
+}
+
+async function prepareGenerativePatch() {
+  const gp = state.generativePatch;
+  if (!gp.operation || gp.busy) return;
+  gp.busy = true;
+  gp.error = "";
+  gp.draft = null;
+  syncGenerativePatchPanel();
+  const built = buildPatchRequest(gp);
+  if (built.error) {
+    gp.busy = false;
+    gp.error = built.error;
+    syncGenerativePatchPanel();
+    return;
+  }
+  const activation = state.activationId;
+  const revision = state.revision;
+  try {
+    const view = await invoke("prod_generative_draft_prepare", { req: built.req });
+    if (state.activationId !== activation || state.revision !== revision
+      || state.generativePatch !== gp) return;
+    gp.draft = view;
+  } catch (error) {
+    if (state.activationId === activation && state.revision === revision
+      && state.generativePatch === gp) {
+      gp.error = `未准备成功：${patchErrorHint(error)}`;
+    }
+  } finally {
+    if (state.generativePatch === gp) {
+      gp.busy = false;
+      syncGenerativePatchPanel();
+    }
+  }
+}
+
+async function finishGenerativePatchPaint(event) {
+  const gp = state.generativePatch;
+  const paint = gp?.paint;
+  if (!paint || paint.pointerId !== event.pointerId) return false;
+  gp.paint = null;
+  try { canvas.releasePointerCapture?.(event.pointerId); } catch { /* 无捕获 */ }
+  const paths = paint.paths.filter((path) => path.length > 0);
+  scheduleOverlay();
+  if (!paths.length) {
+    syncGenerativePatchPanel();
+    return true;
+  }
+  if (gp.shapeFrame && !sameShapeFrame(gp.shapeFrame, paint.frame)) {
+    gp.targetShape = null;
+    gp.protectShape = null;
+    gp.targetMaskId = null;
+  }
+  gp.shapeFrame = paint.frame;
+  gp.targetMaskId = null;
+  gp.error = "";
+  gp.draft = null;
+  if (paint.kind === "protect") {
+    gp.protectShape = {
+      kind: "brush",
+      strokes: [{ erase: false, radius: paint.radius, feather: 0.5, paths }],
+    };
+  } else if (paint.kind === "lasso") {
+    const polygon = paths.flat();
+    if (polygon.length < 3) {
+      status("套索至少需要三个点围成区域；已忽略本次过短的圈定。");
+    } else {
+      gp.targetShape = lassoShape(polygon, 0.25, 1);
+      gp.protectShape = null;
+    }
+  } else {
+    gp.targetShape = {
+      kind: "brush",
+      strokes: [{ erase: false, radius: paint.radius, feather: 0.5, paths }],
+    };
+    gp.protectShape = null;
+  }
+  syncGenerativePatchPanel();
+  return true;
+}
+
+function wireGenerativePatchControls() {
+  document.getElementById("generative-patch-lasso")?.addEventListener("click", () => setGenerativePatchTool("lasso"));
+  document.getElementById("generative-patch-brush")?.addEventListener("click", () => setGenerativePatchTool("brush"));
+  document.getElementById("generative-patch-protect")?.addEventListener("click", () => setGenerativePatchTool("protect"));
+  document.getElementById("generative-patch-use-mask")?.addEventListener("click", () => useConfirmedGenerativeMask());
+  document.getElementById("generative-patch-clear")?.addEventListener("click", () => clearGenerativePatchRange());
+  document.getElementById("generative-patch-prepare")?.addEventListener("click", () => { void prepareGenerativePatch(); });
+  document.getElementById("generative-patch-send")?.addEventListener("click", () => { openPatchGenerativeConfirm(); });
+  document.getElementById("generative-patch-exit")?.addEventListener("click", () => { void exitGenerativePatch(); });
+  const desc = document.getElementById("generative-patch-description");
+  desc?.addEventListener("input", () => {
+    state.generativePatch.description = desc.value;
+    if (state.generativePatch.error) {
+      state.generativePatch.error = "";
+      syncGenerativePatchPanel();
+    }
+  });
+  const blend = document.getElementById("generative-patch-blend");
+  blend?.addEventListener("input", () => {
+    state.generativePatch.blendRadius = normalizeBlend(blend.value);
+    const gp = state.generativePatch;
+    if (gp.draft || gp.error) {
+      gp.draft = null;
+      gp.error = "";
+      syncGenerativePatchPanel();
+    }
+  });
+}
+
+// ---------- V4-24/1.4：构图面板的生成式扩图草稿（四侧增量、新尺寸与原画面位置） ----------
+
+function emptyOutpaintDraft() {
+  return {
+    open: false, left: 0, top: 0, right: 0, bottom: 0, seam: 0,
+    description: "", busy: false, error: "", draft: null,
+  };
+}
+
+/** 扩展前画幅 O 尺寸：优先用当前构图回执的成片尺寸，退回呈现帧减去现有扩图增量。 */
+function outpaintBaseSize() {
+  const comp = state.geometryReport?.after ?? state.composition;
+  const out = comp?.output;
+  if (out?.width && out?.height) return { width: out.width, height: out.height };
+  const frame = state.frame;
+  const exp = generativeExpansionOf(current());
+  if (!frame?.width || !frame?.height) return null;
+  if (exp) {
+    const width = frame.width - exp.left - exp.right;
+    const height = frame.height - exp.top - exp.bottom;
+    if (width > 0 && height > 0) return { width, height };
+  }
+  return { width: frame.width, height: frame.height };
+}
+
+function openOutpaintGenerativeConfirm() {
+  const od = state.outpaintDraft;
+  const draft = freshGenerativeDraft(od.draft);
+  if (!draft) return;
+  generativeConfirmController.open(draft, {
+    onConfirmed: () => {
+      if (state.outpaintDraft === od) {
+        od.draft = { ...draft, confirmationToken: null, confirmed: true };
+        syncOutpaintPanel();
+      }
+      status("已确认发送：正在后台生成扩图，候选返回前不改变已保存画幅。");
+    },
+    onCancelled: (view) => {
+      if (state.outpaintDraft === od && od.draft?.draftId === view?.draftId) {
+        od.draft = { ...od.draft, confirmationToken: null };
+        syncOutpaintPanel();
+      }
+    },
+  });
+}
+
+function syncOutpaintPanel() {
+  const od = state.outpaintDraft;
+  const panel = document.getElementById("crop-generative-draft");
+  if (!panel) return;
+  panel.hidden = !od.open;
+  if (!od.open) return;
+  const setValue = (id, value) => {
+    const input = document.getElementById(id);
+    if (input && document.activeElement !== input) input.value = String(value);
+  };
+  setValue("crop-outpaint-left", od.left);
+  setValue("crop-outpaint-top", od.top);
+  setValue("crop-outpaint-right", od.right);
+  setValue("crop-outpaint-bottom", od.bottom);
+  setValue("crop-outpaint-seam", od.seam);
+  const desc = document.getElementById("crop-generative-description");
+  if (desc && document.activeElement !== desc) desc.value = od.description;
+  const existing = document.getElementById("crop-generative-existing");
+  if (existing) {
+    const notice = existingExpansionNotice(current()?.generative?.expansion);
+    existing.hidden = notice === "";
+    existing.textContent = notice;
+  }
+  const plan = outpaintPlan({
+    base: outpaintBaseSize(),
+    expansion: { left: od.left, top: od.top, right: od.right, bottom: od.bottom },
+    innerSeam: od.seam,
+  });
+  const summary = document.getElementById("crop-outpaint-summary");
+  if (summary) summary.textContent = plan.ok ? plan.summary : plan.hint;
+  const prepare = document.getElementById("crop-generative-prepare");
+  if (prepare) prepare.disabled = od.busy || !plan.ok;
+  const send = document.getElementById("crop-generative-send");
+  if (send) send.hidden = !freshGenerativeDraft(od.draft);
+  const result = document.getElementById("crop-generative-result");
+  if (result) {
+    const stale = Boolean(od.draft)
+      && (od.draft.activation !== state.activationId || od.draft.baselineRevision !== state.revision);
+    result.textContent = od.error
+      ? od.error
+      : od.busy
+        ? "正在准备扩图发送包（只做本机冻结，不发送）…"
+        : od.draft && !stale
+          ? `已准备：${outpaintDraftSummary(od.draft)}`
+          : stale
+            ? "画面或版本已变化，旧扩图草稿失效：请重新准备发送包。"
+            : "";
+  }
+  const promptEl = document.getElementById("crop-generative-prompt");
+  if (promptEl) {
+    const fresh = Boolean(od.draft)
+      && od.draft.activation === state.activationId && od.draft.baselineRevision === state.revision;
+    promptEl.hidden = !fresh;
+    promptEl.textContent = fresh ? `实际发送文字：${od.draft.prompt}` : "";
+  }
+}
+
+function readOutpaintInputs() {
+  const od = state.outpaintDraft;
+  if (!od.open) return;
+  const read = (id) => Number(document.getElementById(id)?.value ?? 0);
+  od.left = normalizeExtend(read("crop-outpaint-left"));
+  od.top = normalizeExtend(read("crop-outpaint-top"));
+  od.right = normalizeExtend(read("crop-outpaint-right"));
+  od.bottom = normalizeExtend(read("crop-outpaint-bottom"));
+  od.seam = normalizeInnerSeam(read("crop-outpaint-seam"));
+  od.description = document.getElementById("crop-generative-description")?.value ?? "";
+  od.error = "";
+  if (od.draft) od.draft = null;
+  syncOutpaintPanel();
+}
+
+function enterOutpaintDraft() {
+  const previous = state.outpaintDraft;
+  state.outpaintDraft = {
+    ...emptyOutpaintDraft(),
+    open: true,
+    left: previous.open ? previous.left : 0,
+    top: previous.open ? previous.top : 0,
+    right: previous.open ? previous.right : 0,
+    bottom: previous.open ? previous.bottom : 0,
+    seam: previous.open ? previous.seam : 0,
+    description: previous.open ? previous.description : "",
+  };
+  syncOutpaintPanel();
+  status("生成式扩图：填写四侧增量查看新尺寸与原画面位置；准备只做本机冻结，不发送。");
+}
+
+async function exitOutpaintDraft(reason = "") {
+  const od = state.outpaintDraft;
+  const draftId = od.draft?.draftId;
+  state.outpaintDraft = emptyOutpaintDraft();
+  syncOutpaintPanel();
+  if (draftId != null) {
+    try { await invoke("prod_generative_draft_discard", { draftId }); } catch { /* 草稿已过期 */ }
+  }
+  if (reason) status(reason);
+}
+
+async function prepareOutpaintDraft() {
+  const od = state.outpaintDraft;
+  if (!od.open || od.busy) return;
+  const plan = outpaintPlan({
+    base: outpaintBaseSize(),
+    expansion: { left: od.left, top: od.top, right: od.right, bottom: od.bottom },
+    innerSeam: od.seam,
+  });
+  if (!plan.ok) {
+    od.error = plan.hint;
+    syncOutpaintPanel();
+    return;
+  }
+  od.busy = true;
+  od.error = "";
+  od.draft = null;
+  syncOutpaintPanel();
+  const built = buildOutpaintRequest({
+    description: od.description,
+    expansion: { left: od.left, top: od.top, right: od.right, bottom: od.bottom },
+    innerSeam: od.seam,
+  });
+  const activation = state.activationId;
+  const revision = state.revision;
+  try {
+    const view = await invoke("prod_generative_draft_prepare", { req: built.req });
+    if (state.activationId !== activation || state.revision !== revision
+      || state.outpaintDraft !== od) return;
+    od.draft = view;
+  } catch (error) {
+    if (state.activationId === activation && state.revision === revision
+      && state.outpaintDraft === od) {
+      od.error = `未准备成功：${outpaintErrorHint(error)}`;
+    }
+  } finally {
+    if (state.outpaintDraft === od) {
+      od.busy = false;
+      syncOutpaintPanel();
+    }
+  }
+}
+
+function wireOutpaintControls() {
+  for (const id of [
+    "crop-outpaint-left", "crop-outpaint-top", "crop-outpaint-right", "crop-outpaint-bottom",
+    "crop-outpaint-seam", "crop-generative-description",
+  ]) {
+    const input = document.getElementById(id);
+    input?.addEventListener("input", () => readOutpaintInputs());
+  }
+  document.getElementById("crop-generative-prepare")?.addEventListener("click", () => {
+    void prepareOutpaintDraft();
+  });
+  document.getElementById("crop-generative-send")?.addEventListener("click", () => {
+    openOutpaintGenerativeConfirm();
+  });
+  document.getElementById("crop-generative-cancel")?.addEventListener("click", () => {
+    void exitOutpaintDraft("已取消生成式扩图草稿；现有扩图与构图保持不变。");
+  });
+}
+
+function focusManualGenerativeTool(tool) {
+  // 生成式入口不可用时的本机替代导向：只聚焦既有本机控件，不切换文档、不发送。
+  const target = tool === "repair"
+    ? document.querySelector("#repair-tools [data-repair-tool]")
+    : tool === "layer"
+      ? document.getElementById("layer-tree-bg-try")
+      : document.getElementById("aspect");
+  target?.focus?.({ preventScroll: false });
+}
+
 function rawDevelopSegment(doc) {
   return doc?.raw_develop ?? doc?.rawDevelop ?? null;
 }
@@ -7788,6 +8362,11 @@ function drawOverlay() {
     pendingRepairSource: state.tool === "repair" && !state.compare ? repairPendingSourceMark() : null,
     repairStroke: state.tool === "repair" && !state.compare ? repairStrokePreview() : null,
     repairProtectPaint: state.tool === "repair" && !state.compare ? state.repairProtectPaint : null,
+    generativePatch: state.tool === "repair" && !state.compare ? {
+      targetShape: state.generativePatch.targetShape,
+      protectShape: state.generativePatch.protectShape,
+      paint: state.generativePatch.paint,
+    } : null,
     portraitPaint: state.tool === "portrait" && !state.compare ? state.portraitPaint : null,
     portraitOverlay: state.tool === "portrait" && !state.compare ? state.portraitOverlay : null,
     shapePart: state.tool === "portrait" && !state.compare ? portraitWorkspace?.shapePartView?.() ?? null : null,
@@ -9084,6 +9663,30 @@ canvas.addEventListener("pointerdown", async (event) => {
         await applyPatches([brushPatch(drag)]);
       }
     } else if (state.tool === "repair") {
+      // V4-24/1.2：生成式草稿模式优先接收圈定／保护笔迹（按呈现帧像素记录，不写入修复段）。
+      const gp = state.generativePatch;
+      if (gp.operation && gp.tool) {
+        event.preventDefault();
+        if (gp.paint) return;
+        const frame = generativeShapeFrame();
+        const point = frame ? pointerFramePoint(event) : null;
+        if (!frame || !point) {
+          status("画面映射尚未就绪：请等待画面显示后再圈定生成范围。");
+          return;
+        }
+        const anchored = { x: Math.floor(point.x) + 0.5, y: Math.floor(point.y) + 0.5 };
+        gp.paint = {
+          pointerId: event.pointerId,
+          kind: gp.tool,
+          radius: clampBrushRadius(state.sampledRepair.radius),
+          paths: [[anchored]],
+          frame,
+        };
+        gp.error = "";
+        canvas.setPointerCapture(event.pointerId);
+        scheduleOverlay();
+        return;
+      }
       const modes = canvasModes.snapshot();
       if (modes.repairSourcePick != null || event.altKey) {
         event.preventDefault();
@@ -9138,6 +9741,22 @@ function scheduleOverlay() {
 }
 
 canvas.addEventListener("pointermove", async (event) => {
+  // V4-24/1.2：生成式草稿的圈定／保护笔迹（呈现帧像素坐标）。
+  const gpPaint = state.generativePatch?.paint;
+  if (gpPaint) {
+    if (gpPaint.pointerId !== event.pointerId) return;
+    const point = pointerFramePoint(event);
+    if (!point) return;
+    const anchored = { x: Math.floor(point.x) + 0.5, y: Math.floor(point.y) + 0.5 };
+    const total = gpPaint.paths.reduce((sum, path) => sum + path.length, 0);
+    if (total >= MAX_STROKE_POINTS) return;
+    const last = gpPaint.paths.at(-1)?.at(-1);
+    if (!last || Math.hypot(anchored.x - last.x, anchored.y - last.y) >= 0.5) {
+      gpPaint.paths.at(-1).push(anchored);
+      scheduleOverlay();
+    }
+    return;
+  }
   if (state.portraitPaint) {
     const paint = state.portraitPaint;
     if (paint.pointerId === event.pointerId) {
@@ -9378,6 +9997,7 @@ canvas.addEventListener("pointerup", async (event) => {
     return;
   }
   if (await finishBlurPointer(event)) return;
+  if (await finishGenerativePatchPaint(event)) return;
   if (await finishRepairProtectPointer(event)) return;
   if (state.warpStroke) {
     const stroke = state.warpStroke;
@@ -9457,6 +10077,10 @@ canvas.addEventListener("pointercancel", async () => {
   if (state.blurCenterDrag || state.blurPaint) cancelBlurPointer();
   if (state.repairProtectPaint) {
     state.repairProtectPaint = null;
+    scheduleOverlay();
+  }
+  if (state.generativePatch?.paint) {
+    state.generativePatch.paint = null;
     scheduleOverlay();
   }
   // V4-16/2：指针取消只释放未结算的取点/取源候选，不结束已确认的编辑。
@@ -11839,6 +12463,22 @@ const modelDialogController = createModelDialogController({
 });
 
 createGenerativePrefsController({ document, invoke, openTopLayer, closeTopLayer, fail });
+generativeEntryController = createGenerativeEntryController({
+  document,
+  invoke,
+  onStart: (detail) => {
+    if (detail.tool === "repair") enterGenerativePatch(detail.operation);
+    else if (detail.tool === "layer") layerTreePanel.openGenerativeBackground?.();
+    else if (detail.tool === "crop") enterOutpaintDraft();
+  },
+  onManual: (tool) => focusManualGenerativeTool(tool),
+  onOpenSettings: (page) => {
+    document.dispatchEvent(new CustomEvent("lumicraft:open-settings", { detail: { page } }));
+  },
+});
+lifecycle?.add(() => generativeEntryController?.dispose?.());
+wireGenerativePatchControls();
+wireOutpaintControls();
 const generativeConfirmController = createGenerativeConfirmController({ document, invoke, openTopLayer, closeTopLayer, fail });
 
 const curation = createCurationWorkspace({

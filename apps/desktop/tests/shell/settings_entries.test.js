@@ -409,3 +409,30 @@ test("V4-21/1 离页释放：监听随 dispose 失效，迟到结果不再应用
   assert.equal(doc.getElementById("settings-storage-data-dir").textContent, "—");
   assert.equal(doc.getElementById("settings-about-data-dir").textContent, "—");
 });
+
+test("V4-24/1.1 openPage 把工具入口导向生成式处理页", () => {
+  const { doc } = buildSettingsDom();
+  const dialog = createSettingsDialog({
+    document: doc,
+    theme: themeStub,
+    readPanelModel: () => null,
+    readWorkspaceView: () => null,
+    readCuration: () => null,
+    onOpen: () => {},
+  });
+  const navOf = (page) => doc.querySelectorAll(".settings-nav-item").find((item) => item.dataset.settingsPage === page);
+  const panelOf = (page) => doc.querySelectorAll("[data-settings-panel]").find((p) => p.dataset.settingsPanel === page);
+
+  dialog.openPage("generative");
+  assert.equal(navOf("generative").getAttribute("aria-current"), "true");
+  assert.equal(panelOf("generative").hidden, false);
+  assert.equal(panelOf("appearance").hidden, true);
+  assert.equal(doc.getElementById("settings-title").textContent, "生成式处理");
+  assert.ok(doc.events.includes("lumicraft:settings-generative"), "进入生成式页时通知按需读取状态");
+
+  // 未知页面不改变当前页。
+  dialog.openPage("not-a-page");
+  assert.equal(panelOf("generative").hidden, false);
+  assert.equal(navOf("generative").getAttribute("aria-current"), "true");
+  dialog.dispose?.();
+});

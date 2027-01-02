@@ -13,6 +13,8 @@ export const GENERATIVE_REASON_TEXT = {
   credential_missing: "未配置 API 密钥",
   credential_store_unavailable: "系统钥匙串不可用",
   credential_unavailable: "无法读取已保存的密钥",
+  credential_invalid: "API 密钥无效或已失效",
+  offline: "当前离线，联网后可重试",
 };
 
 export function operationLabel(operation) {
@@ -25,6 +27,7 @@ export function reasonText(reason) {
 }
 
 export function keyStateText(view) {
+  if (view?.configured && view?.credentialInvalid) return "已保存的密钥已失效，请重新保存";
   if (view?.configured) return "密钥已配置（保存在系统钥匙串）";
   return reasonText(view?.credentialReason ?? "credential_missing");
 }
@@ -34,6 +37,8 @@ export function statusSummary(view) {
   const operations = Array.isArray(view.operations) ? view.operations : [];
   const ready = operations.filter((op) => op.available).length;
   if (!view.enabled) return `已停用 · ${keyStateText(view)}`;
+  if (view.credentialInvalid) return `已启用 · ${reasonText("credential_invalid")}`;
+  if (view.offline) return `已启用 · ${reasonText("offline")}`;
   if (ready === 0) {
     const reason = view.credentialReason ?? operations[0]?.reason ?? "credential_missing";
     return `已启用 · ${reasonText(reason)}`;

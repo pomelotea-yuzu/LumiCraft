@@ -29,6 +29,13 @@ export function createContextSwitch({
       resetRangeFlow({ clearSample: true });
     }
     state.repairProtectPaint = null;
+    // V4-24/1.2：上下文切换中止未完成的生成式圈定笔迹（已准备的草稿由服务按修订判过期）。
+    if (state.generativePatch) state.generativePatch.paint = null;
+    // V4-24/2.1：切图／切版／新编辑会作废发送确认；打开中的确认框据此立即禁用确认。
+    if (typeof globalThis.document?.dispatchEvent === "function"
+      && typeof globalThis.CustomEvent === "function") {
+      globalThis.document.dispatchEvent(new globalThis.CustomEvent("lumicraft:generative-context-changed"));
+    }
     state.portraitPaint = null;
     state.portraitOverlay = null;
     state.portraitOverlayTarget = null;

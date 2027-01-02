@@ -80,6 +80,8 @@ export interface SettingsDeps {
 
 export interface SettingsDialog {
   sync: () => void;
+  /** V4-24/1.1：从工具入口导向指定设置页（如生成式处理）。 */
+  openPage: (page: string) => void;
   dispose: () => void;
 }
 
@@ -579,6 +581,11 @@ export function createSettingsDialog({
   // V4-22/任务1：选择性恢复独立入口；整库「打开备份与恢复…」入口保持原样。
   on(get("settings-selective-restore"), "click", () => onSelectiveRestore?.());
 
+  function openPage(page: string) {
+    if (!panels.some((panel) => panel.dataset.settingsPanel === page)) return;
+    activatePage(page);
+  }
+
   function dispose() {
     // 离页释放：页面监听随 AbortController 释放，在途异步结果一并作废。
     loader.invalidate();
@@ -592,5 +599,5 @@ export function createSettingsDialog({
 
   onOpen();
   sync();
-  return { sync, dispose };
+  return { sync, openPage, dispose };
 }
