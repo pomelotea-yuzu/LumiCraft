@@ -106,7 +106,11 @@ export function bindBackupDialogs({ document, invoke, openTopLayer, closeTopLaye
     // V4-02：启动门槛受阻时在备份恢复入口显示原因与涉及位置，并可重新检查。
     void refreshBackupBoot();
     void refreshAutoBackup();
-    void reconcileBundleCreations?.();
+    Promise.resolve()
+      .then(() => reconcileBundleCreations?.())
+      .catch((error) => {
+        backupEls.note.textContent = `发布回执核对失败：${error?.message || String(error)}；可稍后重新打开重试`;
+      });
   }
   function formatTime(sec) {
     if (!Number.isFinite(sec)) return "时间未知";

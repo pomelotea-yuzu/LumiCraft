@@ -18,11 +18,11 @@ pub fn prod_backup_create(
     path: String,
 ) -> Result<serde_json::Value, String> {
     let dest = PathBuf::from(&path);
-    state
+    let summary = state
         .service
         .backup_create(&dest)
-        .map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null))
-        .map_err(|e| state.fail(e))
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(summary).map_err(|e| e.to_string())
 }
 
 /// 候选预检：只产生展示摘要与一次性票，不切换档库。
@@ -35,11 +35,11 @@ pub fn prod_backup_precheck(
         .workspace_dir()
         .ok_or_else(|| "backup.no_data_dir".to_string())?;
     let candidate = PathBuf::from(&path);
-    state
+    let summary = state
         .service
         .backup_precheck(&candidate, &workspace)
-        .map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null))
-        .map_err(|e| state.fail(e))
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(summary).map_err(|e| e.to_string())
 }
 
 /// 确认整库恢复：成功后前端必须退出应用，下次打开从恢复后的档库继续。
@@ -127,7 +127,7 @@ pub fn prod_auto_backup_now(state: State<'_, ProdState>) -> Result<serde_json::V
         .service
         .auto_backup_maybe()
         .map_err(|e| state.fail(e))?;
-    Ok(serde_json::to_value(created).unwrap_or(serde_json::Value::Null))
+    serde_json::to_value(created).map_err(|e| e.to_string())
 }
 
 /// V4-03：日常自动副本的最近成功、最近失败与旧副本列表。

@@ -849,14 +849,34 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             let _ = window.emit("prod-leave", payload);
             if close_action(&verdict) == CloseAction::Allow {
                 // 放行前先把写入线程与存档收尾，锁不跟着窗口一起悬着。
-                let _ = state.service.close_archive();
+                if let Err(error) = state.service.close_archive() {
+                    let _ = append_line(
+                        &state.log_dir,
+                        "production.jsonl",
+                        &json!({
+                            "event": "close-archive-failed",
+                            "code": error.stable_code(),
+                        })
+                        .to_string(),
+                    );
+                }
             } else {
                 api.prevent_close();
             }
         }
         tauri::WindowEvent::Destroyed => {
             // 未经 CloseRequested 的销毁路径（如退出进程）同样释放工作区锁；幂等。
-            let _ = state.service.close_archive();
+            if let Err(error) = state.service.close_archive() {
+                let _ = append_line(
+                    &state.log_dir,
+                    "production.jsonl",
+                    &json!({
+                        "event": "close-archive-failed",
+                        "code": error.stable_code(),
+                    })
+                    .to_string(),
+                );
+            }
         }
         // V3-03/3.4：像素比例变化（换到不同缩放的屏幕 / 系统改分辨率）由原生窗口层捕获，
         // 合并连续通知后推给前端重新探测色域并重取帧。前端据此推进显示代次，旧帧被拒。

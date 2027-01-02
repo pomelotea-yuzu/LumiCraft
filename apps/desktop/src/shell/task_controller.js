@@ -683,10 +683,17 @@ export function createTaskController({
 
   async function reconcileExport() {
     let report = null;
-    if (typeof runReconcile === "function") {
-      report = await runReconcile();
-    } else {
-      report = await invoke("prod_publish_reconcile").catch(() => null);
+    let failure = null;
+    try {
+      report = typeof runReconcile === "function"
+        ? await runReconcile()
+        : await invoke("prod_publish_reconcile");
+    } catch (error) {
+      failure = error;
+    }
+    if (failure) {
+      status(`发布记录核对失败：${failure?.message ?? String(failure)}；可稍后重试`);
+      return;
     }
     const items = report?.items ?? [];
     const parts = [`已核对：${items.filter((item) => item.status === "published").length} 行已确认发布`];

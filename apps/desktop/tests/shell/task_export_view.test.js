@@ -112,7 +112,10 @@ function harness({ taskView = null, statuses = [], reconcileReport = null, onNew
       if (state.revealError) throw state.revealError;
       return { path: "/out/a.png" };
     }
-    if (command === "prod_publish_reconcile") return state.reconcileReport ?? { available: true, items: [] };
+    if (command === "prod_publish_reconcile") {
+      if (state.reconcileError) throw state.reconcileError;
+      return state.reconcileReport ?? { available: true, items: [] };
+    }
     return {};
   };
   const controller = createTaskController({
@@ -316,6 +319,25 @@ test("待核对行与迁移暂停队列可只读核对，暂停时不提供继�
   assert.ok(h.calls.some((c) => c.command === "prod_publish_reconcile"));
   assert.match(statuses.join("\n"), /1 行已确认发布/);
   assert.match(statuses.join("\n"), /1 行仍待核对/);
+});
+
+test("发布核对失败时如实提示可重试且不宣称已核对", async () => {
+  const statuses = [];
+  const h = harness({ statuses });
+  h.state.reconcileError = new Error("service.fault.publish.read");
+  h.state.taskView = {
+    batchId: null, queueId: "export-10", state: "durable", done: true, total: 1, published: 0, failed: 0, skipped: 0, pending: 1,
+    expired: false, canContinue: false, pausedReason: "migration.paused",
+    rows: [{ rowKey: "p1", photoId: "p1", name: "a.png", status: "receiptPending", reason: "queue.publish_receipt_pending" }],
+  };
+  h.controller.openExportResult({ queueId: "export-10" });
+  await flush();
+  findAction(h.doc.node("task-export-rows"), "reconcile", "p1").fire("click");
+  await flush();
+  const text = statuses.join("\n");
+  assert.match(text, /发布记录核对失败/);
+  assert.match(text, /service\.fault\.publish\.read/);
+  assert.doesNotMatch(text, /已核对：/);
 });
 
 test("停止批结果继续余项后改按队列身份刷新到完成", async () => {

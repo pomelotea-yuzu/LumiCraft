@@ -220,7 +220,9 @@ impl EditorService {
             QueueState::Finished
         };
         if state == QueueState::Finished {
-            let _ = archive.remove_export_queue(&record.batch_id);
+            archive
+                .remove_export_queue(&record.batch_id)
+                .map_err(|_| ServiceError::Fault("queue.settle"))?;
             return Ok(());
         }
         archive

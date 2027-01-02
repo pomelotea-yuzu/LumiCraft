@@ -5587,11 +5587,13 @@ impl EditorService {
         let mut slot = lock(&self.archive)?;
         let mut writer = lock(&self.writer)?;
         if writer.is_none() {
-            *writer = Some(SaveWorker::start_with_gate(
+            let worker = SaveWorker::start_with_gate(
                 Arc::clone(&archive),
                 Arc::clone(&self.queue),
                 Arc::clone(&self.save_gate),
-            ));
+            )
+            .map_err(|_| ServiceError::Fault("save.worker"))?;
+            *writer = Some(worker);
         }
         *slot = Some(Arc::clone(&archive));
         drop(slot);

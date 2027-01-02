@@ -1062,18 +1062,23 @@ impl Drop for SaveWorker {
 impl SaveWorker {
     /// 启动一个写入线程。轮询而非纯事件驱动：`take_next` 依赖队列状态，
     /// 100 ms 的自旋上限保证即使通知丢失也不会永远搁置待办。
-    #[must_use]
-    pub fn start(archive: Arc<Archive>, queue: Arc<SaveQueue>) -> Self {
+    /// # Errors
+    ///
+    /// 后台写入线程创建失败时返回错误，调用方不得假装保存仍会落盘。
+    pub fn start(archive: Arc<Archive>, queue: Arc<SaveQueue>) -> std::io::Result<Self> {
         Self::start_with_gate(archive, queue, Arc::new(SaveGate::new()))
     }
 
     /// 带可控闸门启动；产品默认无暂停，闸门只被测试或诊断使用。
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// 后台写入线程创建失败时返回错误。
     pub fn start_with_gate(
         archive: Arc<Archive>,
         queue: Arc<SaveQueue>,
         gate: Arc<SaveGate>,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let worker_queue = Arc::clone(&queue);
         let worker_gate = Arc::clone(&gate);
         let thread = std::thread::Builder::new()
@@ -1127,11 +1132,11 @@ impl SaveWorker {
                     worker_queue.complete_saved(task.id, task.revision, result);
                 }
             });
-        Self {
-            thread: thread.ok(),
+        Ok(Self {
+            thread: Some(thread?),
             queue,
             gate,
-        }
+        })
     }
 
     pub fn join(mut self) {

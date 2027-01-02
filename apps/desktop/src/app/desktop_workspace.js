@@ -8491,13 +8491,18 @@ document.addEventListener("keydown", (event) => {
 document.getElementById("save-copy")?.addEventListener("click", () => setSavePopover(false));
 
 let autoBackupInFlight = false;
+let autoBackupWarned = false;
 async function maybeAutoBackup() {
   if (autoBackupInFlight) return;
   autoBackupInFlight = true;
   try {
     await invoke("prod_auto_backup_now");
-  } catch {
+  } catch (error) {
     // 自动副本失败只提示一次、不影响已保存编辑；下次保存日再试。
+    if (!autoBackupWarned) {
+      autoBackupWarned = true;
+      status(`自动副本未完成：${error?.message ?? String(error)}；可在「备份与恢复」重试`);
+    }
   } finally {
     autoBackupInFlight = false;
   }

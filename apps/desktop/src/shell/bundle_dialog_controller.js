@@ -207,7 +207,13 @@ export function bindBundleDialogs({ document, invoke, openTopLayer, closeTopLaye
 
   async function openRestore(pathOverride) {
     els.note.textContent = "";
-    const r = await controller.beginRestore(pathOverride);
+    let r;
+    try {
+      r = await controller.beginRestore(pathOverride);
+    } catch (error) {
+      els.note.textContent = `预检失败：${error?.message || String(error)}；可稍后重试`;
+      return { ok: false, reason: error?.message || String(error) };
+    }
     if (!r.ok) {
       els.note.textContent = r.reason === "cancelled" ? "已取消" : `预检失败：${r.reason}`;
       return;
