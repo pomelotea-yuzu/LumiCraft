@@ -68,6 +68,18 @@ impl GenerativeOperation {
         }
     }
 
+    /// 按稳定标识还原操作类型；未知标识返回 `None`。
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "erase" => Some(Self::Erase),
+            "replace" => Some(Self::Replace),
+            "background" => Some(Self::Background),
+            "outpaint" => Some(Self::Outpaint),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub const fn purpose(self) -> &'static str {
         match self {
@@ -304,6 +316,44 @@ impl SubmissionPhase {
             Self::Candidate { .. } => "candidate",
         }
     }
+
+    /// V4-24：映射为最小尝试记录的状态、可查询性与已知原因码。
+    /// `prepared` 只存在于本机准备阶段，不落尝试记录。
+    #[must_use]
+    pub(crate) fn record_fields(&self) -> (&'static str, bool, &str) {
+        match self {
+            Self::Prepared | Self::Submitting { .. } => ("submitted", false, ""),
+            Self::Unknown {
+                code,
+                request_id,
+                can_query,
+                ..
+            } => (
+                "unknown",
+                *can_query && !request_id.is_empty(),
+                code.as_str(),
+            ),
+            Self::Waiting {
+                request_id,
+                can_query,
+            } => ("waiting", *can_query && !request_id.is_empty(), ""),
+            Self::Failed { code, .. } => ("failed", false, code.as_str()),
+            Self::Cancelled { .. } => ("cancelled", false, ""),
+            Self::Candidate { .. } => ("candidate", false, ""),
+        }
+    }
+
+    /// 该阶段是否仍有可继续的请求（取消／采用／放弃前阻止新确认覆盖任务槽）。
+    #[must_use]
+    pub(crate) fn is_resumable(&self) -> bool {
+        matches!(
+            self,
+            Self::Submitting { .. }
+                | Self::Unknown { .. }
+                | Self::Waiting { .. }
+                | Self::Candidate { .. }
+        )
+    }
 }
 
 /// 草稿状态投影：阶段、可用动作、已知请求身份与说明。
@@ -404,6 +454,8 @@ pub struct AcceptedTask {
     pub activation: u64,
     pub variant_id: String,
     pub baseline_revision: u64,
+    /// 原片内容摘要（来源身份）；重开后从尝试记录恢复。
+    pub source_hex: String,
     pub operation: GenerativeOperation,
     pub prompt: String,
     pub package_digest: String,
@@ -411,6 +463,25 @@ pub struct AcceptedTask {
     pub request_id: String,
     pub submission: SubmissionPhase,
     pub candidate_bytes: Option<Vec<u8>>,
+    /// 在途请求的本机取消标记；取消等待或停用服务时置位。
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// 应用中断后从最小尝试记录重建：无候选字节，来源按档库重新核对。
+    pub interrupted: bool,
+    /// 重开后按方案身份在档库解析出的来源照片路径；运行内任务为空。
+    pub source_path: String,
+    /// 已同步到尝试记录的状态；一致时不再重复写库。
+    pub recorded_status: Option<String>,
+}
+
+impl AcceptedTask {
+    /// 尝试记录尚未同步到当前阶段时返回要写入的状态。
+    pub(crate) fn pending_record(&self) -> Option<(&'static str, bool, &str)> {
+        let (status, can_query, reason) = self.submission.record_fields();
+        if self.recorded_status.as_deref() == Some(status) {
+            return None;
+        }
+        Some((status, can_query, reason))
+    }
 }
 
 /// 已接纳任务的只读投影：标明来源、等待阶段与是否仍对应当前画面。
@@ -435,6 +506,10 @@ pub struct GenerativeTaskView {
     /// 任务来源是否仍是当前档库、照片与版本。
     pub source_matches: bool,
     pub prompt: String,
+    /// 应用中断后从尝试记录重建；无候选字节，重新生成需重新确认。
+    pub interrupted: bool,
+    /// 重开后按方案身份在档库解析出的来源照片路径（查不到为空）。
+    pub source_path: String,
 }
 
 /// 后台提交完成、等待在读取时按当前状态落定的回执。
@@ -660,6 +735,20 @@ impl GenerativeRuntime {
         self.confirm_epoch = self.confirm_epoch.wrapping_add(1);
         // 停用、改凭据或移除凭据时，未提交的草稿与确认一并失效。
         self.draft = None;
+        // V4-24：同时停止已接纳请求的本机等待；任务保留必要状态提示，
+        // 迟到的远端结果只按「远端已确认取消」升级，不再改写其他状态。
+        if let Some(task) = self.task.as_mut()
+            && matches!(task.submission, SubmissionPhase::Submitting { .. })
+        {
+            if let Some(cancel) = task.cancel.as_ref() {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            task.cancel = None;
+            task.submission = SubmissionPhase::Cancelled {
+                request_id: task.request_id.clone(),
+                remote_cancelled: false,
+            };
+        }
     }
 
     /// 记录一次实际提交结果对「离线」与「密钥失效」提示的影响；不改任何请求状态。

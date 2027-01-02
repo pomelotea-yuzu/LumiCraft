@@ -236,6 +236,7 @@ import { createModelDialogController } from "../develop/model_dialog_controller.
 import { createGenerativePrefsController } from "../develop/generative_prefs_controller.js";
 import { createGenerativeEntryController } from "../develop/generative_entry_controller.js";
 import { createGenerativeConfirmController } from "../develop/generative_confirm_controller.js";
+import { taskPhaseText as generativePhaseTextImpl, taskButtons } from "../develop/generative_task_banner.js";
 import {
   createFrameProbe,
 } from "../shared/frame_delivery.js";
@@ -4455,16 +4456,8 @@ function wireOutpaintControls() {
 }
 
 function generativePhaseText(view) {
-  if (!view) return "";
-  switch (view.phase) {
-    case "submitting": return "已提交，正在等待服务返回…";
-    case "waiting": return "服务仍在处理同一请求…";
-    case "unknown": return "接单状态未知：可能已受理并计费；可稍后查询同一请求。";
-    case "failed": return `生成失败（${view.errorCode ?? "未知原因"}）；未采用任何像素。`;
-    case "cancelled": return "已取消本机等待；远端可能已受理并计费。";
-    case "candidate": return "候选已到达，可回到来源核对并采用。";
-    default: return view.phase;
-  }
+  // V4-24/2.4：阶段文案与按钮投影收敛到 generative_task_banner（含中断标注）。
+  return generativePhaseTextImpl(view);
 }
 
 function renderGenerativeTask() {
@@ -4474,18 +4467,25 @@ function renderGenerativeTask() {
   banner.hidden = !view;
   if (!view) return;
   const origin = generativeTaskOrigin ?? {};
-  const source = origin.name || origin.path || "原来源";
+  const source = origin.name || origin.path || view.sourcePath || "原来源";
   const statusEl = document.getElementById("generative-task-status");
   if (statusEl) {
     statusEl.textContent = `生成任务：${operationLabel(view.operation)} · 来源「${source}」· ${generativePhaseText(view)}`
       + (view.sourceMatches ? "" : "（当前画面不是该任务来源）");
   }
+  const buttons = taskButtons(view, origin);
   const returnBtn = document.getElementById("generative-task-return");
   if (returnBtn) {
-    returnBtn.hidden = Boolean(view.sourceMatches);
-    returnBtn.disabled = !origin.path;
-    returnBtn.title = origin.path ? "打开该任务来源照片" : "来源路径未记录，可按来源信息手动定位";
+    returnBtn.hidden = buttons.returnHidden;
+    returnBtn.disabled = buttons.returnDisabled;
+    returnBtn.title = buttons.returnDisabled
+      ? "来源路径未记录，可按来源信息手动定位"
+      : "打开该任务来源照片";
   }
+  const cancelBtn = document.getElementById("generative-task-cancel");
+  if (cancelBtn) cancelBtn.hidden = buttons.cancelHidden;
+  const queryBtn = document.getElementById("generative-task-query");
+  if (queryBtn) queryBtn.hidden = buttons.queryHidden;
   const discardBtn = document.getElementById("generative-task-discard");
   if (discardBtn) discardBtn.disabled = false;
 }
@@ -4535,18 +4535,52 @@ async function discardGenerativeTask() {
   }
 }
 
+// V4-24/2.4：取消本机等待（不保证远端已取消或不计费）与按已知请求编号查询结果。
+async function cancelGenerativeTask() {
+  const view = generativeTaskView;
+  if (!view) return;
+  try {
+    generativeTaskView = await invoke("prod_generative_task_cancel", { taskId: view.taskId });
+    renderGenerativeTask();
+    status("已取消本机等待；远端可能已受理并计费，任务保留状态提示。");
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+}
+
+async function queryGenerativeTask() {
+  const view = generativeTaskView;
+  if (!view) return;
+  try {
+    generativeTaskView = await invoke("prod_generative_task_query", { taskId: view.taskId });
+    renderGenerativeTask();
+    const phase = generativeTaskView?.phase;
+    if (phase === "candidate") status("查询到同一请求的结果已就绪；回到来源核对候选。");
+    else if (phase === "waiting") status("服务仍在处理同一请求；可稍后再次查询。");
+    else if (phase === "failed") status("查询到该请求明确失败；未采用任何像素。");
+    else if (phase === "unknown") status("该服务不支持按请求编号查询；状态保持未知。");
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+}
+
 async function returnToGenerativeSource() {
   const origin = generativeTaskOrigin;
-  if (!origin?.path) {
+  // V4-24/2.4：应用中断重建的任务没有运行内来源记录，退回档库解析的来源路径。
+  const path = origin?.path || generativeTaskView?.sourcePath || "";
+  if (!path) {
     status("未记录来源路径：请按任务来源的照片、版本与修订手动定位。");
     return;
   }
   if (generativeTaskView?.sourceMatches) return;
-  if (origin.activation === state.activationId && origin.path === state.sourcePath) {
+  if (
+    origin?.activation === state.activationId
+    && origin?.path === state.sourcePath
+  ) {
     status("来源修订或版本已变化：可撤销最近的编辑、切回对应版本后复核该任务。");
     return;
   }
-  await openPath(origin.path);
+  await openPath(path);
 }
 
 function focusManualGenerativeTool(tool) {
@@ -12617,6 +12651,13 @@ document.getElementById("generative-task-discard")?.addEventListener("click", ()
 document.getElementById("generative-task-return")?.addEventListener("click", () => {
   void returnToGenerativeSource();
 });
+// V4-24/2.4：任务级取消等待与按请求编号查询。
+document.getElementById("generative-task-cancel")?.addEventListener("click", () => {
+  void cancelGenerativeTask();
+});
+document.getElementById("generative-task-query")?.addEventListener("click", () => {
+  void queryGenerativeTask();
+});
 const generativeConfirmController = createGenerativeConfirmController({ document, invoke, openTopLayer, closeTopLayer, fail });
 
 const curation = createCurationWorkspace({
@@ -12724,6 +12765,8 @@ if (boot?.autoBrowse) {
   if (browsePaths.length) await openBrowse(browsePaths, browsePaths.length > 1 ? "files" : "directory");
 }
 void recentSession?.refresh();
+// V4-24/2.4：启动即轮询一次生成任务；应用中断后由尝试记录重建的任务据此进入横幅。
+void pollGenerativeTask();
 // V4-12/9：周期性读取显示环境快照（捕获同 DPR/同 headroom 的换屏与显示配置变化），
 // 与原生事件共同推进显示代次。
 lifecycle?.interval(() => void pollDisplayEnvironment(), 900);

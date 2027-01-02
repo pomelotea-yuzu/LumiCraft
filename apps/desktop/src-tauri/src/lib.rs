@@ -643,6 +643,8 @@ pub fn run() {
             production::generative::prod_generative_adopt_expansion_checked,
             production::generative::prod_generative_task_view,
             production::generative::prod_generative_task_discard,
+            production::generative::prod_generative_task_cancel,
+            production::generative::prod_generative_task_query,
             production::generative::prod_generative_task_candidate_image,
             production::generative::prod_generative_candidate_image,
             production::generative::prod_generative_preview_image,

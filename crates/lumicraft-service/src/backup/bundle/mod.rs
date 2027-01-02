@@ -76,6 +76,9 @@ impl From<BundleError> for crate::error::ServiceError {
 /// 兼容仍带启用设置的旧包。源活动库、目标机钥匙串与已采用的生成对象／来源记录保持原样，
 /// 恢复后由用户从原设置入口主动启用外部服务。
 ///
+/// V4-24：生成尝试记录跟随本机档库实例，不随备份、分享或恢复带到目标库；
+/// 快照里的尝试行在此一并清空（表结构保留，接库后由本机重新记录）。
+///
 /// # Errors
 ///
 /// 快照不可打开或清理失败。
@@ -94,7 +97,50 @@ pub fn scrub_service_state(db: &std::path::Path) -> Result<(), BundleError> {
         conn.execute("UPDATE generative_config SET enabled = 0", [])
             .map_err(|_| BundleError::Scan("scrub_service_config"))?;
     }
+    let attempts: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'generative_attempt')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| BundleError::Scan("scrub_service_probe"))?;
+    if attempts {
+        scrub_generative_attempts_conn(&conn)?;
+    }
     conn.close()
         .map_err(|_| BundleError::Scan("scrub_service_close"))?;
+    Ok(())
+}
+
+/// V4-24：清空快照副本中的生成尝试记录行；记录跟随本机档库实例，
+/// 不随备份、分享或恢复带到目标库。表结构保留，接库后由本机重新记录。
+///
+/// 完整备份与恢复候选走 [`scrub_service_state`]；C29 单文件备份的预检暂存副本
+/// 在摘要与票据生成前单独调用本函数（机器级启用状态按 V4-02 口径另行处理）。
+///
+/// # Errors
+///
+/// 快照不可打开或清理失败。
+pub fn scrub_generative_attempts(db: &std::path::Path) -> Result<(), BundleError> {
+    let conn =
+        rusqlite::Connection::open(db).map_err(|_| BundleError::Scan("scrub_service_open"))?;
+    scrub_generative_attempts_conn(&conn)?;
+    conn.close()
+        .map_err(|_| BundleError::Scan("scrub_service_close"))?;
+    Ok(())
+}
+
+fn scrub_generative_attempts_conn(conn: &rusqlite::Connection) -> Result<(), BundleError> {
+    let attempts: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'generative_attempt')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| BundleError::Scan("scrub_service_probe"))?;
+    if attempts {
+        conn.execute("DELETE FROM generative_attempt", [])
+            .map_err(|_| BundleError::Scan("scrub_service_attempt"))?;
+    }
     Ok(())
 }

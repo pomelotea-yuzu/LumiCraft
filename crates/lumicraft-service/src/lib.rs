@@ -5587,6 +5587,8 @@ impl EditorService {
                 ),
             ));
         }
+        // V4-24：接库后从本机尝试记录重建可继续任务（应用中断后的状态与可能计费提示）。
+        self.restore_generative_task();
         Ok(())
     }
 
@@ -7840,7 +7842,6 @@ impl EditorService {
             .map_err(backup::BackupError::from)?;
         // V3-25：受支持的旧备份先在私有暂存副本上升级到当前结构再校验；
         // 原备份文件不改写，票据摘要改绑迁移后的暂存快照。
-        let mut digest = opened.digest.clone();
         if opened.header.db_version != crate::archive::ARCHIVE_USER_VERSION as u32 {
             let from = i32::try_from(opened.header.db_version)
                 .map_err(|_| ServiceError::Backup(backup::BackupError::Rejected("db_version")))?;
@@ -7868,7 +7869,6 @@ impl EditorService {
                 let _ = std::fs::remove_file(&opened.staged_snapshot);
                 return Err(ServiceError::Backup(error));
             }
-            digest = backup::file_sha256(&opened.staged_snapshot).map_err(ServiceError::Backup)?;
         }
         // 摘要不符是封装层的事；这里已核摘要，接着核结构与内容。任何失败都清理暂存。
         let validation = (|| -> Result<backup::inspect::Inspection, ServiceError> {
@@ -7883,6 +7883,11 @@ impl EditorService {
                 return Err(e);
             }
         };
+        // V4-24：生成尝试记录跟随本机档库实例，不随备份恢复带入目标库；
+        // 在私有暂存副本上清空后按该副本重算摘要，票据绑定保持一致。
+        backup::bundle::scrub_generative_attempts(&opened.staged_snapshot)
+            .map_err(ServiceError::from)?;
+        let digest = backup::file_sha256(&opened.staged_snapshot).map_err(ServiceError::Backup)?;
         let ticket = backup::flow::RestoreTicket {
             id: backup::flow::new_id("rst-"),
             created_at: opened.header.created_at,

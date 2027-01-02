@@ -130,8 +130,12 @@ export function createGenerativeConfirmController({ document, invoke, openTopLay
       if (myGeneration !== generation) return;
       busy = false;
       render();
-      if (noteEl) noteEl.textContent = "确认已过期或已使用，请重新准备并核对发送内容。";
-      fail?.(error?.message ?? String(error));
+      // V4-24/2.4：已有未完成任务时确认被拒——先采用或放弃该任务（其请求可能已计费）。
+      const code = error?.message ?? String(error);
+      noteEl && (noteEl.textContent = code.includes("task_active")
+        ? "已有一个进行中的生成任务；请先采用或放弃该任务（其请求可能已计费）后再确认。"
+        : "确认已过期或已使用，请重新准备并核对发送内容。");
+      fail?.(code);
     }
   }
 

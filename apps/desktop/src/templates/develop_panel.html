@@ -18,11 +18,14 @@
         <kbd aria-hidden="true">⌘K</kbd>
       </div>
       <h2 id="panel-title">光色 · 整张照片</h2>
-      <!-- V4-24/2.3：已接纳任务与活动草稿分开显示；来源已切换时可回到来源核对 -->
+      <!-- V4-24/2.3：已接纳任务与活动草稿分开显示；来源已切换时可回到来源核对。
+           V4-24/2.4：可取消本机等待；有已知请求编号时可查询同一请求，不重新提交。 -->
       <div id="generative-task" class="tool-hint" role="status" hidden>
         <p id="generative-task-status"></p>
         <div class="tool-row">
           <button id="generative-task-return" type="button" hidden>回到来源</button>
+          <button id="generative-task-cancel" type="button" hidden>取消等待</button>
+          <button id="generative-task-query" type="button" hidden>查询结果</button>
           <button id="generative-task-discard" type="button">放弃任务</button>
         </div>
       </div>

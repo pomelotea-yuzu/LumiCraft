@@ -366,6 +366,24 @@ pub fn prod_generative_task_discard(
     Ok(serde_json::json!({ "ok": true }))
 }
 
+/// V4-24：取消已接纳任务的本机等待或放弃未知接单；不保证远端已取消或不计费。
+#[tauri::command]
+pub fn prod_generative_task_cancel(
+    state: State<'_, ProdState>,
+    task_id: u64,
+) -> Result<serde_json::Value, String> {
+    draft_json(&state, state.service.generative_task_cancel(task_id))
+}
+
+/// V4-24：按已知服务请求编号查询已接纳任务的结果，不重新提交生成。
+#[tauri::command]
+pub fn prod_generative_task_query(
+    state: State<'_, ProdState>,
+    task_id: u64,
+) -> Result<serde_json::Value, String> {
+    draft_json(&state, state.service.generative_task_query(task_id))
+}
+
 /// 读取已接纳任务的候选图像字节（PNG），不依赖当前活动照片。
 #[tauri::command]
 pub fn prod_generative_task_candidate_image(

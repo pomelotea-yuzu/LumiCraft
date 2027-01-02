@@ -507,7 +507,8 @@ fn invalid_inputs_and_stale_drafts_are_rejected() {
     let error = service
         .generative_send_confirm(view.draft_id, view.confirmation_token.unwrap())
         .unwrap_err();
-    assert_eq!(error.stable_code(), "service.stale.generative_confirmation");
+    // 确认先重查服务启用状态：停用先发生时报 disabled（与 confirm_acceptance 同口径）。
+    assert_eq!(error.stable_code(), "service.generative.disabled");
     let error = service
         .generative_draft_prepare(GenerativeDraftInput {
             operation: GenerativeOperation::Erase,

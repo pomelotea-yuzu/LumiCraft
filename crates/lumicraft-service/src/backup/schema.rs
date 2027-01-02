@@ -499,6 +499,25 @@ fn whitelist(version: i32) -> BTreeMap<&'static str, TableShape> {
             "data",
         ]),
     );
+    // V4-24：生成尝试的最小状态记录。打包快照已按 scrub 清空行；表本身随当前
+    // 库建立，v15–18 旧包产生于该表存在之前，缺表照常通过，接库时幂等补齐。
+    m.insert(
+        "generative_attempt",
+        shape(&[
+            "task_id",
+            "attempt",
+            "instance",
+            "variant_id",
+            "baseline_revision",
+            "source_hex",
+            "operation",
+            "status",
+            "request_id",
+            "can_query",
+            "reason",
+            "updated_at",
+        ]),
+    );
     // V4-21：资源隐藏状态与具名水印表。v17 起快照必含（Archive::open 幂等补齐）；
     // v15/16 旧包产生于这些表存在之前，缺表照常通过，升级接库时再补齐。
     if version >= 17 {
@@ -677,7 +696,7 @@ pub fn validate_schema(path: &std::path::Path) -> Result<(), BackupError> {
         if !catalog.iter().any(|(k, n, _)| k == "table" && n == table) {
             // V3-25/26 archives have the same user_version but predate this
             // additive table. Archive::open creates it when the restored library is attached.
-            if *table == "layout_confirmed_document" {
+            if *table == "layout_confirmed_document" || *table == "generative_attempt" {
                 continue;
             }
             return Err(BackupError::Schema("missing_table"));
@@ -782,6 +801,7 @@ mod tests {
                  CREATE TABLE generative_config (service TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)), model TEXT NOT NULL, updated_at INTEGER NOT NULL);
                  CREATE TABLE generative_object (object_id TEXT PRIMARY KEY, kind TEXT NOT NULL, width INTEGER NOT NULL CHECK (width > 0), height INTEGER NOT NULL CHECK (height > 0), chunk_size INTEGER NOT NULL CHECK (chunk_size > 0), chunks_x INTEGER NOT NULL CHECK (chunks_x > 0), chunks_y INTEGER NOT NULL CHECK (chunks_y > 0), pixel_format TEXT NOT NULL, content_id TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, request_id TEXT NOT NULL DEFAULT '', provenance TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
                  CREATE TABLE generative_chunk (object_id TEXT NOT NULL, chunk_x INTEGER NOT NULL, chunk_y INTEGER NOT NULL, codec TEXT NOT NULL, raw_len INTEGER NOT NULL CHECK (raw_len > 0), data BLOB NOT NULL, PRIMARY KEY (object_id, chunk_x, chunk_y));
+                 CREATE TABLE generative_attempt (task_id INTEGER NOT NULL CHECK (task_id > 0), attempt INTEGER NOT NULL CHECK (attempt > 0), instance TEXT NOT NULL, variant_id TEXT NOT NULL DEFAULT '', baseline_revision INTEGER NOT NULL CHECK (baseline_revision >= 0), source_hex TEXT NOT NULL DEFAULT '', operation TEXT NOT NULL, status TEXT NOT NULL, request_id TEXT NOT NULL DEFAULT '', can_query INTEGER NOT NULL DEFAULT 0 CHECK (can_query IN (0, 1)), reason TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, PRIMARY KEY (task_id, attempt));
                  CREATE TABLE restore_identity (id INTEGER PRIMARY KEY CHECK (id = 1), op_id TEXT NOT NULL, created_at INTEGER NOT NULL);
                  CREATE TABLE queue_migration_batch (queue_kind TEXT NOT NULL, batch_id TEXT NOT NULL, restore_op_id TEXT NOT NULL DEFAULT '', paused INTEGER NOT NULL DEFAULT 1, old_target TEXT NOT NULL DEFAULT '', target_dir TEXT, state TEXT NOT NULL DEFAULT 'paused', plan_digest TEXT, dir_identity TEXT, confirmed_at INTEGER, generation INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (queue_kind, batch_id));
                  CREATE TABLE queue_migration_row (queue_kind TEXT NOT NULL, batch_id TEXT NOT NULL, row_id TEXT NOT NULL, ordinal INTEGER NOT NULL, class TEXT NOT NULL, reason TEXT NOT NULL, new_attempt INTEGER NOT NULL DEFAULT 0, attempt_id TEXT NOT NULL DEFAULT '', old_target TEXT NOT NULL DEFAULT '', old_destination TEXT, file_name TEXT NOT NULL DEFAULT '', sha256 TEXT, old_attempt_key TEXT, source_hint TEXT, planned_file_name TEXT, planned_target TEXT, confirmed INTEGER NOT NULL DEFAULT 0, generation INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (queue_kind, batch_id, row_id));
@@ -796,6 +816,10 @@ mod tests {
         validate_schema(&db).unwrap();
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch("DROP TABLE layout_confirmed_document;")
+            .unwrap();
+        validate_schema(&db).unwrap();
+        // V4-24：尝试记录表在旧包中可能不存在；缺表照常通过（接库时幂等补齐）。
+        conn.execute_batch("DROP TABLE generative_attempt;")
             .unwrap();
         validate_schema(&db).unwrap();
         conn.execute_batch("DROP TABLE layout_asset;").unwrap();

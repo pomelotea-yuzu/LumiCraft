@@ -675,10 +675,11 @@ impl EditorService {
         &self,
         input: GenerativeDraftInput,
     ) -> Result<GenerativeDraftView, ServiceError> {
+        // V4-24：新准备前先落定已接纳任务的迟到回执；旧待结算项不随新草稿清空丢失。
+        self.settle_generative_outcomes();
         let (epoch, prepare_seq, archive_epoch) = {
             let mut runtime = crate::lock(&self.generative)?;
             runtime.draft = None;
-            runtime.pending_outcomes.clear();
             runtime.prepare_seq = runtime.prepare_seq.wrapping_add(1);
             (
                 runtime.confirm_epoch,
@@ -701,13 +702,14 @@ impl EditorService {
             Err(code) => return Err(error(code)),
         }
 
-        let (session, document, revision, activation, variant_id) = {
+        let (session, document, revision, activation, variant_id, source_hex) = {
             let state = crate::lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
             if ledger.has_draft() {
                 return Err(error("uncommitted_draft"));
             }
+            let source_hex = session.source.identity.as_hex();
             (
                 session,
                 ledger.confirmed().clone(),
@@ -718,6 +720,7 @@ impl EditorService {
                     .as_ref()
                     .map(|variant| variant.variant_id.clone())
                     .unwrap_or_default(),
+                source_hex,
             )
         };
 
@@ -899,6 +902,8 @@ impl EditorService {
             candidate_revision: 0,
             edge_feather: 0,
             archive_epoch,
+            task_id: 0,
+            source_hex,
         };
         let view = draft_view(&draft);
         runtime.draft = Some(draft);
@@ -1216,6 +1221,7 @@ impl EditorService {
     }
 
     /// V4-24/2.3：读取已接纳任务状态；结算迟到成功／失败，不与活动草稿或新照片混淆。
+    /// V4-24/2.4：应用中断后从尝试记录重建的任务标注 interrupted，来源按档库核对。
     ///
     /// # Errors
     ///
@@ -1223,16 +1229,23 @@ impl EditorService {
     pub fn generative_task_view(&self) -> Result<Option<GenerativeTaskView>, ServiceError> {
         self.settle_generative_outcomes();
         let runtime = crate::lock(&self.generative)?;
-        let Some(task) = runtime.task.as_ref() else {
-            return Ok(None);
-        };
+        Ok(self.build_generative_task_view(&runtime))
+    }
+
+    fn build_generative_task_view(
+        &self,
+        runtime: &crate::generative::GenerativeRuntime,
+    ) -> Option<GenerativeTaskView> {
+        let task = runtime.task.as_ref()?;
         let state_token = self.generative_state_token().ok();
+        // 运行内任务以激活代次核对来源；中断重建的任务跨越会话，
+        // 只按档库、方案身份与修订核对（激活代次不跨会话比较）。
         let source_matches = state_token.is_some_and(|token| {
             !token.has_draft
-                && task.activation == token.activation
+                && task.archive_epoch == self.archive_epoch.load(Ordering::SeqCst)
                 && task.variant_id == token.variant_id
                 && task.baseline_revision == token.revision
-                && task.archive_epoch == self.archive_epoch.load(Ordering::SeqCst)
+                && (task.interrupted || task.activation == token.activation)
         });
         let (phase, request_id, error_code, can_query, can_cancel) = match &task.submission {
             SubmissionPhase::Prepared => ("prepared", String::new(), None, false, false),
@@ -1275,7 +1288,7 @@ impl EditorService {
                 ("candidate", request_id.clone(), None, false, false)
             }
         };
-        Ok(Some(GenerativeTaskView {
+        Some(GenerativeTaskView {
             task_id: task.task_id,
             operation: task.operation,
             phase,
@@ -1290,7 +1303,87 @@ impl EditorService {
             baseline_revision: task.baseline_revision,
             source_matches,
             prompt: task.prompt.clone(),
-        }))
+            interrupted: task.interrupted,
+            source_path: task.source_path.clone(),
+        })
+    }
+
+    /// V4-24/2.4：取消已接纳任务的本机等待或放弃未知接单；不保证远端已取消或不计费。
+    ///
+    /// # Errors
+    ///
+    /// 任务不存在或当前阶段无可取消请求。
+    pub fn generative_task_cancel(&self, task_id: u64) -> Result<GenerativeTaskView, ServiceError> {
+        self.settle_generative_outcomes();
+        let mut runtime = crate::lock(&self.generative)?;
+        let Some(task) = runtime.task.as_mut().filter(|task| task.task_id == task_id) else {
+            return Err(error("task_missing"));
+        };
+        match &task.submission {
+            SubmissionPhase::Submitting { .. }
+            | SubmissionPhase::Unknown { .. }
+            | SubmissionPhase::Waiting { .. } => {
+                if let Some(cancel) = task.cancel.as_ref() {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                task.cancel = None;
+                task.submission = SubmissionPhase::Cancelled {
+                    request_id: task.request_id.clone(),
+                    remote_cancelled: false,
+                };
+                task.recorded_status = None;
+            }
+            _ => return Err(error("nothing_to_cancel")),
+        }
+        drop(runtime);
+        self.settle_generative_outcomes();
+        let runtime = crate::lock(&self.generative)?;
+        self.build_generative_task_view(&runtime)
+            .ok_or_else(|| error("task_missing"))
+    }
+
+    /// V4-24/2.4：按已知服务请求编号查询已接纳任务的结果；不重新提交生成。
+    ///
+    /// # Errors
+    ///
+    /// 任务不存在、当前状态没有可查询请求或传输未安装。
+    pub fn generative_task_query(&self, task_id: u64) -> Result<GenerativeTaskView, ServiceError> {
+        self.settle_generative_outcomes();
+        let (request_id, transport) = {
+            let runtime = crate::lock(&self.generative)?;
+            let Some(task) = runtime.task.as_ref().filter(|task| task.task_id == task_id) else {
+                return Err(error("task_missing"));
+            };
+            let request_id = match &task.submission {
+                SubmissionPhase::Unknown {
+                    request_id,
+                    can_query,
+                    ..
+                }
+                | SubmissionPhase::Waiting {
+                    request_id,
+                    can_query,
+                } if *can_query && !request_id.is_empty() => request_id.clone(),
+                _ => return Err(error("query_unavailable")),
+            };
+            let transport = runtime
+                .transport
+                .clone()
+                .ok_or_else(|| error("transport_unavailable"))?;
+            (request_id, transport)
+        };
+        let outcome = transport.query(&request_id, &|| false);
+        let mut runtime = crate::lock(&self.generative)?;
+        runtime.observe_query_outcome(&outcome);
+        let Some(task) = runtime.task.as_mut().filter(|task| task.task_id == task_id) else {
+            return Err(error("task_missing"));
+        };
+        apply_task_query_outcome(task, outcome, &request_id);
+        drop(runtime);
+        self.settle_generative_outcomes();
+        let runtime = crate::lock(&self.generative)?;
+        self.build_generative_task_view(&runtime)
+            .ok_or_else(|| error("task_missing"))
     }
 
     /// 读取已接纳任务的候选图像字节（不依赖当前活动照片）。
@@ -1315,20 +1408,26 @@ impl EditorService {
     }
 
     /// 放弃已接纳任务（不清除已保存编辑，不影响活动草稿以外的照片）。
+    /// V4-24：同时删除该任务的尝试记录；记录删除失败时任务保留，可重试。
     ///
     /// # Errors
     ///
-    /// 任务标识不匹配或运行时锁损坏。
+    /// 任务记录删除失败或运行时锁损坏。
     pub fn generative_task_discard(&self, task_id: u64) -> Result<(), ServiceError> {
-        let mut runtime = crate::lock(&self.generative)?;
-        if runtime
-            .task
-            .as_ref()
-            .is_some_and(|task| task.task_id == task_id)
         {
-            runtime.task = None;
+            let mut runtime = crate::lock(&self.generative)?;
+            if runtime
+                .task
+                .as_ref()
+                .is_some_and(|task| task.task_id == task_id)
+            {
+                runtime.task = None;
+            }
         }
-        Ok(())
+        let archive = self.archive_handle().ok_or(ServiceError::NoSession)?;
+        archive
+            .delete_generative_attempt(task_id)
+            .map_err(ServiceError::Archive)
     }
 
     /// 消费一次性确认并在后台提交：仅在草稿仍是当前版本、当前修订、未改服务且令牌匹配时成功。
@@ -1406,19 +1505,65 @@ impl EditorService {
         };
         let next_task_id = runtime.next_task_id.wrapping_add(1).max(1);
         runtime.next_task_id = next_task_id;
+        // 先以只读借用核对草稿阶段与令牌，再做任务槽检查，最后进入确认变更。
+        let draft_source = {
+            let Some(draft) = runtime.draft.as_ref() else {
+                return Err(ServiceError::Stale("generative_confirmation"));
+            };
+            if matches!(
+                draft.submission,
+                SubmissionPhase::Submitting { .. } | SubmissionPhase::Candidate { .. }
+            ) || draft.confirmation != Some(token)
+            {
+                return Err(ServiceError::Stale("generative_confirmation"));
+            }
+            (
+                draft.activation,
+                draft.variant_id.clone(),
+                draft.baseline_revision,
+                draft.source_hex.clone(),
+            )
+        };
+        // V4-24/2.4：同一时间只保留一个可继续的生成任务及候选。已有任务来自
+        // 另一原片来源时必须先采用或放弃，防止跨照片覆盖任务槽与已落盘尝试
+        // 记录；同一原片同一方案的重新生成按设计取代旧候选。
+        if let Some(task) = runtime
+            .task
+            .as_ref()
+            .filter(|task| task.submission.is_resumable())
+        {
+            let same_source =
+                task.source_hex == draft_source.3 && task.variant_id == draft_source.1;
+            if !same_source {
+                return Err(error("task_active"));
+            }
+        }
         let Some(draft) = runtime.draft.as_mut() else {
             return Err(ServiceError::Stale("generative_confirmation"));
         };
-        if matches!(
-            draft.submission,
-            SubmissionPhase::Submitting { .. } | SubmissionPhase::Candidate { .. }
-        ) || draft.confirmation != Some(token)
-        {
-            return Err(ServiceError::Stale("generative_confirmation"));
-        }
         let attempt = draft.attempt_seq.wrapping_add(1).max(1);
         let task_id = next_task_id;
+        // V4-24/2.4：启动传输前落盘「可能已发送」的最小记录；写入失败停在本机
+        // 准备阶段（确认令牌未消费，可修复后重新确认），不产生任何外发。
+        if archive
+            .put_generative_attempt(
+                task_id,
+                attempt,
+                &draft.variant_id,
+                draft.baseline_revision,
+                &draft.source_hex,
+                draft.operation.id(),
+                "submitted",
+                "",
+                false,
+                "",
+            )
+            .is_err()
+        {
+            return Err(error("attempt_record"));
+        }
         draft.attempt_seq = attempt;
+        draft.task_id = task_id;
         draft.confirmation = None;
         draft.confirmed = true;
         draft.candidate_bytes = None;
@@ -1463,6 +1608,7 @@ impl EditorService {
                 activation: draft.activation,
                 variant_id: draft.variant_id.clone(),
                 baseline_revision: draft.baseline_revision,
+                source_hex: draft.source_hex.clone(),
                 operation: draft.operation,
                 prompt: draft.package.prompt.clone(),
                 package_digest: draft.package.summary.package_digest.clone(),
@@ -1470,6 +1616,10 @@ impl EditorService {
                 request_id: String::new(),
                 submission: SubmissionPhase::Submitting { attempt },
                 candidate_bytes: None,
+                cancel: Some(Arc::clone(&cancel)),
+                interrupted: false,
+                source_path: String::new(),
+                recorded_status: Some("submitted".to_string()),
             });
         }
         let runtime_handle = Arc::clone(&self.generative);
@@ -1489,6 +1639,7 @@ impl EditorService {
                 }
             });
         if spawned.is_err() {
+            // 传输未启动：本机状态与尝试记录都按明确失败收口，不冒充在途。
             if let Some(draft) = runtime.draft.as_mut() {
                 draft.cancel = None;
                 draft.confirmed = false;
@@ -1496,6 +1647,16 @@ impl EditorService {
                     code: "submit_spawn".to_string(),
                     request_id: String::new(),
                 };
+            }
+            if let Some(task) = runtime.task.as_mut()
+                && task.task_id == task_id
+            {
+                task.cancel = None;
+                task.submission = SubmissionPhase::Failed {
+                    code: "submit_spawn".to_string(),
+                    request_id: String::new(),
+                };
+                task.recorded_status = None;
             }
             return Err(error("submit_spawn"));
         }
@@ -1533,25 +1694,54 @@ impl EditorService {
             return Err(ServiceError::Stale("generative_draft"));
         };
         let request_id = draft.request_id.clone();
-        match &draft.submission {
-            SubmissionPhase::Submitting { .. } => {
-                if let Some(cancel) = draft.cancel.as_ref() {
-                    cancel.store(true, Ordering::SeqCst);
-                }
-                draft.cancel = None;
-                draft.submission = SubmissionPhase::Cancelled {
-                    request_id,
-                    remote_cancelled: false,
-                };
-            }
-            SubmissionPhase::Unknown { .. } | SubmissionPhase::Waiting { .. } => {
-                draft.submission = SubmissionPhase::Cancelled {
-                    request_id,
-                    remote_cancelled: false,
-                };
-            }
-            _ => return Err(error("nothing_to_cancel")),
+        let draft_task_id = draft.task_id;
+        let cancellable = matches!(
+            draft.submission,
+            SubmissionPhase::Submitting { .. }
+                | SubmissionPhase::Unknown { .. }
+                | SubmissionPhase::Waiting { .. }
+        );
+        if !cancellable {
+            return Err(error("nothing_to_cancel"));
         }
+        if let Some(cancel) = draft.cancel.as_ref() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        draft.cancel = None;
+        draft.submission = SubmissionPhase::Cancelled {
+            request_id: request_id.clone(),
+            remote_cancelled: false,
+        };
+        // V4-24：同一尝试的已接纳任务同步停止本机等待；迟到结果只升级远端取消确认。
+        if draft_task_id != 0
+            && let Some(task) = runtime.task.as_mut()
+            && task.task_id == draft_task_id
+        {
+            if let Some(cancel) = task.cancel.as_ref() {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            task.cancel = None;
+            task.submission = SubmissionPhase::Cancelled {
+                request_id: task.request_id.clone(),
+                remote_cancelled: false,
+            };
+            task.recorded_status = None;
+        }
+        drop(runtime);
+        self.settle_generative_outcomes();
+        let token = self.generative_state_token()?;
+        let runtime = crate::lock(&self.generative)?;
+        if !draft_matches(
+            runtime.draft.as_ref(),
+            draft_id,
+            &token,
+            runtime.confirm_epoch,
+        ) {
+            return Err(ServiceError::Stale("generative_draft"));
+        }
+        let Some(draft) = runtime.draft.as_ref() else {
+            return Err(ServiceError::Stale("generative_draft"));
+        };
         Ok(draft_view(draft))
     }
 
@@ -1560,6 +1750,10 @@ impl EditorService {
     /// # Errors
     ///
     /// 草稿过期、当前状态没有可查询请求或传输未安装。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "草稿与已接纳任务按同一查询结果分类分别落定"
+    )]
     pub fn generative_request_query(
         &self,
         draft_id: u64,
@@ -1628,10 +1822,13 @@ impl EditorService {
         let Some(draft) = runtime.draft.as_mut() else {
             return Err(ServiceError::Stale("generative_draft"));
         };
+        let draft_task_id = draft.task_id;
+        // 任务侧结果先克隆：草稿匹配按值取字段，任务结算用同一结果分类。
+        let task_outcome = outcome.clone();
         match outcome {
             GenerativeQueryOutcome::Pending => {
                 draft.submission = SubmissionPhase::Waiting {
-                    request_id,
+                    request_id: request_id.clone(),
                     can_query: true,
                 };
             }
@@ -1639,7 +1836,10 @@ impl EditorService {
                 draft.apply_query_ready(reply);
             }
             GenerativeQueryOutcome::Failed { code } => {
-                draft.submission = SubmissionPhase::Failed { code, request_id };
+                draft.submission = SubmissionPhase::Failed {
+                    code,
+                    request_id: request_id.clone(),
+                };
             }
             GenerativeQueryOutcome::Unsupported => match &mut draft.submission {
                 SubmissionPhase::Unknown { can_query, .. } => {
@@ -1649,13 +1849,35 @@ impl EditorService {
                     draft.submission = SubmissionPhase::Unknown {
                         attempt: draft.attempt_seq,
                         code: "query_unsupported".to_string(),
-                        request_id,
+                        request_id: request_id.clone(),
                         can_query: false,
                     };
                 }
                 _ => {}
             },
         }
+        // V4-24：同一尝试的已接纳任务按查询结果独立结算并落记录。
+        if draft_task_id != 0
+            && let Some(task) = runtime.task.as_mut()
+            && task.task_id == draft_task_id
+        {
+            apply_task_query_outcome(task, task_outcome, &request_id);
+        }
+        drop(runtime);
+        self.settle_generative_outcomes();
+        let token = self.generative_state_token()?;
+        let runtime = crate::lock(&self.generative)?;
+        if !draft_matches(
+            runtime.draft.as_ref(),
+            draft_id,
+            &token,
+            runtime.confirm_epoch,
+        ) {
+            return Err(ServiceError::Stale("generative_draft"));
+        }
+        let Some(draft) = runtime.draft.as_ref() else {
+            return Err(ServiceError::Stale("generative_draft"));
+        };
         Ok(draft_view(draft))
     }
 
@@ -1703,6 +1925,7 @@ impl EditorService {
             description,
             edge_feather,
             candidate_revision,
+            task_id,
         ) = {
             let runtime = crate::lock(&self.generative)?;
             if !draft_matches(
@@ -1751,6 +1974,7 @@ impl EditorService {
                 draft.description.clone(),
                 draft.edge_feather,
                 draft.candidate_revision,
+                draft.task_id,
             )
         };
         let aligned = crate::generative_candidate::align_patch_candidate(&package, &candidate)
@@ -1828,7 +2052,7 @@ impl EditorService {
         segment.validate().map_err(|_| error("segment_invalid"))?;
         self.set_generative_segment(Some(segment))?;
         let snapshot = self.commit()?;
-        crate::lock(&self.generative)?.draft = None;
+        self.finish_generative_adopt(draft_id, task_id);
         Ok(GenerativeAdoptView {
             patch_id,
             object_id: meta.object_id,
@@ -1875,7 +2099,7 @@ impl EditorService {
     ) -> Result<GenerativeBackgroundAdoptView, ServiceError> {
         self.settle_generative_outcomes();
         let token = self.generative_state_token()?;
-        let (package, candidate, request_id, description, subject_id, candidate_revision) = {
+        let (package, candidate, request_id, description, subject_id, candidate_revision, task_id) = {
             let runtime = crate::lock(&self.generative)?;
             if !draft_matches(
                 runtime.draft.as_ref(),
@@ -1921,6 +2145,7 @@ impl EditorService {
                 draft.description.clone(),
                 subject_id,
                 draft.candidate_revision,
+                draft.task_id,
             )
         };
         let decoded = decode_background_candidate(&package, &candidate).map_err(error)?;
@@ -2003,7 +2228,7 @@ impl EditorService {
         drop(runtime);
         self.set_layer_composition(Some(plan.tree))?;
         let snapshot = self.commit()?;
-        crate::lock(&self.generative)?.draft = None;
+        self.finish_generative_adopt(draft_id, task_id);
         Ok(GenerativeBackgroundAdoptView {
             object_id: meta.object_id,
             content_id: asset_content_id,
@@ -2052,7 +2277,7 @@ impl EditorService {
     ) -> Result<GenerativeExpansionAdoptView, ServiceError> {
         self.settle_generative_outcomes();
         let token = self.generative_state_token()?;
-        let (package, candidate, basis, request_id, description, candidate_revision) = {
+        let (package, candidate, basis, request_id, description, candidate_revision, task_id) = {
             let runtime = crate::lock(&self.generative)?;
             if !draft_matches(
                 runtime.draft.as_ref(),
@@ -2095,6 +2320,7 @@ impl EditorService {
                 draft.request_id.clone(),
                 draft.description.clone(),
                 draft.candidate_revision,
+                draft.task_id,
             )
         };
         let aligned = align_expansion_candidate(&package, &candidate).map_err(error)?;
@@ -2162,7 +2388,7 @@ impl EditorService {
         segment.validate().map_err(|_| error("segment_invalid"))?;
         self.set_generative_segment(Some(segment))?;
         let snapshot = self.commit()?;
-        crate::lock(&self.generative)?.draft = None;
+        self.finish_generative_adopt(draft_id, task_id);
         Ok(GenerativeExpansionAdoptView {
             object_id: meta.object_id,
             content_id: meta.content_id,
@@ -2205,7 +2431,134 @@ impl EditorService {
         Err(ServiceError::Stale("generative_draft"))
     }
 
+    /// V4-24/2.4：采用成功后的收尾——清除草稿与同一任务槽，删除该任务的尝试记录
+    /// （结果已进入版本历史；记录清理失败只留一条孤儿记录，重开后可放弃）。
+    fn finish_generative_adopt(&self, draft_id: u64, task_id: u64) {
+        if let Ok(mut runtime) = crate::lock(&self.generative) {
+            if runtime
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.id == draft_id)
+            {
+                runtime.draft = None;
+            }
+            if task_id != 0
+                && runtime
+                    .task
+                    .as_ref()
+                    .is_some_and(|task| task.task_id == task_id)
+            {
+                runtime.task = None;
+            }
+        }
+        if task_id != 0
+            && let Some(archive) = self.archive_handle()
+        {
+            let _ = archive.delete_generative_attempt(task_id);
+        }
+    }
+
+    /// V4-24/2.4：接库后从最小尝试记录重建可继续任务（应用中断后的状态与可能计费提示）。
+    /// 只重建最新一条记录；未采用候选不持久化，重开后需重新生成或放弃。
+    /// 任务号从持久记录继续推进，避免新确认覆盖旧记录。
+    pub(crate) fn restore_generative_task(&self) {
+        let Ok(mut runtime) = crate::lock(&self.generative) else {
+            return;
+        };
+        runtime.task = None;
+        let Some(archive) = self.archive_handle() else {
+            return;
+        };
+        let Ok(instance) = archive
+            .connection()
+            .and_then(|conn| crate::archive::selective_store::library_generation(&conn))
+        else {
+            return;
+        };
+        if archive
+            .delete_generative_attempts_except(&instance)
+            .is_err()
+        {
+            return;
+        }
+        let Ok(records) = archive.generative_attempts(&instance) else {
+            return;
+        };
+        let Some(max_task_id) = records.iter().map(|record| record.task_id).max() else {
+            return;
+        };
+        runtime.next_task_id = runtime.next_task_id.max(max_task_id);
+        let Some(record) = records.into_iter().next() else {
+            return;
+        };
+        let Some(operation) = GenerativeOperation::from_id(&record.operation) else {
+            return;
+        };
+        let fallback_code = "app_interrupted".to_string();
+        let reason = if record.reason.is_empty() {
+            fallback_code
+        } else {
+            record.reason.clone()
+        };
+        let can_query = record.can_query && !record.request_id.is_empty();
+        let submission = match record.status.as_str() {
+            "submitted" => SubmissionPhase::Unknown {
+                attempt: record.attempt,
+                code: "app_interrupted".to_string(),
+                request_id: String::new(),
+                can_query: false,
+            },
+            "unknown" => SubmissionPhase::Unknown {
+                attempt: record.attempt,
+                code: reason,
+                request_id: record.request_id.clone(),
+                can_query,
+            },
+            "waiting" => SubmissionPhase::Waiting {
+                request_id: record.request_id.clone(),
+                can_query,
+            },
+            "failed" => SubmissionPhase::Failed {
+                code: reason,
+                request_id: record.request_id.clone(),
+            },
+            "cancelled" => SubmissionPhase::Cancelled {
+                request_id: record.request_id.clone(),
+                remote_cancelled: false,
+            },
+            "candidate" => SubmissionPhase::Candidate {
+                request_id: record.request_id.clone(),
+            },
+            _ => return,
+        };
+        let source_path = archive
+            .variant_source_path(&record.variant_id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        runtime.task = Some(AcceptedTask {
+            task_id: record.task_id,
+            archive_epoch: self.archive_epoch.load(Ordering::SeqCst),
+            activation: 0,
+            variant_id: record.variant_id.clone(),
+            baseline_revision: record.baseline_revision,
+            source_hex: record.source_hex.clone(),
+            operation,
+            prompt: String::new(),
+            package_digest: String::new(),
+            attempt: record.attempt,
+            request_id: record.request_id.clone(),
+            submission,
+            candidate_bytes: None,
+            cancel: None,
+            interrupted: true,
+            source_path,
+            recorded_status: Some(record.status.clone()),
+        });
+    }
+
     /// 把后台完成回执按当前照片、版本、修订与阶段落定；不匹配者丢弃。
+    /// V4-24：任务阶段变化同步到最小尝试记录（一致时跳过写库）。
     fn settle_generative_outcomes(&self) {
         let Ok(token) = self.generative_state_token() else {
             return;
@@ -2214,9 +2567,6 @@ impl EditorService {
             return;
         };
         let pending: Vec<PendingOutcome> = std::mem::take(&mut runtime.pending_outcomes);
-        if pending.is_empty() {
-            return;
-        }
         // 即使回执不属于当前草稿，也记下实际请求观察到的连通性与凭据状态（仅本机记录）。
         for item in &pending {
             runtime.observe_submit_outcome(&item.outcome);
@@ -2230,6 +2580,7 @@ impl EditorService {
                 apply_task_outcome(task, &item.outcome);
             }
         }
+        self.sync_generative_task_record(&mut runtime);
         let epoch = runtime.confirm_epoch;
         let Some(draft) = runtime.draft.as_mut() else {
             return;
@@ -2241,13 +2592,57 @@ impl EditorService {
                 && draft.activation == token.activation
                 && draft.variant_id == token.variant_id
                 && draft.baseline_revision == token.revision
-                && matches!(
+                && (matches!(
                     draft.submission,
                     SubmissionPhase::Submitting { attempt } if attempt == item.attempt
-                );
+                ) || (
+                    // 已取消的本机等待只接收远端取消确认，用于升级说明。
+                    matches!(draft.submission, SubmissionPhase::Cancelled { .. })
+                        && matches!(
+                            item.outcome,
+                            GenerativeSubmitOutcome::Cancelled {
+                                remote_cancelled: true
+                            }
+                        )
+                ));
             if matches {
                 draft.apply_outcome(item.attempt, item.outcome.clone());
             }
+        }
+    }
+
+    /// V4-24：把已接纳任务的当前阶段同步到档库尝试记录；只在阶段变化时写库，
+    /// 记录只跟随本机档库实例（写入按当前库实例归属）。失败不影响运行时状态。
+    fn sync_generative_task_record(&self, runtime: &mut crate::generative::GenerativeRuntime) {
+        let Some(task) = runtime.task.as_ref() else {
+            return;
+        };
+        if task.archive_epoch != self.archive_epoch.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some((status, can_query, reason)) = task.pending_record() else {
+            return;
+        };
+        let Some(archive) = self.archive_handle() else {
+            return;
+        };
+        if archive
+            .put_generative_attempt(
+                task.task_id,
+                task.attempt,
+                &task.variant_id,
+                task.baseline_revision,
+                &task.source_hex,
+                task.operation.id(),
+                status,
+                &task.request_id,
+                can_query,
+                reason,
+            )
+            .is_ok()
+            && let Some(task) = runtime.task.as_mut()
+        {
+            task.recorded_status = Some(status.to_string());
         }
     }
 
@@ -2297,8 +2692,28 @@ fn active_expansion_pixels(
         })
 }
 
-/// 把后台结果应用到已接纳任务；任务状态独立于草稿、照片与版本。
+/// 把后台结果应用到已接纳任务；仅进行中的尝试接收结果，
+/// 已取消的本机等待只接收远端取消确认，迟到候选按已放弃的尝试释放。
 fn apply_task_outcome(task: &mut AcceptedTask, outcome: &GenerativeSubmitOutcome) {
+    if !matches!(
+        task.submission,
+        SubmissionPhase::Submitting { attempt: current } if current == task.attempt
+    ) {
+        if let (
+            SubmissionPhase::Cancelled {
+                remote_cancelled, ..
+            },
+            GenerativeSubmitOutcome::Cancelled {
+                remote_cancelled: true,
+            },
+        ) = (&mut task.submission, outcome)
+        {
+            *remote_cancelled = true;
+        }
+        return;
+    }
+    task.cancel = None;
+    task.recorded_status = None;
     match outcome {
         GenerativeSubmitOutcome::Ready(reply) => {
             task.request_id.clone_from(&reply.request_id);
@@ -2329,6 +2744,51 @@ fn apply_task_outcome(task: &mut AcceptedTask, outcome: &GenerativeSubmitOutcome
                 remote_cancelled: *remote_cancelled,
             };
         }
+    }
+}
+
+/// 把同请求查询结果应用到已接纳任务；不重新提交生成。
+fn apply_task_query_outcome(
+    task: &mut AcceptedTask,
+    outcome: GenerativeQueryOutcome,
+    request_id: &str,
+) {
+    task.recorded_status = None;
+    match outcome {
+        GenerativeQueryOutcome::Pending => {
+            task.request_id = request_id.to_string();
+            task.submission = SubmissionPhase::Waiting {
+                request_id: request_id.to_string(),
+                can_query: true,
+            };
+        }
+        GenerativeQueryOutcome::Ready(reply) => {
+            task.request_id.clone_from(&reply.request_id);
+            task.candidate_bytes = Some(reply.image_bytes);
+            task.submission = SubmissionPhase::Candidate {
+                request_id: reply.request_id,
+            };
+        }
+        GenerativeQueryOutcome::Failed { code } => {
+            task.submission = SubmissionPhase::Failed {
+                code,
+                request_id: request_id.to_string(),
+            };
+        }
+        GenerativeQueryOutcome::Unsupported => match &mut task.submission {
+            SubmissionPhase::Unknown { can_query, .. } => {
+                *can_query = false;
+            }
+            SubmissionPhase::Waiting { request_id, .. } => {
+                task.submission = SubmissionPhase::Unknown {
+                    attempt: task.attempt,
+                    code: "query_unsupported".to_string(),
+                    request_id: request_id.clone(),
+                    can_query: false,
+                };
+            }
+            _ => {}
+        },
     }
 }
 

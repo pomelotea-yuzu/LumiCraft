@@ -94,13 +94,31 @@ pub struct DraftRuntime {
     pub edge_feather: u32,
     /// 准备草稿时的档库实例代次：换库后旧草稿与确认不得被接纳。
     pub archive_epoch: u64,
+    /// 首次确认时登记的已接纳任务号（0 表示尚未确认提交）。
+    pub task_id: u64,
+    /// 准备草稿时的原片内容摘要（来源身份；任务槽的跨来源判定依据）。
+    pub source_hex: String,
 }
 
 impl DraftRuntime {
     /// 应用一次已通过当前身份校验的后台提交结果。
+    /// 已取消的本机等待只接收远端取消确认；迟到的候选按已放弃的尝试释放。
     pub(crate) fn apply_outcome(&mut self, attempt: u64, outcome: GenerativeSubmitOutcome) {
-        if !matches!(self.submission, SubmissionPhase::Submitting { attempt: current } if current == attempt)
-        {
+        if !matches!(
+            self.submission,
+            SubmissionPhase::Submitting { attempt: current } if current == attempt
+        ) {
+            if let (
+                SubmissionPhase::Cancelled {
+                    remote_cancelled, ..
+                },
+                GenerativeSubmitOutcome::Cancelled {
+                    remote_cancelled: true,
+                },
+            ) = (&mut self.submission, &outcome)
+            {
+                *remote_cancelled = true;
+            }
             return;
         }
         self.cancel = None;

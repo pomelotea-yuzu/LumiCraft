@@ -3,10 +3,13 @@
 //! 配置只保存所选服务、启用开关与模型标签；凭据不落在档库，由系统钥匙串管理。
 //! 生成对象按分块压缩保存，chunk 网格稀疏：覆盖为零的块不写入表。
 //! 三张表随 v15 建立，幂等可重复执行；对象表的读写由生成式服务编排调用。
+//! V4-24：尝试记录只保存库实例、来源版本、操作、任务／尝试标识、状态与已知服务请求
+//! 编号；图像、蒙版、提示词、密钥、确认令牌与未采用候选一律不落档库。
 
 #![allow(clippy::chunks_exact_to_as_chunks, reason = "按 RGBA 与块像素逐项解码")]
 
 use std::io::{Read as _, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
 
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
@@ -54,6 +57,21 @@ CREATE TABLE IF NOT EXISTS generative_chunk (
     data BLOB NOT NULL,
     PRIMARY KEY (object_id, chunk_x, chunk_y)
 );
+CREATE TABLE IF NOT EXISTS generative_attempt (
+    task_id INTEGER NOT NULL CHECK (task_id > 0),
+    attempt INTEGER NOT NULL CHECK (attempt > 0),
+    instance TEXT NOT NULL,
+    variant_id TEXT NOT NULL DEFAULT '',
+    baseline_revision INTEGER NOT NULL CHECK (baseline_revision >= 0),
+    source_hex TEXT NOT NULL DEFAULT '',
+    operation TEXT NOT NULL,
+    status TEXT NOT NULL,
+    request_id TEXT NOT NULL DEFAULT '',
+    can_query INTEGER NOT NULL DEFAULT 0 CHECK (can_query IN (0, 1)),
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (task_id, attempt)
+);
 ";
 
 /// 一个外部服务的生成式配置记录。
@@ -86,6 +104,26 @@ pub struct GenerativeObjectMeta {
 pub struct StoredGenerativeObject {
     pub meta: GenerativeObjectMeta,
     pub samples: Vec<f32>,
+}
+
+/// 一次生成尝试的最小持久记录；不含图像、蒙版、提示词、密钥与确认令牌。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerativeAttemptRecord {
+    pub task_id: u64,
+    pub attempt: u64,
+    /// 记录所属档库实例代号；记录跟随本机档库实例，不跨实例解读。
+    pub instance: String,
+    pub variant_id: String,
+    pub baseline_revision: u64,
+    /// 原片内容摘要（照片来源身份）。
+    pub source_hex: String,
+    pub operation: String,
+    pub status: String,
+    pub request_id: String,
+    pub can_query: bool,
+    /// 已知失败／未知接单的服务原因码；重开后据此区分明确失败与中断。
+    pub reason: String,
+    pub updated_at: i64,
 }
 
 impl Archive {
@@ -490,6 +528,193 @@ impl Archive {
                 created_at,
             },
             samples,
+        }))
+    }
+
+    /// 写入或更新一次尝试记录；库实例在写入时按当前档库读取，不由调用方指定。
+    /// 状态只接受六类已知值；任何一步不合法都拒绝写入。
+    ///
+    /// # Errors
+    ///
+    /// 参数不合法、实例缺失或 SQL 失败。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "一次写入冻结任务与尝试身份、状态与已知请求编号"
+    )]
+    pub fn put_generative_attempt(
+        &self,
+        task_id: u64,
+        attempt: u64,
+        variant_id: &str,
+        baseline_revision: u64,
+        source_hex: &str,
+        operation: &str,
+        status: &str,
+        request_id: &str,
+        can_query: bool,
+        reason: &str,
+    ) -> Result<GenerativeAttemptRecord, ArchiveError> {
+        const STATUSES: [&str; 6] = [
+            "submitted",
+            "unknown",
+            "waiting",
+            "failed",
+            "cancelled",
+            "candidate",
+        ];
+        const OPERATIONS: [&str; 4] = ["erase", "replace", "background", "outpaint"];
+        if task_id == 0
+            || attempt == 0
+            || variant_id.len() > 128
+            || source_hex.len() > 64
+            || request_id.len() > 128
+            || reason.len() > 128
+            || !STATUSES.contains(&status)
+            || !OPERATIONS.contains(&operation)
+            || [
+                variant_id, source_hex, operation, status, request_id, reason,
+            ]
+            .iter()
+            .any(|field| field.chars().any(char::is_control))
+        {
+            return Err(ArchiveError::Write("generative_attempt_invalid"));
+        }
+        let conn = self.connection()?;
+        let instance = super::selective_store::library_generation(&conn)?;
+        let updated_at = now_seconds();
+        conn.execute(
+            "INSERT INTO generative_attempt (
+                 task_id, attempt, instance, variant_id, baseline_revision,
+                 source_hex, operation, status, request_id, can_query, reason, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(task_id, attempt) DO UPDATE SET
+                 status = excluded.status,
+                 request_id = excluded.request_id,
+                 can_query = excluded.can_query,
+                 reason = excluded.reason,
+                 updated_at = excluded.updated_at",
+            params![
+                i64::try_from(task_id).unwrap_or(i64::MAX),
+                i64::try_from(attempt).unwrap_or(i64::MAX),
+                instance,
+                variant_id,
+                i64::try_from(baseline_revision).unwrap_or(i64::MAX),
+                source_hex,
+                operation,
+                status,
+                request_id,
+                i64::from(can_query),
+                reason,
+                updated_at,
+            ],
+        )
+        .map_err(|_| ArchiveError::Write("generative_attempt_write"))?;
+        Ok(GenerativeAttemptRecord {
+            task_id,
+            attempt,
+            instance,
+            variant_id: variant_id.to_string(),
+            baseline_revision,
+            source_hex: source_hex.to_string(),
+            operation: operation.to_string(),
+            status: status.to_string(),
+            request_id: request_id.to_string(),
+            can_query,
+            reason: reason.to_string(),
+            updated_at,
+        })
+    }
+
+    /// 读取属于给定档库实例的全部尝试记录，按更新时间从新到旧。
+    ///
+    /// # Errors
+    ///
+    /// SQL 失败。
+    pub fn generative_attempts(
+        &self,
+        instance: &str,
+    ) -> Result<Vec<GenerativeAttemptRecord>, ArchiveError> {
+        let conn = self.connection()?;
+        let rows = conn
+            .prepare(
+                "SELECT task_id, attempt, instance, variant_id, baseline_revision,
+                        source_hex, operation, status, request_id, can_query, reason, updated_at
+                   FROM generative_attempt WHERE instance = ?1
+                  ORDER BY updated_at DESC, task_id DESC, attempt DESC",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map(params![instance], |row| {
+                        Ok(GenerativeAttemptRecord {
+                            task_id: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                            attempt: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                            instance: row.get(2)?,
+                            variant_id: row.get(3)?,
+                            baseline_revision: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                            source_hex: row.get(5)?,
+                            operation: row.get(6)?,
+                            status: row.get(7)?,
+                            request_id: row.get(8)?,
+                            can_query: row.get::<_, i64>(9)? != 0,
+                            reason: row.get(10)?,
+                            updated_at: row.get(11)?,
+                        })
+                    })
+                    .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .map_err(|_| ArchiveError::Write("generative_attempt_read"))?;
+        Ok(rows)
+    }
+
+    /// 删除一次尝试的全部记录（采用或放弃后调用）。
+    ///
+    /// # Errors
+    ///
+    /// SQL 失败。
+    pub fn delete_generative_attempt(&self, task_id: u64) -> Result<(), ArchiveError> {
+        let conn = self.connection()?;
+        conn.execute(
+            "DELETE FROM generative_attempt WHERE task_id = ?1",
+            params![i64::try_from(task_id).unwrap_or(i64::MAX)],
+        )
+        .map_err(|_| ArchiveError::Write("generative_attempt_delete"))?;
+        Ok(())
+    }
+
+    /// 删除不属于给定实例的遗留记录（换代后清理，当前实例记录不动）。
+    ///
+    /// # Errors
+    ///
+    /// SQL 失败。
+    pub fn delete_generative_attempts_except(&self, instance: &str) -> Result<(), ArchiveError> {
+        let conn = self.connection()?;
+        conn.execute(
+            "DELETE FROM generative_attempt WHERE instance != ?1",
+            params![instance],
+        )
+        .map_err(|_| ArchiveError::Write("generative_attempt_prune"))?;
+        Ok(())
+    }
+
+    /// 按方案 ID 在档库中解析来源照片路径（重开后供「回到来源」使用）。
+    ///
+    /// # Errors
+    ///
+    /// SQL 失败。
+    pub fn variant_source_path(&self, variant_id: &str) -> Result<Option<String>, ArchiveError> {
+        let conn = self.connection()?;
+        let path: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT source_path FROM photo_edit WHERE variant_id = ?1 LIMIT 1",
+                params![variant_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("generative_attempt_source"))?;
+        Ok(path.map(|bytes| {
+            std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&bytes))
+                .to_string_lossy()
+                .to_string()
         }))
     }
 }
