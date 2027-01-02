@@ -249,19 +249,22 @@ export function createSettingsDialog({
 
   async function renderBootHint() {
     const version = get("settings-about-version");
+    const engineVersion = get("settings-about-engine-version");
     const dataDir = get("settings-about-data-dir");
     const storageDataDir = get("settings-storage-data-dir");
     if (!invoke) return;
     try {
       const boot = await loader.run(() => invoke("prod_boot_hint")) as
-        | Settled<{ version?: string; dataDir?: string } | null>;
+        | Settled<{ version?: string; engineVersion?: string; dataDir?: string } | null>;
       if (!boot.current) return;
       const hint = boot.value;
       if (version) version.textContent = hint?.version || "未知";
+      if (engineVersion) engineVersion.textContent = hint?.engineVersion || "未知";
       if (dataDir) dataDir.textContent = hint?.dataDir || "未知";
       if (storageDataDir) storageDataDir.textContent = hint?.dataDir || "未知";
     } catch {
       if (version) version.textContent = "未知";
+      if (engineVersion) engineVersion.textContent = "未知";
       if (dataDir) dataDir.textContent = "未知";
       if (storageDataDir) storageDataDir.textContent = "未知";
     }

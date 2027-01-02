@@ -180,7 +180,7 @@ function buildSettingsDom() {
   panel("backup", "日常副本 完整备份与迁移 启动检查 打开备份与恢复");
   panel("models", "本机模型 模型状态");
   panel("generative", "外部服务 OpenAI API 密钥 逐操作可用状态");
-  panel("about", "应用 版本 界面主题 支持格式 数据位置");
+  panel("about", "应用 版本 引擎版本 界面主题 支持格式 数据位置");
 
   // 各页控件
   add({ id: "settings-theme-light", tag: "button" });
@@ -206,6 +206,7 @@ function buildSettingsDom() {
   add({ id: "settings-shortcut-clear", tag: "button" });
   add({ id: "settings-reset-layout", tag: "button" });
   add({ id: "settings-about-version", tag: "output", text: "—" });
+  add({ id: "settings-about-engine-version", tag: "output", text: "—" });
   add({ id: "settings-about-data-dir", tag: "output", text: "—" });
   add({ id: "settings-storage-data-dir", tag: "output", text: "—" });
   // 新入口按钮
@@ -366,17 +367,19 @@ test("V4-21/1 切库重开后晚到的用量/预览结果归原请求，不覆�
   const second = backend.of("prod_boot_hint", 1);
   assert.ok(first && second, "重开应再发一轮 boot_hint");
 
-  first.resolve({ version: "1.0", dataDir: "/stale-archive" });
+  first.resolve({ version: "1.0", engineVersion: "0.5.0", dataDir: "/stale-archive" });
   await tick();
   // 过期结果不得应用：存储页数据位置保持占位。
   assert.equal(doc.getElementById("settings-storage-data-dir").textContent, "—");
   assert.equal(doc.getElementById("settings-about-data-dir").textContent, "—");
+  assert.equal(doc.getElementById("settings-about-engine-version").textContent, "—");
 
-  second.resolve({ version: "2.0", dataDir: "/current-archive" });
+  second.resolve({ version: "2.0", engineVersion: "0.5.0", dataDir: "/current-archive" });
   await tick();
   assert.equal(doc.getElementById("settings-storage-data-dir").textContent, "/current-archive");
   assert.equal(doc.getElementById("settings-about-data-dir").textContent, "/current-archive");
   assert.equal(doc.getElementById("settings-about-version").textContent, "2.0");
+  assert.equal(doc.getElementById("settings-about-engine-version").textContent, "0.5.0");
   dialog.dispose?.();
 });
 

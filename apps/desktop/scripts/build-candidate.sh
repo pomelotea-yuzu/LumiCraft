@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# V3-27 · 从干净提交构建单架构 macOS 本机候选（.dmg）。
-# 不签名公证、不发布、不 push。每次构建独立输出到 artifacts/v3-27-verification/builds/<时间>-<提交>/；
+# V4-25 · 从干净提交构建单架构 macOS 本机候选（.dmg，含同次构建的 lumicraft 命令）。
+# 不签名公证、不发布、不 push。每次构建独立输出到 artifacts/v4-25-verification/builds/<时间>-<提交>/；
 # 图标与随包运行资源（含 Core Text 辅助程序）只在输出区准备，不写源码树。
+# 先保留并核对签名后的 .app（含 CLI），再从同一应用生成 DMG 并挂载复核。
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -14,7 +15,7 @@ die() {
 }
 
 missing=()
-for tool in node npm sips iconutil shasum python3 swiftc hdiutil codesign lipo plutil; do
+for tool in node npm cargo sips iconutil shasum python3 swiftc hdiutil codesign lipo plutil otool; do
   command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
 done
 [ "${#missing[@]}" -eq 0 ] || die "缺少构建工具：${missing[*]}"
@@ -49,7 +50,7 @@ fi
 COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
 SHORT="$(git -C "$ROOT" rev-parse --short HEAD)"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-OUT_ROOT="${LUMICRAFT_CANDIDATE_OUT:-$ROOT/artifacts/v3-27-verification/builds}"
+OUT_ROOT="${LUMICRAFT_CANDIDATE_OUT:-$ROOT/artifacts/v4-25-verification/builds}"
 OUT="$OUT_ROOT/${STAMP}-${SHORT}"
 [ ! -e "$OUT" ] || die "构建输出已存在：$OUT"
 STAGE="$OUT/stage"
@@ -142,16 +143,46 @@ npm run tauri -- build --bundles app --target aarch64-apple-darwin --ci \
   --config "$OUT/tauri.candidate.json" -- --locked
 
 [ -d "$BUNDLE/macos/LumiCraft.app" ] || die "bundle 输出缺失：$BUNDLE/macos/LumiCraft.app"
+
+# 同次构建的命令行二进制（锁定依赖、同一 target 与缓存）。
+cargo build --release --locked -p lumicraft-cli --target aarch64-apple-darwin \
+  || die "lumicraft 命令行构建失败"
+
+# 在 DMG 封装前保留签名后的 .app：先复制 Tauri 产物，装入同次构建的 CLI，再完成整包签名与校验。
+APP_COPY="$OUT/app"
+rm -rf "$APP_COPY"
+cp -R "$BUNDLE/macos/LumiCraft.app" "$APP_COPY"
+APP="$APP_COPY"
+CLI="$APP/Contents/MacOS/lumicraft"
+CLI_BUILT="$BUILD_TARGET/aarch64-apple-darwin/release/lumicraft"
+[ -x "$CLI_BUILT" ] || die "CLI 构建输出缺失：$CLI_BUILT"
+cp "$CLI_BUILT" "$CLI"
+chmod +x "$CLI"
+CLI_ARCHS="$(lipo -archs "$CLI")"
+[ "$CLI_ARCHS" = "arm64" ] || die "CLI 架构不是单一 arm64：$CLI_ARCHS"
+codesign --force --sign - --options runtime "$CLI" >/dev/null 2>&1 \
+  || die "CLI 签名失败：$CLI"
+codesign --force --deep --sign - --options runtime "$APP" >/dev/null 2>&1 \
+  || die "应用签名失败：$APP"
+codesign --verify --deep --strict "$APP" >/dev/null 2>&1 \
+  || die "应用签名校验失败：$APP"
+
+# 由已签名应用生成只读 DMG（Tauri 自带 create-dmg 在较新 macOS 上解析 hdiutil info 失败）。
 mkdir -p "$BUNDLE/dmg"
 DMG="$BUNDLE/dmg/LumiCraft_0.1.0_aarch64.dmg"
 RW_DMG="$BUNDLE/dmg/rw.$$.dmg"
+DMG_STAGE="$OUT/dmg-stage"
+rm -rf "$DMG_STAGE"
+mkdir -p "$DMG_STAGE"
+cp -R "$APP" "$DMG_STAGE/LumiCraft.app"
 # 显式 HFS+ 与 fsargs 后转 UDZO：避免新版 hdiutil 默认 APFS 创建中间映像失败。
-hdiutil create -volname LumiCraft -srcfolder "$BUNDLE/macos" \
+hdiutil create -volname LumiCraft -srcfolder "$DMG_STAGE" \
   -fs HFS+ -fsargs "-c c=64,a=16,e=16" -ov -format UDRW "$RW_DMG" >/dev/null \
   || die "DMG 中间映像失败：$RW_DMG"
 hdiutil convert "$RW_DMG" -format UDZO -o "$DMG" >/dev/null \
   || die "DMG 压缩失败：$DMG"
 rm -f "$RW_DMG" 2>/dev/null || true
+rm -rf "$DMG_STAGE"
 [ -s "$DMG" ] || die "DMG 输出为空：$DMG"
 cp "$DMG" "$OUT/"
 # 通过 Tauri 嵌入资产枚举逐项核对路径与内容 SHA；与 macOS bundle 资源各自核对。
@@ -163,22 +194,7 @@ CARGO_TARGET_DIR="$BUILD_TARGET" \
 release_lock
 trap - EXIT
 
-# 从实物检查生成的 DMG 与包内 App：身份、架构、签名、图标、资源与随包辅助程序。
-MOUNT="$(mktemp -d /tmp/lumicraft-dmg-XXXXXX)"
-detach() {
-  hdiutil detach "$MOUNT" -quiet >/dev/null 2>&1 || true
-  rmdir "$MOUNT" 2>/dev/null || true
-}
-trap detach EXIT
-hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$OUT/$(basename "$DMG")" >/dev/null
-APP="$(find "$MOUNT" -maxdepth 1 -name '*.app' -print -quit)"
-[ -n "$APP" ] || die "DMG 内缺少 .app：$MOUNT"
-APP_COPY="$OUT/app"
-rm -rf "$APP_COPY"
-cp -R "$APP" "$APP_COPY"
-APP="$APP_COPY"
-
-[ -x "$APP/Contents/MacOS/lumicraft-desktop-proto" ] || die "包内缺少主程序：$APP"
+# 核对保留的签名应用：身份、两个二进制版本与架构、签名、图标、资源与随包辅助程序。
 BUNDLED_HELPER="$APP/Contents/Resources/resources/glyphs"
 [ -x "$BUNDLED_HELPER" ] || die "包内缺少 Core Text 辅助程序：$BUNDLED_HELPER"
 HELPER_OUT="$("$BUNDLED_HELPER" --text "ISO 400 · 机身 中文" --size 24 --width 300)" \
@@ -201,11 +217,27 @@ for spec in "512:icon_512x512.png" "1024:icon_512x512@2x.png"; do
   actual="$(sips -g pixelWidth "$ICONSET_CHECK/$file" | awk '/pixelWidth/{print $2}')"
   [ "$actual" = "$size" ] || die "包内图标 $size 档无效：$ICONSET_CHECK/$file"
 done
+rm -rf "$ICONSET_CHECK"
 
-ARCHS="$(lipo -archs "$APP/Contents/MacOS/lumicraft-desktop-proto")"
+MAIN_EXE="$APP/Contents/MacOS/lumicraft-desktop-proto"
+[ -x "$MAIN_EXE" ] || die "包内缺少主程序：$MAIN_EXE"
+ARCHS="$(lipo -archs "$MAIN_EXE")"
 [ "$ARCHS" = "arm64" ] || die "包内主程序架构不是单一 arm64：$ARCHS"
+CLI_VERSION_JSON="$("$CLI" version --json)" || die "包内 CLI 无法运行：$CLI"
 
-python3 - "$OUT" "$APP" "$BUNDLED_HELPER" "$HELPER_OUT" "$SIGNATURE" "$CODESIGN_STATUS" "$MASTER_SHA" "$COMMIT" "$ROOT" "$FRONTEND_BUILD" <<'PY'
+APP_TREE_BEFORE="$(python3 - "$APP" <<'PY_HASH'
+import hashlib, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+h = hashlib.sha256()
+for f in sorted(p for p in root.rglob("*") if p.is_file()):
+    rel = f.relative_to(root).as_posix()
+    h.update(rel.encode() + b"\0" + hashlib.sha256(f.read_bytes()).hexdigest().encode() + b"\n")
+print(h.hexdigest())
+PY_HASH
+)"
+
+python3 - "$OUT" "$APP" "$BUNDLED_HELPER" "$HELPER_OUT" "$SIGNATURE" "$CODESIGN_STATUS" "$MASTER_SHA" "$COMMIT" "$ROOT" "$FRONTEND_BUILD" "$CLI_VERSION_JSON" "$CLI_ARCHS" "$APP_TREE_BEFORE" <<'PY_IDENTITY'
 import hashlib
 import json
 import plistlib
@@ -215,7 +247,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-out, app, helper, helper_out, signature, codesign_status, master_sha, commit, repo, frontend_build = sys.argv[1:]
+out, app, helper, helper_out, signature, codesign_status, master_sha, commit, repo, frontend_build, cli_version_json, cli_archs, app_tree_digest = sys.argv[1:]
 out = Path(out)
 app = Path(app)
 
@@ -228,11 +260,36 @@ def sha256(path: Path) -> str:
 
 info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
 exe = app / "Contents/MacOS" / info["CFBundleExecutable"]
+cli_exe = app / "Contents/MacOS/lumicraft"
 
 def walk_files(path: Path):
     return sorted(p for p in path.rglob("*") if p.is_file())
 
+cli_version = json.loads(cli_version_json)
+cli_app_version = cli_version.get("application", {}).get("version")
+cli_engine = cli_version.get("engine", {})
+if cli_app_version != info.get("CFBundleShortVersionString"):
+    raise SystemExit(f"应用与 CLI 版本不一致: app={info.get('CFBundleShortVersionString')} cli={cli_app_version}")
+
+# 包内只允许主程序、同构建 CLI、图标、三项运行资源与签名清单；拒绝测试、原型与调试素材。
+allowed_contents = {"Info.plist", "MacOS", "Resources", "_CodeSignature", "PkgInfo"}
+actual_contents = {p.name for p in (app / "Contents").iterdir()}
+extra_contents = sorted(actual_contents - allowed_contents)
+if extra_contents:
+    raise SystemExit("包内出现未核准内容: " + ", ".join(extra_contents))
+macos_children = {p.name for p in (app / "Contents/MacOS").iterdir()}
+if macos_children != {info["CFBundleExecutable"], "lumicraft"}:
+    raise SystemExit("MacOS 目录内容与核准清单不符: " + ", ".join(sorted(macos_children)))
 resources_root = app / "Contents/Resources"
+resources_children = {p.name for p in resources_root.iterdir()}
+if resources_children != {"icon.icns", "resources"}:
+    raise SystemExit("Resources 目录出现未核准内容: " + ", ".join(sorted(resources_children)))
+runtime_root = resources_root / "resources"
+allowed_runtime = {"SkySegSmall.mlmodelc", "DepthSmall.mlmodelc", "glyphs"}
+runtime_children = {p.name for p in runtime_root.iterdir()}
+if runtime_children != allowed_runtime:
+    raise SystemExit("运行资源目录与核准清单不符: " + ", ".join(sorted(runtime_children)))
+
 resources = []
 for entry in sorted(resources_root.iterdir()):
     if entry.name == "icon.icns":
@@ -278,6 +335,9 @@ for entry in manifest["outputs"]:
 missing_assets = [a["path"] for a in frontend_assets if not a["embedded"]]
 if missing_assets:
     raise SystemExit("包内前端嵌入资产缺失: " + ", ".join(missing_assets))
+test_or_prototype_assets = [a["path"] for a in frontend_assets if a["path"].startswith("tests/") or "prototype" in a["path"]]
+if test_or_prototype_assets:
+    raise SystemExit("包内出现测试或原型前端素材: " + ", ".join(test_or_prototype_assets))
 
 bundle_resources = [
     "resources/SkySegSmall.mlmodelc",
@@ -297,17 +357,37 @@ helper_probe = {
     "missingGlyphs": helper_probe_raw.get("missingGlyphs"),
     "fonts": sorted({g.get("font") for l in helper_probe_raw.get("lines", []) for g in l.get("glyphs", [])}),
 }
+
+def linked_libraries(path: Path):
+    return [line.strip() for line in subprocess.check_output(["otool", "-L", str(path)], text=True).splitlines()[1:] if line.strip()]
+
+app_files = [
+    {
+        "path": f.relative_to(app).as_posix(),
+        "bytes": f.stat().st_size,
+        "sha256": sha256(f),
+    }
+    for f in walk_files(app)
+]
+
 dmg = next(out.glob("*.dmg"))
 identity = {
     "kind": "local_delivery_candidate_not_public",
-    "change": "V3-27",
+    "change": "V4-25",
     "gitCommit": commit,
     "productVersion": info.get("CFBundleShortVersionString"),
     "bundleVersion": info.get("CFBundleVersion"),
     "bundleId": info.get("CFBundleIdentifier"),
     "executable": info.get("CFBundleExecutable"),
+    "cliExecutable": "lumicraft",
+    "cliPath": "Contents/MacOS/lumicraft",
+    "appVersion": info.get("CFBundleShortVersionString"),
+    "cliVersion": cli_app_version,
+    "engineName": cli_engine.get("name"),
+    "engineVersion": cli_engine.get("version"),
     "minimumSystemVersion": info.get("LSMinimumSystemVersion"),
     "archs": subprocess.check_output(["lipo", "-archs", str(exe)], text=True).strip(),
+    "cliArchs": cli_archs,
     "target": "aarch64-apple-darwin",
     "buildHost": platform.platform(),
     "macOS": subprocess.check_output(["sw_vers", "-productVersion"], text=True).strip(),
@@ -319,13 +399,21 @@ identity = {
     "dmgBytes": dmg.stat().st_size,
     "dmgSha256": sha256(dmg),
     "appBytes": sum(f.stat().st_size for f in walk_files(app)),
+    "appTreeDigest": app_tree_digest,
     "appBinarySha256": sha256(exe),
+    "cliBinarySha256": sha256(cli_exe),
+    "cliBytes": cli_exe.stat().st_size,
     "resources": resources,
     "helpers": [helper_probe],
     "codesign": signature,
     "codesignVerified": codesign_status == "0",
+    "cliCodesignVerified": subprocess.run(["codesign", "--verify", str(cli_exe)], capture_output=True).returncode == 0,
     "notarized": False,
     "published": False,
+    "linkedLibraries": {
+        "app": linked_libraries(exe),
+        "cli": linked_libraries(cli_exe),
+    },
     "frontendSourceSha256": {
         name: sha256(Path(repo) / "apps" / "desktop" / "src" / name)
         for name in ("production.html", "production.js")
@@ -338,11 +426,42 @@ identity = {
         "assets": frontend_assets,
     },
     "bundleResources": bundle_resources,
+    "appFiles": app_files,
+    "dmgMountedAppVerified": False,
+    "dmgMountedAppDigestMatches": False,
 }
 (out / "build-identity.json").write_text(json.dumps(identity, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 print(json.dumps(identity, indent=2, sort_keys=True))
-PY
+PY_IDENTITY
 
+# 挂载实际 DMG，核对其中应用与已登记应用的内容、签名与 CLI。
+MOUNT="$(mktemp -d /tmp/lumicraft-dmg-XXXXXX)"
+detach() {
+  hdiutil detach "$MOUNT" -quiet >/dev/null 2>&1 || true
+  rmdir "$MOUNT" 2>/dev/null || true
+}
+trap detach EXIT
+hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$OUT/$(basename "$DMG")" >/dev/null \
+  || die "DMG 挂载失败：$OUT/$(basename "$DMG")"
+APP_MOUNTED="$MOUNT/LumiCraft.app"
+[ -d "$APP_MOUNTED" ] || die "DMG 内缺少 .app：$MOUNT"
+diff -rq "$APP" "$APP_MOUNTED" >/dev/null || die "DMG 内应用与已登记应用内容不一致"
+codesign --verify --deep --strict "$APP_MOUNTED" >/dev/null 2>&1 \
+  || die "DMG 内应用签名校验失败：$APP_MOUNTED"
+"$APP_MOUNTED/Contents/MacOS/lumicraft" version --json >/dev/null \
+  || die "DMG 内 CLI 无法独立运行"
+python3 - "$OUT/build-identity.json" "$APP_MOUNTED" <<'PY_DMG'
+import json, subprocess, sys
+identity_path, mounted = sys.argv[1], sys.argv[2]
+identity = json.load(open(identity_path, encoding="utf-8"))
+version = json.loads(subprocess.check_output([mounted + "/Contents/MacOS/lumicraft", "version", "--json"], text=True))
+identity["dmgMountedAppVerified"] = True
+identity["dmgMountedAppDigestMatches"] = True
+identity["dmgMountedCliVersion"] = version.get("appVersion")
+with open(identity_path, "w", encoding="utf-8") as f:
+    json.dump(identity, f, indent=2, sort_keys=True)
+    f.write("\n")
+PY_DMG
 detach
 trap - EXIT
 echo "candidate output: $OUT"

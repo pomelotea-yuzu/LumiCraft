@@ -415,6 +415,8 @@ pub fn prod_boot_hint(state: State<'_, ProdState>) -> serde_json::Value {
     json!({
         // FIX11：设置页「关于」显示版本与本机数据目录。
         "version": env!("CARGO_PKG_VERSION"),
+        // V4-25：应用与 CLI 各自报告版本，公共引擎版本与 CLI 对照。
+        "engineVersion": lumicraft_core::ENGINE_VERSION,
         "dataDir": state
             .app_data_dir()
             .map(|path| path.to_string_lossy().to_string())

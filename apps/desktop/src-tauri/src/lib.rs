@@ -582,6 +582,8 @@ pub fn run() {
                     "event": "session-start",
                     "ts": now_stamp(),
                     "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+                    "appVersion": env!("CARGO_PKG_VERSION"),
+                    "engineVersion": lumicraft_core::ENGINE_VERSION,
                     "devEntry": dev,
                     "dataDirKind": "app_data_dir",
                     "photos": photo_ids,
