@@ -14,4 +14,4 @@ V4-01 至 V4-23 已分别交付构建、修图、排版、恢复和命令行能�
 
 V4-24 按随包功能和实际配置单列覆盖。实屏 HDR、跨物理卷和真实外部服务按可用条件走查，记录具体设备、验证范围和缺口。最终提供安装与打开方式、升级与回退路径及实测限制。公开分发和其他平台留给独立规划。
 
-[V4-25 规划](../../../docs/engineering/v4-change-plan.md#v4-25-本机升级与整体验证) · [随记](../../../docs/engineering/v4-issues-and-requirements.md)
+[V4-25 规划](../../../../docs/engineering/v4-change-plan.md#v4-25-本机升级与整体验证) · [随记](../../../../docs/engineering/v4-issues-and-requirements.md)

@@ -42,4 +42,4 @@
 
 交付时在任务表记实测状态和同包证据，原始日志及成片放 `artifacts/v4-25-verification/`，样片用 `datasets/`，可复核安装包按本机产物规则保存。修改整合后统一跑一次全量检查，再确认最终安装包与记录对应。
 
-[本机交付规范](../../specs/local-macos-delivery/spec.md) · [工作区帧率要求](../../specs/photo-editing-workspace/spec.md#requirement-多效果叠加时仍能以-60-fps-连续修图) · [显示采集](../../../scripts/probes/sck_display_probe.swift) · [校准图案](../../../scripts/probes/v455_display_pattern.swift) · [CLI 规范](../../specs/cli-photo-export/spec.md) · [候选构建](../../../apps/desktop/scripts/build-candidate.sh) · [产物规则](../../../artifacts/README.md)
+[本机交付规范](../../../specs/local-macos-delivery/spec.md) · [工作区帧率要求](../../../specs/photo-editing-workspace/spec.md#requirement-多效果叠加时仍能以-60-fps-连续修图) · [显示采集](../../../../scripts/probes/sck_display_probe.swift) · [校准图案](../../../../scripts/probes/v455_display_pattern.swift) · [CLI 规范](../../../specs/cli-photo-export/spec.md) · [候选构建](../../../../apps/desktop/scripts/build-candidate.sh) · [产物规则](../../../../artifacts/README.md)

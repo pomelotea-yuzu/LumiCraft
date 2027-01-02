@@ -454,7 +454,7 @@
 
 **范围边界**　交付范围为当前 Apple Silicon Mac 的本机安装包、打开方式、实测结果和已知限制。24 按随包启用情况核对，实屏 HDR、跨物理卷或真实外部服务未测的部分单列。公开分发和其他平台另行规划。
 
-**相关提案、规范与代码**　[活动提案](../../openspec/changes/2027-01-02-qualify-local-upgrade-and-delivery/proposal.md) · [本机交付规范](../../openspec/specs/local-macos-delivery/spec.md) · [V3 实测范围](../../openspec/changes/archive/2026-12-22-qualify-local-macos-delivery/tasks.md) · [产物与证据目录](../../artifacts/README.md)
+**相关提案、规范与代码**　[活动提案](../../openspec/changes/archive/2027-01-02-qualify-local-upgrade-and-delivery/proposal.md) · [本机交付规范](../../openspec/specs/local-macos-delivery/spec.md) · [V3 实测范围](../../openspec/changes/archive/2026-12-22-qualify-local-macos-delivery/tasks.md) · [产物与证据目录](../../artifacts/README.md)
 
 **交付版联测。** 在隔离环境从 V3 的副本升级，迁移一组含个人资源的作品，用桌面和 CLI 分别出片。验证断网重开、旧目录保护、部分失败和回退。外部服务的验证状态单列。
 
