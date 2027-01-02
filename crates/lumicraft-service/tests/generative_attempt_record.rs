@@ -47,6 +47,19 @@ fn make_photo(root: &std::path::Path, name: &str, tint: u8) -> PathBuf {
     path
 }
 
+fn solid_png(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+    let image = RgbaImage::from_pixel(
+        width,
+        height,
+        image::Rgba([color[0], color[1], color[2], 255]),
+    );
+    let mut cursor = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(image)
+        .write_to(&mut cursor, ImageFormat::Png)
+        .unwrap();
+    cursor.into_inner()
+}
+
 /// 可编程传输：提交返回预设结果；查询返回预设分类并计数。
 #[derive(Debug, Default)]
 struct ScriptedTransport {
@@ -524,6 +537,84 @@ fn cross_source_confirm_is_blocked_and_same_source_supersedes() {
     assert!(!task.can_query, "未收到服务请求编号时不可查询");
     assert!(task.task_id >= 2, "任务号应从持久记录继续推进");
     reopened.close_archive().unwrap();
+}
+
+#[test]
+fn returning_to_source_rebinds_draft_and_repaints_candidate() {
+    let root = dir("rebind");
+    let first = make_photo(&root, "first.png", 60);
+    let second = make_photo(&root, "second.png", 130);
+    let placeholder = ScriptedTransport::new(GenerativeSubmitOutcome::Rejected {
+        code: "placeholder".to_string(),
+    });
+    let service = EditorService::new();
+    service.set_generative_credential_store(Arc::new(MemoryCredentialStore::new()));
+    service.set_generative_transport(placeholder);
+    service
+        .attach_archive(&root.join("data").join("workspace"))
+        .unwrap();
+    service.open_group(&[first, second]).unwrap();
+    service.generative_set_enabled(true).unwrap();
+    service
+        .generative_set_credential(&format!("sk-proj-{}", "k".repeat(32)))
+        .unwrap();
+    let photo_id = |service: &EditorService, index: usize| {
+        service.workspace_snapshot().unwrap().wire()["entries"][index]["photoId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (draft_id, token) = prepare_erase(&service);
+    let view = service.generative_draft_view(draft_id).unwrap();
+    let candidate_png = solid_png(view.send.image_width, view.send.image_height, [8, 8, 8]);
+    let transport = ScriptedTransport::new(GenerativeSubmitOutcome::Ready(GenerativeReply {
+        image_bytes: candidate_png.clone(),
+        request_id: "req-rebind".to_string(),
+    }));
+    service.set_generative_transport(transport.clone());
+    service.generative_send_confirm(draft_id, token).unwrap();
+    wait_completed(&service, 1);
+    wait_task_phase(&service, "candidate");
+    // 修边推进候选代次：重绑后必须保留该代次（恢复上次修边）。
+    let trimmed = service
+        .generative_draft_trim(
+            draft_id,
+            lumicraft_service::generative::GenerativeTrimInput {
+                blend_radius: Some(6),
+                edge_feather: None,
+                inner_seam: None,
+            },
+        )
+        .unwrap();
+    let revision = trimmed.status.candidate_revision;
+    assert!(revision > 0);
+
+    // 切走再回到同一来源：草稿按任务来源重绑，候选与修边代次保留。
+    service.activate_photo(&photo_id(&service, 1)).unwrap();
+    assert!(service.generative_draft_view(draft_id).is_err());
+    service.activate_photo(&photo_id(&service, 0)).unwrap();
+    let rebound = service.generative_draft_view(draft_id).unwrap();
+    assert_eq!(rebound.status.phase, "candidate");
+    assert_eq!(rebound.status.candidate_revision, revision);
+    assert_eq!(
+        service.generative_candidate_image(draft_id).unwrap(),
+        candidate_png
+    );
+
+    // 重画候选：呈现文档按同一融合口径装配，返回新的呈现代次。
+    let ack = service.generative_candidate_present(draft_id).unwrap();
+    assert_eq!(ack.candidate_revision, revision);
+    assert_eq!(ack.operation, GenerativeOperation::Erase);
+    assert!(ack.generation > 0);
+
+    // 按保留的修边代次采用：一步历史成功。
+    let adopted = service
+        .generative_adopt_patch_checked(draft_id, revision)
+        .unwrap();
+    assert_eq!(adopted.revision, service.revision().unwrap());
+    assert!(service.generative_task_view().unwrap().is_none());
+    service.close_archive().unwrap();
 }
 
 #[test]

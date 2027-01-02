@@ -446,14 +446,16 @@ impl EditorService {
             gesture_intent,
             blur_candidate,
             None,
+            None,
         )
     }
 
     /// FIX10 · 追加换底候选预览：请求代次必须与当前候选一致，检查底不记录采用凭据。
+    /// V4-24/3.1 · 追加生成候选预览：请求代次必须与当前呈现槽一致，草稿修边或换候选后须重新呈现。
     ///
     /// # Errors
     ///
-    /// 同 [`Self::request_preview_published_scoped_candidate`]；候选缺失或过期时返回 `service.stale.background.candidate`。
+    /// 同 [`Self::request_preview_published_scoped_candidate`]；候选缺失或过期时返回 `service.stale.background.candidate` 或 `service.stale.generative.present`。
     #[allow(
         clippy::needless_pass_by_value,
         clippy::too_many_arguments,
@@ -468,6 +470,7 @@ impl EditorService {
         gesture_intent: Option<u64>,
         blur_candidate: bool,
         background_candidate_generation: Option<u64>,
+        generative_candidate_generation: Option<u64>,
     ) -> Result<PreviewDecision, ServiceError> {
         let (
             session,
@@ -478,6 +481,7 @@ impl EditorService {
             gesture,
             blur_preview,
             background_preview,
+            generative_candidate_generation,
             revision,
             activation,
         ) = {
@@ -526,6 +530,25 @@ impl EditorService {
             let candidate = background_preview
                 .as_ref()
                 .map_or(candidate, |(doc, _)| doc.clone());
+            // V4-24/3.1：生成候选文档按请求代次注入；修边/换候选后旧代次拒绝。
+            let candidate = if let Some(generation) = generative_candidate_generation {
+                if observation.uses_confirmed_revision() {
+                    return Err(ServiceError::Stale("generative.present"));
+                }
+                self.generative_candidate_preview(
+                    state.activation_id,
+                    state
+                        .variant
+                        .as_ref()
+                        .map(|variant| variant.variant_id.clone())
+                        .unwrap_or_default()
+                        .as_str(),
+                    revision,
+                    generation,
+                )?
+            } else {
+                candidate
+            };
             let observed = observed_document(&candidate, &observation);
             let snapshot =
                 lumicraft_io::snapshot_with_document(&session.source, &observed, revision);
@@ -542,6 +565,7 @@ impl EditorService {
                 gesture,
                 blur_preview,
                 background_preview,
+                generative_candidate_generation,
                 revision,
                 state.activation_id,
             )
@@ -674,6 +698,17 @@ impl EditorService {
                 edit,
                 activation,
                 info.generation,
+                &observation,
+            );
+        }
+        if let Some(generation) = generative_candidate_generation {
+            self.record_generative_candidate_preview(
+                &plan.plan_id,
+                seq,
+                revision,
+                edit,
+                activation,
+                generation,
                 &observation,
             );
         }
@@ -1141,17 +1176,19 @@ impl EditorService {
             gesture_intent,
             blur_candidate,
             None,
+            None,
         )
     }
 
     /// FIX10 · 带换底候选代次的组合预览请求；其余核对与上方同源。
+    /// V4-24/3.1 · 追加生成候选呈现代次；预览管线按代次注入候选文档。
     ///
     /// # Errors
     ///
     /// 同 [`Self::request_preview_composed_candidate`]。
     #[allow(
         clippy::too_many_arguments,
-        reason = "在既有组合请求参数上追加换底候选代次"
+        reason = "在既有组合请求参数上追加换底候选与生成候选代次"
     )]
     pub fn request_preview_composed_candidates(
         &self,
@@ -1164,6 +1201,7 @@ impl EditorService {
         gesture_intent: Option<u64>,
         blur_candidate: bool,
         background_candidate_generation: Option<u64>,
+        generative_candidate_generation: Option<u64>,
     ) -> Result<PreviewDecision, ServiceError> {
         let current = self.composition(&observation)?;
         if current.composition_id != composition_id {
@@ -1180,6 +1218,7 @@ impl EditorService {
             gesture_intent,
             blur_candidate,
             background_candidate_generation,
+            generative_candidate_generation,
         )
     }
 

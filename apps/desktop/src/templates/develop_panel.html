@@ -29,6 +29,29 @@
           <button id="generative-task-discard" type="button">放弃任务</button>
         </div>
       </div>
+      <!-- V4-24/3.1：生成候选原位复核（操作前/后对照、作用区、修边与带呈现凭据的采用）。 -->
+      <div id="generative-review" class="tool-group" hidden>
+        <legend>生成候选复核</legend>
+        <p id="generative-review-status" class="tool-hint" role="status"></p>
+        <div class="tool-row">
+          <button id="generative-review-before" type="button" aria-pressed="false">按住看操作前</button>
+          <button id="generative-review-coverage" type="button" aria-pressed="false">显示作用区</button>
+        </div>
+        <div id="generative-review-trim" hidden>
+          <div id="generative-review-patch-trim" hidden>
+            <label>融合边 <input id="generative-review-blend" type="number" min="0" max="64" step="1" /></label>
+            <label>边缘羽化 <input id="generative-review-feather" type="number" min="0" max="64" step="1" /></label>
+          </div>
+          <div id="generative-review-seam-trim" hidden>
+            <label>内侧接缝 <input id="generative-review-seam" type="number" min="0" max="512" step="1" /></label>
+          </div>
+          <button id="generative-review-restore" type="button">恢复上次修边</button>
+        </div>
+        <div class="tool-row">
+          <button id="generative-review-adopt" type="button">采用此候选</button>
+          <button id="generative-review-cancel" type="button">放弃候选</button>
+        </div>
+      </div>
       <div id="panel-home">
         <div id="panel-mode-tabs" hidden>
           <button id="panel-mode-adjust" data-active="1">调整</button>

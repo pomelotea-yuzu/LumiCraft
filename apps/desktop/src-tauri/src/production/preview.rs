@@ -63,6 +63,9 @@ pub struct PreviewReq {
     pub background_candidate: bool,
     #[serde(default)]
     pub background_candidate_generation: u64,
+    /// V4-24/3.1：生成候选呈现槽代次（0 表示无候选；修边/换候选后须重新呈现）。
+    #[serde(default)]
+    pub generative_candidate_generation: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -734,6 +737,8 @@ fn prod_preview_blocking(
         // FIX08/R03：修边工具帧——保留编辑但不叠合成层变换，供源坐标落笔。
         _ if req.observe == "edge-tool" => Observation::EdgeTool,
         _ if req.observe == "before" => Observation::Before,
+        // V4-24/3.1：候选原位对照的「操作前」仍按确认成片几何呈现，仅不注入候选文档。
+        _ if req.observe == "generative:before" => Observation::After,
         // V4-15 · 景深/动态模糊按住对照：只旁路所选子效果（只读投影，不写历史）。
         _ if req.observe == "blur:dof" => Observation::BlurDepthBefore,
         _ if req.observe == "blur:motion" => Observation::BlurMotionBefore,
@@ -827,6 +832,7 @@ fn prod_preview_blocking(
         req.blur_candidate,
         req.background_candidate
             .then_some(req.background_candidate_generation),
+        (req.generative_candidate_generation != 0).then_some(req.generative_candidate_generation),
     ) {
         Ok(decision) => decision,
         // 手势候选在登记前已确认/取消：该票已过期，按受控作废安静返回。

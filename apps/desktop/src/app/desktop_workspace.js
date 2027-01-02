@@ -236,6 +236,10 @@ import { createModelDialogController } from "../develop/model_dialog_controller.
 import { createGenerativePrefsController } from "../develop/generative_prefs_controller.js";
 import { createGenerativeEntryController } from "../develop/generative_entry_controller.js";
 import { createGenerativeConfirmController } from "../develop/generative_confirm_controller.js";
+import {
+  createGenerativeReviewController,
+  reviewStatusText,
+} from "../develop/generative_review_controller.js";
 import { taskPhaseText as generativePhaseTextImpl, taskButtons } from "../develop/generative_task_banner.js";
 import {
   createFrameProbe,
@@ -816,6 +820,13 @@ const state = {
   // FIX10：换底草稿候选预览开关与服务端候选代次（只读预览，不改确认头）。
   backgroundCandidateActive: false,
   backgroundCandidateGeneration: 0,
+  // V4-24/3.1：生成候选呈现槽代次、「操作前」原位对照与作用区覆盖层。
+  generativeCandidateGeneration: 0,
+  generativeBefore: false,
+  generativeCoverage: false,
+  generativeReviewDraft: null,
+  generativeReviewAck: null,
+  generativeTrimBaseline: null,
   // V4-15/5-7：景深/动态模糊的画布操作、覆盖预览与在途笔迹/中心拖动。
   blurCanvasOp: null,
   blurDepthOverlay: null,
@@ -1110,7 +1121,11 @@ const {
     if (state.tool === "crop") updateCropSize();
   },
   onDiagnosticsUpdated: (update) => handleWorkDiagnosticsUpdated(update),
-  onFrameError: (info) => handleBackgroundPreviewError(info),
+  onFrameError: (info) => {
+    handleBackgroundPreviewError(info);
+    generativeReviewController?.setFrameError(info);
+    syncGenerativeReviewPanel();
+  },
   onFrameAccepted: (accepted) => {
     // V4-12/9：实际呈现回执只取自分发的有效帧与呈现结果。
     state.presentationReceipt = {
@@ -1123,6 +1138,10 @@ const {
     };
     state.presentationUpdating = false;
     syncColorStatus();
+    if (accepted.generativeCandidateGeneration) {
+      generativeReviewController?.setFrameAccepted(accepted);
+      syncGenerativeReviewPanel();
+    }
     if (accepted.backgroundGeneration) {
       layerTreePanel?.markBackgroundFramePresented?.({
         serviceGeneration: accepted.backgroundGeneration,
@@ -4488,6 +4507,243 @@ function renderGenerativeTask() {
   if (queryBtn) queryBtn.hidden = buttons.queryHidden;
   const discardBtn = document.getElementById("generative-task-discard");
   if (discardBtn) discardBtn.disabled = false;
+  syncGenerativeReviewPanel();
+}
+
+// ---------- V4-24/3.1-3.3：候选原位复核、修边与带呈现凭据的采用 ----------
+
+const generativeReviewController = createGenerativeReviewController({
+  invoke,
+  onPresentGeneration: (generation) => {
+    state.generativeCandidateGeneration = Number(generation) || 0;
+    if (state.generativeCandidateGeneration) state.generativeBefore = false;
+  },
+  onReviewChanged: () => syncGenerativeReviewPanel(),
+});
+
+function setGenerativeBefore(active) {
+  const next = Boolean(active) && Boolean(state.generativeCandidateGeneration);
+  if (state.generativeBefore === next) return;
+  state.generativeBefore = next;
+  drawOverlay();
+  void requestPreview().catch(() => {});
+}
+
+function clearGenerativeReview() {
+  state.generativeReviewDraft = null;
+  state.generativeReviewAck = null;
+  state.generativeTrimBaseline = null;
+  state.generativeBefore = false;
+  state.generativeCoverage = false;
+  generativeReviewController.clear();
+  syncGenerativeReviewPanel();
+  drawOverlay();
+}
+
+async function presentGenerativeReview(draftId) {
+  let draft;
+  try {
+    draft = await invoke("prod_generative_draft_view", { draftId });
+  } catch {
+    clearGenerativeReview();
+    return;
+  }
+  const ready = draft?.status?.phase === "candidate" && draft?.status?.candidateReady;
+  if (!ready) {
+    clearGenerativeReview();
+    return;
+  }
+  const ack = generativeReviewController.ack;
+  if (ack && ack.draftId === draftId
+    && ack.candidateRevision === draft.status.candidateRevision
+    && state.generativeCandidateGeneration === ack.generation) {
+    state.generativeReviewDraft = draft;
+    syncGenerativeReviewPanel();
+    return;
+  }
+  state.generativeBefore = false;
+  const nextAck = await generativeReviewController.present(draft).catch(() => null);
+  state.generativeReviewDraft = draft;
+  state.generativeReviewAck = nextAck;
+  if (nextAck && (!state.generativeTrimBaseline
+    || state.generativeTrimBaseline.draftId !== draftId)) {
+    state.generativeTrimBaseline = {
+      draftId,
+      blendRadius: Number(document.getElementById("generative-review-blend")?.value ?? 8),
+      edgeFeather: Number(document.getElementById("generative-review-feather")?.value ?? 0),
+      innerSeam: Number(document.getElementById("generative-review-seam")?.value ?? 0),
+    };
+  }
+  syncGenerativeReviewPanel();
+}
+
+function trimBaselineOf(draft) {
+  const op = draft?.operation;
+  if (op === "erase" || op === "replace") {
+    return {
+      blendRadius: Number(document.getElementById("generative-review-blend")?.value ?? 8),
+      edgeFeather: Number(document.getElementById("generative-review-feather")?.value ?? 0),
+    };
+  }
+  if (op === "outpaint") {
+    return { innerSeam: Number(document.getElementById("generative-review-seam")?.value ?? 0) };
+  }
+  return {};
+}
+
+function syncGenerativeReviewPanel() {
+  const panel = document.getElementById("generative-review");
+  if (!panel) return;
+  const draft = state.generativeReviewDraft;
+  const view = generativeTaskView;
+  const active = Boolean(draft && view?.sourceMatches && view?.phase === "candidate"
+    && draft.status?.candidateReady);
+  panel.hidden = !active;
+  if (!active) {
+    if (state.generativeCandidateGeneration) generativeReviewController.clear();
+    return;
+  }
+  const ack = generativeReviewController.ack;
+  const claim = generativeReviewController.claim;
+  const failed = generativeReviewController.failed;
+  const statusEl = document.getElementById("generative-review-status");
+  if (statusEl) {
+    statusEl.textContent = reviewStatusText(ack, claim, failed, draft);
+  }
+  const beforeBtn = document.getElementById("generative-review-before");
+  if (beforeBtn) beforeBtn.setAttribute("aria-pressed", String(state.generativeBefore));
+  const coverageBtn = document.getElementById("generative-review-coverage");
+  if (coverageBtn) coverageBtn.setAttribute("aria-pressed", String(state.generativeCoverage));
+  const trim = document.getElementById("generative-review-trim");
+  const isPatch = draft.operation === "erase" || draft.operation === "replace";
+  const isOutpaint = draft.operation === "outpaint";
+  if (trim) trim.hidden = !(isPatch || isOutpaint);
+  const patchTrim = document.getElementById("generative-review-patch-trim");
+  if (patchTrim) patchTrim.hidden = !isPatch;
+  const seamTrim = document.getElementById("generative-review-seam-trim");
+  if (seamTrim) seamTrim.hidden = !isOutpaint;
+  const adoptBtn = document.getElementById("generative-review-adopt");
+  if (adoptBtn) {
+    adoptBtn.disabled = !generativeReviewController.adoptPayload(draft)
+      || generativeReviewController.busy;
+  }
+  const restoreBtn = document.getElementById("generative-review-restore");
+  if (restoreBtn) restoreBtn.disabled = generativeReviewController.busy;
+}
+
+async function trimGenerativeReview() {
+  const draft = state.generativeReviewDraft;
+  if (!draft) return;
+  const trim = trimBaselineOf(draft);
+  try {
+    const next = await generativeReviewController.trim(draft.draftId, trim);
+    if (next) {
+      state.generativeReviewDraft = next;
+      await presentGenerativeReview(draft.draftId);
+    }
+    status("已按新修边重新装配候选；等待新帧呈现后方可采用。");
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+}
+
+async function restoreGenerativeTrim() {
+  const baseline = state.generativeTrimBaseline;
+  const draft = state.generativeReviewDraft;
+  if (!baseline || !draft) return;
+  const trim = {};
+  if (draft.operation === "erase" || draft.operation === "replace") {
+    trim.blendRadius = baseline.blendRadius;
+    trim.edgeFeather = baseline.edgeFeather;
+  } else if (draft.operation === "outpaint") {
+    trim.innerSeam = baseline.innerSeam;
+  } else {
+    return;
+  }
+  try {
+    const next = await generativeReviewController.trim(draft.draftId, trim);
+    if (next) {
+      state.generativeReviewDraft = next;
+      await presentGenerativeReview(draft.draftId);
+    }
+    status("已恢复上次修边；等待新帧呈现后采用。");
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+}
+
+async function adoptGenerativeReview() {
+  const draft = state.generativeReviewDraft;
+  if (!draft) return;
+  const present = generativeReviewController.adoptPayload(draft);
+  if (!present) {
+    status("候选尚未按当前代次呈现，暂不可采用；请等待新帧或放弃候选。");
+    return;
+  }
+  const cmd = ["erase", "replace"].includes(draft.operation)
+    ? "prod_generative_adopt_patch_checked"
+    : draft.operation === "background"
+      ? "prod_generative_adopt_background_checked"
+      : "prod_generative_adopt_expansion_checked";
+  try {
+    const out = await invoke(cmd, { present });
+    state.revision = out?.revision ?? state.revision;
+    state.doc = await invoke("prod_document").catch(() => state.doc);
+    const report = await invoke("prod_geometry", { activation: state.activationId })
+      .catch(() => null);
+    if (report?.editGeneration != null) state.editGeneration = report.editGeneration;
+    clearGenerativeReview();
+    generativeTaskView = null;
+    stopGenerativeTaskWatch();
+    renderGenerativeTask();
+    syncControlsFrom(state.doc);
+    await refreshVariantIdentity();
+    await requestPreview();
+    void refreshStatus();
+    status("已采用生成候选，作为一步可撤销的编辑写入本机。");
+  } catch (error) {
+    const code = String(error?.message || String(error));
+    if (code.includes("generative.present")) {
+      await presentGenerativeReview(draft.draftId);
+      status("候选呈现已过期：已按最新代次重新呈现，请核对后再采用。");
+    } else {
+      fail(code);
+    }
+  }
+}
+
+function wireGenerativeReviewControls() {
+  const before = document.getElementById("generative-review-before");
+  if (before) {
+    const down = (event) => { event.preventDefault(); setGenerativeBefore(true); };
+    const up = () => setGenerativeBefore(false);
+    before.addEventListener("pointerdown", down);
+    before.addEventListener("pointerup", up);
+    before.addEventListener("pointerleave", up);
+    before.addEventListener("pointercancel", up);
+    before.addEventListener("keydown", (event) => {
+      if (event.key === " " || event.key === "Enter") { event.preventDefault(); setGenerativeBefore(true); }
+    });
+    before.addEventListener("keyup", up);
+    before.addEventListener("blur", up);
+  }
+  document.getElementById("generative-review-coverage")?.addEventListener("click", () => {
+    state.generativeCoverage = !state.generativeCoverage;
+    syncGenerativeReviewPanel();
+    drawOverlay();
+  });
+  for (const id of ["generative-review-blend", "generative-review-feather", "generative-review-seam"]) {
+    document.getElementById(id)?.addEventListener("change", () => { void trimGenerativeReview(); });
+  }
+  document.getElementById("generative-review-restore")?.addEventListener("click", () => {
+    void restoreGenerativeTrim();
+  });
+  document.getElementById("generative-review-adopt")?.addEventListener("click", () => {
+    void adoptGenerativeReview();
+  });
+  document.getElementById("generative-review-cancel")?.addEventListener("click", () => {
+    void discardGenerativeTask();
+  });
 }
 
 async function pollGenerativeTask() {
@@ -4496,7 +4752,15 @@ async function pollGenerativeTask() {
     const view = await invoke("prod_generative_task_view");
     generativeTaskView = view ?? null;
     renderGenerativeTask();
-    if (!view) return;
+    if (!view) {
+      clearGenerativeReview();
+      return;
+    }
+    if (view.phase === "candidate" && view.sourceMatches && view.draftId != null) {
+      await presentGenerativeReview(view.draftId);
+    } else if (state.generativeCandidateGeneration) {
+      clearGenerativeReview();
+    }
     if (["submitting", "waiting", "unknown"].includes(view.phase)) {
       generativeTaskTimer = setTimeout(() => { void pollGenerativeTask(); }, 800);
     }
@@ -4528,6 +4792,7 @@ async function discardGenerativeTask() {
     await invoke("prod_generative_task_discard", { taskId: view.taskId });
     stopGenerativeTaskWatch();
     generativeTaskView = null;
+    clearGenerativeReview();
     renderGenerativeTask();
     status("已放弃该生成任务；已保存的编辑保持不变。");
   } catch (error) {
@@ -8533,6 +8798,8 @@ function drawOverlay() {
       protectShape: state.generativePatch.protectShape,
       paint: state.generativePatch.paint,
     } : null,
+    generativeCoverage: state.generativeCoverage && !state.compare
+      ? state.generativeReviewAck?.coverage ?? null : null,
     portraitPaint: state.tool === "portrait" && !state.compare ? state.portraitPaint : null,
     portraitOverlay: state.tool === "portrait" && !state.compare ? state.portraitOverlay : null,
     shapePart: state.tool === "portrait" && !state.compare ? portraitWorkspace?.shapePartView?.() ?? null : null,
@@ -11725,6 +11992,7 @@ async function adoptOpenInfo(info, path) {
     // V4-12/9：先按旧所有权撤下旧原生 EDR 层，避免新上下文撤销不到旧层。
     if (nativeEdrActive || hdrProbing) void hideNativeHdr(false);
     resetLayerBackgroundDraft("照片或版本已切换，换底草稿已作废。");
+    clearGenerativeReview();
     clearReferenceMatch();
     const previousWorkspaceId = state.workspaceState?.workspaceId;
     if (state.gridOpen) workspaceNavigation.captureScroll();
@@ -12644,6 +12912,7 @@ generativeEntryController = createGenerativeEntryController({
 });
 lifecycle?.add(() => generativeEntryController?.dispose?.());
 wireGenerativePatchControls();
+wireGenerativeReviewControls();
 wireOutpaintControls();
 document.getElementById("generative-task-discard")?.addEventListener("click", () => {
   void discardGenerativeTask();

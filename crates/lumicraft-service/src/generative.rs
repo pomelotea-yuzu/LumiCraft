@@ -493,6 +493,8 @@ impl AcceptedTask {
 )]
 pub struct GenerativeTaskView {
     pub task_id: u64,
+    /// 运行内仍绑定的草稿号；重开重建的任务无活动草稿时为空。
+    pub draft_id: Option<u64>,
     pub operation: GenerativeOperation,
     pub phase: &'static str,
     pub request_id: String,
@@ -520,6 +522,87 @@ pub(crate) struct PendingOutcome {
     pub attempt: u64,
     pub outcome: GenerativeSubmitOutcome,
 }
+
+/// V4-24/3.1：候选正常效果帧的呈现身份；采用时按它核对画布确已呈现该代次。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GenerativePresentFrame {
+    pub plan_id: String,
+    pub seq: u64,
+    pub revision: u64,
+    pub edit_generation: u64,
+    pub activation: u64,
+    pub generation: u64,
+}
+
+/// V4-24/3.1：生成候选的画布呈现槽（只供预览，不写编辑）。
+/// 文档由确认文档加候选的临时生成段构成，经既有预览管线按采用／出片同一
+/// 放置融合口径渲染；候选对象先以未引用形式写入档库供绑定解析读取。
+#[derive(Debug)]
+pub struct GenerativePresentSlot {
+    pub activation: u64,
+    pub variant_id: String,
+    pub base_revision: u64,
+    pub draft_id: u64,
+    /// 装配时的候选代次；草稿修边或换候选后须重新呈现才能采用。
+    pub candidate_revision: u64,
+    pub operation: GenerativeOperation,
+    /// 呈现代次：预览请求按它注入候选文档，旧帧按代次拒绝。
+    pub generation: u64,
+    /// 最近一次正常候选帧身份（对照/覆盖帧不记录）；采用须携带此凭据。
+    pub last_preview: Option<GenerativePresentFrame>,
+    pub document: lumicraft_core::EditDocument,
+}
+
+/// 候选在呈现画幅上的实际覆盖与保护依据（与采用／出片同一放置口径）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerativePresentCoverage {
+    pub frame_width: u32,
+    pub frame_height: u32,
+    /// 原画面在最终画幅中的位置；扩图时是新画幅内的原比例原画面。
+    pub original_rect: SendRect,
+    /// 实际外发上下文在呈现画幅上的范围（可能包含受保护像素）。
+    pub sent_rect: Option<SendRect>,
+    /// 扣除保护后的可编辑范围（补片）；其它操作以原画面/层关系表达。
+    pub editable_rect: Option<SendRect>,
+}
+
+/// 呈现回执：前端后续预览与采用必须携带此代次与候选代次。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerativePresentAck {
+    pub generation: u64,
+    pub draft_id: u64,
+    pub candidate_revision: u64,
+    pub operation: GenerativeOperation,
+    pub baseline_revision: u64,
+    pub coverage: GenerativePresentCoverage,
+}
+
+/// 带呈现凭据的采用声明：候选最新代次 + 画布实际呈现帧身份缺一不可。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GenerativeAdoptPresent {
+    pub draft_id: u64,
+    pub candidate_revision: u64,
+    pub present_generation: u64,
+    pub frame_plan_id: String,
+    pub frame_seq: u64,
+    pub frame_revision: u64,
+    pub frame_edit_generation: u64,
+    pub frame_activation: u64,
+}
+
+/// 采用提交成功但回执丢失时的有界回放记录（只留已提交身份与回执，不存像素/密钥）。
+#[derive(Debug, Clone)]
+pub struct GenerativeAdoptSettlement {
+    pub claim: GenerativeAdoptPresent,
+    pub activation: u64,
+    pub receipt: serde_json::Value,
+}
+
+pub const GENERATIVE_ADOPT_LOG_CAP: usize = 16;
 
 /// 单操作可用性与原因；不可用时给出稳定原因码。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

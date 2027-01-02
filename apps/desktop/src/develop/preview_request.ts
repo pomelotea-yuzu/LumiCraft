@@ -42,6 +42,8 @@ export interface PreviewRequestInput {
   /** FIX10：换底草稿候选预览开关与服务端候选代次。 */
   backgroundCandidate?: boolean;
   backgroundCandidateGeneration?: number;
+  /** V4-24/3.1：生成候选呈现槽代次（0 表示无候选）。 */
+  generativeCandidateGeneration?: number;
 }
 
 export interface PreviewRequestWire {
@@ -71,6 +73,8 @@ export interface PreviewRequestWire {
   /** FIX10：换底候选预览开关与代次；仅开启时携带。 */
   backgroundCandidate?: boolean;
   backgroundCandidateGeneration?: number;
+  /** V4-24/3.1：生成候选呈现槽代次；仅开启时携带。 */
+  generativeCandidateGeneration?: number;
 }
 
 export function buildPreviewRequest(input: PreviewRequestInput): PreviewRequestWire {
@@ -115,6 +119,9 @@ export function buildPreviewRequest(input: PreviewRequestInput): PreviewRequestW
           backgroundCandidate: true,
           backgroundCandidateGeneration: input.backgroundCandidateGeneration,
         }
+      : {}),
+    ...(input.generativeCandidateGeneration
+      ? { generativeCandidateGeneration: input.generativeCandidateGeneration }
       : {}),
   };
   return request;

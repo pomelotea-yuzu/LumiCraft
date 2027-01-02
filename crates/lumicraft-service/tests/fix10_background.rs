@@ -193,6 +193,7 @@ fn preview(
         None,
         false,
         Some(generation),
+        None,
     )?;
     let task = match decision {
         PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,

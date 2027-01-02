@@ -35,6 +35,7 @@ function drawOverlay() {
   if (view.diagnosticOverlay && drawDiagnosticOverlay) {
     drawDiagnosticOverlay(ctx, view.diagnosticOverlay);
   }
+  if (view.generativeCoverage) drawGenerativeCoverageOverlay();
   if (view.generativePatch) drawGenerativePatchOverlay();
   if (view.gesture && view.fix02Pending > 0) {
     fix02("overlay", {
@@ -686,6 +687,35 @@ function drawHandle(devicePoint) {
   ctx.strokeStyle = "#4ea8f2";
   ctx.lineWidth = 2;
   ctx.stroke();
+}
+
+/** V4-24/3.1：候选实际覆盖与保护依据（与采用／出片同一矩形口径）。 */
+function drawGenerativeCoverageOverlay() {
+  const spec = view.generativeCoverage;
+  const m = view.mapping;
+  if (!m || !spec) return;
+  const rect = (r) => {
+    if (!r) return null;
+    const tl = composedToDevice(m, { x: r.x, y: r.y });
+    const br = composedToDevice(m, { x: r.x + r.width, y: r.y + r.height });
+    return { x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y };
+  };
+  const stroke = (r, color, dashed, fill) => {
+    if (!r || r.width <= 0 || r.height <= 0) return;
+    ctx.save();
+    ctx.setLineDash(dashed ? [6, 4] : []);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = dashed ? 1.5 : 2;
+    if (fill) {
+      ctx.fillStyle = fill;
+      ctx.fillRect(r.x, r.y, r.width, r.height);
+    }
+    ctx.strokeRect(r.x, r.y, r.width, r.height);
+    ctx.restore();
+  };
+  stroke(rect(spec.originalRect), "rgba(120,215,255,0.9)", true, null);
+  stroke(rect(spec.sentRect), "rgba(255,205,90,0.9)", true, null);
+  stroke(rect(spec.editableRect), "rgba(255,150,60,0.95)", false, "rgba(255,150,60,0.12)");
 }
 
 /** 源坐标 → 当前画面网格坐标：旋转、裁框原点一次性由构图回执扣掉。 */

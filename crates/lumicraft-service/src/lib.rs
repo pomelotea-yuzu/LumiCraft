@@ -922,6 +922,12 @@ pub struct EditorService {
     /// FIX10 · 换底草稿候选（只供预览与按呈现凭据采用，不改确认头）。
     background_candidate: Mutex<Option<background_candidate::BackgroundCandidateState>>,
     background_seq: AtomicU64,
+    /// V4-24/3.1：生成候选的画布呈现槽（只供预览，不写编辑）。
+    generative_present: Mutex<Option<generative::GenerativePresentSlot>>,
+    /// V4-24/3.1：呈现代次计数；每次装配递增，旧预览帧按代次拒绝。
+    generative_present_seq: AtomicU64,
+    /// V4-24/3.3：采用提交后丢回执时的有界回放记录。
+    generative_adopt_log: Mutex<Vec<generative::GenerativeAdoptSettlement>>,
     /// V4-15/4：按原事务身份可查的采用结算（有界）。
     photo_blur_adopt_log: Mutex<Vec<PhotoBlurAdoptSettlement>>,
     /// C11 唯一批次工作位：准备即占用，所有终态在此归还。
@@ -1237,6 +1243,9 @@ impl EditorService {
             photo_blur_candidate: Mutex::new(None),
             background_candidate: Mutex::new(None),
             background_seq: AtomicU64::new(1),
+            generative_present: Mutex::new(None),
+            generative_present_seq: AtomicU64::new(0),
+            generative_adopt_log: Mutex::new(Vec::new()),
             photo_blur_adopt_log: Mutex::new(Vec::new()),
             batch: Mutex::new(None),
             retired_batch: Mutex::new(None),

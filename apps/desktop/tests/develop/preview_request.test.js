@@ -128,3 +128,17 @@ test("FIX10 换底候选预览字段仅携带候选代次", () => {
   const zero = buildPreviewRequest({ ...base, backgroundCandidate: true, backgroundCandidateGeneration: 0 });
   assert.equal("backgroundCandidate" in zero, false);
 });
+
+test("V4-24 生成候选呈现代次仅按需携带", () => {
+  const base = {
+    seq: 4, viewGeneration: 2,
+    viewport: { width: 400, height: 300, dprMilli: 2000, panX: 0, panY: 0 },
+    plan: { mode: "fit", observe: "after", composition: { compositionId: "c1" }, grid: { width: 400, height: 300 }, origin: { x: 0, y: 0 } },
+    editGeneration: 5, activation: 9, displayTarget: "srgb", displayGeneration: 1,
+    gestureIntent: null, edrHeadroom: null,
+  };
+  const off = buildPreviewRequest({ ...base, generativeCandidateGeneration: 0 });
+  assert.equal("generativeCandidateGeneration" in off, false);
+  const on = buildPreviewRequest({ ...base, generativeCandidateGeneration: 7 });
+  assert.equal(on.generativeCandidateGeneration, 7);
+});

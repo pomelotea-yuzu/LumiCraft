@@ -11,12 +11,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::EditorService;
 use crate::error::ServiceError;
 use crate::generative::{
-    AcceptedTask, CredentialStore, DEFAULT_BLEND_RADIUS, DraftStatusView, GENERATIVE_MODEL_DEFAULT,
-    GENERATIVE_MODELS, GENERATIVE_PROVIDER, GENERATIVE_SERVICE, GenerativeConfirmReceipt,
+    AcceptedTask, CredentialStore, DEFAULT_BLEND_RADIUS, DraftStatusView, GENERATIVE_ADOPT_LOG_CAP,
+    GENERATIVE_MODEL_DEFAULT, GENERATIVE_MODELS, GENERATIVE_PROVIDER, GENERATIVE_SERVICE,
+    GenerativeAdoptPresent, GenerativeAdoptSettlement, GenerativeConfirmReceipt,
     GenerativeDraftInput, GenerativeDraftView, GenerativeOperation, GenerativePreferenceView,
+    GenerativePresentAck, GenerativePresentCoverage, GenerativePresentFrame, GenerativePresentSlot,
     GenerativePricing, GenerativeQueryOutcome, GenerativeRequest, GenerativeSubmitOutcome,
     GenerativeTaskView, GenerativeTransport, GenerativeTrimInput, MAX_BLEND_RADIUS, MAX_INNER_SEAM,
-    OperationAvailability, PendingOutcome, SubmissionPhase, validate_api_key, validate_result_url,
+    OperationAvailability, PendingOutcome, SendRect, SubmissionPhase, validate_api_key,
+    validate_result_url,
 };
 use crate::generative_candidate::{
     align_expansion_candidate, cover_scale_percent, decode_background_candidate,
@@ -178,7 +181,7 @@ fn status_view(draft: &DraftRuntime) -> DraftStatusView {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerativeAdoptView {
     pub patch_id: String,
@@ -189,7 +192,7 @@ pub struct GenerativeAdoptView {
 }
 
 /// 采用生成背景后的回执：档库对象、背景层 ID、是否替换旧底与停用的旧匹配行。
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerativeBackgroundAdoptView {
     pub object_id: String,
@@ -202,7 +205,7 @@ pub struct GenerativeBackgroundAdoptView {
 }
 
 /// 采用扩图后的回执：档库对象、最终画幅与原画面偏移、接缝与是否替换旧扩展。
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerativeExpansionAdoptView {
     pub object_id: String,
@@ -238,6 +241,8 @@ struct StateToken {
     variant_id: String,
     revision: u64,
     has_draft: bool,
+    /// 当前会话原片内容摘要（来源身份；方案 ID 可为空时的精确来源判定依据）。
+    source_hex: String,
 }
 
 impl EditorService {
@@ -600,6 +605,8 @@ impl EditorService {
         archive.set_generative_config(GENERATIVE_SERVICE, enabled, GENERATIVE_MODEL_DEFAULT)?;
         if !enabled {
             crate::lock(&self.generative)?.bump_epoch();
+            // 停用使草稿与确认失效；生成候选呈现槽一并清除。
+            self.clear_generative_present(None);
         }
         self.generative_preferences()
     }
@@ -627,6 +634,8 @@ impl EditorService {
             runtime.credential_invalid = false;
             runtime.bump_epoch();
         }
+        // 换凭据使草稿与确认失效；生成候选呈现槽一并清除。
+        self.clear_generative_present(None);
         self.generative_preferences()
     }
 
@@ -647,6 +656,8 @@ impl EditorService {
             runtime.credential_invalid = false;
             runtime.bump_epoch();
         }
+        // 移除凭据使草稿与确认失效；生成候选呈现槽一并清除。
+        self.clear_generative_present(None);
         self.generative_preferences()
     }
 
@@ -677,6 +688,8 @@ impl EditorService {
     ) -> Result<GenerativeDraftView, ServiceError> {
         // V4-24：新准备前先落定已接纳任务的迟到回执；旧待结算项不随新草稿清空丢失。
         self.settle_generative_outcomes();
+        // 新准备替换旧草稿：旧的生成候选呈现槽一并失效。
+        self.clear_generative_present(None);
         let (epoch, prepare_seq, archive_epoch) = {
             let mut runtime = crate::lock(&self.generative)?;
             runtime.draft = None;
@@ -922,21 +935,7 @@ impl EditorService {
         self.settle_generative_outcomes();
         let token = self.generative_state_token()?;
         let mut runtime = crate::lock(&self.generative)?;
-        if !draft_matches(
-            runtime.draft.as_ref(),
-            draft_id,
-            &token,
-            runtime.confirm_epoch,
-        ) {
-            if runtime
-                .draft
-                .as_ref()
-                .is_some_and(|draft| draft.id == draft_id)
-            {
-                runtime.draft = None;
-            }
-            return Err(ServiceError::Stale("generative_draft"));
-        }
+        self.ensure_draft_matches(&mut runtime, draft_id, &token)?;
         runtime
             .draft
             .as_ref()
@@ -971,21 +970,7 @@ impl EditorService {
         self.settle_generative_outcomes();
         let token = self.generative_state_token()?;
         let mut runtime = crate::lock(&self.generative)?;
-        if !draft_matches(
-            runtime.draft.as_ref(),
-            draft_id,
-            &token,
-            runtime.confirm_epoch,
-        ) {
-            if runtime
-                .draft
-                .as_ref()
-                .is_some_and(|draft| draft.id == draft_id)
-            {
-                runtime.draft = None;
-            }
-            return Err(ServiceError::Stale("generative_draft"));
-        }
+        self.ensure_draft_matches(&mut runtime, draft_id, &token)?;
         let draft = runtime
             .draft
             .as_ref()
@@ -1007,21 +992,7 @@ impl EditorService {
         self.settle_generative_outcomes();
         let token = self.generative_state_token()?;
         let mut runtime = crate::lock(&self.generative)?;
-        if !draft_matches(
-            runtime.draft.as_ref(),
-            draft_id,
-            &token,
-            runtime.confirm_epoch,
-        ) {
-            if runtime
-                .draft
-                .as_ref()
-                .is_some_and(|draft| draft.id == draft_id)
-            {
-                runtime.draft = None;
-            }
-            return Err(ServiceError::Stale("generative_draft"));
-        }
+        self.ensure_draft_matches(&mut runtime, draft_id, &token)?;
         let Some(draft) = runtime.draft.as_ref() else {
             return Err(ServiceError::Stale("generative_draft"));
         };
@@ -1051,21 +1022,7 @@ impl EditorService {
         self.settle_generative_outcomes();
         let token = self.generative_state_token()?;
         let mut runtime = crate::lock(&self.generative)?;
-        if !draft_matches(
-            runtime.draft.as_ref(),
-            draft_id,
-            &token,
-            runtime.confirm_epoch,
-        ) {
-            if runtime
-                .draft
-                .as_ref()
-                .is_some_and(|draft| draft.id == draft_id)
-            {
-                runtime.draft = None;
-            }
-            return Err(ServiceError::Stale("generative_draft"));
-        }
+        self.ensure_draft_matches(&mut runtime, draft_id, &token)?;
         let Some(draft) = runtime.draft.as_mut() else {
             return Err(ServiceError::Stale("generative_draft"));
         };
@@ -1093,21 +1050,7 @@ impl EditorService {
         self.settle_generative_outcomes();
         let token = self.generative_state_token()?;
         let mut runtime = crate::lock(&self.generative)?;
-        if !draft_matches(
-            runtime.draft.as_ref(),
-            draft_id,
-            &token,
-            runtime.confirm_epoch,
-        ) {
-            if runtime
-                .draft
-                .as_ref()
-                .is_some_and(|draft| draft.id == draft_id)
-            {
-                runtime.draft = None;
-            }
-            return Err(ServiceError::Stale("generative_draft"));
-        }
+        self.ensure_draft_matches(&mut runtime, draft_id, &token)?;
         let Some(draft) = runtime.draft.as_mut() else {
             return Err(ServiceError::Stale("generative_draft"));
         };
@@ -1173,21 +1116,7 @@ impl EditorService {
         self.settle_generative_outcomes();
         let token = self.generative_state_token()?;
         let mut runtime = crate::lock(&self.generative)?;
-        if !draft_matches(
-            runtime.draft.as_ref(),
-            draft_id,
-            &token,
-            runtime.confirm_epoch,
-        ) {
-            if runtime
-                .draft
-                .as_ref()
-                .is_some_and(|draft| draft.id == draft_id)
-            {
-                runtime.draft = None;
-            }
-            return Err(ServiceError::Stale("generative_draft"));
-        }
+        self.ensure_draft_matches(&mut runtime, draft_id, &token)?;
         if matches!(
             runtime.draft.as_ref().map(|draft| &draft.submission),
             Some(SubmissionPhase::Submitting { .. } | SubmissionPhase::Candidate { .. })
@@ -1204,6 +1133,7 @@ impl EditorService {
     }
 
     /// 丢弃当前草稿（返回其他工具或主动放弃）；未知草稿号幂等成功。
+    /// 同时清除该草稿的生成候选呈现槽。
     ///
     /// # Errors
     ///
@@ -1217,6 +1147,8 @@ impl EditorService {
         {
             runtime.draft = None;
         }
+        drop(runtime);
+        self.clear_generative_present(Some(draft_id));
         Ok(())
     }
 
@@ -1243,7 +1175,8 @@ impl EditorService {
         let source_matches = state_token.is_some_and(|token| {
             !token.has_draft
                 && task.archive_epoch == self.archive_epoch.load(Ordering::SeqCst)
-                && task.variant_id == token.variant_id
+                // 稳定来源按已核验原片身份与保存修订核对；方案 ID 只隔离任务/回执，不作为来源身份。
+                && task.source_hex == token.source_hex
                 && task.baseline_revision == token.revision
                 && (task.interrupted || task.activation == token.activation)
         });
@@ -1290,6 +1223,11 @@ impl EditorService {
         };
         Some(GenerativeTaskView {
             task_id: task.task_id,
+            draft_id: runtime
+                .draft
+                .as_ref()
+                .filter(|draft| draft.task_id == task.task_id)
+                .map(|draft| draft.id),
             operation: task.operation,
             phase,
             request_id,
@@ -1675,21 +1613,7 @@ impl EditorService {
         self.settle_generative_outcomes();
         let token = self.generative_state_token()?;
         let mut runtime = crate::lock(&self.generative)?;
-        if !draft_matches(
-            runtime.draft.as_ref(),
-            draft_id,
-            &token,
-            runtime.confirm_epoch,
-        ) {
-            if runtime
-                .draft
-                .as_ref()
-                .is_some_and(|draft| draft.id == draft_id)
-            {
-                runtime.draft = None;
-            }
-            return Err(ServiceError::Stale("generative_draft"));
-        }
+        self.ensure_draft_matches(&mut runtime, draft_id, &token)?;
         let Some(draft) = runtime.draft.as_mut() else {
             return Err(ServiceError::Stale("generative_draft"));
         };
@@ -1761,24 +1685,8 @@ impl EditorService {
         self.settle_generative_outcomes();
         let token = self.generative_state_token()?;
         let (request_id, transport) = {
-            let runtime = crate::lock(&self.generative)?;
-            if !draft_matches(
-                runtime.draft.as_ref(),
-                draft_id,
-                &token,
-                runtime.confirm_epoch,
-            ) {
-                drop(runtime);
-                let mut runtime = crate::lock(&self.generative)?;
-                if runtime
-                    .draft
-                    .as_ref()
-                    .is_some_and(|draft| draft.id == draft_id)
-                {
-                    runtime.draft = None;
-                }
-                return Err(ServiceError::Stale("generative_draft"));
-            }
+            let mut runtime = crate::lock(&self.generative)?;
+            self.ensure_draft_matches(&mut runtime, draft_id, &token)?;
             let Some(draft) = runtime.draft.as_ref() else {
                 return Err(ServiceError::Stale("generative_draft"));
             };
@@ -1927,24 +1835,8 @@ impl EditorService {
             candidate_revision,
             task_id,
         ) = {
-            let runtime = crate::lock(&self.generative)?;
-            if !draft_matches(
-                runtime.draft.as_ref(),
-                draft_id,
-                &token,
-                runtime.confirm_epoch,
-            ) {
-                drop(runtime);
-                let mut runtime = crate::lock(&self.generative)?;
-                if runtime
-                    .draft
-                    .as_ref()
-                    .is_some_and(|draft| draft.id == draft_id)
-                {
-                    runtime.draft = None;
-                }
-                return Err(ServiceError::Stale("generative_draft"));
-            }
+            let mut runtime = crate::lock(&self.generative)?;
+            self.ensure_draft_matches(&mut runtime, draft_id, &token)?;
             let Some(draft) = runtime.draft.as_ref() else {
                 return Err(ServiceError::Stale("generative_draft"));
             };
@@ -2100,24 +1992,8 @@ impl EditorService {
         self.settle_generative_outcomes();
         let token = self.generative_state_token()?;
         let (package, candidate, request_id, description, subject_id, candidate_revision, task_id) = {
-            let runtime = crate::lock(&self.generative)?;
-            if !draft_matches(
-                runtime.draft.as_ref(),
-                draft_id,
-                &token,
-                runtime.confirm_epoch,
-            ) {
-                drop(runtime);
-                let mut runtime = crate::lock(&self.generative)?;
-                if runtime
-                    .draft
-                    .as_ref()
-                    .is_some_and(|draft| draft.id == draft_id)
-                {
-                    runtime.draft = None;
-                }
-                return Err(ServiceError::Stale("generative_draft"));
-            }
+            let mut runtime = crate::lock(&self.generative)?;
+            self.ensure_draft_matches(&mut runtime, draft_id, &token)?;
             let Some(draft) = runtime.draft.as_ref() else {
                 return Err(ServiceError::Stale("generative_draft"));
             };
@@ -2278,24 +2154,8 @@ impl EditorService {
         self.settle_generative_outcomes();
         let token = self.generative_state_token()?;
         let (package, candidate, basis, request_id, description, candidate_revision, task_id) = {
-            let runtime = crate::lock(&self.generative)?;
-            if !draft_matches(
-                runtime.draft.as_ref(),
-                draft_id,
-                &token,
-                runtime.confirm_epoch,
-            ) {
-                drop(runtime);
-                let mut runtime = crate::lock(&self.generative)?;
-                if runtime
-                    .draft
-                    .as_ref()
-                    .is_some_and(|draft| draft.id == draft_id)
-                {
-                    runtime.draft = None;
-                }
-                return Err(ServiceError::Stale("generative_draft"));
-            }
+            let mut runtime = crate::lock(&self.generative)?;
+            self.ensure_draft_matches(&mut runtime, draft_id, &token)?;
             let Some(draft) = runtime.draft.as_ref() else {
                 return Err(ServiceError::Stale("generative_draft"));
             };
@@ -2413,22 +2273,504 @@ impl EditorService {
     fn ensure_generative_draft_current(&self, draft_id: u64) -> Result<(), ServiceError> {
         let token = self.generative_state_token()?;
         let mut runtime = crate::lock(&self.generative)?;
-        if draft_matches(
-            runtime.draft.as_ref(),
-            draft_id,
-            &token,
-            runtime.confirm_epoch,
-        ) {
+        self.ensure_draft_matches(&mut runtime, draft_id, &token)
+    }
+
+    /// 清除生成候选呈现槽；携带草稿号时只清同一草稿的槽。
+    pub(crate) fn clear_generative_present(&self, draft_id: Option<u64>) {
+        if let Ok(mut slot) = crate::lock(&self.generative_present)
+            && match (draft_id, slot.as_ref()) {
+                (Some(id), Some(present)) => present.draft_id == id,
+                (None, Some(_)) => true,
+                (_, None) => false,
+            }
+        {
+            *slot = None;
+        }
+    }
+
+    /// 草稿读取前置：按代次与来源匹配；不匹配时尝试「回到同一来源重绑激活」，
+    /// 重绑失败保留草稿并返回过期（草稿惰性失效：新准备替换、显式放弃或接库
+    /// 时清理，误探针不销毁回源重绑机会）。重绑条件：草稿仍在本档库、其已接纳
+    /// 任务的当前画布与任务来源一致（原片摘要、方案、修订）且画布无未提交草稿。
+    /// 候选字节与修边代次保留，切走再回来时按原候选重画（V4-24/3.1）。
+    fn ensure_draft_matches(
+        &self,
+        runtime: &mut crate::generative::GenerativeRuntime,
+        draft_id: u64,
+        token: &StateToken,
+    ) -> Result<(), ServiceError> {
+        let epoch = runtime.confirm_epoch;
+        if draft_matches(runtime.draft.as_ref(), draft_id, token, epoch) {
             return Ok(());
         }
-        if runtime
-            .draft
-            .as_ref()
-            .is_some_and(|draft| draft.id == draft_id)
-        {
-            runtime.draft = None;
+        let archive_epoch = self.archive_epoch.load(Ordering::SeqCst);
+        let rebindable = {
+            let Some(draft) = runtime.draft.as_mut() else {
+                return Err(ServiceError::Stale("generative_draft"));
+            };
+            draft.id == draft_id
+                && draft.archive_epoch == archive_epoch
+                && !token.has_draft
+                && runtime.task.as_ref().is_some_and(|task| {
+                    task.task_id == draft.task_id
+                        // 当前画布必须就是任务来源：按已核验原片身份与保存修订核对。
+                        && token.source_hex == task.source_hex
+                        && task.baseline_revision == token.revision
+                })
+        };
+        if rebindable && let Some(draft) = runtime.draft.as_mut() {
+            draft.activation = token.activation;
+            draft.variant_id.clone_from(&token.variant_id);
+            return Ok(());
         }
         Err(ServiceError::Stale("generative_draft"))
+    }
+
+    /// V4-24/3.1：把当前候选装配成画布呈现文档（与采用／出片同一放置融合口径）。
+    /// 候选对象先以未引用形式写入档库供既有绑定解析读取；采用时按候选内容另写
+    /// 归属对象，呈现对象成为无引用孤儿，由受管回收核实清理。
+    ///
+    /// # Errors
+    ///
+    /// 草稿过期、无候选、候选对齐/解码失败、对象写入失败或层树非法。
+    #[allow(clippy::too_many_lines)]
+    pub fn generative_candidate_present(
+        &self,
+        draft_id: u64,
+    ) -> Result<GenerativePresentAck, ServiceError> {
+        self.settle_generative_outcomes();
+        let token = self.generative_state_token()?;
+        let (
+            package,
+            candidate,
+            basis,
+            request_id,
+            operation,
+            edge_feather,
+            candidate_revision,
+            subject_id,
+        ) = {
+            let runtime = crate::lock(&self.generative)?;
+            if !draft_matches(
+                runtime.draft.as_ref(),
+                draft_id,
+                &token,
+                runtime.confirm_epoch,
+            ) {
+                return Err(ServiceError::Stale("generative_draft"));
+            }
+            let Some(draft) = runtime.draft.as_ref() else {
+                return Err(ServiceError::Stale("generative_draft"));
+            };
+            if !matches!(draft.submission, SubmissionPhase::Candidate { .. }) {
+                return Err(error("no_candidate"));
+            }
+            let Some(candidate) = draft.candidate_bytes.clone() else {
+                return Err(error("no_candidate"));
+            };
+            (
+                draft.package.clone(),
+                candidate,
+                draft.basis.clone(),
+                draft.request_id.clone(),
+                draft.operation,
+                draft.edge_feather,
+                draft.candidate_revision,
+                draft.subject_node_id,
+            )
+        };
+        let archive = self.archive_handle().ok_or(ServiceError::NoSession)?;
+        let mut document = {
+            let state = crate::lock(&self.state)?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            ledger.confirmed().clone()
+        };
+        let segment = document.generative.clone().unwrap_or_default();
+        match operation {
+            GenerativeOperation::Erase | GenerativeOperation::Replace => {
+                let aligned =
+                    crate::generative_candidate::align_patch_candidate(&package, &candidate)
+                        .map_err(error)?;
+                let meta = archive
+                    .put_generative_object(
+                        "patch",
+                        aligned.width,
+                        aligned.height,
+                        &aligned.samples,
+                        package.summary.provider,
+                        package.summary.model,
+                        &request_id,
+                        "openai_c2pa_synthid",
+                    )
+                    .map_err(ServiceError::Archive)?;
+                let mut next = segment;
+                let kind = match operation {
+                    GenerativeOperation::Erase => lumicraft_core::GenerativePatchKind::Erase,
+                    _ => lumicraft_core::GenerativePatchKind::Replace,
+                };
+                let present_id = format!("present-{}", meta.object_id);
+                next.patches.push(lumicraft_core::GenerativePatch {
+                    id: present_id,
+                    kind,
+                    enabled: true,
+                    object_id: meta.object_id.clone(),
+                    content_id: meta.content_id.clone(),
+                    interpretation: lumicraft_core::GENERATIVE_OBJECT_INTERPRETATION,
+                    rect: aligned.rect,
+                    blend_radius: package.blend_radius,
+                    edge_feather,
+                    basis,
+                    origin: GenerativeOrigin {
+                        provider: package.summary.provider.to_string(),
+                        model: package.summary.model.to_string(),
+                        request_id,
+                    },
+                });
+                next.validate().map_err(|_| error("segment_invalid"))?;
+                document.generative = Some(next);
+            }
+            GenerativeOperation::Outpaint => {
+                let aligned = align_expansion_candidate(&package, &candidate).map_err(error)?;
+                let meta = archive
+                    .put_generative_object(
+                        GENERATIVE_EXPANSION_OBJECT_KIND,
+                        aligned.width,
+                        aligned.height,
+                        &aligned.samples,
+                        package.summary.provider,
+                        package.summary.model,
+                        &request_id,
+                        "openai_c2pa_synthid",
+                    )
+                    .map_err(ServiceError::Archive)?;
+                let mut next = segment;
+                let expand = package.expand;
+                next.expansion = Some(GenerativeExpansion {
+                    enabled: true,
+                    object_id: meta.object_id.clone(),
+                    content_id: meta.content_id.clone(),
+                    interpretation: GENERATIVE_OBJECT_INTERPRETATION,
+                    left: expand.left,
+                    top: expand.top,
+                    right: expand.right,
+                    bottom: expand.bottom,
+                    inner_seam: package.inner_seam,
+                    basis,
+                    origin: GenerativeOrigin {
+                        provider: package.summary.provider.to_string(),
+                        model: package.summary.model.to_string(),
+                        request_id,
+                    },
+                });
+                next.validate().map_err(|_| error("segment_invalid"))?;
+                document.generative = Some(next);
+            }
+            GenerativeOperation::Background => {
+                let decoded = decode_background_candidate(&package, &candidate).map_err(error)?;
+                let meta = archive
+                    .put_generative_object(
+                        GENERATIVE_BACKGROUND_OBJECT_KIND,
+                        decoded.width,
+                        decoded.height,
+                        &decoded.samples,
+                        package.summary.provider,
+                        package.summary.model,
+                        &request_id,
+                        "openai_c2pa_synthid",
+                    )
+                    .map_err(ServiceError::Archive)?;
+                let subject_id = subject_id.ok_or_else(|| error("background_subject"))?;
+                let tree = validate_background_subject(&document, Some(subject_id), true)?;
+                let (ow, oh) = package.original_size;
+                let scale_percent = cover_scale_percent(ow, oh, decoded.width, decoded.height);
+                let asset_content_id = lumicraft_core::digest_bytes(
+                    &crate::compositing::canonical_rgba_bytes(&decoded.samples),
+                );
+                let asset = CompositionAssetRef {
+                    content_id: asset_content_id,
+                    width: decoded.width,
+                    height: decoded.height,
+                    interpretation: COMPOSITION_INPUT_INTERPRETATION,
+                    operator_version: COMPOSITION_OPERATOR_VERSION,
+                    byte_sha256: decoded.bytes_sha256,
+                    locator: meta.object_id.clone(),
+                    builtin: GENERATIVE_LAYER_ASSET_BUILTIN.to_string(),
+                };
+                let plan = plan_background_tree(tree, subject_id, asset, scale_percent)?;
+                document.layer_composition = Some(plan.tree);
+            }
+        }
+        let (ow, oh) = package.original_size;
+        let expand = package.expand;
+        let frame_width = ow.saturating_add(expand.left).saturating_add(expand.right);
+        let frame_height = oh.saturating_add(expand.top).saturating_add(expand.bottom);
+        let original_rect = SendRect {
+            x: expand.left,
+            y: expand.top,
+            width: ow,
+            height: oh,
+        };
+        let sent_rect = if operation == GenerativeOperation::Outpaint {
+            Some(SendRect {
+                x: 0,
+                y: 0,
+                width: frame_width,
+                height: frame_height,
+            })
+        } else {
+            package.sent_rect_on_original.map(|rect| SendRect {
+                x: rect.x.saturating_add(expand.left),
+                y: rect.y.saturating_add(expand.top),
+                width: rect.width,
+                height: rect.height,
+            })
+        };
+        let editable_rect = match operation {
+            GenerativeOperation::Erase | GenerativeOperation::Replace => document
+                .generative
+                .as_ref()
+                .and_then(|segment| segment.patches.last())
+                .map(|patch| SendRect {
+                    x: patch.rect.x,
+                    y: patch.rect.y,
+                    width: patch.rect.width,
+                    height: patch.rect.height,
+                }),
+            _ => None,
+        };
+        let coverage = GenerativePresentCoverage {
+            frame_width,
+            frame_height,
+            original_rect,
+            sent_rect,
+            editable_rect,
+        };
+        let generation = self
+            .generative_present_seq
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
+            .max(1);
+        let slot = GenerativePresentSlot {
+            activation: token.activation,
+            variant_id: token.variant_id.clone(),
+            base_revision: token.revision,
+            draft_id,
+            candidate_revision,
+            operation,
+            generation,
+            last_preview: None,
+            document,
+        };
+        *crate::lock(&self.generative_present)? = Some(slot);
+        Ok(GenerativePresentAck {
+            generation,
+            draft_id,
+            candidate_revision,
+            operation,
+            baseline_revision: token.revision,
+            coverage,
+        })
+    }
+
+    /// 预览管线用：候选槽仍对应当前照片、版本、修订、草稿与候选代次时返回呈现文档。
+    /// 调用方已持 `state` 锁，因此身份由调用方传入，避免重入锁。
+    pub(crate) fn generative_candidate_preview(
+        &self,
+        activation: u64,
+        variant_id: &str,
+        revision: u64,
+        requested_generation: u64,
+    ) -> Result<lumicraft_core::EditDocument, ServiceError> {
+        let slot = crate::lock(&self.generative_present)?;
+        let slot = slot
+            .as_ref()
+            .filter(|slot| slot.generation == requested_generation)
+            .ok_or(ServiceError::Stale("generative.present"))?;
+        if slot.base_revision != revision
+            || slot.activation != activation
+            || slot.variant_id != variant_id
+        {
+            return Err(ServiceError::Stale("generative.present"));
+        }
+        let runtime = crate::lock(&self.generative)?;
+        let draft_ok = runtime.draft.as_ref().is_some_and(|draft| {
+            draft.id == slot.draft_id && draft.candidate_revision == slot.candidate_revision
+        });
+        if !draft_ok {
+            return Err(ServiceError::Stale("generative.present"));
+        }
+        Ok(slot.document.clone())
+    }
+
+    /// 记录最近一次正常候选效果帧（「前」对照与覆盖帧不记录），供采用凭据核对。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "记录候选呈现帧需同时核对计划、代次与活动身份"
+    )]
+    pub(crate) fn record_generative_candidate_preview(
+        &self,
+        plan_id: &str,
+        seq: u64,
+        revision: u64,
+        edit_generation: u64,
+        activation: u64,
+        generation: u64,
+        observation: &crate::preview::Observation,
+    ) {
+        if *observation != crate::preview::Observation::After {
+            return;
+        }
+        if let Ok(mut slot) = self.generative_present.lock()
+            && let Some(slot) = slot.as_mut()
+            && slot.generation == generation
+            && slot.base_revision == revision
+            && slot.activation == activation
+        {
+            slot.last_preview = Some(GenerativePresentFrame {
+                plan_id: plan_id.to_string(),
+                seq,
+                revision,
+                edit_generation,
+                activation,
+                generation,
+            });
+        }
+    }
+
+    /// 核对采用声明对应的候选已由当前档库、来源、代次与画布实际呈现。
+    fn verify_generative_present(
+        &self,
+        present: &GenerativeAdoptPresent,
+    ) -> Result<(), ServiceError> {
+        let token = self.generative_state_token()?;
+        if token.has_draft {
+            return Err(ServiceError::Stale("generative.present"));
+        }
+        let slot = crate::lock(&self.generative_present)?;
+        let slot = slot
+            .as_ref()
+            .ok_or(ServiceError::Stale("generative.present"))?;
+        if slot.generation != present.present_generation
+            || slot.draft_id != present.draft_id
+            || slot.candidate_revision != present.candidate_revision
+            || slot.activation != token.activation
+            || slot.variant_id != token.variant_id
+            || slot.base_revision != token.revision
+        {
+            return Err(ServiceError::Stale("generative.present"));
+        }
+        let frame = slot
+            .last_preview
+            .as_ref()
+            .ok_or(ServiceError::Stale("generative.present"))?;
+        if frame.plan_id != present.frame_plan_id
+            || frame.seq != present.frame_seq
+            || frame.revision != present.frame_revision
+            || frame.edit_generation != present.frame_edit_generation
+            || frame.activation != present.frame_activation
+            || frame.generation != present.present_generation
+        {
+            return Err(ServiceError::Stale("generative.present"));
+        }
+        Ok(())
+    }
+
+    /// 按原采用身份回放已提交回执（提交成功但 IPC 回执丢失时避免重复编辑）。
+    fn find_generative_adopt_receipt(
+        &self,
+        present: &GenerativeAdoptPresent,
+    ) -> Result<Option<serde_json::Value>, ServiceError> {
+        let activation = self.generative_state_token()?.activation;
+        let log = crate::lock(&self.generative_adopt_log)?;
+        Ok(log
+            .iter()
+            .rev()
+            .find(|entry| entry.activation == activation && entry.claim == *present)
+            .map(|entry| entry.receipt.clone()))
+    }
+
+    fn record_generative_adopt_receipt(
+        &self,
+        present: &GenerativeAdoptPresent,
+        receipt: serde_json::Value,
+    ) -> Result<(), ServiceError> {
+        let activation = self.generative_state_token()?.activation;
+        let mut log = crate::lock(&self.generative_adopt_log)?;
+        if log.len() >= GENERATIVE_ADOPT_LOG_CAP {
+            log.remove(0);
+        }
+        log.push(GenerativeAdoptSettlement {
+            claim: present.clone(),
+            activation,
+            receipt,
+        });
+        Ok(())
+    }
+
+    /// 正式桌面入口的候选补片采用：呈现凭据与候选最新代次都须核对。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::generative_adopt_patch_checked`]；未呈现或旧帧返回 `service.stale.generative.present`。
+    pub fn generative_adopt_patch_presented(
+        &self,
+        present: &GenerativeAdoptPresent,
+    ) -> Result<GenerativeAdoptView, ServiceError> {
+        if let Some(replay) = self.find_generative_adopt_receipt(present)? {
+            return serde_json::from_value(replay)
+                .map_err(|_| ServiceError::Fault("generative.adopt_replay"));
+        }
+        self.verify_generative_present(present)?;
+        let out = self.adopt_patch_internal(present.draft_id, Some(present.candidate_revision))?;
+        if let Ok(receipt) = serde_json::to_value(&out) {
+            let _ = self.record_generative_adopt_receipt(present, receipt);
+        }
+        Ok(out)
+    }
+
+    /// 正式桌面入口的换底候选采用：呈现凭据与候选最新代次都须核对。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::generative_adopt_background_checked`]；未呈现或旧帧返回 `service.stale.generative.present`。
+    pub fn generative_adopt_background_presented(
+        &self,
+        present: &GenerativeAdoptPresent,
+    ) -> Result<GenerativeBackgroundAdoptView, ServiceError> {
+        if let Some(replay) = self.find_generative_adopt_receipt(present)? {
+            return serde_json::from_value(replay)
+                .map_err(|_| ServiceError::Fault("generative.adopt_replay"));
+        }
+        self.verify_generative_present(present)?;
+        let out =
+            self.adopt_background_internal(present.draft_id, Some(present.candidate_revision))?;
+        if let Ok(receipt) = serde_json::to_value(&out) {
+            let _ = self.record_generative_adopt_receipt(present, receipt);
+        }
+        Ok(out)
+    }
+
+    /// 正式桌面入口的扩图候选采用：呈现凭据与候选最新代次都须核对。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::generative_adopt_expansion_checked`]；未呈现或旧帧返回 `service.stale.generative.present`。
+    pub fn generative_adopt_expansion_presented(
+        &self,
+        present: &GenerativeAdoptPresent,
+    ) -> Result<GenerativeExpansionAdoptView, ServiceError> {
+        if let Some(replay) = self.find_generative_adopt_receipt(present)? {
+            return serde_json::from_value(replay)
+                .map_err(|_| ServiceError::Fault("generative.adopt_replay"));
+        }
+        self.verify_generative_present(present)?;
+        let out =
+            self.adopt_expansion_internal(present.draft_id, Some(present.candidate_revision))?;
+        if let Ok(receipt) = serde_json::to_value(&out) {
+            let _ = self.record_generative_adopt_receipt(present, receipt);
+        }
+        Ok(out)
     }
 
     /// V4-24/2.4：采用成功后的收尾——清除草稿与同一任务槽，删除该任务的尝试记录
@@ -2451,6 +2793,7 @@ impl EditorService {
                 runtime.task = None;
             }
         }
+        self.clear_generative_present(Some(draft_id));
         if task_id != 0
             && let Some(archive) = self.archive_handle()
         {
@@ -2466,6 +2809,11 @@ impl EditorService {
             return;
         };
         runtime.task = None;
+        // 接库后旧草稿与呈现槽一律失效（呈现对象属未引用孤儿，按受管回收清理）。
+        runtime.draft = None;
+        if let Ok(mut slot) = crate::lock(&self.generative_present) {
+            *slot = None;
+        }
         let Some(archive) = self.archive_handle() else {
             return;
         };
@@ -2649,6 +2997,11 @@ impl EditorService {
     fn generative_state_token(&self) -> Result<StateToken, ServiceError> {
         let state = crate::lock(&self.state)?;
         let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+        let source_hex = state
+            .session
+            .as_ref()
+            .map(|session| session.source.identity.as_hex())
+            .unwrap_or_default();
         Ok(StateToken {
             activation: state.activation_id,
             variant_id: state
@@ -2658,6 +3011,7 @@ impl EditorService {
                 .unwrap_or_default(),
             revision: ledger.revision(),
             has_draft: ledger.has_draft(),
+            source_hex,
         })
     }
 }

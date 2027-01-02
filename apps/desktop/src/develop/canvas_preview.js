@@ -236,6 +236,7 @@ export function createCanvasPreview({
   // V4-17/13：当前应呈现的观察身份；迟到帧的观察与此不符即丢弃并要求重取。
   function expectedObserveKey() {
     if (state.compareOverlay || state.compare) return "before";
+    if (state.generativeBefore) return "generative:before";
     if (state.featureCompare) return `features:${state.featureCompare}`;
     if (state.portraitCompare) return `portrait:${state.portraitCompare}`;
     if (state.repairCompare) return `repair:${state.repairCompare}`;
@@ -408,7 +409,8 @@ export function createCanvasPreview({
     }
     const refineCompare = state.tool === "gradient"
       && ["bodyShape", "refineLiquify"].includes(state.localTool) && state.refineCompare;
-    const observe = refineCompare ? `refine:${refineCompare}` : "after";
+    const observe = refineCompare ? `refine:${refineCompare}`
+      : state.generativeBefore ? "generative:before" : "after";
     if (state.view === "full100") {
       const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);
       return {
@@ -542,6 +544,9 @@ export function createCanvasPreview({
       const backgroundGeneration = state.backgroundCandidateActive
         && !state.compare && plan.observe === "after"
         ? Number(state.backgroundCandidateGeneration ?? 0) : 0;
+      // V4-24/3.1：生成候选只在正常「后」观察注入；「前」对照看操作前画面。
+      const generativeGeneration = !state.compare && plan.observe === "after"
+        ? Number(state.generativeCandidateGeneration ?? 0) : 0;
       const req = buildPreviewRequest({
         seq,
         viewGeneration: published.generation,
@@ -557,6 +562,7 @@ export function createCanvasPreview({
         blurCandidate: Boolean(state.blurCandidateActive && !state.compare && plan.observe !== "before"),
         backgroundCandidate: backgroundGeneration > 0,
         backgroundCandidateGeneration: backgroundGeneration > 0 ? backgroundGeneration : undefined,
+        generativeCandidateGeneration: generativeGeneration > 0 ? generativeGeneration : undefined,
       });
       const requestedDisplay = { ...displayReqFields() };
       const tSent = performance.now();
@@ -603,6 +609,7 @@ export function createCanvasPreview({
           && requestedDisplay.displayGeneration === state.displayMode.snapshot().generation
           && seq > state.lastFrameSeq
           && (!backgroundGeneration || backgroundGeneration === Number(state.backgroundCandidateGeneration ?? 0))
+          && (!generativeGeneration || generativeGeneration === Number(state.generativeCandidateGeneration ?? 0))
           // V4-17/13：等待中改选/换目标后，旧观察身份的帧不得覆盖当前画面。
           && plan.observe === expectedObserveKey();
         const rejection = frameRejection(
@@ -727,6 +734,7 @@ export function createCanvasPreview({
           nativePhotoPresented: state.nativePhoto ? nativePresented : false,
           frameColorSpace: meta.colorSpace,
           backgroundGeneration,
+          generativeCandidateGeneration: generativeGeneration,
           planId: meta.planId,
           frameSeq: meta.seq,
           frameRevision: meta.revision,
@@ -859,8 +867,8 @@ export function createCanvasPreview({
         if (deadline.expired) return;
         // V4-05/3.2：被更新待办替换的请求由调度回传受控作废结果，安静忽略。
         if (String(error?.message || error).includes("preview.superseded")) return;
-        if (backgroundGeneration) {
-          onFrameError?.({ seq, backgroundGeneration, error });
+        if (backgroundGeneration || generativeGeneration) {
+          onFrameError?.({ seq, backgroundGeneration, generativeCandidateGeneration: generativeGeneration, error });
         }
         fix02("preview", {
           intent: state.gesture?.intent ?? 0, seq, phase: "error",
