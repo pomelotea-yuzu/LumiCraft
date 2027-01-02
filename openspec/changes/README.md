@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-（无）
+- [V4-25 · 本机升级与整体验证](2027-01-02-qualify-local-upgrade-and-delivery/proposal.md) · 用同一份 Apple Silicon 安装包核对 V3 升级与回退、日常创作、恢复、命令行出片和长期运行。
 
 ## 已归档
 
