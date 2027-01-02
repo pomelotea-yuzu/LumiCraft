@@ -470,6 +470,10 @@ pub fn prod_boot_hint(state: State<'_, ProdState>) -> serde_json::Value {
         // 只注入路径字符串，验真／受管发布／重连条件写仍走同一 prod_composition_import／relink。
         "fix08Asset": std::env::var("LUMICRAFT_FIX08_ASSET").unwrap_or_default(),
         "fix08AssetIntent": std::env::var("LUMICRAFT_FIX08_ASSET_INTENT").unwrap_or_default(),
+        // V4-22 真 GUI：选择性恢复预置备份目录与类型，绕过自动化不可达的原生面板；
+        // 只注入路径与类型，候选读取、预检、计划与发布仍走同一服务命令。
+        "v422SelectiveBackup": std::env::var("LUMICRAFT_V422_SELECTIVE_BACKUP").unwrap_or_default(),
+        "v422SelectiveBackupKind": std::env::var("LUMICRAFT_V422_SELECTIVE_BACKUP_KIND").unwrap_or_default(),
     })
 }
 
