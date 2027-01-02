@@ -58,6 +58,15 @@ export function gridColumns(width: number, thumbSize: number, gap = 8): number {
   return Math.max(1, Math.floor((width + gap) / (minCol + gap)));
 }
 
+/** 网格行高估算：列宽对应的 4:3 缩略图 + 信息栏 24px（上边距 6 + 最小行高 18），
+ *  减去 #grid-slot 左右各 2px 内边距。首行挂载后由实测中位数覆盖，避免滚动时总高收缩回弹。 */
+export function estimateGridCardHeight(viewportWidth: number, columns: number, gap = 8): number {
+  const cols = Math.max(1, Math.floor(columns));
+  const contentWidth = Math.max(0, viewportWidth - 4);
+  const colWidth = Math.max(0, (contentWidth - (cols - 1) * gap) / cols);
+  return Math.max(1, colWidth * 0.75 + 24);
+}
+
 /** 按实际行高（已测量优先）计算可见行区间与上下占位高度。 */
 export function buildRowWindow(input: RowWindowInput): RowWindow {
   const columns = Math.max(1, Math.floor(input.columns));

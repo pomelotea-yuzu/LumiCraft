@@ -83,21 +83,20 @@
 #grid-slot .photo-star, #grid-slot .photo-select { position: absolute; z-index: 2; top: 8px; width: 20px; height: 20px; }
 #grid-slot .photo-star {
   left: 8px; display: grid; place-items: center; padding: 0; margin: 0;
-  border: 0; border-radius: 999px; background: rgba(24, 22, 18, .46); color: #f7f4ee;
-  font-size: 14px; line-height: 1; backdrop-filter: blur(4px);
+  border: 0; border-radius: 999px; background: rgba(24, 22, 18, .62); color: #f7f4ee;
+  font-size: 14px; line-height: 1;
 }
 #grid-slot .photo-card[data-starred="1"] .photo-star { color: #f3cd8c; }
 #grid-slot .photo-star:hover:not(:disabled) { background: rgba(24, 22, 18, .72); color: #fff; }
-#grid-slot .photo-select { right: 8px; margin: 0; width: 18px; height: 18px; accent-color: var(--gold-text); filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .35)); }
+#grid-slot .photo-select { right: 8px; margin: 0; width: 18px; height: 18px; accent-color: var(--gold-text); }
 #grid-slot .card-current-badge { left: 8px; bottom: 8px; padding: 2px 7px; font-size: 10px; }
 #grid-slot .photo-mark {
   position: absolute; right: 8px; bottom: 8px; z-index: 2;
   display: inline-flex; align-items: center; gap: 4px;
   height: 22px; padding: 0 8px; margin: 0;
   border: 0; border-radius: 999px;
-  background: rgba(28, 26, 22, .66); color: #f7f3ea;
+  background: rgba(28, 26, 22, .72); color: #f7f3ea;
   font-size: 11px; font-weight: 500; line-height: 1; cursor: pointer;
-  backdrop-filter: blur(4px);
 }
 #grid-slot .photo-mark::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .9; }
 #grid-slot .photo-mark:hover:not(:disabled) { background: rgba(28, 26, 22, .84); color: #fff; }

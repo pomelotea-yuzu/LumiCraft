@@ -283,8 +283,15 @@ export function createPhotoCard(
     box.replaceChildren();
     if (model.thumbUrl) {
       const image = doc.createElement("img");
+      image.decoding = "sync";
       image.src = model.thumbUrl;
       image.alt = "";
+      // 提前解码，避免滚入视野时才解码导致卡片先白一下再出图。
+      try {
+        void image.decode?.()?.catch?.(() => {});
+      } catch {
+        // 无 decode 或解码失败时按普通图片加载。
+      }
       box.append(image);
     } else {
       const placeholder = doc.createElement("span");
@@ -421,6 +428,7 @@ export function createPhotoCard(
       foldBtn.setAttribute("aria-pressed", model.pair.collapsed ? "false" : "true");
       foldBtn.setAttribute("aria-label", `${model.pair.collapsed ? "展开" : "收起"}配对（${model.name}）`);
     }
+    actions.hidden = !(showJpeg || showSuggest || showSide || showFold);
 
     if (thumbChanged) renderThumb();
     if (nameChanged || !mainEl.textContent) refitName();

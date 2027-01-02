@@ -22,6 +22,7 @@ import {
   buildPhotoIndex,
   buildRowWindow,
   buildStripWindow,
+  estimateGridCardHeight,
   gridColumns,
   scrollOffsetForIndex,
 } from "./visible_window.js";
@@ -106,6 +107,14 @@ export function createWorkspaceView({
   let stripWindow = null;
   let windowTimer = null;
   let windowSource = null;
+  let cardsSource = "";
+  // 网格实测行高模板与持久占位节点：滚动时不重建卡片、不重设滚动位置。
+  let gridLayoutKey = "";
+  let gridRowHeightSample = 0;
+  let gridTopSpacer = null;
+  let gridBottomSpacer = null;
+  let stripLeftSpacer = null;
+  let stripRightSpacer = null;
   const thumbLoader = createThumbnailLoader({
     invoke: (cmd, args) => invoke(cmd, args),
     createObjectUrl: (bytes) => URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "image/png" })),
@@ -212,7 +221,10 @@ export function createWorkspaceView({
     stripWindow = null;
     gridRowHeights = new Map();
     stripItemWidths = new Map();
+    gridLayoutKey = "";
+    gridRowHeightSample = 0;
     windowSource = null;
+    cardsSource = "";
   }
 
   function reset() {
@@ -261,9 +273,28 @@ export function createWorkspaceView({
         ?? readWorkspace()?.currentId ?? null;
       const primary = (focus ? [focus, ...visible] : visible).filter((id) => cardIds.has(id));
       const visibleSet = new Set(visible);
-      const prefetch = cardEls.map((card) => card.dataset.photoCard)
-        .filter((id) => !visibleSet.has(id)).slice(0, 2);
-      thumbLoader.setNeeds(primary, prefetch);
+      // 放大缩略图后可见卡片变少、行更少：预热已挂载的其余卡片与窗口相邻两行，
+      // 避免滚动时新进入视野的卡片才开始请求/重建图片而闪白。
+      const prefetch = [];
+      const seenPrefetch = new Set([...primary, ...visibleSet]);
+      const addPrefetch = (id) => {
+        if (!id || seenPrefetch.has(id)) return;
+        seenPrefetch.add(id);
+        prefetch.push(id);
+      };
+      for (const card of cardEls) {
+        const id = card.dataset.photoCard;
+        if (!visibleSet.has(id)) addPrefetch(id);
+      }
+      const columns = gridWindow?.columns ?? 1;
+      if (gridWindow) {
+        const nextEnd = Math.min(gridEntries.length, gridWindow.endIndex + columns * 6);
+        for (let i = gridWindow.endIndex; i < nextEnd; i += 1) addPrefetch(gridEntries[i]?.photoId);
+        for (let i = gridWindow.startIndex - 1; i >= Math.max(0, gridWindow.startIndex - columns * 6); i -= 1) {
+          addPrefetch(gridEntries[i]?.photoId);
+        }
+      }
+      thumbLoader.setNeeds(primary, prefetch.slice(0, 40));
       return;
     }
     const stripRect = el.strip.getBoundingClientRect?.() ?? { left: 0, right: 0 };
@@ -396,13 +427,142 @@ export function createWorkspaceView({
     return node;
   }
 
-  /** 网格行窗口：按实际行高校正偏移，用上下占位保持全长和可拖动滚动条。 */
-  function mountGridWindow() {
+  function ensureSpacers() {
+    if (gridTopSpacer) return;
+    gridTopSpacer = spacer("grid", 0, "top");
+    gridBottomSpacer = spacer("grid", 0, "bottom");
+    stripLeftSpacer = spacer("strip", 0, "left");
+    stripRightSpacer = spacer("strip", 0, "right");
+    for (const node of [gridTopSpacer, gridBottomSpacer, stripLeftSpacer, stripRightSpacer]) {
+      node.hidden = true;
+    }
+  }
+
+  function setSpacer(node, px, kind, side) {
+    const gap = kind === "grid" ? 8 : 6;
+    if (px > 0) {
+      const size = Math.max(0, px - gap);
+      if (kind === "grid") node.style.height = `${Math.round(size)}px`;
+      else node.style.width = `${Math.round(size)}px`;
+      node.hidden = false;
+    } else {
+      if (kind === "grid") node.style.height = "0px";
+      else node.style.width = "0px";
+      node.hidden = true;
+    }
+    return node;
+  }
+
+  /** 增量对齐节点序列：只移除/插入变化项，重叠卡片保持原位，避免整批重插导致掉帧。 */
+  function syncChildren(container, desired) {
+    let changed = false;
+    const desiredSet = new Set(desired);
+    for (const child of [...container.children]) {
+      if (!desiredSet.has(child)) {
+        child.remove();
+        changed = true;
+      }
+    }
+    desired.forEach((node, index) => {
+      const current = container.children[index];
+      if (current !== node) {
+        container.insertBefore(node, current ?? null);
+        changed = true;
+      }
+    });
+    return changed;
+  }
+
+  /** 已离屏的卡片留在缓存里复用节点（保留已解码图片），超过上限才淘汰不在窗口内的旧句柄。 */
+  function pruneCardCache(keep) {
+    const limit = 96;
+    if (cards.size <= limit) return;
+    for (const id of [...cards.keys()]) {
+      if (cards.size <= limit) break;
+      if (!keep.has(id)) cards.delete(id);
+    }
+  }
+
+  const ALL_MOUNT_LIMIT = 60;
+
+  /** 小网格直接全部挂载：滚动期间不增删卡片，避免重建/解码造成闪烁与高度变化。 */
+  function mountAllGridCards({ light, columns, layoutChanged }) {
+    if (light && !layoutChanged && gridWindow?.allMounted
+      && gridWindow.columns === columns && gridWindow.endIndex === gridEntries.length) return;
     const curated = Boolean(readGridEntries);
-    const columns = gridColumns(el.gridSlot.clientWidth || 640, thumbSize);
-    const estimateHeight = Math.round(thumbSize * 0.75) + 86;
+    const keep = new Set(gridEntries.map((entry) => entry.photoId));
+    const entering = new Set();
+    let nodesChanged = false;
+    const handles = gridEntries.map((entry) => {
+      let handle = cards.get(entry.photoId);
+      if (handle) {
+        if (!light) handle.update(buildModel(entry, curated, photoIndex));
+      } else {
+        handle = createPhotoCard(doc, buildModel(entry, curated, photoIndex), cardHandlers);
+        cards.set(entry.photoId, handle);
+        nodesChanged = true;
+      }
+      if (handle.el.parentNode !== el.gridSlot) entering.add(handle);
+      return handle;
+    });
+    const nodes = handles.map((handle) => handle.el);
+    if (gridTopSpacer) gridTopSpacer.hidden = true;
+    if (gridBottomSpacer) gridBottomSpacer.hidden = true;
+    if (syncChildren(el.gridSlot, [gridTopSpacer, ...nodes, gridBottomSpacer])) nodesChanged = true;
+    for (const handle of entering) {
+      handle.refitName();
+      const image = handle.el.querySelector?.("img");
+      try {
+        void image?.decode?.()?.catch?.(() => {});
+      } catch {
+        // 无 decode 时忽略。
+      }
+    }
+    if (!light) refitNames();
+    const rows = Math.ceil(gridEntries.length / columns);
+    gridWindow = {
+      allMounted: true,
+      columns,
+      rowCount: rows,
+      startRow: 0,
+      endRow: rows,
+      startIndex: 0,
+      endIndex: gridEntries.length,
+      heights: [],
+      offsets: [],
+      totalHeight: 0,
+      topSpacer: 0,
+      bottomSpacer: 0,
+    };
+    pruneCardCache(keep);
+    if (!light || nodesChanged) refreshThumbs();
+  }
+
+  /** 网格行窗口：按实际行高校正偏移，用上下占位保持全长和可拖动滚动条。 */
+  function mountGridWindow({ light = false } = {}) {
+    const curated = Boolean(readGridEntries);
+    const viewportWidth = el.gridSlot.clientWidth || 640;
+    const columns = gridColumns(viewportWidth, thumbSize);
+    const layoutKey = `${viewportWidth}|${columns}|${thumbSize}`;
+    const layoutChanged = layoutKey !== gridLayoutKey;
+    if (layoutChanged) {
+      gridLayoutKey = layoutKey;
+      gridRowHeights = new Map();
+      gridRowHeightSample = 0;
+    }
+    ensureSpacers();
+    if (gridEntries.length > 0 && gridEntries.length <= ALL_MOUNT_LIMIT) {
+      mountAllGridCards({ light, columns, layoutChanged });
+      return;
+    }
+    let estimateHeight = gridRowHeightSample > 0
+      ? gridRowHeightSample
+      : estimateGridCardHeight(viewportWidth, columns);
     let windowNow = null;
     let wanted = [];
+    let nodesChanged = false;
+    let lastKeep = new Set();
+    const entering = new Set();
     for (let pass = 0; pass < 3; pass += 1) {
       windowNow = buildRowWindow({
         count: gridEntries.length,
@@ -412,54 +572,90 @@ export function createWorkspaceView({
         gap: 8,
         measuredHeights: gridRowHeights,
         estimateHeight,
-        overscan: 2,
+        overscan: 4,
       });
+      if (pass === 0 && light && !layoutChanged && gridWindow
+        && windowNow.startIndex === gridWindow.startIndex
+        && windowNow.endIndex === gridWindow.endIndex
+        && windowNow.columns === gridWindow.columns
+        && windowNow.topSpacer === gridWindow.topSpacer
+        && windowNow.bottomSpacer === gridWindow.bottomSpacer
+        && windowNow.totalHeight === gridWindow.totalHeight) {
+        gridWindow = windowNow;
+        return;
+      }
       wanted = gridEntries.slice(windowNow.startIndex, windowNow.endIndex);
       const keep = new Set(wanted.map((entry) => entry.photoId));
-      for (const [id, handle] of cards) {
-        if (!keep.has(id)) cards.delete(id);
-      }
-      const nodes = wanted.map((entry) => {
+      lastKeep = keep;
+      const handles = wanted.map((entry) => {
         let handle = cards.get(entry.photoId);
-        if (handle) handle.update(buildModel(entry, curated, photoIndex));
-        else {
+        if (handle) {
+          if (!light) handle.update(buildModel(entry, curated, photoIndex));
+        } else {
           handle = createPhotoCard(doc, buildModel(entry, curated, photoIndex), cardHandlers);
           cards.set(entry.photoId, handle);
+          nodesChanged = true;
         }
-        return handle.el;
+        if (handle.el.parentNode !== el.gridSlot) entering.add(handle);
+        return handle;
       });
-      el.gridSlot.replaceChildren(
-        ...(windowNow.topSpacer > 0 ? [spacer("grid", windowNow.topSpacer, "top")] : []),
-        ...nodes,
-        ...(windowNow.bottomSpacer > 0 ? [spacer("grid", windowNow.bottomSpacer, "bottom")] : []),
-      );
-      // 实测正在挂载的行高：行高随缩略图大小/展开理由变化时再校正一次。
+      const nodes = handles.map((handle) => handle.el);
+      setSpacer(gridTopSpacer, windowNow.topSpacer, "grid", "top");
+      setSpacer(gridBottomSpacer, windowNow.bottomSpacer, "grid", "bottom");
+      if (syncChildren(el.gridSlot, [gridTopSpacer, ...nodes, gridBottomSpacer])) nodesChanged = true;
+      // 实测正在挂载的行高：滚动中只测新进入的行，数据/布局变化时全量重测。
       let changed = false;
+      const samples = [];
       for (let row = windowNow.startRow; row < windowNow.endRow; row += 1) {
+        if (light && gridRowHeights.has(row)) continue;
         let height = 0;
         for (let i = row * columns; i < Math.min(gridEntries.length, (row + 1) * columns); i += 1) {
           const node = cards.get(gridEntries[i].photoId)?.el;
           height = Math.max(height, node?.getBoundingClientRect?.().height ?? 0);
         }
-        if (height > 0 && Math.abs((gridRowHeights.get(row) ?? estimateHeight) - height) > 1) {
-          gridRowHeights.set(row, height);
-          changed = true;
+        if (height > 0) {
+          samples.push(height);
+          if (Math.abs((gridRowHeights.get(row) ?? estimateHeight) - height) > 1) {
+            gridRowHeights.set(row, height);
+            changed = true;
+          }
         }
       }
+      if (samples.length) {
+        samples.sort((a, b) => a - b);
+        const median = samples[Math.floor(samples.length / 2)];
+        if (Math.abs(median - gridRowHeightSample) > 1) {
+          gridRowHeightSample = median;
+          changed = true;
+        }
+        estimateHeight = gridRowHeightSample;
+      }
       gridWindow = windowNow;
-      const maxScroll = Math.max(0, windowNow.totalHeight - (el.gridSlot.clientHeight || 600));
-      if ((el.gridSlot.scrollTop || 0) > maxScroll) el.gridSlot.scrollTop = maxScroll;
       if (!changed) break;
     }
-    refitNames();
-    refreshThumbs();
+    for (const handle of entering) {
+      handle.refitName();
+      const image = handle.el.querySelector?.("img");
+      try {
+        void image?.decode?.()?.catch?.(() => {});
+      } catch {
+        // 无 decode 时忽略。
+      }
+    }
+    if (!light) refitNames();
+    pruneCardCache(lastKeep);
+    if (!light || nodesChanged) refreshThumbs();
   }
 
   /** 照片带横向窗口：打开修图时只挂载照片带卡片，全长占位保留拖动能力。 */
-  function mountStripWindow() {
+  function mountStripWindow({ light = false } = {}) {
     const estimateWidth = 118;
+    ensureSpacers();
     let windowNow = null;
     let wanted = [];
+    let nodesChanged = false;
+    let lastKeep = new Set();
+    const entering = new Set();
     for (let pass = 0; pass < 3; pass += 1) {
       windowNow = buildStripWindow({
         count: stripEntries.length,
@@ -470,45 +666,62 @@ export function createWorkspaceView({
         estimateWidth,
         overscan: 3,
       });
+      if (pass === 0 && light && stripWindow
+        && windowNow.start === stripWindow.start
+        && windowNow.end === stripWindow.end
+        && windowNow.leftSpacer === stripWindow.leftSpacer
+        && windowNow.rightSpacer === stripWindow.rightSpacer
+        && windowNow.totalWidth === stripWindow.totalWidth) {
+        stripWindow = windowNow;
+        return;
+      }
       wanted = stripEntries.slice(windowNow.start, windowNow.end);
       const keep = new Set(wanted.map((entry) => entry.photoId));
-      for (const [id, handle] of cards) {
-        if (!keep.has(id)) cards.delete(id);
-      }
-      const nodes = wanted.map((entry) => {
+      lastKeep = keep;
+      const handles = wanted.map((entry) => {
         let handle = cards.get(entry.photoId);
-        if (handle) handle.update(buildStripModel(entry, photoIndex));
-        else {
+        if (handle) {
+          if (!light) handle.update(buildStripModel(entry, photoIndex));
+        } else {
           handle = createPhotoCard(doc, buildStripModel(entry, photoIndex), cardHandlers);
           cards.set(entry.photoId, handle);
+          nodesChanged = true;
         }
-        return handle.el;
+        if (handle.el.parentNode !== el.strip) entering.add(handle);
+        return handle;
       });
-      el.strip.replaceChildren(
-        ...(windowNow.leftSpacer > 0 ? [spacer("strip", windowNow.leftSpacer, "left")] : []),
-        ...nodes,
-        ...(windowNow.rightSpacer > 0 ? [spacer("strip", windowNow.rightSpacer, "right")] : []),
-      );
+      const nodes = handles.map((handle) => handle.el);
+      setSpacer(stripLeftSpacer, windowNow.leftSpacer, "strip", "left");
+      setSpacer(stripRightSpacer, windowNow.rightSpacer, "strip", "right");
+      if (syncChildren(el.strip, [stripLeftSpacer, ...nodes, stripRightSpacer])) nodesChanged = true;
       let changed = false;
       wanted.forEach((entry, offset) => {
-        const width = cards.get(entry.photoId)?.el?.getBoundingClientRect?.().width ?? 0;
         const index = windowNow.start + offset;
+        if (light && stripItemWidths.has(index)) return;
+        const width = cards.get(entry.photoId)?.el?.getBoundingClientRect?.().width ?? 0;
         if (width > 0 && Math.abs((stripItemWidths.get(index) ?? estimateWidth) - width) > 1) {
           stripItemWidths.set(index, width);
           changed = true;
         }
       });
       stripWindow = windowNow;
-      const maxScroll = Math.max(0, windowNow.totalWidth - (el.strip.clientWidth || 400));
-      if ((el.strip.scrollLeft || 0) > maxScroll) el.strip.scrollLeft = maxScroll;
       if (!changed) break;
     }
-    refitNames();
-    refreshThumbs();
+    for (const handle of entering) {
+      handle.refitName();
+      const image = handle.el.querySelector?.("img");
+      try {
+        void image?.decode?.()?.catch?.(() => {});
+      } catch {
+        // 无 decode 时忽略。
+      }
+    }
+    if (!light) refitNames();
+    pruneCardCache(lastKeep);
+    if (!light || nodesChanged) refreshThumbs();
   }
 
   function mountWindow(gridOpen) {
-    cards.clear();
     if (gridOpen) {
       el.strip.replaceChildren();
       mountGridWindow();
@@ -532,12 +745,13 @@ export function createWorkspaceView({
     }
   }
 
+  // 合并而不推迟：连续滚动事件间隔常小于 16ms，重置定时器会让窗口挂载一直拖到停止滚动才发生。
   function scheduleWindowRefresh(delay = 16) {
-    if (windowTimer) clearTimeout(windowTimer);
+    if (windowTimer) return;
     windowTimer = setTimeout(() => {
       windowTimer = null;
-      if (!readGridOpen()) mountStripWindow();
-      else mountGridWindow();
+      if (!readGridOpen()) mountStripWindow({ light: true });
+      else mountGridWindow({ light: true });
     }, delay);
   }
 
@@ -605,6 +819,11 @@ export function createWorkspaceView({
       stripItemWidths = new Map();
     }
     windowSource = source;
+    const cacheSource = `${group.workspaceId ?? ""}|${group.bindingGeneration ?? 0}`;
+    if (cardsSource !== cacheSource) {
+      cards.clear();
+      cardsSource = cacheSource;
+    }
     photoIndex = buildPhotoIndex(group);
     gridEntries = gridOpen ? visibleEntries() : [];
     const stripProjection = gridOpen ? null : (readStrip?.() ?? null);
@@ -975,11 +1194,11 @@ export function createWorkspaceView({
   // 缩放或重排后重新测量文件名额，不重建卡片。
   let resizeObserver = null;
   if (typeof win?.addEventListener === "function") {
-    win.addEventListener("resize", () => { scheduleRefit(); scheduleThumbRefresh(120); });
+    win.addEventListener("resize", () => { scheduleWindowRefresh(16); scheduleRefit(); scheduleThumbRefresh(120); });
   }
   if (typeof ResizeObserver === "function" && el.gridSlot) {
     try {
-      resizeObserver = new ResizeObserver(() => { scheduleRefit(); scheduleThumbRefresh(120); });
+      resizeObserver = new ResizeObserver(() => { scheduleWindowRefresh(16); scheduleRefit(); scheduleThumbRefresh(120); });
       resizeObserver.observe(el.gridSlot);
     } catch {
       // 无 ResizeObserver 的环境由窗口 resize 兜底。

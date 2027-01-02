@@ -4,6 +4,7 @@ import {
   buildPhotoIndex,
   buildRowWindow,
   buildStripWindow,
+  estimateGridCardHeight,
   gridColumns,
   scrollOffsetForIndex,
 } from "../../src/culling/visible_window.js";
@@ -56,4 +57,10 @@ test("列数随缩略图大小与窗口宽度变化", () => {
   assert.equal(gridColumns(800, 180), 4);
   assert.equal(gridColumns(800, 240), 3);
   assert.equal(gridColumns(0, 180), 1);
+});
+
+test("网格行高估算按列宽与信息栏计算", () => {
+  // 800 - 4 内边距 = 796，4 列减 3 个 8px 间隔后每列 193px，4:3 缩略图 144.75，加信息栏 24。
+  assert.ok(Math.abs(estimateGridCardHeight(800, 4) - 168.75) < 0.01);
+  assert.ok(estimateGridCardHeight(0, 1) > 0);
 });
