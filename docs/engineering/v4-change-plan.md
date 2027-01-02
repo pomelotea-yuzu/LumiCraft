@@ -440,7 +440,7 @@
 
 **范围边界**　本项为可选能力。没有真实服务验证时如实列出缺口，本机离线功能可独立交付。迁移后保持关闭的规则由 02 负责。
 
-**相关规范与代码**　[可选生成式处理规范](../../openspec/specs/optional-generative-editing/spec.md) · [发送确认](../../apps/desktop/src/generative_confirm_controller.js) · [服务流程](../../crates/lumicraft-service/src/generative_flow.rs)
+**相关提案、规范与代码**　[活动提案](../../openspec/changes/2027-01-02-connect-optional-generative-editing/proposal.md) · [可选生成式处理规范](../../openspec/specs/optional-generative-editing/spec.md) · [发送确认](../../apps/desktop/src/develop/generative_confirm_controller.js) · [服务流程](../../crates/lumicraft-service/src/generative_flow.rs)
 
 ### V4-25 本机升级与整体验证
 
