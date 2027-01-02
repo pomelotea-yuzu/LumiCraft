@@ -7,10 +7,13 @@ use super::*;
 
 use lumicraft_service::generative::{
     CredentialStore, GenerativeAdoptPresent, GenerativeAdoptedUpdate, GenerativeDraftInput,
-    GenerativeSpatialChange, GenerativeSpatialCommit, GenerativeTrimInput,
+    GenerativeOperation, GenerativeQueryOutcome, GenerativeReply, GenerativeRequest,
+    GenerativeSpatialChange, GenerativeSpatialCommit, GenerativeSubmitOutcome, GenerativeTransport,
+    GenerativeTrimInput,
 };
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const KEYCHAIN_SERVICE: &str = "com.lumicraft.generative.openai";
 const KEYCHAIN_ACCOUNT: &str = "api-key";
@@ -445,4 +448,79 @@ pub fn prod_generative_preview_mask(
         .generative_draft_preview_mask(draft_id)
         .map_err(|error| state.fail(error))?;
     Ok(Response::new(bytes))
+}
+
+/// V4-24/4.2 · 安装版验收专用模拟传输。
+///
+/// 仅在 `LUMICRAFT_AUTOTEST` 与 `LUMICRAFT_GENERATIVE_MOCK=1` 同时成立时安装：
+/// 不联网、不读取密钥、不落盘请求或响应；按请求尺寸返回着色的确定性 PNG，
+/// 供正式界面、服务接纳、候选复核与落盘路径的离线走查使用。
+#[derive(Debug, Default)]
+pub struct MockGenerativeTransport {
+    submissions: AtomicU64,
+}
+
+impl MockGenerativeTransport {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl GenerativeTransport for MockGenerativeTransport {
+    fn submit(
+        &self,
+        request: &GenerativeRequest,
+        cancel: &dyn Fn() -> bool,
+    ) -> GenerativeSubmitOutcome {
+        if cancel() {
+            return GenerativeSubmitOutcome::Cancelled {
+                remote_cancelled: false,
+            };
+        }
+        let n = self.submissions.fetch_add(1, Ordering::SeqCst) + 1;
+        let (width, height) = request
+            .size
+            .split_once('x')
+            .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+            .unwrap_or((64, 64));
+        let color: [u8; 3] = match request.operation {
+            GenerativeOperation::Erase => [220, 70, 60],
+            GenerativeOperation::Replace => [70, 180, 220],
+            GenerativeOperation::Background => [90, 200, 110],
+            GenerativeOperation::Outpaint => [220, 180, 60],
+        };
+        let image = image::RgbaImage::from_fn(width, height, |x, y| {
+            let stripe = if (x / 8 + y / 8) % 2 == 1 { 12 } else { 0 };
+            image::Rgba([
+                color[0].saturating_add(stripe),
+                color[1].saturating_add(stripe),
+                color[2].saturating_add(stripe),
+                255,
+            ])
+        });
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        if image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .is_err()
+        {
+            return GenerativeSubmitOutcome::Rejected {
+                code: "mock_encode_failed".to_string(),
+            };
+        }
+        GenerativeSubmitOutcome::Ready(GenerativeReply {
+            image_bytes: cursor.into_inner(),
+            request_id: format!("mock-req-{n}"),
+        })
+    }
+
+    fn query(&self, _request_id: &str, _cancel: &dyn Fn() -> bool) -> GenerativeQueryOutcome {
+        GenerativeQueryOutcome::Pending
+    }
+
+    fn download(&self, _url: &str) -> Result<Vec<u8>, lumicraft_service::ServiceError> {
+        Err(lumicraft_service::ServiceError::Generative(
+            "mock_download_unsupported".to_string(),
+        ))
+    }
 }

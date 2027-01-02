@@ -141,8 +141,17 @@ impl ProdState {
         // 只在安装接口，不读取钥匙串、不联网；启动与开图保持静默。
         service
             .set_generative_credential_store(Arc::new(generative::KeychainCredentialStore::new()));
-        service
-            .set_generative_transport(Arc::new(lumicraft_service::CurlGenerativeTransport::new()));
+        // V4-24/4.2：仅在验收测试环境注入模拟传输；正式路径始终使用真实 curl 适配器。
+        let mock_generative = std::env::var("LUMICRAFT_AUTOTEST")
+            .is_ok_and(|value| !value.is_empty())
+            && std::env::var("LUMICRAFT_GENERATIVE_MOCK").as_deref() == Ok("1");
+        if mock_generative {
+            service.set_generative_transport(Arc::new(generative::MockGenerativeTransport::new()));
+        } else {
+            service.set_generative_transport(Arc::new(
+                lumicraft_service::CurlGenerativeTransport::new(),
+            ));
+        }
         let clock_origin = Arc::new(service.observe_log().origin());
         let photo_stage = Arc::new(photo::PhotoStage::new());
         let diagnostics = Arc::new(diagnostics::DiagnosticsStore::default());

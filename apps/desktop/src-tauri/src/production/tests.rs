@@ -1142,3 +1142,42 @@ fn preview_scheduler_owns_slot_replaces_pending_and_hands_off_latest() {
         Ok(Err(ServiceError::Fault("test.done")))
     ));
 }
+
+#[test]
+fn mock_generative_transport_returns_decodable_png_and_no_query() {
+    use lumicraft_service::generative::{GenerativeOperation, GenerativeTransport};
+
+    let transport = generative::MockGenerativeTransport::new();
+    for (operation, expected) in [
+        (GenerativeOperation::Erase, [220, 70, 60]),
+        (GenerativeOperation::Replace, [70, 180, 220]),
+        (GenerativeOperation::Background, [90, 200, 110]),
+        (GenerativeOperation::Outpaint, [220, 180, 60]),
+    ] {
+        let request = lumicraft_service::generative::GenerativeRequest {
+            operation,
+            prompt: "mock".to_string(),
+            model: "gpt-image-2.5-sunburst".to_string(),
+            quality: "low".to_string(),
+            size: "32x24".to_string(),
+            image_png: None,
+            mask_png: None,
+            api_key: String::new(),
+        };
+        let outcome = transport.submit(&request, &|| false);
+        let lumicraft_service::generative::GenerativeSubmitOutcome::Ready(reply) = outcome else {
+            panic!("模拟传输应返回确定性图像");
+        };
+        let decoded = image::load_from_memory(&reply.image_bytes)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!((decoded.width(), decoded.height()), (32, 24));
+        let pixel = decoded.get_pixel(4, 4).0;
+        assert_eq!([pixel[0], pixel[1], pixel[2]], expected);
+        assert!(reply.request_id.starts_with("mock-req-"));
+    }
+    assert!(matches!(
+        transport.query("mock-req-1", &|| false),
+        lumicraft_service::generative::GenerativeQueryOutcome::Pending
+    ));
+}
