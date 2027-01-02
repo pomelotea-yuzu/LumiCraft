@@ -4,10 +4,11 @@
 
 ## 活动提案
 
-- [V4-24 · 可选生成式操作](2027-01-02-connect-optional-generative-editing/proposal.md) · 接通修复、换背景和扩图的桌面入口，逐次确认外发内容，回到来源复核候选并采用为本机编辑。
+（无）
 
 ## 已归档
 
+- [V4-24 · 可选生成式操作](archive/2027-01-02-connect-optional-generative-editing/proposal.md) · 已交付：修复、图层与构图三处生成式入口，默认停用与目标机凭据隔离；发送包冻结、实际编码图像/蒙版预览、有效范围门槛与逐次确认；已接纳任务独立结算、最小持久尝试记录、取消/查询/重开恢复与私有临时载荷清理；候选原位对照、作用区、本机修边与三类带呈现凭据的条件采用及回执回放；已采用项定位/续修/停用/启用/移除与空间依据冲突一次确认、同一步停用及撤销；恢复后停用、离线出片与重新启用逐次确认。验证：全量 `./scripts/check.sh` 绿（206 份 / 1411 项 node + Rust 门禁），隔离候选 `.app` 模拟传输走查消除、替换与已采用项停用/启用 31/31 通过并修复 4 处实机接线缺陷。限制：扩图候选帧呈现与换底 GUI 走查受阻、等待时换图/窄窗/退出释放及真实服务授权调用未覆盖，DMG 受本机 `hdiutil` 权限阻挡，详见 [HANDOFF](archive/2027-01-02-connect-optional-generative-editing/HANDOFF.md) 与 [任务](archive/2027-01-02-connect-optional-generative-editing/tasks.md)。
 - [V4-23 · CLI 与脚本出片](archive/2027-01-01-export-photos-from-cli/proposal.md) · 已交付：顶层/子命令统一解析与帮助、公共 JSON 信封与 0/1/2/3 退出编码（保留 `version --json` 根级版本字段）；`regress` 发布事实归属与发布后失败仍报告实际路径/字节数；只读档库照片/版本/预设查询与确切修订读取、实例身份绑定、无业务写入；显式路径/档库选择器/首版 JSON 配置归一化，桌面默认预设投影与参数有效合并、外部 `.cube` 整组覆盖与缺件阻断；共用行计划、`--dry-run`、冻结执行与同目录句柄原子无覆盖发布，逐项结果、单项重试与部分完成。验证：定向测试覆盖终端契约、只读查询、配置/预设/LUT、桌面同规格逐像素一致与目录/源/并行发布保护，真实 NEF+JPEG+缺失行混合批次退出 3 且无暂存残留；全量 `./scripts/check.sh` 绿（197 份 / 1351 项 node + Rust 门禁）；[使用文档](../../docs/engineering/cli-usage.md)由交付二进制逐条走通。限制：未做安装包 GUI 实机、真实进程崩溃注入、定量 RSS/吞吐与广色域 LUT 对照，详见 [HANDOFF](archive/2027-01-01-export-photos-from-cli/HANDOFF.md)。
 
 - [V4-22 · 选择性恢复](archive/2027-01-01-restore-selected-photos-and-layouts/proposal.md) · 已交付：独立入口与严格 TS 控制器；目录包/旧单文件候选读取与私有暂存升级；目录查找分页与按需预览；只读候选/目标视图依赖解析、确切修订/双框共享/隐藏题签来源/前景覆盖/待放映射；逐项核验与重连；目标比较与冲突计划/另类 LUT 解释/基线歧义诊断；正式确认页与计划重算；发布意图、原子无覆盖发布、单档库事务（档库 v18 实例与回执）、迁移白名单、重复确认；中断裁决、归属保留与条件恢复；恢复结果列表与按目标 ID 打开（未保存编辑保护）。验证：服务集成测试与 20 项前端选择性恢复测试通过，全量 `./scripts/check.sh` 绿；限制：候选安装版 GUI 实机走查未执行，详见 [HANDOFF](archive/2027-01-01-restore-selected-photos-and-layouts/HANDOFF.md)。

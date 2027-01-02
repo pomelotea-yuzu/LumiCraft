@@ -126,7 +126,8 @@ rust_gates() {
     printf 'skip: lumicraft-desktop-proto（仅 macOS；当前门禁只跑可移植 crates）\n'
   fi
   cargo clippy --workspace $desktop_exclude --all-targets -- -D warnings || fail "cargo clippy"
-  cargo test --workspace $desktop_exclude || fail "cargo test"
+  # rustc 1.99 debug 测试线程栈帧增大；给工作线程足够栈，避免与业务无关的栈溢出。
+  RUST_MIN_STACK="${RUST_MIN_STACK:-16777216}" cargo test --workspace $desktop_exclude || fail "cargo test"
 }
 
 run_node_tests() {
