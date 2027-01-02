@@ -396,9 +396,51 @@ pub enum GenerativeQueryOutcome {
     Unsupported,
 }
 
+/// 已接纳的后台任务：与活动草稿分开结算；切图、切版或新草稿不丢失来源与候选。
+#[derive(Debug)]
+pub struct AcceptedTask {
+    pub task_id: u64,
+    pub archive_epoch: u64,
+    pub activation: u64,
+    pub variant_id: String,
+    pub baseline_revision: u64,
+    pub operation: GenerativeOperation,
+    pub prompt: String,
+    pub package_digest: String,
+    pub attempt: u64,
+    pub request_id: String,
+    pub submission: SubmissionPhase,
+    pub candidate_bytes: Option<Vec<u8>>,
+}
+
+/// 已接纳任务的只读投影：标明来源、等待阶段与是否仍对应当前画面。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "任务投影的查询/取消/候选/来源匹配各自独立，来自任务阶段与当前上下文"
+)]
+pub struct GenerativeTaskView {
+    pub task_id: u64,
+    pub operation: GenerativeOperation,
+    pub phase: &'static str,
+    pub request_id: String,
+    pub error_code: Option<String>,
+    pub can_query: bool,
+    pub can_cancel: bool,
+    pub candidate_ready: bool,
+    pub activation: u64,
+    pub variant_id: String,
+    pub baseline_revision: u64,
+    /// 任务来源是否仍是当前档库、照片与版本。
+    pub source_matches: bool,
+    pub prompt: String,
+}
+
 /// 后台提交完成、等待在读取时按当前状态落定的回执。
 #[derive(Debug)]
 pub(crate) struct PendingOutcome {
+    pub task_id: u64,
     pub draft_id: u64,
     pub attempt: u64,
     pub outcome: GenerativeSubmitOutcome,
@@ -582,6 +624,9 @@ pub struct GenerativeRuntime {
     pub(crate) pending_outcomes: Vec<PendingOutcome>,
     /// 草稿准备代次：新准备递增；旧准备晚到时不得覆盖新草稿。
     pub(crate) prepare_seq: u64,
+    /// 已接纳的后台任务（与活动草稿分开结算）。
+    pub(crate) task: Option<AcceptedTask>,
+    pub(crate) next_task_id: u64,
     /// 后台线程累计回执条数（测试与诊断用来等待落定前同步）。
     pub(crate) last_completed_attempt: u64,
     /// 实际请求观察到网络不可达时的本机提示；只在观察到服务可达后清除。
@@ -601,6 +646,8 @@ impl fmt::Debug for GenerativeRuntime {
             .field("next_token", &self.next_token)
             .field("pending_outcomes", &self.pending_outcomes.len())
             .field("prepare_seq", &self.prepare_seq)
+            .field("task", &self.task.as_ref().map(|task| task.task_id))
+            .field("next_task_id", &self.next_task_id)
             .field("last_completed_attempt", &self.last_completed_attempt)
             .field("network_offline", &self.network_offline)
             .field("credential_invalid", &self.credential_invalid)

@@ -89,6 +89,7 @@ import {
   singlePointStroke,
   toggleItem,
 } from "../develop/sampled_repair_tools.js";
+import { operationLabel } from "../develop/generative_prefs.js";
 import {
   buildPatchRequest,
   draftPromptText,
@@ -1296,6 +1297,10 @@ async function refreshVariantIdentity() {
 let exportController = null;
 // V4-24/1.1：三处工具的生成式入口可用状态控制器（开工具时按需本机读取）。
 let generativeEntryController = null;
+// V4-24/2.3：已接纳任务的等待状态与来源（与活动草稿分开保存；轮询不重复发送）。
+let generativeTaskTimer = null;
+let generativeTaskView = null;
+let generativeTaskOrigin = null;
 // FIX10 · 任务25：任务面板与迁移视图由 shell/task_session.js 装配并随生命周期释放。
 const { taskController, migrationPanel } = createTaskSession({
   document,
@@ -1801,7 +1806,21 @@ const layerTreePanel = createLayerTreePanel({
   refreshStatus,
   setCandidatePreview: setBackgroundCandidatePreview,
   openGenerativeConfirm: (view, options) => {
-    generativeConfirmController.open(view, options);
+    const activation = state.activationId;
+    const revision = state.revision;
+    generativeConfirmController.open(view, {
+      ...options,
+      onConfirmed: (receipt) => {
+        watchGenerativeTask({
+          operation: view?.operation,
+          name: (state.sourcePath ?? "").split(/[\\/]/).pop() || "当前照片",
+          path: state.sourcePath,
+          activation,
+          revision,
+        });
+        options?.onConfirmed?.(receipt);
+      },
+    });
   },
 });
 
@@ -3962,12 +3981,21 @@ function openPatchGenerativeConfirm() {
   const gp = state.generativePatch;
   const draft = freshGenerativeDraft(gp.draft);
   if (!draft) return;
+  const activation = state.activationId;
+  const revision = state.revision;
   generativeConfirmController.open(draft, {
     onConfirmed: () => {
       if (state.generativePatch === gp) {
         gp.draft = { ...draft, confirmationToken: null, confirmed: true };
         syncGenerativePatchPanel();
       }
+      watchGenerativeTask({
+        operation: "erase",
+        name: (state.sourcePath ?? "").split(/[\\/]/).pop() || "当前照片",
+        path: state.sourcePath,
+        activation: activation,
+        revision: revision,
+      });
       status("已确认发送：正在后台生成，候选返回前不改变已保存编辑。");
     },
     onCancelled: (view) => {
@@ -4240,12 +4268,21 @@ function openOutpaintGenerativeConfirm() {
   const od = state.outpaintDraft;
   const draft = freshGenerativeDraft(od.draft);
   if (!draft) return;
+  const activation = state.activationId;
+  const revision = state.revision;
   generativeConfirmController.open(draft, {
     onConfirmed: () => {
       if (state.outpaintDraft === od) {
         od.draft = { ...draft, confirmationToken: null, confirmed: true };
         syncOutpaintPanel();
       }
+      watchGenerativeTask({
+        operation: "outpaint",
+        name: (state.sourcePath ?? "").split(/[\\/]/).pop() || "当前照片",
+        path: state.sourcePath,
+        activation,
+        revision,
+      });
       status("已确认发送：正在后台生成扩图，候选返回前不改变已保存画幅。");
     },
     onCancelled: (view) => {
@@ -4415,6 +4452,101 @@ function wireOutpaintControls() {
   document.getElementById("crop-generative-cancel")?.addEventListener("click", () => {
     void exitOutpaintDraft("已取消生成式扩图草稿；现有扩图与构图保持不变。");
   });
+}
+
+function generativePhaseText(view) {
+  if (!view) return "";
+  switch (view.phase) {
+    case "submitting": return "已提交，正在等待服务返回…";
+    case "waiting": return "服务仍在处理同一请求…";
+    case "unknown": return "接单状态未知：可能已受理并计费；可稍后查询同一请求。";
+    case "failed": return `生成失败（${view.errorCode ?? "未知原因"}）；未采用任何像素。`;
+    case "cancelled": return "已取消本机等待；远端可能已受理并计费。";
+    case "candidate": return "候选已到达，可回到来源核对并采用。";
+    default: return view.phase;
+  }
+}
+
+function renderGenerativeTask() {
+  const banner = document.getElementById("generative-task");
+  if (!banner) return;
+  const view = generativeTaskView;
+  banner.hidden = !view;
+  if (!view) return;
+  const origin = generativeTaskOrigin ?? {};
+  const source = origin.name || origin.path || "原来源";
+  const statusEl = document.getElementById("generative-task-status");
+  if (statusEl) {
+    statusEl.textContent = `生成任务：${operationLabel(view.operation)} · 来源「${source}」· ${generativePhaseText(view)}`
+      + (view.sourceMatches ? "" : "（当前画面不是该任务来源）");
+  }
+  const returnBtn = document.getElementById("generative-task-return");
+  if (returnBtn) {
+    returnBtn.hidden = Boolean(view.sourceMatches);
+    returnBtn.disabled = !origin.path;
+    returnBtn.title = origin.path ? "打开该任务来源照片" : "来源路径未记录，可按来源信息手动定位";
+  }
+  const discardBtn = document.getElementById("generative-task-discard");
+  if (discardBtn) discardBtn.disabled = false;
+}
+
+async function pollGenerativeTask() {
+  generativeTaskTimer = null;
+  try {
+    const view = await invoke("prod_generative_task_view");
+    generativeTaskView = view ?? null;
+    renderGenerativeTask();
+    if (!view) return;
+    if (["submitting", "waiting", "unknown"].includes(view.phase)) {
+      generativeTaskTimer = setTimeout(() => { void pollGenerativeTask(); }, 800);
+    }
+  } catch {
+    // 任务读取失败不打断当前编辑；用户可继续操作。
+  }
+}
+
+function watchGenerativeTask(origin) {
+  generativeTaskOrigin = origin;
+  if (generativeTaskTimer != null) {
+    clearTimeout(generativeTaskTimer);
+    generativeTaskTimer = null;
+  }
+  void pollGenerativeTask();
+}
+
+function stopGenerativeTaskWatch() {
+  if (generativeTaskTimer != null) {
+    clearTimeout(generativeTaskTimer);
+    generativeTaskTimer = null;
+  }
+}
+
+async function discardGenerativeTask() {
+  const view = generativeTaskView;
+  if (!view) return;
+  try {
+    await invoke("prod_generative_task_discard", { taskId: view.taskId });
+    stopGenerativeTaskWatch();
+    generativeTaskView = null;
+    renderGenerativeTask();
+    status("已放弃该生成任务；已保存的编辑保持不变。");
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+}
+
+async function returnToGenerativeSource() {
+  const origin = generativeTaskOrigin;
+  if (!origin?.path) {
+    status("未记录来源路径：请按任务来源的照片、版本与修订手动定位。");
+    return;
+  }
+  if (generativeTaskView?.sourceMatches) return;
+  if (origin.activation === state.activationId && origin.path === state.sourcePath) {
+    status("来源修订或版本已变化：可撤销最近的编辑、切回对应版本后复核该任务。");
+    return;
+  }
+  await openPath(origin.path);
 }
 
 function focusManualGenerativeTool(tool) {
@@ -12479,6 +12611,12 @@ generativeEntryController = createGenerativeEntryController({
 lifecycle?.add(() => generativeEntryController?.dispose?.());
 wireGenerativePatchControls();
 wireOutpaintControls();
+document.getElementById("generative-task-discard")?.addEventListener("click", () => {
+  void discardGenerativeTask();
+});
+document.getElementById("generative-task-return")?.addEventListener("click", () => {
+  void returnToGenerativeSource();
+});
 const generativeConfirmController = createGenerativeConfirmController({ document, invoke, openTopLayer, closeTopLayer, fail });
 
 const curation = createCurationWorkspace({

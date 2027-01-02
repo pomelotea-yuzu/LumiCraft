@@ -11,12 +11,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::EditorService;
 use crate::error::ServiceError;
 use crate::generative::{
-    CredentialStore, DEFAULT_BLEND_RADIUS, DraftStatusView, GENERATIVE_MODEL_DEFAULT,
+    AcceptedTask, CredentialStore, DEFAULT_BLEND_RADIUS, DraftStatusView, GENERATIVE_MODEL_DEFAULT,
     GENERATIVE_MODELS, GENERATIVE_PROVIDER, GENERATIVE_SERVICE, GenerativeConfirmReceipt,
     GenerativeDraftInput, GenerativeDraftView, GenerativeOperation, GenerativePreferenceView,
-    GenerativePricing, GenerativeQueryOutcome, GenerativeRequest, GenerativeTransport,
-    GenerativeTrimInput, MAX_BLEND_RADIUS, MAX_INNER_SEAM, OperationAvailability, PendingOutcome,
-    SubmissionPhase, validate_api_key, validate_result_url,
+    GenerativePricing, GenerativeQueryOutcome, GenerativeRequest, GenerativeSubmitOutcome,
+    GenerativeTaskView, GenerativeTransport, GenerativeTrimInput, MAX_BLEND_RADIUS, MAX_INNER_SEAM,
+    OperationAvailability, PendingOutcome, SubmissionPhase, validate_api_key, validate_result_url,
 };
 use crate::generative_candidate::{
     align_expansion_candidate, cover_scale_percent, decode_background_candidate,
@@ -1215,6 +1215,122 @@ impl EditorService {
         Ok(())
     }
 
+    /// V4-24/2.3：读取已接纳任务状态；结算迟到成功／失败，不与活动草稿或新照片混淆。
+    ///
+    /// # Errors
+    ///
+    /// 服务状态锁损坏。
+    pub fn generative_task_view(&self) -> Result<Option<GenerativeTaskView>, ServiceError> {
+        self.settle_generative_outcomes();
+        let runtime = crate::lock(&self.generative)?;
+        let Some(task) = runtime.task.as_ref() else {
+            return Ok(None);
+        };
+        let state_token = self.generative_state_token().ok();
+        let source_matches = state_token.is_some_and(|token| {
+            !token.has_draft
+                && task.activation == token.activation
+                && task.variant_id == token.variant_id
+                && task.baseline_revision == token.revision
+                && task.archive_epoch == self.archive_epoch.load(Ordering::SeqCst)
+        });
+        let (phase, request_id, error_code, can_query, can_cancel) = match &task.submission {
+            SubmissionPhase::Prepared => ("prepared", String::new(), None, false, false),
+            SubmissionPhase::Submitting { .. } => {
+                ("submitting", task.request_id.clone(), None, false, true)
+            }
+            SubmissionPhase::Unknown {
+                code,
+                request_id,
+                can_query,
+                ..
+            } => (
+                "unknown",
+                request_id.clone(),
+                Some(code.clone()),
+                *can_query && !request_id.is_empty(),
+                true,
+            ),
+            SubmissionPhase::Waiting {
+                request_id,
+                can_query,
+            } => (
+                "waiting",
+                request_id.clone(),
+                None,
+                *can_query && !request_id.is_empty(),
+                true,
+            ),
+            SubmissionPhase::Failed { code, request_id } => (
+                "failed",
+                request_id.clone(),
+                Some(code.clone()),
+                false,
+                false,
+            ),
+            SubmissionPhase::Cancelled { request_id, .. } => {
+                ("cancelled", request_id.clone(), None, false, false)
+            }
+            SubmissionPhase::Candidate { request_id } => {
+                ("candidate", request_id.clone(), None, false, false)
+            }
+        };
+        Ok(Some(GenerativeTaskView {
+            task_id: task.task_id,
+            operation: task.operation,
+            phase,
+            request_id,
+            error_code,
+            can_query,
+            can_cancel,
+            candidate_ready: matches!(task.submission, SubmissionPhase::Candidate { .. })
+                && task.candidate_bytes.is_some(),
+            activation: task.activation,
+            variant_id: task.variant_id.clone(),
+            baseline_revision: task.baseline_revision,
+            source_matches,
+            prompt: task.prompt.clone(),
+        }))
+    }
+
+    /// 读取已接纳任务的候选图像字节（不依赖当前活动照片）。
+    ///
+    /// # Errors
+    ///
+    /// 任务不存在、未到达候选阶段或运行时锁损坏。
+    pub fn generative_task_candidate_image(&self, task_id: u64) -> Result<Vec<u8>, ServiceError> {
+        self.settle_generative_outcomes();
+        let runtime = crate::lock(&self.generative)?;
+        let task = runtime
+            .task
+            .as_ref()
+            .filter(|task| task.task_id == task_id)
+            .ok_or_else(|| error("task_missing"))?;
+        if !matches!(task.submission, SubmissionPhase::Candidate { .. }) {
+            return Err(error("no_candidate"));
+        }
+        task.candidate_bytes
+            .clone()
+            .ok_or_else(|| error("no_candidate"))
+    }
+
+    /// 放弃已接纳任务（不清除已保存编辑，不影响活动草稿以外的照片）。
+    ///
+    /// # Errors
+    ///
+    /// 任务标识不匹配或运行时锁损坏。
+    pub fn generative_task_discard(&self, task_id: u64) -> Result<(), ServiceError> {
+        let mut runtime = crate::lock(&self.generative)?;
+        if runtime
+            .task
+            .as_ref()
+            .is_some_and(|task| task.task_id == task_id)
+        {
+            runtime.task = None;
+        }
+        Ok(())
+    }
+
     /// 消费一次性确认并在后台提交：仅在草稿仍是当前版本、当前修订、未改服务且令牌匹配时成功。
     ///
     /// # Errors
@@ -1288,6 +1404,8 @@ impl EditorService {
             Ok(_) => return Err(error("credential_missing")),
             Err(code) => return Err(error(code)),
         };
+        let next_task_id = runtime.next_task_id.wrapping_add(1).max(1);
+        runtime.next_task_id = next_task_id;
         let Some(draft) = runtime.draft.as_mut() else {
             return Err(ServiceError::Stale("generative_confirmation"));
         };
@@ -1299,6 +1417,7 @@ impl EditorService {
             return Err(ServiceError::Stale("generative_confirmation"));
         }
         let attempt = draft.attempt_seq.wrapping_add(1).max(1);
+        let task_id = next_task_id;
         draft.attempt_seq = attempt;
         draft.confirmation = None;
         draft.confirmed = true;
@@ -1337,6 +1456,22 @@ impl EditorService {
             submitted: true,
             request_id: String::new(),
         };
+        if let Some(draft) = runtime.draft.as_ref() {
+            runtime.task = Some(AcceptedTask {
+                task_id,
+                archive_epoch: draft.archive_epoch,
+                activation: draft.activation,
+                variant_id: draft.variant_id.clone(),
+                baseline_revision: draft.baseline_revision,
+                operation: draft.operation,
+                prompt: draft.package.prompt.clone(),
+                package_digest: draft.package.summary.package_digest.clone(),
+                attempt,
+                request_id: String::new(),
+                submission: SubmissionPhase::Submitting { attempt },
+                candidate_bytes: None,
+            });
+        }
         let runtime_handle = Arc::clone(&self.generative);
         let spawned = std::thread::Builder::new()
             .name("lumicraft-generative-submit".to_string())
@@ -1346,6 +1481,7 @@ impl EditorService {
                 if let Ok(mut runtime) = runtime_handle.lock() {
                     runtime.last_completed_attempt = runtime.last_completed_attempt.wrapping_add(1);
                     runtime.pending_outcomes.push(PendingOutcome {
+                        task_id,
                         draft_id,
                         attempt,
                         outcome,
@@ -2085,11 +2221,20 @@ impl EditorService {
         for item in &pending {
             runtime.observe_submit_outcome(&item.outcome);
         }
+        // V4-24/2.3：已接纳任务按任务与尝试身份独立结算，不依赖当前照片或草稿是否仍在。
+        for item in &pending {
+            if let Some(task) = runtime.task.as_mut()
+                && task.task_id == item.task_id
+                && task.attempt == item.attempt
+            {
+                apply_task_outcome(task, &item.outcome);
+            }
+        }
         let epoch = runtime.confirm_epoch;
         let Some(draft) = runtime.draft.as_mut() else {
             return;
         };
-        for item in pending {
+        for item in &pending {
             let matches = !token.has_draft
                 && draft.id == item.draft_id
                 && draft.epoch == epoch
@@ -2101,7 +2246,7 @@ impl EditorService {
                     SubmissionPhase::Submitting { attempt } if attempt == item.attempt
                 );
             if matches {
-                draft.apply_outcome(item.attempt, item.outcome);
+                draft.apply_outcome(item.attempt, item.outcome.clone());
             }
         }
     }
@@ -2150,6 +2295,41 @@ fn active_expansion_pixels(
                 bottom: expansion.bottom,
             }
         })
+}
+
+/// 把后台结果应用到已接纳任务；任务状态独立于草稿、照片与版本。
+fn apply_task_outcome(task: &mut AcceptedTask, outcome: &GenerativeSubmitOutcome) {
+    match outcome {
+        GenerativeSubmitOutcome::Ready(reply) => {
+            task.request_id.clone_from(&reply.request_id);
+            task.candidate_bytes = Some(reply.image_bytes.clone());
+            task.submission = SubmissionPhase::Candidate {
+                request_id: reply.request_id.clone(),
+            };
+        }
+        GenerativeSubmitOutcome::Rejected { code } => {
+            task.submission = SubmissionPhase::Failed {
+                code: code.clone(),
+                request_id: task.request_id.clone(),
+            };
+        }
+        GenerativeSubmitOutcome::Unknown { code, request_id } => {
+            let can_query = !request_id.is_empty();
+            task.request_id.clone_from(request_id);
+            task.submission = SubmissionPhase::Unknown {
+                attempt: task.attempt,
+                code: code.clone(),
+                request_id: request_id.clone(),
+                can_query,
+            };
+        }
+        GenerativeSubmitOutcome::Cancelled { remote_cancelled } => {
+            task.submission = SubmissionPhase::Cancelled {
+                request_id: task.request_id.clone(),
+                remote_cancelled: *remote_cancelled,
+            };
+        }
+    }
 }
 
 fn placement_basis(

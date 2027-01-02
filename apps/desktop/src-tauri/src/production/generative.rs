@@ -343,6 +343,42 @@ pub fn prod_generative_request_query(
     draft_json(&state, state.service.generative_request_query(draft_id))
 }
 
+/// 读取已接纳任务状态（独立于当前活动草稿与照片）。
+#[tauri::command]
+pub fn prod_generative_task_view(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let view = state
+        .service
+        .generative_task_view()
+        .map_err(|error| state.fail(error))?;
+    serde_json::to_value(view).map_err(|_| "service.generative.serialize".to_string())
+}
+
+/// 放弃已接纳任务（不改写已保存编辑或其它照片）。
+#[tauri::command]
+pub fn prod_generative_task_discard(
+    state: State<'_, ProdState>,
+    task_id: u64,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .generative_task_discard(task_id)
+        .map_err(|error| state.fail(error))?;
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+/// 读取已接纳任务的候选图像字节（PNG），不依赖当前活动照片。
+#[tauri::command]
+pub fn prod_generative_task_candidate_image(
+    state: State<'_, ProdState>,
+    task_id: u64,
+) -> Result<Response, String> {
+    let bytes = state
+        .service
+        .generative_task_candidate_image(task_id)
+        .map_err(|error| state.fail(error))?;
+    Ok(Response::new(bytes))
+}
+
 /// 已取回的候选图像 PNG（用于候选预览）。
 #[tauri::command]
 pub fn prod_generative_candidate_image(

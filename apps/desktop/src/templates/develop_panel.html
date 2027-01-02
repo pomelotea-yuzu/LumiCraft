@@ -18,6 +18,14 @@
         <kbd aria-hidden="true">⌘K</kbd>
       </div>
       <h2 id="panel-title">光色 · 整张照片</h2>
+      <!-- V4-24/2.3：已接纳任务与活动草稿分开显示；来源已切换时可回到来源核对 -->
+      <div id="generative-task" class="tool-hint" role="status" hidden>
+        <p id="generative-task-status"></p>
+        <div class="tool-row">
+          <button id="generative-task-return" type="button" hidden>回到来源</button>
+          <button id="generative-task-discard" type="button">放弃任务</button>
+        </div>
+      </div>
       <div id="panel-home">
         <div id="panel-mode-tabs" hidden>
           <button id="panel-mode-adjust" data-active="1">调整</button>
