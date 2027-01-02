@@ -2834,7 +2834,7 @@ export function createCurationWorkspace({
     for (const filter of document.querySelectorAll(".curation-facet, #curation-reverse")) {
       filter.setAttribute("aria-pressed", "false");
     }
-    document.getElementById("curation-sort").textContent = "排序：名称";
+    curationPanel.setSortLabel("name");
     cullingReset();
     markCoordinator.reset();
   }

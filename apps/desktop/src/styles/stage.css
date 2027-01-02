@@ -18,6 +18,23 @@
 .grid-sort-controls { display: inline-flex; align-items: center; gap: 1px; }
 #curation-sort { padding: 0 6px; font-size: 12px; }
 #curation-reverse.icon-button { width: 26px; min-width: 26px; height: 26px; }
+#curation-sort .sort-time { display: none; }
+#curation-sort[data-sort="time"] .sort-name { display: none; }
+#curation-sort[data-sort="time"] .sort-time { display: inline; }
+#grid-view .grid-head .icon-button { width: 28px; min-width: 28px; height: 28px; padding: 0; }
+#grid-view .grid-head .grid-sort-controls .icon-button { width: 26px; min-width: 26px; height: 26px; }
+#grid-view .grid-thumb-size > svg {
+  width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor;
+  stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round;
+}
+#mark-bar .icon-button { width: 28px; min-width: 28px; height: 28px; padding: 0; }
+#mark-bar .mark-batch[data-flag="1"] { color: #6f8a63; }
+#mark-bar .mark-batch[data-flag="2"] { color: var(--gold-text); }
+#mark-bar .mark-batch[data-flag="3"] { color: var(--danger); }
+#curation-clear.icon-button { width: 24px; min-width: 24px; height: 24px; padding: 0; }
+#curation-clear.icon-button svg { width: 14px; height: 14px; }
+#multi-compare-bar .icon-button { width: 28px; min-width: 28px; height: 28px; padding: 0; }
+#culling-bar .icon-button { width: 28px; min-width: 28px; height: 28px; padding: 0; }
 #curation-conditions { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 #grid-slot {
   min-height: 0; flex: 1; align-items: start; padding: 2px 2px 8px;
@@ -443,7 +460,8 @@
     }
     #curation-conditions .condition-chip:hover:not(:disabled) { background: var(--control-hover); color: var(--text); }
     #curation-toggle[data-active="1"]::after {
-      content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--gold-text);
+      content: ""; position: absolute; top: 5px; right: 5px; margin: 0;
+      width: 5px; height: 5px; border-radius: 50%; background: var(--gold-text);
     }
     .grid-head-controls .grid-thumb-size {
       height: 28px; padding: 0 4px; border: 1px solid var(--line-soft); border-radius: 7px;
@@ -456,8 +474,8 @@
     .grid-head-controls .grid-sort-controls button:hover:not(:disabled) { background: var(--control-hover); color: var(--text); }
     #grid-more { position: relative; }
     .grid-more > summary { list-style: none; cursor: pointer; border-color: var(--line); background: var(--raised); }
+    .grid-more > summary.icon-button { width: 28px; min-width: 28px; height: 28px; padding: 0; }
     .grid-more > summary::-webkit-details-marker { display: none; }
-    .grid-more > summary::after { content: "▾"; font-size: 10px; color: var(--muted); }
     .grid-more[open] > summary { background: var(--accent-soft); border-color: var(--accent); color: var(--gold-text); }
     .grid-more:not([open]) > .grid-more-panel { display: none; }
     .grid-more-panel {
@@ -467,7 +485,12 @@
       box-shadow: var(--shadow-lg);
     }
     .grid-more-panel button {
+      display: flex; align-items: center; gap: 8px;
       justify-content: flex-start; width: 100%; height: 28px; padding: 0 8px; text-align: left;
+    }
+    .grid-more-panel button svg {
+      width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor;
+      stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round;
     }
     .grid-more-panel button[aria-pressed="true"] { background: var(--accent-soft); color: var(--gold-text); }
     .grid-menu-sep { height: 1px; margin: 4px 2px; background: var(--line-soft); }

@@ -89,6 +89,7 @@ export function createWorkspaceView({
     gridFilter: doc.getElementById("grid-filter"),
     gridThumbSize: doc.getElementById("grid-thumb-size"),
     gridCompare: doc.getElementById("grid-compare"),
+    gridCompareLabel: doc.getElementById("grid-compare-label"),
     gridMore: doc.getElementById("grid-more"),
     gridMoreSummary: doc.querySelector?.("#grid-more > summary") ?? null,
     browseContext: doc.getElementById("browse-context"),
@@ -851,14 +852,20 @@ export function createWorkspaceView({
       if (!canExpand) el.stripMore?.removeAttribute?.("open");
     }
     el.gridFilter.setAttribute("aria-pressed", gridFilter === "starred" ? "true" : "false");
-    el.gridFilter.textContent = gridFilter === "starred" ? "显示全部" : "只看星标";
+    const filterLabel = gridFilter === "starred" ? "显示全部照片" : "只看星标";
+    el.gridFilter.title = filterLabel;
+    el.gridFilter.setAttribute("aria-label", filterLabel);
     if (el.gridThumbSize) {
       el.gridThumbSize.value = String(thumbSize);
       el.gridThumbSize.setAttribute("aria-valuetext", `缩略图大小 ${thumbSize} 像素`);
     }
     // V4-07/2.1：比较所选按实际匹配成员统计，按钮上显示可比较数；不足时只在点击后提示。
     const plan = readComparePlan?.() ?? { comparableCount: 0, hiddenSelectedCount: 0, missingCount: 2 };
-    el.gridCompare.textContent = compareButtonLabel(plan);
+    const compareLabel = compareButtonLabel(plan);
+    if (el.gridCompareLabel) el.gridCompareLabel.textContent = compareLabel;
+    else el.gridCompare.textContent = compareLabel;
+    el.gridCompare.title = compareLabel;
+    el.gridCompare.setAttribute("aria-label", compareLabel);
     if (!gridOpen) {
       const strip = stripProjection;
       el.prev.disabled = !strip || !stripNeighbor(strip, -1, group.currentId);

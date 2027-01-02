@@ -26,40 +26,41 @@
         <div class="grid-head">
           <div class="culling-workspace-title"><strong id="grid-source">选片</strong><span id="grid-count">已选 0 张</span></div>
           <div class="grid-head-controls" role="toolbar" aria-label="筛选、排序与显示">
-            <button id="curation-toggle" type="button" aria-controls="curation-bar" aria-expanded="true" title="显示或隐藏来源与筛选栏">筛选</button>
-            <button id="grid-filter" type="button" aria-pressed="false">只看星标</button>
+            <button id="curation-toggle" type="button" class="icon-button" aria-controls="curation-bar" aria-expanded="true" title="显示或隐藏来源与筛选栏" aria-label="显示或隐藏来源与筛选栏"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11L9.5 8.5v3.8l-3 1.4V8.5L2.5 3.5Z"/></svg></button>
+            <button id="grid-filter" type="button" class="icon-button" aria-pressed="false" title="只看星标" aria-label="只看星标"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m8 2.2 1.8 3.7 4.1.6-3 2.9.7 4.1L8 11.5l-3.6 2 .7-4.1-3-2.9 4.1-.6L8 2.2Z"/></svg></button>
             <div class="grid-sort-controls" role="group" aria-label="排序">
-              <button id="curation-sort" type="button" title="切换按名称/拍摄时间排序">排序：名称</button>
+              <button id="curation-sort" type="button" class="icon-button" data-sort="name" title="排序：名称（点击切换）" aria-label="排序：名称，点击切换排序"><svg viewBox="0 0 16 16" aria-hidden="true"><g class="sort-name"><path d="M2.5 4h11M2.5 8h7M2.5 12h4"/></g><g class="sort-time"><circle cx="8" cy="8.5" r="5"/><path d="M8 5.5v3.2l2.2 1.3"/></g></svg></button>
               <button id="curation-reverse" type="button" class="icon-button" aria-pressed="false" aria-label="反向排序" title="反向排序"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 13V3L2 6m3-3 3 3m3-3v10l-3-3m3 3 3-3"/></svg></button>
             </div>
             <label class="grid-thumb-size" title="调整缩略图大小（也可在网格上双指捏合）">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.6"/><path d="M4.8 5.5h6.4M4.8 8h4.2"/></svg>
               <input id="grid-thumb-size" type="range" min="120" max="320" step="20" value="180" aria-label="缩略图大小" />
             </label>
           </div>
           <span id="curation-conditions" aria-live="polite"></span>
           <div class="grid-head-actions">
             <details id="grid-more" class="grid-more">
-              <summary title="更多选片操作" aria-label="更多选片操作">更多</summary>
+              <summary class="icon-button" title="更多选片操作" aria-label="更多选片操作"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.5" cy="8" r="1" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1" fill="currentColor" stroke="none"/><circle cx="12.5" cy="8" r="1" fill="currentColor" stroke="none"/></svg></summary>
               <div class="grid-more-panel">
-                <button id="grid-compare" type="button" aria-pressed="false" title="按当前筛选与勾选进入只读双图或多图比较">比较所选</button>
-                <button id="culling-open" type="button" aria-pressed="false" title="按当前组图给出可忽略的选片建议">辅助选片</button>
-                <button id="grid-sync-open" type="button" title="把当前照片的所选调整同步到勾选照片">同步所选…</button>
-                <button id="grid-export-open" type="button" title="按当前选片顺序与范围导出成片">导出所选…</button>
+                <button id="grid-compare" type="button" aria-pressed="false" title="按当前筛选与勾选进入只读双图或多图比较"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="5" height="10" rx="1.2"/><rect x="9" y="3" width="5" height="10" rx="1.2"/></svg><span id="grid-compare-label">比较所选</span></button>
+                <button id="culling-open" type="button" aria-pressed="false" title="按当前组图给出可忽略的选片建议"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 9.5 6l3.8 1.5-3.8 1.5L8 12.8 6.5 9 2.7 7.5 6.5 6 8 2.2Z"/></svg><span>辅助选片</span></button>
+                <button id="grid-sync-open" type="button" title="把当前照片的所选调整同步到勾选照片"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6.5A4 4 0 0 1 6.8 3h5.2M10 1l2 2-2 2M13 9.5A4 4 0 0 1 9.2 13H4M6 15l-2-2 2-2"/></svg><span>同步所选…</span></button>
+                <button id="grid-export-open" type="button" title="按当前选片顺序与范围导出成片"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v7m0 0L5.5 6.5M8 9l2.5-2.5M2.5 10.5v2A1.5 1.5 0 0 0 4 14h8a1.5 1.5 0 0 0 1.5-1.5v-2"/></svg><span>导出所选…</span></button>
                 <span class="grid-menu-sep" aria-hidden="true"></span>
-                <button id="photo-set-open" type="button">命名组图…</button>
+                <button id="photo-set-open" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="5" height="5" rx="1"/><rect x="9" y="2.5" width="5" height="5" rx="1"/><rect x="2" y="8.5" width="5" height="5" rx="1"/><path d="M11.5 8.5v5M9 11h5"/></svg><span>命名组图…</span></button>
                 <div id="photo-set-sidebar" role="list" aria-label="已保存的组图"></div>
               </div>
             </details>
-            <button id="grid-view-large" type="button" title="以只读大图复核当前焦点照片">查看大图</button>
-            <button id="grid-enter-edit" type="button" title="打开当前焦点照片的编辑">进入修图</button>
-            <button id="grid-back" type="button" title="返回修图界面与照片带">回到修图</button>
+            <button id="grid-view-large" type="button" class="icon-button" title="以只读大图复核当前焦点照片" aria-label="查看大图"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.2"/><path d="m10.5 10.5 3 3M7 5v4M5 7h4"/></svg></button>
+            <button id="grid-enter-edit" type="button" class="icon-button" title="打开当前焦点照片的编辑" aria-label="进入修图"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.3 2.5 13.5 4.7 6.1 12.1 3.5 13l.9-2.6 6.9-7.9Z"/></svg></button>
+            <button id="grid-back" type="button" class="icon-button" title="返回修图界面与照片带" aria-label="回到修图"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8H3m4-4L3 8l4 4"/></svg></button>
           </div>
         </div>
         <!-- V3-06/1.1：查找与组合筛选 -->
         <aside id="curation-bar" aria-label="来源与筛选" hidden>
           <div class="curation-filter-head">
             <strong>筛选</strong>
-            <button id="curation-clear" type="button" aria-label="清除筛选" disabled>清除</button>
+            <button id="curation-clear" type="button" class="icon-button" aria-label="清除筛选" title="清除筛选" disabled><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
           </div>
           <input id="curation-search" type="search" placeholder="按文件名查找" aria-label="按文件名查找" />
           <span class="curation-facets" role="group" aria-label="标记筛选">
@@ -83,11 +84,11 @@
         <!-- V3-06/1.3：批量标记与撤回 -->
         <div id="mark-bar" hidden aria-live="polite">
           <span id="mark-notice">勾选照片后批量标记</span>
-          <button class="mark-batch" data-flag="1">标初选</button>
-          <button class="mark-batch" data-flag="2">标精选</button>
-          <button class="mark-batch" data-flag="3">标淘汰</button>
-          <button id="mark-undo" disabled>撤回上次改标</button>
-          <button id="mark-retry" hidden>重试读取</button>
+          <button class="mark-batch icon-button" type="button" data-flag="1" title="标初选（1）" aria-label="标初选"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 14V2.5h6.8l-1.2 3 1.2 3H4"/></svg></button>
+          <button class="mark-batch icon-button" type="button" data-flag="2" title="标精选（2）" aria-label="标精选"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m8 2.2 1.8 3.7 4.1.6-3 2.9.7 4.1L8 11.5l-3.6 2 .7-4.1-3-2.9 4.1-.6L8 2.2Z"/></svg></button>
+          <button class="mark-batch icon-button" type="button" data-flag="3" title="标淘汰（X）" aria-label="标淘汰"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+          <button id="mark-undo" type="button" class="icon-button" disabled title="撤回上次改标（⌘Z）" aria-label="撤回上次改标"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5h4.8a3.4 3.4 0 0 1 0 6.8H6.5M6.8 4 4.2 6.5l2.6 2.5"/></svg></button>
+          <button id="mark-retry" type="button" class="icon-button" hidden title="重试读取标记" aria-label="重试读取标记"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.5M13 2.5v3h-3"/></svg></button>
           <label class="mark-auto-advance" title="单张改标成功后自动移到下一张"><input id="auto-advance" type="checkbox" checked /> 自动前进</label>
           <span id="mark-keys-hint" title="快捷键：1 初选 · 2 精选 · X 淘汰（保留原片）· D 清除 · ⌘Z 撤回">快捷键：1 初选 · 2 精选 · X 淘汰 · D 清除 · ⌘Z 撤回</span>
         </div>
@@ -96,11 +97,11 @@
           <div id="multi-compare-bar" aria-live="polite">
             <span id="multi-compare-status"></span>
             <div class="compare-toolbar">
-              <button id="multi-compare-link" aria-pressed="false">联动</button>
-              <button id="multi-compare-fit">适窗</button>
-              <button id="multi-compare-original">100%</button>
-              <button id="multi-compare-undo" disabled>撤回上次改标</button>
-              <button id="multi-compare-close">退出比较</button>
+              <button id="multi-compare-link" type="button" class="icon-button" aria-pressed="false" title="联动取景" aria-label="联动取景"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.6 9.4 9.4 6.6M4.8 7.4 3.7 8.5a2.2 2.2 0 0 0 3.1 3.1l1.1-1.1M11.2 8.6l1.1-1.1a2.2 2.2 0 0 0-3.1-3.1L8.1 5.5"/></svg></button>
+              <button id="multi-compare-fit" type="button" class="icon-button" title="适窗查看" aria-label="适窗查看"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3H3v3M10 3h3v3M6 13H3v-3M10 13h3v-3"/></svg></button>
+              <button id="multi-compare-original" type="button" title="按有效画面一像素对一物理像素">100%</button>
+              <button id="multi-compare-undo" type="button" class="icon-button" disabled title="撤回上次改标（⌘Z）" aria-label="撤回上次改标"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5h4.8a3.4 3.4 0 0 1 0 6.8H6.5M6.8 4 4.2 6.5l2.6 2.5"/></svg></button>
+              <button id="multi-compare-close" type="button" class="icon-button" title="退出比较" aria-label="退出比较"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
             </div>
           </div>
           <div id="multi-compare-slots" role="list" aria-label="并排比较"></div>
@@ -109,8 +110,8 @@
           <header class="culling-header">
             <strong>辅助选片</strong>
             <span id="culling-progress" role="status"></span>
-            <button id="culling-hide">隐藏建议</button>
-            <button id="culling-models">本机模型</button>
+            <button id="culling-hide" type="button" class="icon-button" title="隐藏建议" aria-label="隐藏建议"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 8s2.2-4 5.5-4 5.5 4 5.5 4-2.2 4-5.5 4-5.5-4-5.5-4Z"/><circle cx="8" cy="8" r="1.8"/><path d="M3 3l10 10"/></svg></button>
+            <button id="culling-models" type="button" class="icon-button" title="本机模型" aria-label="本机模型"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" rx="1.2"/><path d="M6.5 2.2v2.3M9.5 2.2v2.3M6.5 11.5v2.3M9.5 11.5v2.3M2.2 6.5h2.3M2.2 9.5h2.3M11.5 6.5h2.3M11.5 9.5h2.3"/></svg></button>
           </header>
           <div class="culling-settings">
             <div class="culling-field">
@@ -131,10 +132,10 @@
               </div>
             </div>
             <div class="culling-actions">
-              <button id="culling-start">开始检查</button>
-              <button id="culling-refresh" hidden>重查</button>
-              <button id="culling-retry" hidden>重试未完成</button>
-              <button id="culling-stop" hidden>停止</button>
+              <button id="culling-start" type="button" class="icon-button" title="开始检查" aria-label="开始检查"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.2 12.5 8 5 12.8V3.2Z"/></svg></button>
+              <button id="culling-refresh" type="button" class="icon-button" hidden title="重查" aria-label="重查"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.5M13 2.5v3h-3"/></svg></button>
+              <button id="culling-retry" type="button" class="icon-button" hidden title="重试未完成" aria-label="重试未完成"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.5M13 2.5v3h-3"/></svg></button>
+              <button id="culling-stop" type="button" class="icon-button" hidden title="停止" aria-label="停止"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.2"/></svg></button>
             </div>
           </div>
         </section>

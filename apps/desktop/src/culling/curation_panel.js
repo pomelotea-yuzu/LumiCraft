@@ -461,9 +461,14 @@ export function createCurationPanel({
     }
   }
 
-  /** 排序按钮文案（网格工具栏）。 */
+  /** 排序按钮状态（网格工具栏）：图标切换名称/拍摄时间，名称与切换提示放在 title/aria。 */
   function setSortLabel(sort) {
-    if (el.sort) el.sort.textContent = `排序：${sort === "time" ? "拍摄时间" : "名称"}`;
+    if (!el.sort) return;
+    const mode = sort === "time" ? "time" : "name";
+    const label = mode === "time" ? "拍摄时间" : "名称";
+    el.sort.dataset.sort = mode;
+    el.sort.title = `排序：${label}（点击切换）`;
+    el.sort.setAttribute("aria-label", `排序：${label}，点击切换排序`);
   }
 
   return {
